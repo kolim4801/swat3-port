@@ -8,6 +8,18 @@ target_link_libraries(test_components PRIVATE
   swat3_ui swat3_input swat3_net swat3_platform)
 add_test(NAME components COMMAND test_components)
 
+# L0-2: settings INI reader + fixed-tick accumulator. argv[1] = shipped ini.
+add_executable(test_platform test_platform.c)
+target_include_directories(test_platform PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_platform PRIVATE swat3_platform swat3_core m)
+add_test(NAME platform
+  COMMAND test_platform ${CMAKE_SOURCE_DIR}/config/defaults/settings.ini)
+
+# L0-2 E2E smoke: window + loop headless via SDL dummy drivers, 3 ticks exit.
+add_test(NAME platform_e2e_smoke COMMAND swat3port --ticks 3)
+set_tests_properties(platform_e2e_smoke PROPERTIES
+  ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
+
 # Family rule (AGENTS.md rule 4): C11 only — no C++ sources under src/ or tests/.
 add_test(NAME no_cxx
   COMMAND ${CMAKE_COMMAND} -DSWAT3_ROOT=${CMAKE_SOURCE_DIR}

@@ -1,0 +1,38 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* core/settings: runtime settings + INI reader (L0-2).
+ * Defaults mirror config/defaults/settings.ini 1:1; the shipped file is the
+ * user-visible default set, the built-in struct is the failure fallback. */
+#ifndef SWAT3_SETTINGS_H
+#define SWAT3_SETTINGS_H
+
+/* D-003/D-006: aim assist is a settings toggle living in the input mapping
+ * layer only. "auto" = on when a controller is the active device. */
+enum swat3_aim_assist {
+  SWAT3_AIM_ASSIST_OFF  = 0,
+  SWAT3_AIM_ASSIST_ON   = 1,
+  SWAT3_AIM_ASSIST_AUTO = 2
+};
+
+struct swat3_settings {
+  /* [video] */
+  int window_w, window_h;
+  int fullscreen;
+  /* [input] */
+  enum swat3_aim_assist aim_assist;
+  float sensitivity_x, sensitivity_y;   /* per-axis multipliers (MASTER-PLAN §4.1) */
+  float deadzone_left, deadzone_right;  /* radial stick deadzones, 0..0.5 */
+};
+
+/* Fill with built-in defaults (same values as config/defaults/settings.ini). */
+void swat3_settings_defaults(struct swat3_settings *s);
+
+/* Parse an INI file over *s. Returns 0 if the file was read (unknown keys and
+ * sections are ignored for forward compat; out-of-range values are clamped,
+ * unparsable values keep the previous setting), -1 if it cannot be opened. */
+int swat3_settings_load_ini(struct swat3_settings *s, const char *path);
+
+/* "off" / "on" / "auto" <-> enum; parse returns 0 on match, -1 otherwise. */
+const char *swat3_aim_assist_name(enum swat3_aim_assist v);
+int swat3_aim_assist_parse(const char *s, enum swat3_aim_assist *out);
+
+#endif

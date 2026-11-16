@@ -18,6 +18,10 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   endif()
 endif()
 
+# SDL2 (D-001): window/input/timer layer, KMSDRM- and dummy-driver-capable.
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
+
 # Canonical component order (ARCHITECTURE.md): mirrored by swat3_components()
 # in src/core/core.c and guarded by tests/test_components.c.
 set(SWAT3_COMPONENTS core vfs fmt render sim ai sa ui input net platform)
@@ -27,10 +31,15 @@ foreach(comp IN LISTS SWAT3_COMPONENTS)
   target_include_directories(swat3_${comp} PUBLIC src)
 endforeach()
 
-# Engine entry point. Asset-free identity smoke at L0; the SDL2 window +
-# fixed-tick loop arrive with L0-2 (platform/, MASTER-PLAN §8).
+# L0-2: core owns loop/settings/logging, platform owns SDL2 (ARCHITECTURE.md).
+target_sources(swat3_core PRIVATE
+  src/core/log.c src/core/settings.c src/core/loop.c)
+target_link_libraries(swat3_platform PUBLIC PkgConfig::SDL2 swat3_core)
+
+# Engine entry point. Asset-free smoke at L0: settings load + SDL2 window +
+# fixed-tick loop (L0-2, MASTER-PLAN §8). --ticks N exits headless (dummy).
 add_executable(swat3port src/main.c)
-target_link_libraries(swat3port PRIVATE swat3_core)
+target_link_libraries(swat3port PRIVATE swat3_platform swat3_core)
 
 enable_testing()
 add_subdirectory(tests)

@@ -1,9 +1,36 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* platform: SDL2, paths, KMSDRM-capable (ARCHITECTURE.md). L0-1 skeleton. */
+/* platform: SDL2 window, monotonic time, event pump + fixed-tick loop
+ * runner driving core/loop (ARCHITECTURE.md: "SDL2, paths, KMSDRM-capable";
+ * KMSDRM/opengles2 arrive with render/, L0-3). */
 #ifndef SWAT3_PLATFORM_H
 #define SWAT3_PLATFORM_H
 
+#include <stdint.h>
+
 /* Component id as listed in ARCHITECTURE.md / swat3_components(). */
 const char *swat3_platform_component(void);
+
+/* SDL_INIT_VIDEO + event subsystem. 0 on success, -1 on failure (logged). */
+int swat3_platform_init(void);
+void swat3_platform_shutdown(void);
+
+/* Window (SDL_WINDOW_RESIZABLE, +FULLSCREEN_DESKTOP when fullscreen).
+ * 0 on success, -1 on failure (logged). */
+int swat3_platform_open_window(int w, int h, int fullscreen);
+void swat3_platform_close_window(void);
+
+/* Per-tick / per-frame callbacks of the fixed-tick loop. tickno starts at 1.
+ * render() receives the interpolation alpha in [0,1]. */
+struct swat3_loop_callbacks {
+  void *ctx;
+  void (*tick)(void *ctx, uint64_t tickno);
+  void (*render)(void *ctx, double alpha);
+};
+
+/* Run the fixed-tick loop (SWAT3_TICK_RATE_HZ) until SDL quit / window
+ * close, or until max_ticks ticks completed (0 = run until quit).
+ * Returns 0, or -1 if called without an open window. */
+int swat3_platform_run_loop(const struct swat3_loop_callbacks *cb,
+                            uint64_t max_ticks);
 
 #endif
