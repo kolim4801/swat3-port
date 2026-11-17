@@ -33,7 +33,8 @@ before they are relied upon. Unknown beats invented.
   ships the Elite-patched codebase — **OPEN-001**: confirm exact engine version/build in
   the GOG installer).
 - **Elite Edition** — 2001: added **multiplayer** (all mission maps, co-op and
-  adversarial modes, up to 5 players, LAN/Internet incl. join-by-IP), new missions and
+  adversarial modes, player cap unconfirmed — draft said 5, 10-man data point
+  OPEN-005 — LAN/Internet incl. join-by-IP), new missions and
   refinements.
 
 ### 1.2 Engine facts (to confirm)
@@ -52,10 +53,12 @@ before they are relied upon. Unknown beats invented.
 
 ### 1.3 Community RE landscape (survey task FMT-0)
 
-Known ecosystem to survey and document (links/versions to be collected in
-`docs/formats/research-notes.md`): the **SEF (SWAT Elite Force) mod** community (active
-total-conversion/modding ecosystem for Elite Edition), community modding tools and any
-published format notes, multiplayer protocol observations. Rules: read/digest
+Survey done (FMT-0, 2026-11-17) — results and sources in
+`docs/formats/research-notes.md`. **Correction:** SEF (SWAT: Elite Force) is a
+**SWAT 4: TSS mod** inspired by SWAT 3, *not* part of the SWAT 3 ecosystem. SWAT 3's
+own ecosystem (swat3lastresort.org, swat3reunited.com, GameBanana/ModDB; historical
+10-david.com), the community tool inventory (SCN/GSM/CMP/cellgroups/…), multiplayer
+observations and prior-art findings are documented there. Rules: read/digest
 publications for facts; **never copy their code or data into this repo**; note licences.
 
 ### 1.4 Feature inventory (parity source of truth)
@@ -68,7 +71,7 @@ verified public facts; uncertain cells stay OPEN until checked in-game:
 |---|---|---|---|
 | Modes | Single-element mission play (select mission/scenario) | L2/L3 | planned |
 | Modes | Element-lead **career mode** (progression, ratings) | L3 | planned |
-| Modes | **Elite multiplayer**: co-op + adversarial (deathmatch/team/team-co-op; exact mode list **OPEN-005**) up to 5 players, self-hosted | L5 | planned |
+| Modes | **Elite multiplayer**: co-op + adversarial (deathmatch/team/team-co-op; exact mode list **OPEN-005**; player cap unconfirmed — plan draft said 5, but the official 2.0 missions update mentions 10-man play/career, see `docs/formats/research-notes.md` §5), self-hosted | L5 | planned |
 | Missions | Original + Elite mission set with briefings (count/variants **OPEN-006**) | L2 (first), L3 (all) | planned |
 | Player | First-person movement, lean, speed control, weapon fire/reload/switch | L2 | planned |
 | Element | AI officer element (2 officers + player lead; callsigns, formations) | L3 | planned |
@@ -262,7 +265,8 @@ building, and you *hear* it muffled and echoed through walls. Hard requirement R
 ## 6. Self-hosted multiplayer (L5, binding R-3/D-005)
 
 - Elite modes preserved: co-op (mission play together) and adversarial set
-  (exact roster OPEN-005), ≤ 5 players.
+  (exact roster OPEN-005; player cap unconfirmed — plan draft said 5, official 2.0
+  missions update mentions 10-man play/career, see `docs/formats/research-notes.md` §5).
 - **Architecture: deterministic lockstep** over the fixed-tick sim (recommended: small
   player count, deterministic base from day one, LAN-first; input-delay 1–2 ticks).
   Transport: plain TCP (SDL_net or tiny own socket layer — decide D-0NN, no heavy deps);
