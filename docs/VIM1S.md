@@ -85,3 +85,51 @@ teardown is the known benign SDL KMSDRM shutdown message.
 Per §7, budgets are measured on the cgroup-limited
 ARM64 proxy from L2, confirmed on this board at the L4 gate, and become regression
 gates (`perf-check`) afterwards (family precedent).
+
+## 5. Audio/pacing candidate rebuild (2026-11-17, not board-verified)
+
+The previous musl toolchain under `ifbench/` and board SDL2 sysroot are absent
+from this resumed session. The stale `build-musl`/`build-sdl` executables must
+not be used to package the current source. A fallback rebuild uses host
+`aarch64-linux-gnu-gcc` and a fresh SDL2 2.30.11 SDK under
+`/srv/storage/tmp/swat3-vim1s/sdk` (dummy video/audio, shared + static libraries).
+This adds no engine dependency: the dynamic executable uses the device's SDL2
+at runtime. The static fallback is **glibc**, not the previous musl build.
+Its linker warns that SDL's optional `dlopen` path needs matching glibc shared
+libraries; dummy-driver smoke/replay do not exercise that path.
+
+Current source builds are `build-arm64-current/` (dynamic) and
+`build-arm64-static/` (static). Local build plumbing is in
+`build/arm64-current.cmake` and `build/arm64-pc-{shared,static}/sdl2.pc`.
+The toolchain sets the system to Linux/aarch64, compiler to
+`/usr/bin/aarch64-linux-gnu-gcc`, and CMake emulator to
+`/usr/bin/qemu-aarch64;-L;/usr/aarch64-linux-gnu`. The static pkg-config overlay
+resolves SDL2 to its `.a`; the shared overlay resolves its `.so`. Both omit SDK
+rpaths. Configure with `CMAKE_SKIP_RPATH=ON`; add
+`CMAKE_EXE_LINKER_FLAGS=-static` for the static build.
+
+```sh
+export TMPDIR=/srv/storage/tmp SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy
+cmake --build build-arm64-static
+ctest --test-dir build-arm64-static -E '^render' --output-on-failure
+qemu-aarch64 build-arm64-static/swat3port --ticks 60
+qemu-aarch64 build-arm64-static/swat3port --replay 300
+qemu-aarch64 -L /usr/aarch64-linux-gnu \
+  -E LD_LIBRARY_PATH=/srv/storage/tmp/swat3-vim1s/sdk/lib \
+  build-arm64-current/swat3port --ticks 60
+```
+
+The unconfined qemu run passes 13/14 applicable tests. `gameplay_net` fails
+because this sandbox denies socket creation; the render tests require GLES
+and are excluded for this dummy-only SDK. Static smoke exits successfully;
+replay is `8c35f757fdf08a60` for both 300-tick runs, matching the historical
+board digest. Dynamic smoke also exits successfully.
+
+The required `systemd-run --scope -p MemoryMax=1600M -p CPUQuota=400%` attempt
+fails with system-bus `Operation not permitted`. `ssh vim1s` fails with
+`socket: operation not permitted`. Thus these are **not** cgroup budget results
+or new on-board results. Before acceptance, restore the standard toolchain,
+rerun the scoped tests, deploy the current binaries, and run both board smoke
+commands from §4 (including `--replay 300 MATCH`). Retain logs and confirm the
+minimum-hardware budgets. Do not transfer the historical device pass to this
+candidate.

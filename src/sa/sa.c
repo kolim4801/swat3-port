@@ -606,6 +606,7 @@ int swat3_sa_trigger_voice(struct swat3_sa_world *sa,
 
   float rx = sinf(listener_yaw_rad), rz = -cosf(listener_yaw_rad);
   float pan = h.arrival_dir.x * rx + h.arrival_dir.z * rz;
+  if (kind == SWAT3_SA_RADIO) pan = 0.0f;
   if (pan < -1.f) pan = -1.f; else if (pan > 1.f) pan = 1.f;
 
   float gain = (h.perceived_db - 22.0f) / 78.0f;

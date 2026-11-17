@@ -100,6 +100,13 @@ const char *swat3_cmd_name(enum swat3_elem_cmd c)
   }
 }
 
+void swat3_sim_emit_sound(struct swat3_sim *sim, enum swat3_sa_event_kind kind,
+                           struct swat3_vec3 pos, int weapon, const char *radio)
+{
+  if (sim && sim->sound_sink)
+    sim->sound_sink(sim->sound_ctx, kind, pos, weapon, radio);
+}
+
 void swat3_sim_push_radio(struct swat3_sim *sim, const char *msg)
 {
   if (!sim || !msg)
@@ -107,6 +114,7 @@ void swat3_sim_push_radio(struct swat3_sim *sim, const char *msg)
   for (int i = 0; i < 3; i++)
     memcpy(sim->radio_log[i], sim->radio_log[i + 1], sizeof sim->radio_log[0]);
   snprintf(sim->radio_log[3], sizeof sim->radio_log[3], "%s", msg);
+  swat3_sim_emit_sound(sim, SWAT3_SA_RADIO, sim->player.pos, -1, msg);
 }
 
 static const struct {
@@ -196,19 +204,6 @@ static void try_load_gsm_asset(struct swat3_vfs *vfs, const char *name,
   if (swat3_vfs_slurp_basename(vfs, name, &buf, &len) == 0) {
     if (swat3_fmt_load_gsm(buf, len, out) == 0)
       *flag = 1;
-    free(buf);
-  }
-}
-
-static void try_load_cmp_asset(struct swat3_vfs *vfs, const char *name,
-                               struct swat3_pcm *out)
-{
-  if (!vfs)
-    return;
-  uint8_t *buf = NULL;
-  size_t len = 0;
-  if (swat3_vfs_slurp_basename(vfs, name, &buf, &len) == 0) {
-    (void)swat3_fmt_load_cmp(buf, len, out);
     free(buf);
   }
 }
@@ -345,7 +340,6 @@ int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs)
   try_load_gsm_asset(vfs, "1911.GSM",      &sim->gsm_wpns[SWAT3_WPN_M1911],     &sim->has_gsm_wpn[SWAT3_WPN_M1911]);
   try_load_gsm_asset(vfs, "CLITE_GRN.GSM", &sim->gsm_wpns[SWAT3_WPN_FLASHBANG], &sim->has_gsm_wpn[SWAT3_WPN_FLASHBANG]);
 
-  try_load_cmp_asset(vfs, "1911Holster.cmp", &sim->sfx_door);
   return 0;
 }
 
@@ -362,12 +356,6 @@ void swat3_sim_shutdown(struct swat3_sim *sim)
     if (sim->has_gsm_wpn[i])
       swat3_fmt_free_gsm(&sim->gsm_wpns[i]);
   }
-  swat3_fmt_free_pcm(&sim->sfx_shot);
-  swat3_fmt_free_pcm(&sim->sfx_supp);
-  swat3_fmt_free_pcm(&sim->sfx_bang);
-  swat3_fmt_free_pcm(&sim->sfx_door);
-  swat3_fmt_free_pcm(&sim->sfx_shout);
-  swat3_fmt_free_pcm(&sim->sfx_radio);
   memset(sim, 0, sizeof *sim);
 }
 
@@ -1371,6 +1359,8 @@ void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
 
       if ((ci->actions & SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE)) && o->fire_cooldown == 0) {
         o->fire_cooldown = 6;
+        swat3_sim_emit_sound(sim, SWAT3_SA_GUNSHOT_UNSUPPRESSED, o->pos,
+                              SWAT3_WPN_M4A1, NULL);
         struct swat3_vec3 o_eye = { o->pos.x, o->pos.y + 58.f, o->pos.z };
         int hit = -1;
         float hd = 0.f;

@@ -9,6 +9,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <SDL2/SDL_gamecontroller.h>
 
 #include "ai/ai.h"
 #include "core/settings.h"
@@ -65,7 +66,8 @@ static int test_raster3d_and_png(void)
   uint32_t center = cv.fb[60 * 160 + 80];
   CHECK(((center >> 24) & 0xffu) > 200u && ((center >> 8) & 0xffu) < 40u);
 
-  char png_path[] = "/tmp/swat3_png_XXXXXX";
+  char png_path[1024];
+  snprintf(png_path, sizeof png_path, "%s/swat3_png_XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : ".");
   int fd = mkstemp(png_path);
   CHECK(fd >= 0);
   close(fd);
@@ -423,15 +425,52 @@ static int test_real_mission_perf(void)
   return 0;
 }
 
-int main(void)
+static int test_pad_flow(void)
 {
+  struct swat3_sim sim;
+  struct swat3_ui ui;
+  struct swat3_settings st;
+  swat3_settings_defaults(&st);
+  CHECK(swat3_sim_init(&sim, NULL) == 0);
+  swat3_ui_init(&ui);
+  uint32_t act = 0;
+  /* No render between events: navigation must not depend on stale hitboxes. */
+  CHECK(swat3_ui_pad_nav(&ui, &sim, &st, SDL_CONTROLLER_BUTTON_A, &act));
+  CHECK(ui.screen == SWAT3_UI_MISSION_SELECT && act == 0);
+  for (int i = 0; i < 3; i++)
+    CHECK(swat3_ui_pad_nav(&ui, &sim, &st, SDL_CONTROLLER_BUTTON_DPAD_DOWN, &act));
+  CHECK(swat3_ui_pad_nav(&ui, &sim, &st, SDL_CONTROLLER_BUTTON_A, &act));
+  CHECK(ui.screen == SWAT3_UI_IN_GAME && sim.loaded && act == 0);
+  /* Back opens command picker; D-pad and A emit deterministic command bits. */
+  CHECK(swat3_ui_pad_nav(&ui, &sim, &st, SDL_CONTROLLER_BUTTON_BACK, &act));
+  CHECK(ui.cmd_menu_open);
+  for (int i = 0; i < 9; i++)
+    CHECK(swat3_ui_pad_nav(&ui, &sim, &st, SDL_CONTROLLER_BUTTON_DPAD_DOWN, &act));
+  CHECK(swat3_ui_pad_nav(&ui, &sim, &st, SDL_CONTROLLER_BUTTON_A, &act));
+  CHECK(act == SWAT3_ACT_EXT_FLASHBANG && !ui.cmd_menu_open);
+  CHECK(swat3_ui_pad_nav(&ui, &sim, &st, SDL_CONTROLLER_BUTTON_START, &act));
+  CHECK(ui.screen == SWAT3_UI_DEBRIEF && act == 0 && ui.selected_idx == 0);
+  CHECK(swat3_ui_pad_nav(&ui, &sim, &st, SDL_CONTROLLER_BUTTON_DPAD_DOWN, &act));
+  CHECK(swat3_ui_pad_nav(&ui, &sim, &st, SDL_CONTROLLER_BUTTON_A, &act));
+  CHECK(ui.screen == SWAT3_UI_MAIN_MENU && ui.selected_idx == 0);
+  CHECK(swat3_ui_pad_nav(&ui, &sim, &st, SDL_CONTROLLER_BUTTON_DPAD_UP, &act));
+  CHECK(ui.selected_idx == 4);
+  CHECK(swat3_ui_pad_nav(&ui, &sim, &st, SDL_CONTROLLER_BUTTON_A, &act));
+  CHECK(ui.screen == SWAT3_UI_QUIT_REQUESTED);
+  swat3_sim_shutdown(&sim);
+  return 0;
+}
+
+int main(int argc, char **argv)
+{
+  if (argc == 2 && !strcmp(argv[1], "--net")) return test_net_loopback();
   if (test_raster3d_and_png() != 0)
     return 1;
   if (test_sa_probes() != 0)
     return 1;
   if (test_sim_ai_ui_invariants() != 0)
     return 1;
-  if (test_net_loopback() != 0)
+  if (test_pad_flow() != 0)
     return 1;
   if (test_real_mission_perf() != 0)
     return 1;

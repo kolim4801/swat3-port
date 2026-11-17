@@ -2,6 +2,7 @@
 /* ui: SWAT 3 Shell screens, Tactical 3D HUD + Element Command Tree, and
  * strict menus-only touch enforcement (D-004). */
 #include "ui/ui.h"
+#include <SDL2/SDL_gamecontroller.h>
 
 #include <math.h>
 #include <stdio.h>
@@ -20,7 +21,7 @@ void swat3_ui_init(struct swat3_ui *ui)
   ui->screen = SWAT3_UI_MAIN_MENU;
   ui->chosen_primary = SWAT3_WPN_M4A1;
   ui->chosen_roe = SWAT3_ROE_STEALTH;
-  ui->cmd_menu_open = 1;
+  ui->cmd_menu_open = 0;
   snprintf(ui->mp_ip, sizeof ui->mp_ip, "127.0.0.1");
   ui->mp_port = 27960;
   snprintf(ui->mp_status, sizeof ui->mp_status,
@@ -109,6 +110,7 @@ static void draw_wrapped_text(struct swat3_canvas *c, int x, int y, int max_w,
 static void activate_btn(struct swat3_ui *ui, struct swat3_sim *sim,
                          struct swat3_settings *st, int btn_id)
 {
+  enum swat3_ui_screen before = ui->screen;
   switch (ui->screen) {
   case SWAT3_UI_MAIN_MENU:
     if (btn_id == 0) ui->screen = SWAT3_UI_MISSION_SELECT;
@@ -225,6 +227,10 @@ static void activate_btn(struct swat3_ui *ui, struct swat3_sim *sim,
   default:
     break;
   }
+  if (ui->screen != before) {
+    ui->selected_idx = 0;
+    ui->nbtns = 0;
+  }
 }
 
 int swat3_ui_pointer_tap(struct swat3_ui *ui, struct swat3_sim *sim,
@@ -281,15 +287,60 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
     return 0;
   }
 
-  if (scancode == 82 && ui->nbtns > 0)
-    ui->selected_idx = (ui->selected_idx + ui->nbtns - 1) % ui->nbtns;
-  else if (scancode == 81 && ui->nbtns > 0)
-    ui->selected_idx = (ui->selected_idx + 1) % ui->nbtns;
+  int count = ui->screen == SWAT3_UI_MAIN_MENU || ui->screen == SWAT3_UI_MISSION_SELECT ? 5
+            : ui->screen == SWAT3_UI_ARMORY ? 4
+            : ui->screen == SWAT3_UI_DEBRIEF ? 2 : 3;
+  if (ui->selected_idx < 0 || ui->selected_idx >= count) ui->selected_idx = 0;
+  if (scancode == 82)
+    ui->selected_idx = (ui->selected_idx + count - 1) % count;
+  else if (scancode == 81)
+    ui->selected_idx = (ui->selected_idx + 1) % count;
   else if (scancode == 40)
-    activate_btn(ui, sim, settings, ui->nbtns > 0 ? ui->btns[ui->selected_idx].id : ui->selected_idx);
-  else if (scancode == 41)
+    activate_btn(ui, sim, settings, ui->selected_idx);
+  else if (scancode == 41) {
     ui->screen = SWAT3_UI_MAIN_MENU;
+    ui->selected_idx = 0;
+    ui->nbtns = 0;
+  }
   return 0;
+}
+
+int swat3_ui_pad_nav(struct swat3_ui *ui, struct swat3_sim *sim,
+                    struct swat3_settings *settings, int button, uint32_t *actions)
+{
+  if (!ui || !actions) return 0;
+  *actions = 0;
+  if (ui->screen == SWAT3_UI_IN_GAME) {
+    if (button == SDL_CONTROLLER_BUTTON_START) {
+      *actions = swat3_ui_key_nav(ui, sim, settings, 41);
+      ui->selected_idx = 0;
+      ui->nbtns = 0;
+    } else if (button == SDL_CONTROLLER_BUTTON_BACK) {
+      ui->cmd_menu_open = !ui->cmd_menu_open;
+    } else if (button == SDL_CONTROLLER_BUTTON_RIGHTSTICK) {
+      *actions = SWAT3_ACT_EXT_FLASHLIGHT;
+    } else if (ui->cmd_menu_open && button == SDL_CONTROLLER_BUTTON_DPAD_UP) {
+      ui->cmd_selected = (ui->cmd_selected + 9) % 10;
+    } else if (ui->cmd_menu_open && button == SDL_CONTROLLER_BUTTON_DPAD_DOWN) {
+      ui->cmd_selected = (ui->cmd_selected + 1) % 10;
+    } else if (ui->cmd_menu_open && button == SDL_CONTROLLER_BUTTON_A) {
+      static const uint32_t extra[] = {SWAT3_ACT_EXT_ROE, SWAT3_ACT_EXT_FLASHLIGHT,
+                                      SWAT3_ACT_EXT_CROUCH, SWAT3_ACT_EXT_FLASHBANG};
+      int k = ui->cmd_selected;
+      if (k >= 0 && k < 10)
+        *actions = k < SWAT3_CMD_COUNT ? SWAT3_ACT_EXT_CMD_BIT(k) : extra[k - SWAT3_CMD_COUNT];
+      ui->cmd_menu_open = 0;
+    } else if (ui->cmd_menu_open && button == SDL_CONTROLLER_BUTTON_B) {
+      ui->cmd_menu_open = 0;
+    } else return 0;
+    return 1;
+  }
+  int key = button == SDL_CONTROLLER_BUTTON_DPAD_UP ? 82
+          : button == SDL_CONTROLLER_BUTTON_DPAD_DOWN ? 81
+          : button == SDL_CONTROLLER_BUTTON_A || button == SDL_CONTROLLER_BUTTON_START ? 40
+          : button == SDL_CONTROLLER_BUTTON_B || button == SDL_CONTROLLER_BUTTON_BACK ? 41 : 0;
+  if (key) *actions = swat3_ui_key_nav(ui, sim, settings, key);
+  return 1;
 }
 
 static void draw_shell_bg(struct swat3_canvas *c, struct swat3_tex_cache *tc,
@@ -412,7 +463,8 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
         self_npc_idx >= 0 ? 0 : (sim->player.muzzle_flash_ticks > 0), tc);
   }
 
-  int sc = (c->w >= 960) ? 2 : 1;
+  /* Both bottom panels plus margins must fit before doubling the glyphs. */
+  int sc = (c->w >= 1360) ? 2 : 1;
   int pad = 10 * sc;
 
   swat3_canvas_fill_rect(c, pad, pad, 316 * sc, 64 * sc, 0x081322c8u);
@@ -456,14 +508,15 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
   /* Left-middle: Classic SWAT 3 Element Command Menu */
   if (ui->cmd_menu_open) {
     int cy = pad + 76 * sc;
-    swat3_canvas_fill_rect(c, pad, cy, 178 * sc, 82 * sc, 0x071220c0u);
-    swat3_canvas_stroke_rect(c, pad, cy, 178 * sc, 82 * sc, 0x4b79a6ffu);
+    swat3_canvas_fill_rect(c, pad, cy, 218 * sc, 122 * sc, 0x071220c0u);
+    swat3_canvas_stroke_rect(c, pad, cy, 218 * sc, 122 * sc, 0x4b79a6ffu);
     swat3_canvas_draw_text(c, pad + 6 * sc, cy + 5 * sc, sc, 0xf2c94cffu,
-                           "ELEMENT COMMANDS [TAB]");
-    for (int k = 0; k < SWAT3_CMD_COUNT; k++) {
-      uint32_t cc = ((int)sim->active_cmd == k) ? 0x6fcf97ffu : 0xc8d8e8ffu;
+                           "COMMANDS [TAB/BACK] A:OK");
+    for (int k = 0; k < 10; k++) {
+      static const char *const extra[] = {"7. Toggle RoE", "8. Flashlight", "9. Crouch", "10. Flashbang"};
+      uint32_t cc = ui->cmd_selected == k ? 0xf2c94cffu : 0xc8d8e8ffu;
       swat3_canvas_draw_text(c, pad + 6 * sc, cy + (18 + k * 10) * sc, sc, cc,
-                             swat3_cmd_name((enum swat3_elem_cmd)k));
+                             k < SWAT3_CMD_COUNT ? swat3_cmd_name((enum swat3_elem_cmd)k) : extra[k - SWAT3_CMD_COUNT]);
     }
   }
 
@@ -477,8 +530,9 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
 
   /* Bottom-left: Mission & Arrest Progress */
   int by = (int)c->h - 42 * sc;
-  swat3_canvas_fill_rect(c, pad, by, 344 * sc, 32 * sc, 0x081322c8u);
-  swat3_canvas_stroke_rect(c, pad, by, 344 * sc, 32 * sc, 0x3b6e9effu);
+  /* 43 glyphs including LIGHT:OFF, plus inset/shadow/border. */
+  swat3_canvas_fill_rect(c, pad, by, 360 * sc, 32 * sc, 0x081322c8u);
+  swat3_canvas_stroke_rect(c, pad, by, 360 * sc, 32 * sc, 0x3b6e9effu);
   snprintf(hdr, sizeof hdr, "SUSPECTS: %d/%d  CIVILIANS: %d/%d",
            sim->score.suspects_arrested + sim->score.suspects_neutralized,
            sim->score.suspects_total,

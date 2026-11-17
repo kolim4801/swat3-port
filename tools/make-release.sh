@@ -89,7 +89,7 @@ done
 printf '%s linux-%s\n' "$VER" "$ARCH" > "$P/VERSION"
 chmod 644 "$P/VERSION"
 
-cp -R "$ROOT/src" "$ROOT/tests" "$ROOT/docs" "$ROOT/config" "$ROOT/manifests" "$ROOT/tools" "$P/"
+cp -R "$ROOT/src" "$ROOT/tests" "$ROOT/docs" "$ROOT/config" "$ROOT/manifests" "$ROOT/tools" "$ROOT/cmake" "$P/"
 
 install -m 755 "$ENGINE" "$P/bin/swat3port"
 "$STRIP_TOOL" "$P/bin/swat3port"
@@ -127,8 +127,9 @@ fi
   find bin manifests tools config src -type f | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
 )
 
-# Clean-room & zero-asset audit before archiving
-sh "$ROOT/tools/check-clean.sh" "$P"
+# Audit the actual source worktree: the ignored dist stage has no Git entries.
+# The staged bundle (including its intentional ELF engines) is checked below.
+sh "$ROOT/tools/check-clean.sh" "$ROOT"
 if find "$P" -type f | grep -Eiq '\.(res|scn|ccm|gsm|gsa|cmp|exe|dll|zip|ogg|mp3|bik|wav)$|(^|/)gamedata/'; then
   echo "make-release: AUDIT FAILED — forbidden game asset extension detected in $P" >&2
   exit 1

@@ -118,6 +118,10 @@ struct swat3_input_state {
  * controller subsystem; controller hot-plug handled via events. */
 void swat3_input_init(const struct swat3_settings *settings);
 void swat3_input_shutdown(void);
+/* Menu/game transitions: discard held controls and taps, retain device/binds. */
+void swat3_input_clear(void);
+/* Apply menu settings without reopening the pad or losing bindings. */
+void swat3_input_set_settings(const struct swat3_settings *settings);
 
 /* Platform event sink: call for every polled SDL event (opaque SDL_Event*).
  * Signature matches swat3_platform_set_event_sink. Accumulates into the

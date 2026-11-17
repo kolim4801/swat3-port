@@ -1,6 +1,8 @@
 # Handover — swat3-port (start here)
 
-**Stand:** `v0.1.0` playable release (`L0`–`L5` gates green), 2026-11-17.
+**Stand:** `v0.1.0`, 2026-11-17. Baseline `95a98f4` was owner-playtested on
+the MSI Claw today. Audio/pacing/pad changes below are an **uncommitted candidate**;
+required full test, commit and device gates remain blocked in this sandbox.
 
 ## What this is
 Clean-room native C11/SDL2 port of **SWAT 3: Close Quarters Battle (Tactical Game of the
@@ -34,3 +36,68 @@ ctest --test-dir build --output-on-failure
 cmake -S . -B build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug -DSWAT3_SANITIZE=ON && cmake --build build-san
 ctest --test-dir build-san --output-on-failure
 ```
+
+## Resumed audio/pacing work (2026-11-17)
+
+* `src/sa/audio.{c,h}` opens an optional SDL2 stereo audio device and drives the
+  existing 16-voice SA mixer from its callback. The callback owns a presentation
+  mixer; it never reads/writes the simulation. Main-thread events load/cache
+  owner CMP/WAV files through VFS, resample to 22050 Hz and play menu clicks,
+  weapon fire, movement, doors, flashbangs, shouted commands and mapped squad
+  radio cues selected from the owner's `dialog.dat`. Device failure is nonfatal.
+  Shutdown joins the callback before freeing PCM. Original ambient/music and
+  complete dialog cue parity still require further verification/coverage.
+* Presentation requests vsync, sleeps for the remaining display interval
+  (30–60 Hz cap), and redraws gameplay on simulation changes instead of every
+  polling pass. Idle menus redraw on events. The fixed simulation tick is
+  still 30 Hz. Claw CPU savings have not been measured on this candidate.
+* SDL controller buttons now reach menu navigation and the in-game command
+  picker. Regression coverage exercises shell → mission → command picker →
+  debrief → headquarters → exit without intervening renders. Local mission
+  completion/death opens debrief. Transitions discard held/tapped input;
+  late key releases cannot create phantom movement. Aim-assist menu settings
+  update the mapping immediately. Touch remains menus-only.
+* The lower-left HUD panel now accommodates the full `LIGHT:OFF` row including
+  inset and glyph shadow. At 800×600 the last row has bottom clearance; soft
+  and GLES2 captures match. These are host captures, not new Claw captures.
+* `tools/make-release.sh` now includes `cmake/` so its bundled source can run
+  the CMake test checks. Current x86_64 and ARM64 candidate archives/checksums
+  are regenerated in ignored `dist/`; the ARM static fallback is glibc.
+* Deployment, controller controls and launcher details are in [CLAW.md](CLAW.md).
+  ARM fallback rebuild details and remaining gates are in [VIM1S.md](VIM1S.md).
+
+## Candidate verification and blockers
+
+| Check | Current result |
+|---|---|
+| Release full ctest | 15/16 pass; `gameplay_net` fails under socket denial |
+| ASan + UBSan full ctest | 15/16 pass with `ASAN_OPTIONS=detect_leaks=0`; same network failure |
+| LeakSanitizer | Cannot run in this ptrace-restricted environment; rerun normally outside it |
+| SA probes, input, pad flow, audio, VFS, clean-room | Pass in both host builds |
+| Owner-data audio integration | CMP gunfire, shouted command, radio and menu click all produce nonzero PCM; digest unchanged |
+| Real AbandonedGOTY replay, 300 ticks | Audio on and failed-device runs both `cbd66c58298953e7 MATCH` |
+| ARM64 cross builds | Current source rebuilt, shared and static SDL2 link paths |
+| ARM64 qemu ctest, excluding GLES tests | 13/14 pass unconfined; same network failure |
+| ARM64 static smoke / replay | `--ticks 60` succeeds; `--replay 300` gives `8c35f757fdf08a60 MATCH` |
+| ARM64 shared smoke | `--ticks 60` succeeds under qemu with SDK SDL2 |
+| Required cgroup scope | System-bus access denied; no candidate budget confirmation |
+| SSH Claw / VIM1S | Socket creation denied; no redeploy or on-board smoke performed |
+| Git staging / commits | `.git/index.lock`: read-only filesystem; no commit hashes or hook verdict |
+
+The network test was split out of `gameplay` as `gameplay_net`, retaining the
+same assertions, and `audio` was added: there are now 16 host tests. No failing
+test is marked skipped. Full green Release + sanitizer runs are still required
+before committing. Run the normal sanitizer suite with leak detection enabled
+in a suitable environment; the restricted run is not a replacement for it.
+
+Evidence outside Git: `/srv/storage/tmp/swat3-verify/` contains
+`release-ctest.log`, `asan-ctest.log`, `audio-gamedata.log`,
+`replay-audio-{on,off}.log`, `arm64-ctest.log`, `arm64-{smoke,replay}.log`,
+`arm64-shared-smoke.log`, `hud-{soft,gles2}-800x600.png` and
+`hud-{soft,gles2}-light-off.png`. Previous `claw-shell.png`, `claw-ingame.png`
+and `claw-ready.png` belong to the verified baseline, not this candidate.
+
+Next acceptance actions: rerun full tests with sockets/LSan available, restore
+the standard ARM toolchain and run the cgroup/device gates, redeploy and listen/
+playtest on the Claw while leaving it running at the shell, then commit through
+the normal review hook. This session did not stop the owner's running game.

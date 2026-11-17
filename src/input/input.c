@@ -84,6 +84,7 @@ static struct {
                                     press+release pair between two ticks must
                                     still reach the sim (frame stalls) */
   float key_move[2];             /* accumulated WASD vector per axis */
+  uint8_t key_down[SDL_NUM_SCANCODES];
   float stick[4];                /* lx, ly, rx, ry, normalized -1..1 */
   enum swat3_input_device active;
   float target[2];
@@ -167,6 +168,21 @@ void swat3_input_init(const struct swat3_settings *settings)
             g.cfg.deadzone_left, g.cfg.deadzone_right);
 }
 
+void swat3_input_clear(void)
+{
+  g.key_bits = g.mouse_bits = g.pad_btn_bits = g.pad_trig_bits = g.press_bits = 0;
+  memset(g.key_move, 0, sizeof g.key_move);
+  memset(g.key_down, 0, sizeof g.key_down);
+  memset(g.stick, 0, sizeof g.stick);
+  g.mouse_dx = g.mouse_dy = 0.0f;
+  g.has_target = 0;
+}
+
+void swat3_input_set_settings(const struct swat3_settings *settings)
+{
+  if (settings) g.cfg = *settings;
+}
+
 void swat3_input_shutdown(void)
 {
   if (g.pad) {
@@ -180,6 +196,9 @@ void swat3_input_shutdown(void)
 
 static void apply_key(int scancode, int down)
 {
+  if (scancode < 0 || scancode >= SDL_NUM_SCANCODES || g.key_down[scancode] == down)
+    return;
+  g.key_down[scancode] = (uint8_t)down;
   for (size_t i = 0; i < sizeof g_binds / sizeof g_binds[0]; i++) {
     if (g_binds[i].key == scancode) {
       uint32_t bit = SWAT3_ACTION_BIT(g_binds[i].action);

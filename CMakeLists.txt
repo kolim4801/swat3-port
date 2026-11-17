@@ -40,9 +40,13 @@ target_link_libraries(swat3_render PUBLIC swat3_fmt swat3_vfs m
   PRIVATE PkgConfig::SDL2 swat3_core)
 
 target_link_libraries(swat3_sa PUBLIC swat3_fmt m)
+add_library(swat3_audio STATIC src/sa/audio.c)
+target_include_directories(swat3_audio PUBLIC src)
+target_link_libraries(swat3_audio PUBLIC swat3_sim swat3_sa swat3_vfs swat3_core PkgConfig::SDL2)
 target_link_libraries(swat3_sim PUBLIC swat3_sa swat3_ai swat3_fmt swat3_vfs swat3_input swat3_core m)
 target_link_libraries(swat3_ai PUBLIC swat3_sa swat3_fmt m)
 target_link_libraries(swat3_ui PUBLIC swat3_sim swat3_net swat3_render swat3_core m)
+target_link_libraries(swat3_ui PRIVATE PkgConfig::SDL2)
 target_link_libraries(swat3_net PUBLIC swat3_input swat3_core)
 
 target_sources(swat3_input PRIVATE src/input/assist.c)
@@ -50,7 +54,7 @@ target_link_libraries(swat3_input PRIVATE PkgConfig::SDL2 swat3_core m)
 
 add_executable(swat3port src/main.c)
 target_link_libraries(swat3port PRIVATE
-  swat3_ui swat3_sim swat3_ai swat3_sa swat3_net
+  swat3_ui swat3_sim swat3_ai swat3_sa swat3_audio swat3_net
   swat3_platform swat3_core swat3_render swat3_fmt swat3_vfs swat3_input m)
 
 enable_testing()

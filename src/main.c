@@ -17,6 +17,7 @@
 #include "platform/platform.h"
 #include "render/raster3d.h"
 #include "render/render.h"
+#include "sa/audio.h"
 #include "sim/sim.h"
 #include "ui/ui.h"
 #include "vfs/vfs.h"
@@ -33,6 +34,10 @@ struct app {
   struct swat3_canvas canvas;
   struct swat3_tex_cache tc;
   struct swat3_net *net;
+  struct swat3_audio *audio;
+  int dirty;
+  enum swat3_ui_screen drawn_screen;
+  uint64_t drawn_tick;
 
   uint32_t pending_ext_actions;
   const char *start_mission;
@@ -129,29 +134,61 @@ static void on_sdl_event(void *ctx, const void *sdl_ev)
 {
   struct app *a = ctx;
   const SDL_Event *e = sdl_ev;
-  swat3_input_sdl_event(NULL, sdl_ev);
-
-  if (!a->has_game)
+  if (!a->has_game) {
+    swat3_input_sdl_event(NULL, sdl_ev);
     return;
+  }
+
+  int shell = swat3_ui_in_shell(&a->ui);
+  enum swat3_ui_screen before = a->ui.screen;
+  int selected = a->ui.selected_idx;
+  int consumed = shell;
+  int activate = 0;
 
   if (e->type == SDL_KEYDOWN && !e->key.repeat) {
     a->pending_ext_actions |=
         swat3_ui_key_nav(&a->ui, &a->sim, &a->st, (int)e->key.keysym.scancode);
-    if (a->ui.screen == SWAT3_UI_QUIT_REQUESTED) {
-      SDL_Event qe;
-      SDL_zero(qe);
-      qe.type = SDL_QUIT;
-      SDL_PushEvent(&qe);
-    }
+    activate = e->key.keysym.scancode == SDL_SCANCODE_RETURN;
+    a->dirty = 1;
+  } else if (e->type == SDL_CONTROLLERBUTTONDOWN) {
+    uint32_t actions = 0;
+    consumed = swat3_ui_pad_nav(&a->ui, &a->sim, &a->st, e->cbutton.button, &actions);
+    a->pending_ext_actions |= actions;
+    activate = e->cbutton.button == SDL_CONTROLLER_BUTTON_A ||
+               e->cbutton.button == SDL_CONTROLLER_BUTTON_START;
+    a->dirty = 1;
   } else if (e->type == SDL_FINGERDOWN) {
     /* D-004: menus-only touch */
-    (void)swat3_ui_pointer_tap(&a->ui, &a->sim, &a->st, e->tfinger.x, e->tfinger.y);
+    activate = swat3_ui_pointer_tap(&a->ui, &a->sim, &a->st, e->tfinger.x, e->tfinger.y);
+    a->dirty |= activate;
   } else if (e->type == SDL_MOUSEBUTTONDOWN && e->button.button == SDL_BUTTON_LEFT) {
-    if (swat3_ui_in_shell(&a->ui) && a->st.window_w > 0 && a->st.window_h > 0) {
-      float nx = (float)e->button.x / (float)a->st.window_w;
-      float ny = (float)e->button.y / (float)a->st.window_h;
-      (void)swat3_ui_pointer_tap(&a->ui, &a->sim, &a->st, nx, ny);
+    int w = 0, h = 0;
+    SDL_GetWindowSize(swat3_platform_window(), &w, &h);
+    if (shell && w > 0 && h > 0) {
+      float nx = (float)e->button.x / (float)w;
+      float ny = (float)e->button.y / (float)h;
+      activate = swat3_ui_pointer_tap(&a->ui, &a->sim, &a->st, nx, ny);
+      a->dirty |= activate;
     }
+  } else if (e->type == SDL_WINDOWEVENT) {
+    a->dirty = 1;
+  }
+  if (!consumed || e->type == SDL_CONTROLLERDEVICEADDED ||
+      e->type == SDL_CONTROLLERDEVICEREMOVED || e->type == SDL_KEYUP ||
+      e->type == SDL_CONTROLLERBUTTONUP || e->type == SDL_MOUSEBUTTONUP)
+    swat3_input_sdl_event(NULL, sdl_ev);
+  if (shell && (activate || before != a->ui.screen || selected != a->ui.selected_idx))
+    swat3_audio_menu(a->audio, activate || before != a->ui.screen);
+  if (shell != swat3_ui_in_shell(&a->ui)) {
+    swat3_input_clear();
+    a->pending_ext_actions = 0;
+  }
+  swat3_input_set_settings(&a->st);
+  if (a->ui.screen == SWAT3_UI_QUIT_REQUESTED) {
+    SDL_Event qe;
+    SDL_zero(qe);
+    qe.type = SDL_QUIT;
+    SDL_PushEvent(&qe);
   }
 }
 
@@ -331,6 +368,18 @@ static void on_tick(void *ctx, uint64_t tickno)
     }
   }
 
+  if (a->has_game && !a->replay && a->ui.screen == SWAT3_UI_IN_GAME &&
+      (!a->net || swat3_net_mode(a->net) == SWAT3_NET_OFF) &&
+      (a->sim.score.mission_complete || a->sim.player.health <= 0)) {
+    a->ui.screen = SWAT3_UI_DEBRIEF;
+    a->ui.selected_idx = 0;
+    a->ui.nbtns = 0;
+    swat3_input_clear();
+  }
+  if (a->has_game)
+    swat3_audio_update(a->audio, &a->sim, a->ui.screen == SWAT3_UI_IN_GAME,
+                       a->ui.local_slot);
+
   if (a->replay) {
     swat3_replay_mix_tick(&a->replay_hash, tickno, in.actions,
                           in.move_x, in.move_y, in.look_dx, in.look_dy);
@@ -344,13 +393,21 @@ static void on_render(void *ctx, double alpha)
 {
   (void)alpha;
   struct app *a = ctx;
+  if (a->has_game && !a->dirty && a->drawn_screen == a->ui.screen &&
+      (swat3_ui_in_shell(&a->ui) || a->drawn_tick == a->sim.tick))
+    return;
   if (a->has_game) {
     swat3_ui_render(&a->ui, &a->sim, &a->st, &a->canvas, &a->tc);
     a->scene.fb = a->canvas.fb;
   }
   if (swat3_renderer_draw(a->ren, &a->scene) != 0 ||
-      swat3_renderer_present(a->ren) != 0)
+      swat3_renderer_present(a->ren) != 0) {
     swat3_log(SWAT3_LOG_WARN, "render", "frame dropped (draw/present)");
+  } else {
+    a->dirty = 0;
+    a->drawn_screen = a->ui.screen;
+    a->drawn_tick = a->sim.tick;
+  }
 }
 
 static int parse_u64(const char *s, uint64_t *out)
@@ -461,6 +518,7 @@ int main(int argc, char **argv)
 
   struct app a;
   memset(&a, 0, sizeof a);
+  a.dirty = 1;
   swat3_settings_defaults(&a.st);
   if (swat3_settings_load_ini(&a.st, settings_path) == 0)
     swat3_log(SWAT3_LOG_INFO, "settings", "loaded %s", settings_path);
@@ -576,6 +634,14 @@ int main(int argc, char **argv)
     a.scene.fb = a.canvas.fb;
 
   struct swat3_loop_callbacks cb = { &a, on_tick, on_render };
+  if (a.has_game) {
+    a.audio = swat3_audio_create(a.vfs);
+    (void)swat3_audio_open(a.audio);
+    a.sim.sound_sink = swat3_audio_event;
+    a.sim.sound_ctx = a.audio;
+    if (a.ui.screen == SWAT3_UI_IN_GAME && a.sim.radio_log[3][0])
+      swat3_audio_event(a.audio, SWAT3_SA_RADIO, a.sim.player.pos, -1, a.sim.radio_log[3]);
+  }
   int rc;
   if (replay_ticks) {
     uint64_t h[2] = { 0, 0 };
@@ -637,6 +703,7 @@ int main(int argc, char **argv)
     }
   }
 
+  swat3_audio_destroy(a.audio);
   swat3_net_destroy(a.net);
   if (a.has_game) {
     swat3_tex_cache_free(&a.tc);

@@ -164,6 +164,11 @@ struct swat3_sim_snapshot {
 };
 
 struct swat3_sim {
+  /* One-way presentation events: excluded from snapshots and replay hashes.
+   * The sink must never modify simulation state. */
+  void (*sound_sink)(void *ctx, enum swat3_sa_event_kind kind,
+                     struct swat3_vec3 pos, int weapon, const char *radio);
+  void *sound_ctx;
   struct swat3_vfs *vfs;
   size_t nmissions;
   struct swat3_mission_entry missions[SWAT3_MAX_MISSIONS];
@@ -204,8 +209,10 @@ struct swat3_sim {
   struct swat3_gsm gsm_wpns[SWAT3_WPN_COUNT];
   int has_gsm_officer, has_gsm_suspect, has_gsm_hostage;
   int has_gsm_wpn[SWAT3_WPN_COUNT];
-  struct swat3_pcm sfx_shot, sfx_supp, sfx_bang, sfx_door, sfx_shout, sfx_radio;
 };
+
+void swat3_sim_emit_sound(struct swat3_sim *sim, enum swat3_sa_event_kind kind,
+                           struct swat3_vec3 pos, int weapon, const char *radio);
 
 int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs);
 void swat3_sim_shutdown(struct swat3_sim *sim);

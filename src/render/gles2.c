@@ -143,7 +143,9 @@ void *swat3_gles2_create(void *sdl_window, unsigned w, unsigned h)
               "SDL build has no opengles2 render driver");
     return NULL;
   }
-  SDL_Renderer *ren = SDL_CreateRenderer((SDL_Window *)sdl_window, idx, 0);
+  SDL_Renderer *ren = SDL_CreateRenderer((SDL_Window *)sdl_window, idx, SDL_RENDERER_PRESENTVSYNC);
+  if (!ren) /* Headless/older drivers may not expose swap interval support. */
+    ren = SDL_CreateRenderer((SDL_Window *)sdl_window, idx, 0);
   if (!ren) {
     swat3_log(SWAT3_LOG_WARN, "render/gles2",
               "opengles2 renderer unavailable: %s", SDL_GetError());

@@ -467,8 +467,36 @@ static int test_taps_and_noise(void)
   return 0;
 }
 
+static int test_menu_transition(void)
+{
+  reset_input(SWAT3_AIM_ASSIST_AUTO, 1, 1, 0.15f, 0.15f);
+  key(SDL_SCANCODE_W, 1);
+  pad_axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 22000);
+  mouse_motion(9, 7);
+  swat3_input_clear();
+  /* Releases arriving after leaving a menu must not create reverse movement. */
+  key(SDL_SCANCODE_W, 0);
+  pad_axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 0);
+  struct swat3_input_state s = tick();
+  CHECK(s.actions == 0 && s.move_x == 0 && s.move_y == 0);
+  CHECK(s.look_dx == 0 && s.look_dy == 0);
+  pad_button(SDL_CONTROLLER_BUTTON_A, 1);
+  CHECK(swat3_input_assist_enabled() == 1);
+  struct swat3_settings cfg;
+  swat3_settings_defaults(&cfg);
+  cfg.aim_assist = SWAT3_AIM_ASSIST_OFF;
+  swat3_input_set_settings(&cfg);
+  CHECK(swat3_input_assist_enabled() == 0);
+  key(SDL_SCANCODE_W, 1);
+  CHECK(tick().move_y == 1.0f);
+  swat3_input_shutdown();
+  return 0;
+}
+
 int main(void)
 {
+  if (test_menu_transition())
+    return 1;
   if (test_tables())
     return 1;
   if (test_paths())

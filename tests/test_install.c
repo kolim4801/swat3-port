@@ -25,7 +25,8 @@ static int run_cmd(const char *cmd)
 
 int main(void)
 {
-  char tmp[] = "/tmp/swat3_inst_XXXXXX";
+  char tmp[192];
+  CHECK(snprintf(tmp, sizeof tmp, "%s/swat3_inst_XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : ".") < (int)sizeof tmp);
   CHECK(mkdtemp(tmp) != NULL);
 
   char src[256], dst[256], bad[256], man[256], f1[300], sfile[300], cmd[1024];

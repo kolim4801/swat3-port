@@ -40,6 +40,7 @@ void swat3_ai_notify_event(struct swat3_sim *sim,
 {
   if (!sim)
     return;
+  swat3_sim_emit_sound(sim, kind, pos, (int)sim->player.active_wpn, NULL);
   for (size_t i = 0; i < sim->nnpcs; i++) {
     struct swat3_npc *n = &sim->npcs[i];
     if (!n->active || n->role == SWAT3_ROLE_OFFICER ||
@@ -211,6 +212,8 @@ void swat3_ai_step(struct swat3_sim *sim)
                            o_eye, off->yaw_rad, 120.0f, s_eye, 1)) {
         off->yaw_rad = atan2f(s->pos.z - off->pos.z, s->pos.x - off->pos.x);
         off->fire_cooldown = 18;
+        swat3_sim_emit_sound(sim, SWAT3_SA_GUNSHOT_UNSUPPRESSED, off->pos,
+                              SWAT3_WPN_M4A1, NULL);
         s->health -= 38;
         s->morale -= 0.25f;
         if (s->health <= 0) {
@@ -270,6 +273,8 @@ void swat3_ai_step(struct swat3_sim *sim)
           n->state = SWAT3_NPC_ENGAGING;
           if (n->fire_cooldown == 0 && n->armed && sim->player.health > 0) {
             n->fire_cooldown = 35;
+            swat3_sim_emit_sound(sim, SWAT3_SA_GUNSHOT_UNSUPPRESSED, n->pos,
+                                  SWAT3_WPN_MP5, NULL);
             sim->player.health -= 4;
             if (sim->player.health <= 0) {
               sim->player.health = 0;

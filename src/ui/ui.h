@@ -39,6 +39,7 @@ struct swat3_ui {
   enum swat3_weapon_id chosen_primary;
   enum swat3_roe_mode chosen_roe;
   int cmd_menu_open;
+  int cmd_selected;
   int career_stage;
   int career_total_score;
   char mp_ip[64];
@@ -51,6 +52,9 @@ struct swat3_ui {
 
 void swat3_ui_init(struct swat3_ui *ui);
 void swat3_ui_set_net(struct swat3_ui *ui, struct swat3_net *net);
+/* Returns whether UI consumes the button; actions stay in lockstep input. */
+int swat3_ui_pad_nav(struct swat3_ui *ui, struct swat3_sim *sim,
+                    struct swat3_settings *settings, int button, uint32_t *actions);
 int swat3_ui_in_shell(const struct swat3_ui *ui);
 
 /* Menus-only touch/pointer click handler (D-004: returns 0 in IN_GAME). */

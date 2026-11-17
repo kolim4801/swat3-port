@@ -94,11 +94,19 @@ int swat3_platform_run_loop(const struct swat3_loop_callbacks *cb,
   struct swat3_tick_clock clk;
   swat3_tick_reset(&clk);
   Uint64 last = SDL_GetPerformanceCounter();
+  double freq = (double)SDL_GetPerformanceFrequency();
+  SDL_DisplayMode mode;
+  int display = SDL_GetWindowDisplayIndex(g_window);
+  int hz = 60;
+  if (display >= 0 && SDL_GetCurrentDisplayMode(display, &mode) == 0 && mode.refresh_rate > 0)
+    hz = mode.refresh_rate;
+  if (hz > 60) hz = 60;
+  if (hz < 30) hz = 30;
   int running = 1;
 
   while (running) {
     Uint64 now = SDL_GetPerformanceCounter();
-    double dt = (double)(now - last) / (double)SDL_GetPerformanceFrequency();
+    double dt = (double)(now - last) / freq;
     last = now;
 
     SDL_Event ev;
@@ -124,15 +132,13 @@ int swat3_platform_run_loop(const struct swat3_loop_callbacks *cb,
     if (max_ticks && clk.tick >= max_ticks)
       running = 0;
 
-    /* Frame pacing alongside the L0-3 present path (renderers without vsync
-     * would hot-spin a core): sleep towards the next tick (bounded). Sim
-     * determinism is unaffected — pacing only shapes the frame deltas the
-     * accumulator already clamps. */
-    double remain_ms = (SWAT3_TICK_DT_SECONDS - clk.acc) * 1000.0;
-    Uint32 delay = remain_ms > 16.0 ? 16u : (Uint32)remain_ms;
-    if (delay == 0)
-      delay = 1u;
-    SDL_Delay(delay);
+    /* Present may already have waited for vsync. Charge both render and
+     * present time to this frame, then sleep the balance; never busy-wait.
+     * This clock affects presentation only; the 30 Hz accumulator is unchanged. */
+    double elapsed = (double)(SDL_GetPerformanceCounter() - now) / freq;
+    double remain_ms = (1.0 / (double)hz - elapsed) * 1000.0;
+    if (running && remain_ms > 0.0)
+      SDL_Delay((Uint32)remain_ms + 1u);
   }
   return 0;
 }
