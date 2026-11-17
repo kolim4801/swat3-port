@@ -36,6 +36,7 @@ endforeach()
 # pass fields, so core never grows an include on the layers above it.
 target_sources(swat3_core PRIVATE
   src/core/log.c src/core/settings.c src/core/loop.c src/core/replay.c)
+target_link_libraries(swat3_fmt PUBLIC m)
 target_link_libraries(swat3_platform PUBLIC PkgConfig::SDL2 swat3_core)
 
 # L0-3: render = one scene API + GLES2 present path + software rasterizer,

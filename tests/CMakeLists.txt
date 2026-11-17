@@ -95,3 +95,13 @@ add_test(NAME perf_budgets_documented
   COMMAND ${CMAKE_COMMAND} -DSWAT3_ROOT=${CMAKE_SOURCE_DIR}
           -P ${CMAKE_SOURCE_DIR}/cmake/perf_budgets.cmake)
 set_tests_properties(perf_budgets_documented PROPERTIES LABELS "perf")
+
+# L1 gate: VFS + clean-room format readers (.res/.zip, .dat/.sse, .bmp/.tga, .scn, .gsm, .cmp).
+add_executable(test_vfs_fmt test_vfs_fmt.c)
+target_include_directories(test_vfs_fmt PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_vfs_fmt PRIVATE swat3_vfs swat3_fmt swat3_core m)
+add_test(NAME vfs_fmt COMMAND test_vfs_fmt)
+
+add_executable(test_install test_install.c)
+target_compile_definitions(test_install PRIVATE SWAT3_ROOT_DIR="${CMAKE_SOURCE_DIR}")
+add_test(NAME install COMMAND test_install)
