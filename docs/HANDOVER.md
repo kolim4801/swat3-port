@@ -30,5 +30,5 @@ perception + procedural audio) must be preserved — SA-* workstream.
 
 ## Working rules (short form)
 C11 + SDL2, no Python, deterministic fixed tick, budgets are gates, pre-commit gate
-(`deepseek-review --staged`) before every commit, one repo = one agent, never build in
-`/tmp`, keep this file current.
+(hook: codex-oauth + gpt-6.1-sol; DeepSeek retired 2026-11-17) before every commit,
+one repo = one agent, never build in `/tmp`, keep this file current.

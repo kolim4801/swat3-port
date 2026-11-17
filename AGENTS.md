@@ -26,9 +26,11 @@ VIM1S. Family sibling of `isleforge` / `realmrun` — follow their conventions.
    friendly state. This is the base for the L5 multiplayer milestone.
 7. **Spatial Awareness is the signature feature** — behavioral parity probes
    (`docs/plan/SA-PROBES.md`) must pass; a refactor that degrades SA behavior is a bug.
-8. **Pre-commit gate:** before every `git commit`, stage and run the mandatory review
-   gate (`deepseek-review --staged`; only confirmed defects block). Never bypass; if the
-   hook is skipped (`--no-verify`) run the confirming review manually first.
+8. **Pre-commit gate:** before every `git commit`, let the hook review the staged diff
+   — strictly **codex-oauth + gpt-6.1-sol** (hook Regelstand a3-2026-11-15; DeepSeek is
+   retired from all policies/hooks since 2026-11-17). Only a confirmed `VERDICT: FAIL`
+   blocks; API/network outages warn but do not block. Bypass only consciously via
+   `SKIP_REVIEW_GATE=1`; with `--no-verify` run the confirming review manually first.
 9. **One repo = one agent.** No concurrent writers. Watchdog workers: stay within the
    tool-call/time caps, keep `check-clean` green, follow the slice in CHECKLIST.md.
 10. **Never build in `/tmp`** (7.9 GB tmpfs): use `build/` in-repo or `/srv/storage/tmp`.
