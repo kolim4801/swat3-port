@@ -86,7 +86,7 @@ Per §7, budgets are measured on the cgroup-limited
 ARM64 proxy from L2, confirmed on this board at the L4 gate, and become regression
 gates (`perf-check`) afterwards (family precedent).
 
-## 5. Audio/pacing candidate rebuild (2026-11-17, not board-verified)
+## 5. Audio/pacing candidate rebuild (2026-11-17, board-verified same day)
 
 The previous musl toolchain under `ifbench/` and board SDL2 sysroot are absent
 from this resumed session. The stale `build-musl`/`build-sdl` executables must
@@ -119,17 +119,17 @@ qemu-aarch64 -L /usr/aarch64-linux-gnu \
   build-arm64-current/swat3port --ticks 60
 ```
 
-The unconfined qemu run passes 13/14 applicable tests. `gameplay_net` fails
-because this sandbox denies socket creation; the render tests require GLES
-and are excluded for this dummy-only SDK. Static smoke exits successfully;
-replay is `8c35f757fdf08a60` for both 300-tick runs, matching the historical
-board digest. Dynamic smoke also exits successfully.
+Unconfined qemu ctest passes 14/14 applicable tests (re-run outside the
+codex sandbox, sockets available; `gameplay_net` included; render tests stay
+excluded for this dummy-only SDK). Static smoke exits rc=0; qemu replay is
+`8c35f757fdf08a60` for both 300-tick runs, matching the historical board
+digest. Dynamic smoke also exits successfully.
 
-The required `systemd-run --scope -p MemoryMax=1600M -p CPUQuota=400%` attempt
-fails with system-bus `Operation not permitted`. `ssh vim1s` fails with
-`socket: operation not permitted`. Thus these are **not** cgroup budget results
-or new on-board results. Before acceptance, restore the standard toolchain,
-rerun the scoped tests, deploy the current binaries, and run both board smoke
-commands from §4 (including `--replay 300 MATCH`). Retain logs and confirm the
-minimum-hardware budgets. Do not transfer the historical device pass to this
-candidate.
+Completed 2026-11-17 evening (verification session): cgroup-scoped cross ctest
+`systemd-run --scope -p MemoryMax=1600M -p CPUQuota=400%` passes 14/14. The
+static candidate was deployed to the board as `/root/swat3port-candidate`
+(ssh pipe, no sftp-server on Buildroot): on-board `--ticks 60` (dummy) rc=0,
+on-board `--replay 300` twice → `run1=8c35f757fdf08a60 run2=… MATCH`, digest
+identical qemu↔board↔historical L0-6. The audio/vsync candidate is
+board-verified; minimum-hardware budgets per §7 remain the standing
+`perf-check` regression gates.
