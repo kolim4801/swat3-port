@@ -20,6 +20,27 @@ add_test(NAME platform_e2e_smoke COMMAND swat3port --ticks 3)
 set_tests_properties(platform_e2e_smoke PROPERTIES
   ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
 
+# L0-3 gate (MASTER-PLAN §8): test-pattern scene renders via BOTH present
+# paths (GLES2 + software rasterizer) at 640x480 and 800x600. Part 1 runs
+# the pure software rasterizer with no SDL video; part 2 drives both
+# backends through SDL — offscreen video driver gives the opengles2 path a
+# real EGL context headless (llvmpipe), dummy has none (AUTO->soft there).
+add_executable(test_render test_render.c)
+target_include_directories(test_render PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_render PRIVATE
+  swat3_render swat3_core PkgConfig::SDL2)
+add_test(NAME render COMMAND test_render)
+# ASAN_OPTIONS=detect_leaks=0: bringing up EGL/llvmpipe (offscreen GLES2)
+# leaves one-time Mesa driver allocations past SDL_Quit — LSan sees only
+# those (<unknown module>, no engine frames). ASan memory-bug checks stay on.
+set_tests_properties(render PROPERTIES
+  ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0")
+add_test(NAME render_e2e_gles2 COMMAND swat3port --ticks 2 --render gles2 --settings ${CMAKE_SOURCE_DIR}/config/defaults/settings.ini)
+# detect_leaks=0: Mesa/EGL keeps ~56 bytes of one-time driver state past
+# SDL_Quit — third-party, not engine memory (test_render keeps LSan on).
+set_tests_properties(render_e2e_gles2 PROPERTIES
+  ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0")
+
 # Family rule (AGENTS.md rule 4): C11 only — no C++ sources under src/ or tests/.
 add_test(NAME no_cxx
   COMMAND ${CMAKE_COMMAND} -DSWAT3_ROOT=${CMAKE_SOURCE_DIR}

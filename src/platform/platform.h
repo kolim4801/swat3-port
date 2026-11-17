@@ -19,6 +19,10 @@ void swat3_platform_shutdown(void);
 int swat3_platform_open_window(int w, int h, int fullscreen);
 void swat3_platform_close_window(void);
 
+/* The open SDL_Window* as void* (NULL when closed) — render/ backends
+ * present into it; void* keeps this header SDL-free. */
+void *swat3_platform_window(void);
+
 /* Per-tick / per-frame callbacks of the fixed-tick loop. tickno starts at 1.
  * render() receives the interpolation alpha in [0,1]. */
 struct swat3_loop_callbacks {

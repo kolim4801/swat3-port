@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* swat3port engine entry point — L0-2: identity smoke + settings load +
- * SDL2 window + fixed-tick loop (headless-friendly: SDL_VIDEODRIVER=dummy).
- * CLI: --ticks N (exit after N sim ticks), --settings PATH. */
+/* swat3port engine entry point — L0-3: identity smoke + settings load +
+ * SDL2 window + fixed-tick loop rendering the test-pattern scene over the
+ * selected present path (headless-friendly: SDL_VIDEODRIVER=dummy, AUTO
+ * falls back to the software rasterizer there).
+ * CLI: --ticks N (exit after N sim ticks), --settings PATH,
+ *      --render auto|gles2|soft. */
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +15,12 @@
 #include "core/loop.h"
 #include "core/settings.h"
 #include "platform/platform.h"
+#include "render/render.h"
+
+struct app {
+  struct swat3_renderer *ren;
+  struct swat3_scene scene;
+};
 
 static void on_tick(void *ctx, uint64_t tickno)
 {
@@ -21,8 +30,11 @@ static void on_tick(void *ctx, uint64_t tickno)
 
 static void on_render(void *ctx, double alpha)
 {
-  (void)ctx;
-  (void)alpha; /* first real present path arrives with render/ (L0-3) */
+  (void)alpha;
+  struct app *a = ctx;
+  if (swat3_renderer_draw(a->ren, &a->scene) != 0 ||
+      swat3_renderer_present(a->ren) != 0)
+    swat3_log(SWAT3_LOG_WARN, "render", "frame dropped (draw/present)");
 }
 
 /* Strict full-string u64: ASCII digits only (no sign, no whitespace —
@@ -47,6 +59,7 @@ int main(int argc, char **argv)
 {
   uint64_t max_ticks = 0;
   const char *settings_path = "config/defaults/settings.ini";
+  enum swat3_render_path path = SWAT3_RENDER_AUTO;
 
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--ticks") && i + 1 < argc) {
@@ -56,6 +69,18 @@ int main(int argc, char **argv)
       }
     } else if (!strcmp(argv[i], "--settings") && i + 1 < argc) {
       settings_path = argv[++i];
+    } else if (!strcmp(argv[i], "--render") && i + 1 < argc) {
+      const char *v = argv[++i];
+      if (!strcmp(v, "auto"))
+        path = SWAT3_RENDER_AUTO;
+      else if (!strcmp(v, "gles2"))
+        path = SWAT3_RENDER_GLES2;
+      else if (!strcmp(v, "soft"))
+        path = SWAT3_RENDER_SOFT;
+      else {
+        fprintf(stderr, "swat3port: invalid --render value '%s'\n", v);
+        return 2;
+      }
     }
   }
 
@@ -86,9 +111,23 @@ int main(int argc, char **argv)
     return 1;
   }
 
-  struct swat3_loop_callbacks cb = { NULL, on_tick, on_render };
+  struct app a;
+  a.ren = swat3_renderer_create(path, swat3_platform_window(), st.window_w,
+                                st.window_h);
+  if (!a.ren) {
+    swat3_log(SWAT3_LOG_ERROR, "render", "backend init failed (%dx%d)",
+              st.window_w, st.window_h);
+    swat3_platform_shutdown();
+    return 1;
+  }
+  swat3_scene_test_pattern(&a.scene, st.window_w, st.window_h);
+  swat3_log(SWAT3_LOG_INFO, "render", "backend %s @ %ux%u, test pattern",
+            swat3_renderer_name(a.ren), a.scene.w, a.scene.h);
+
+  struct swat3_loop_callbacks cb = { &a, on_tick, on_render };
   int rc = swat3_platform_run_loop(&cb, max_ticks);
   swat3_log(SWAT3_LOG_INFO, "platform", "loop exit rc=%d", rc);
+  swat3_renderer_destroy(a.ren);
   swat3_platform_shutdown();
   return rc == 0 ? 0 : 1;
 }

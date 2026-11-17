@@ -59,6 +59,11 @@ void swat3_platform_close_window(void)
   }
 }
 
+void *swat3_platform_window(void)
+{
+  return g_window;
+}
+
 int swat3_platform_run_loop(const struct swat3_loop_callbacks *cb,
                             uint64_t max_ticks)
 {
@@ -99,10 +104,10 @@ int swat3_platform_run_loop(const struct swat3_loop_callbacks *cb,
     if (max_ticks && clk.tick >= max_ticks)
       running = 0;
 
-    /* Frame pacing until a real present path exists (render/, L0-3): sleep
-     * towards the next tick (bounded) so an empty render callback cannot
-     * hot-spin a core. Sim determinism is unaffected — pacing only shapes
-     * the frame deltas the accumulator already clamps. */
+    /* Frame pacing alongside the L0-3 present path (renderers without vsync
+     * would hot-spin a core): sleep towards the next tick (bounded). Sim
+     * determinism is unaffected — pacing only shapes the frame deltas the
+     * accumulator already clamps. */
     double remain_ms = (SWAT3_TICK_DT_SECONDS - clk.acc) * 1000.0;
     Uint32 delay = remain_ms > 16.0 ? 16u : (Uint32)remain_ms;
     if (delay == 0)

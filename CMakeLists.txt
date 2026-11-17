@@ -36,10 +36,18 @@ target_sources(swat3_core PRIVATE
   src/core/log.c src/core/settings.c src/core/loop.c)
 target_link_libraries(swat3_platform PUBLIC PkgConfig::SDL2 swat3_core)
 
+# L0-3: render = one scene API + GLES2 present path + software rasterizer,
+# both first-class (MASTER-PLAN §4). SDL2 via render's own backends only —
+# the public render.h stays SDL-free (window handed over as void*).
+target_sources(swat3_render PRIVATE
+  src/render/scene.c src/render/gles2.c src/render/soft.c)
+target_link_libraries(swat3_render PRIVATE PkgConfig::SDL2 swat3_core)
+
 # Engine entry point. Asset-free smoke at L0: settings load + SDL2 window +
-# fixed-tick loop (L0-2, MASTER-PLAN §8). --ticks N exits headless (dummy).
+# fixed-tick loop (L0-2) rendering the test-pattern scene over the selected
+# present path (L0-3). --ticks N exits headless (dummy).
 add_executable(swat3port src/main.c)
-target_link_libraries(swat3port PRIVATE swat3_platform swat3_core)
+target_link_libraries(swat3port PRIVATE swat3_platform swat3_core swat3_render)
 
 enable_testing()
 add_subdirectory(tests)
