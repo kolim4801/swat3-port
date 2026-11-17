@@ -4,8 +4,12 @@
  * selected present path (headless-friendly: SDL_VIDEODRIVER=dummy, AUTO
  * falls back to the software rasterizer there). L0-4: input layer rides
  * the platform event sink; each tick consumes one swat3_input_state.
+ * L0-5: --replay N runs a fixed synthetic input script through the whole
+ * loop twice and compares the per-tick state hashes (D-009 determinism
+ * gate; also the L0-6 board smoke).
  * CLI: --ticks N (exit after N sim ticks), --settings PATH,
- *      --render auto|gles2|soft. */
+ *      --render auto|gles2|soft, --replay N (N-tick replay hash check). */
+#include <SDL2/SDL.h> /* --replay script's synthetic events only */
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +18,7 @@
 #include "core/core.h"
 #include "core/log.h"
 #include "core/loop.h"
+#include "core/replay.h"
 #include "core/settings.h"
 #include "input/input.h"
 #include "platform/platform.h"
@@ -22,17 +27,114 @@
 struct app {
   struct swat3_renderer *ren;
   struct swat3_scene scene;
+  int replay;                /* --replay: hash every tick into replay_hash */
+  struct swat3_replay replay_hash;
+  uint64_t replay_hashed;    /* ticks hashed this run — must reach N exactly */
 };
+
+/* ---- --replay: fixed synthetic input script (D-009) -----------------------
+ * Deterministic by construction (data schedule keyed on the tick number,
+ * no RNG, no wall clock): a 6-tick period mixing mouse+KB and pad paths —
+ * held keys, taps, stick deflections, trigger thresholds — plus a fixed
+ * assist-target schedule (the sim provides that stream from L2 on). */
+static void replay_key(int scancode, int down)
+{
+  SDL_Event e;
+  SDL_zero(e);
+  e.type = down ? SDL_KEYDOWN : SDL_KEYUP;
+  e.key.keysym.scancode = (SDL_Scancode)scancode;
+  swat3_input_sdl_event(NULL, &e);
+}
+
+static void replay_mouse(int dx, int dy)
+{
+  SDL_Event e;
+  SDL_zero(e);
+  e.type = SDL_MOUSEMOTION;
+  e.motion.xrel = dx;
+  e.motion.yrel = dy;
+  swat3_input_sdl_event(NULL, &e);
+}
+
+static void replay_pad_button(int button, int down)
+{
+  SDL_Event e;
+  SDL_zero(e);
+  e.type = down ? SDL_CONTROLLERBUTTONDOWN : SDL_CONTROLLERBUTTONUP;
+  e.cbutton.button = (Uint8)button;
+  swat3_input_sdl_event(NULL, &e);
+}
+
+static void replay_pad_axis(int axis, int value)
+{
+  SDL_Event e;
+  SDL_zero(e);
+  e.type = SDL_CONTROLLERAXISMOTION;
+  e.caxis.axis = (Uint8)axis;
+  e.caxis.value = (Sint16)value;
+  swat3_input_sdl_event(NULL, &e);
+}
+
+/* Events for tick t (t >= 1), then the tick's assist-target sample. Held
+ * controls are consistently released inside the period, so every period
+ * starts from the same held-state baseline. */
+static void replay_script(uint64_t t)
+{
+  switch (t % 6) {
+  case 1:
+    replay_key(SDL_SCANCODE_W, 1);
+    replay_key(SDL_SCANCODE_Q, 1);
+    replay_pad_axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 1000); /* released */
+    replay_mouse(2, 3);
+    break;
+  case 2:
+    replay_pad_axis(SDL_CONTROLLER_AXIS_LEFTX, 9000);
+    replay_pad_axis(SDL_CONTROLLER_AXIS_RIGHTX, 12000);
+    replay_pad_axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT, 1000);
+    break;
+  case 3:
+    replay_mouse(-1, 2);
+    replay_pad_button(SDL_CONTROLLER_BUTTON_DPAD_UP, 1);
+    replay_pad_axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 20000);
+    break;
+  case 4:
+    replay_key(SDL_SCANCODE_W, 0);
+    replay_pad_axis(SDL_CONTROLLER_AXIS_RIGHTX, 0);
+    replay_mouse(5, -5);
+    break;
+  case 5:
+    replay_pad_button(SDL_CONTROLLER_BUTTON_DPAD_UP, 0);
+    replay_pad_axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT, 22000);
+    replay_mouse(0, 1);
+    break;
+  default: /* t % 6 == 0 */
+    replay_key(SDL_SCANCODE_Q, 0);
+    replay_pad_axis(SDL_CONTROLLER_AXIS_LEFTX, -6000);
+    replay_mouse(-3, 0);
+    break;
+  }
+  float tgt[2] = { 0.02f * (float)(t % 5) - 0.04f,
+                   0.01f * (float)(t % 3) - 0.02f };
+  swat3_input_set_assist_target(tgt);
+}
 
 static void on_tick(void *ctx, uint64_t tickno)
 {
-  (void)ctx;
+  struct app *a = ctx;
+  if (a->replay)
+    replay_script(tickno); /* synthetic events + assist target, then: */
   struct swat3_input_state in;
-  if (swat3_input_tick(&in) == 0)
-    swat3_log(SWAT3_LOG_DEBUG, "input",
-              "tick %llu actions=0x%08x move=(%.2f,%.2f) look=(%.1f,%.1f)",
-              (unsigned long long)tickno, in.actions,
-              in.move_x, in.move_y, in.look_dx, in.look_dy);
+  if (swat3_input_tick(&in) == 0) {
+    if (a->replay) {
+      swat3_replay_mix_tick(&a->replay_hash, tickno, in.actions,
+                            in.move_x, in.move_y, in.look_dx, in.look_dy);
+      a->replay_hashed++;
+    } else
+      swat3_log(SWAT3_LOG_DEBUG, "input",
+                "tick %llu actions=0x%08x move=(%.2f,%.2f) look=(%.1f,%.1f)",
+                (unsigned long long)tickno, in.actions,
+                in.move_x, in.move_y, in.look_dx, in.look_dy);
+  }
 }
 
 static void on_render(void *ctx, double alpha)
@@ -65,6 +167,7 @@ static int parse_u64(const char *s, uint64_t *out)
 int main(int argc, char **argv)
 {
   uint64_t max_ticks = 0;
+  uint64_t replay_ticks = 0;
   const char *settings_path = "config/defaults/settings.ini";
   enum swat3_render_path path = SWAT3_RENDER_AUTO;
 
@@ -72,6 +175,15 @@ int main(int argc, char **argv)
     if (!strcmp(argv[i], "--ticks") && i + 1 < argc) {
       if (parse_u64(argv[++i], &max_ticks) != 0) {
         fprintf(stderr, "swat3port: invalid --ticks value '%s'\n", argv[i]);
+        return 2;
+      }
+    } else if (!strcmp(argv[i], "--replay")) {
+      if (i + 1 >= argc) {
+        fprintf(stderr, "swat3port: --replay requires a tick count\n");
+        return 2;
+      }
+      if (parse_u64(argv[++i], &replay_ticks) != 0 || replay_ticks == 0) {
+        fprintf(stderr, "swat3port: invalid --replay value '%s'\n", argv[i]);
         return 2;
       }
     } else if (!strcmp(argv[i], "--settings") && i + 1 < argc) {
@@ -135,11 +247,50 @@ int main(int argc, char **argv)
   /* Gameplay needs continuous mouselook: capture relative motion (menus
    * switch back when ui/ lands). Failure is non-fatal (dummy/KMSDRM). */
   swat3_platform_set_relative_mouse(1);
-  swat3_input_init(&st);
-  swat3_platform_set_event_sink(swat3_input_sdl_event, NULL);
-  int rc = swat3_platform_run_loop(&cb, max_ticks);
-  swat3_log(SWAT3_LOG_INFO, "platform", "loop exit rc=%d", rc);
-  swat3_input_shutdown();
+  int rc;
+  if (replay_ticks) {
+    /* D-009 gate at engine level: same script, two fully independent runs
+     * (fresh input layer and tick clock each — run_loop owns the clock per
+     * call), identical per-tick state hash or exit 1. Live input stays OFF
+     * (no event sink): only the script feeds the input layer, so physical
+     * devices cannot contaminate the digests. */
+    uint64_t h[2] = { 0, 0 };
+    a.replay = 1;
+    swat3_platform_set_event_sink(NULL, NULL);
+    for (int run = 0; run < 2; run++) {
+      swat3_replay_init(&a.replay_hash);
+      a.replay_hashed = 0;
+      swat3_input_init(&st);
+      rc = swat3_platform_run_loop(&cb, replay_ticks);
+      h[run] = swat3_replay_digest(&a.replay_hash);
+      swat3_input_shutdown();
+      /* A run that ended early (quit/window close) hashes a prefix — that
+       * must never count as a pass, even when both prefixes match. */
+      if (rc == 0 && a.replay_hashed != replay_ticks) {
+        swat3_log(SWAT3_LOG_ERROR, "replay",
+                  "run %d hashed %llu of %llu ticks (early loop exit)",
+                  run + 1, (unsigned long long)a.replay_hashed,
+                  (unsigned long long)replay_ticks);
+        rc = -1;
+      }
+      if (rc != 0)
+        break;
+    }
+    swat3_log(SWAT3_LOG_INFO, "replay",
+              "%llu ticks: run1=%016llx run2=%016llx %s",
+              (unsigned long long)replay_ticks,
+              (unsigned long long)h[0], (unsigned long long)h[1],
+              h[0] == h[1] ? "MATCH" : "DIVERGENCE");
+    if (rc == 0 && h[0] != h[1])
+      rc = -1;
+  } else {
+    a.replay = 0;
+    swat3_input_init(&st);
+    swat3_platform_set_event_sink(swat3_input_sdl_event, NULL);
+    rc = swat3_platform_run_loop(&cb, max_ticks);
+    swat3_log(SWAT3_LOG_INFO, "platform", "loop exit rc=%d", rc);
+    swat3_input_shutdown();
+  }
   swat3_renderer_destroy(a.ren);
   swat3_platform_shutdown();
   return rc == 0 ? 0 : 1;

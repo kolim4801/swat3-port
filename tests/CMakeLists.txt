@@ -55,6 +55,30 @@ add_test(NAME input COMMAND test_input)
 set_tests_properties(input PROPERTIES
   ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
 
+# L0-5 gate (D-009, BACKLOG "determinism CI test"): same input sequence =>
+# identical state hash (replay). Unit level: a scripted synthetic-input
+# recording through the real input layer, hashed per tick by core/replay
+# (FNV-1a/64 over canonical field bytes) — equality across independent
+# runs, sensitivity to a one-count input change and to tick bucketing, the
+# tick-clock replay (same frame-dt rhythm => same tick stream), and FNV
+# known-answer vectors guarding the primitive itself.
+add_executable(test_replay test_replay.c)
+target_include_directories(test_replay PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_replay PRIVATE
+  swat3_input swat3_core PkgConfig::SDL2)
+add_test(NAME replay COMMAND test_replay)
+set_tests_properties(replay PROPERTIES
+  ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
+
+# L0-5 engine level: --replay N drives a fixed synthetic script through the
+# full platform loop TWICE (fresh input layer + tick clock per run) and
+# exits nonzero on state-hash divergence. Doubles as the L0-6 board smoke
+# (same command on the VIM1S, dummy driver or KMSDRM).
+add_test(NAME replay_e2e
+  COMMAND swat3port --replay 24 --settings ${CMAKE_SOURCE_DIR}/config/defaults/settings.ini)
+set_tests_properties(replay_e2e PROPERTIES
+  ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
+
 # Family rule (AGENTS.md rule 4): C11 only — no C++ sources under src/ or tests/.
 add_test(NAME no_cxx
   COMMAND ${CMAKE_COMMAND} -DSWAT3_ROOT=${CMAKE_SOURCE_DIR}

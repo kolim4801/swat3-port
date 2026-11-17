@@ -32,8 +32,10 @@ foreach(comp IN LISTS SWAT3_COMPONENTS)
 endforeach()
 
 # L0-2: core owns loop/settings/logging, platform owns SDL2 (ARCHITECTURE.md).
+# L0-5: + replay hash primitive (D-009) — dependency-free by design, callers
+# pass fields, so core never grows an include on the layers above it.
 target_sources(swat3_core PRIVATE
-  src/core/log.c src/core/settings.c src/core/loop.c)
+  src/core/log.c src/core/settings.c src/core/loop.c src/core/replay.c)
 target_link_libraries(swat3_platform PUBLIC PkgConfig::SDL2 swat3_core)
 
 # L0-3: render = one scene API + GLES2 present path + software rasterizer,
