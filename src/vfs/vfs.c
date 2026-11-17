@@ -185,7 +185,7 @@ int swat3_vfs_inflate(const uint8_t *src, size_t src_len,
       uint16_t len = rd16(b.src + b.pos);
       uint16_t nlen = rd16(b.src + b.pos + 2);
       b.pos += 4;
-      if ((uint16_t)~len != nlen || b.pos + len > b.len || dp + len > dst_cap)
+      if (((uint32_t)len + (uint32_t)nlen != 0xffffu) || b.pos + len > b.len || dp + len > dst_cap)
         return -1;
       memcpy(dst + dp, b.src + b.pos, len);
       b.pos += len;
