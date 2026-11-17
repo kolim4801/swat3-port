@@ -1,9 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* GLES2 present path (L0-3): SDL_Renderer with the driver explicitly forced
- * to "opengles2" (AGENTS.md rule 4 / MASTER-PLAN §4 — first-class on
- * Mali-G31/Panfrost, llvmpipe via the offscreen driver headless). Uses only
- * the SDL 2D renderer API; the dedicated shader/3D scene path grows from
- * here without touching the scene API. */
+/* GLES2 present path: SDL_Renderer explicitly forced to "opengles2"
+ * (Mali-G31/Panfrost on VIM1S, Mesa on MSI Claw, llvmpipe offscreen on CI). */
 #include "render/backend.h"
 
 #include <SDL2/SDL.h>
@@ -14,10 +11,9 @@
 struct gles2_state {
   unsigned w, h;
   SDL_Renderer *ren;
+  SDL_Texture *stream_tex;
 };
 
-/* Find the opengles2 driver by name instead of mutating the process-global
- * SDL_HINT_RENDER_DRIVER (an explicit index is side-effect free). */
 static int gles2_driver_index(void)
 {
   int n = SDL_GetNumRenderDrivers();
@@ -39,6 +35,46 @@ static int gles2_draw(void *v, const struct swat3_scene *s)
               st->h);
     return -1;
   }
+  if (s->fb) {
+    /* OpenGL ES 2.0 native GL_RGBA byte-order is SDL_PIXELFORMAT_ABGR8888
+     * on little-endian hosts ([R, G, B, A] in memory). */
+    if (!st->stream_tex) {
+      st->stream_tex = SDL_CreateTexture(
+          st->ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING,
+          (int)st->w, (int)st->h);
+      if (!st->stream_tex) {
+        swat3_log(SWAT3_LOG_ERROR, "render/gles2",
+                  "SDL_CreateTexture: %s", SDL_GetError());
+        return -1;
+      }
+    }
+    void *dst_pixels = NULL;
+    int pitch = 0;
+    if (SDL_LockTexture(st->stream_tex, NULL, &dst_pixels, &pitch) != 0) {
+      swat3_log(SWAT3_LOG_ERROR, "render/gles2",
+                "SDL_LockTexture: %s", SDL_GetError());
+      return -1;
+    }
+    for (unsigned y = 0; y < st->h; y++) {
+      const uint32_t *src = s->fb + (size_t)y * st->w;
+      uint8_t *dst = (uint8_t *)dst_pixels + (size_t)y * (size_t)pitch;
+      for (unsigned x = 0; x < st->w; x++) {
+        uint32_t px = src[x]; /* 0xRRGGBBAA */
+        dst[x * 4u + 0] = (uint8_t)((px >> 24) & 0xffu);
+        dst[x * 4u + 1] = (uint8_t)((px >> 16) & 0xffu);
+        dst[x * 4u + 2] = (uint8_t)((px >> 8)  & 0xffu);
+        dst[x * 4u + 3] = (uint8_t)(px & 0xffu);
+      }
+    }
+    SDL_UnlockTexture(st->stream_tex);
+    if (SDL_RenderCopy(st->ren, st->stream_tex, NULL, NULL) != 0) {
+      swat3_log(SWAT3_LOG_ERROR, "render/gles2",
+                "SDL_RenderCopy: %s", SDL_GetError());
+      return -1;
+    }
+    return 0;
+  }
+
   SDL_SetRenderDrawBlendMode(st->ren, SDL_BLENDMODE_NONE);
   if (SDL_SetRenderDrawColor(st->ren, s->clear.r, s->clear.g, s->clear.b,
                              s->clear.a) != 0 ||
@@ -64,10 +100,8 @@ static int gles2_readback(void *v, uint32_t *px, size_t n)
   struct gles2_state *st = v;
   if (n < (size_t)st->w * st->h)
     return -1;
-  /* Clip to the allocated dimensions: the window is resizable and the live
-   * render target may be larger — reading all of it would overflow px. */
-  SDL_Rect r = { 0, 0, (int)st->w, (int)st->h };
-  if (SDL_RenderReadPixels(st->ren, &r, SDL_PIXELFORMAT_RGBA8888, px,
+  SDL_Rect rect = { 0, 0, (int)st->w, (int)st->h };
+  if (SDL_RenderReadPixels(st->ren, &rect, SDL_PIXELFORMAT_RGBA8888, px,
                            (int)(st->w * sizeof(uint32_t))) != 0) {
     swat3_log(SWAT3_LOG_ERROR, "render/gles2", "SDL_RenderReadPixels: %s",
               SDL_GetError());
@@ -88,6 +122,8 @@ static void gles2_destroy(void *v)
   struct gles2_state *st = v;
   if (!st)
     return;
+  if (st->stream_tex)
+    SDL_DestroyTexture(st->stream_tex);
   if (st->ren)
     SDL_DestroyRenderer(st->ren);
   free(st);

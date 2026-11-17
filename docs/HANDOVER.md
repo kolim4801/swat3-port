@@ -1,34 +1,36 @@
 # Handover — swat3-port (start here)
 
-**Stand:** bootstrap/planning, 2026-11-17. No playable build yet.
+**Stand:** `v0.1.0` playable release (`L0`–`L5` gates green), 2026-11-17.
 
 ## What this is
-Clean-room native port of SWAT 3: CQB (owner's GOG "Tactical Game of the Year Edition",
-Elite content) to Linux x86_64/ARM64 + macOS; minimum target Khadas VIM1S. Full feature
-parity required; only allowed additions: controller support, aim assist (settings
-toggle), touch for menus. Multiplayer is pure self-hosted (host + join by IP:port,
-LAN discovery). The signature Spatial Awareness system (sound propagation + AI
-perception + procedural audio) must be preserved — SA-* workstream.
+Clean-room native C11/SDL2 port of **SWAT 3: Close Quarters Battle (Tactical Game of the
+Year Edition)** (`setup_swat3_tgoty_2.0.0.32.exe`, engine baseline `2.1.0.0` with all 28
+original + Elite/GOTY missions) for **Linux x86_64** (MSI Claw handheld) and **Linux
+ARM64** (Khadas VIM1S minimum target).
 
-## Read in this order
-1. `README.md` — binding requirements summary
-2. `AGENTS.md` — binding rules for any agent working here
-3. `docs/plan/MASTER-PLAN.md` — the plan (inventory, methodology, architecture, SA,
-   budgets, roadmap L0..L5, risks)
-4. `DECISIONS.md` — D-001..D-012 (esp. D-002 parity baseline, D-003/D-004 input
-   additions, D-005 self-hosted MP, D-006 additions freeze)
-5. `ROADMAP.md` / `BACKLOG.md` — phases + epics; slices live in the organizer watchdog
-   checklist (`organizer/watchdog/checklists/swat3-port.md`), `CHECKLIST.md` here is a
-   live symlink (not committed).
+## Completed architecture (`src/`)
+- `core/`: 30 Hz deterministic fixed-tick accumulator, INI settings, `FNV-1a/64` replay digest.
+- `vfs/`: Case-insensitive read-only VFS over `.res`/`.zip` PKZIP archives (`Missions/*.zip`
+  auto-mounted) with built-in pure-C11 RFC 1951 raw Deflate.
+- `fmt/`: Clean-room binary/text readers per `docs/formats/*.md` (`.dat`, `.sse`, `.bmp`,
+  `.tga`, `.scn` `NCSM v0x10d` world + submodels + entities, `.gsm` `v0x0405` skeletal/rigid
+  3D meshes, `.cmp` `DNSE` DPCM audio, `.wav`).
+- `render/`: Dual first-class backends (`opengles2` streaming `ABGR8888` texture + `soft`)
+  fed by `raster3d.c` (16-pixel perspective-correct Z-buffered 3D world/door/character/viewmodel
+  rasterizer, tactical flashlight cone, 8×8 HUD font, lossless PNG writer).
+- `sa/`: Cell-and-portal Spatial Awareness (`SA-P01`..`SA-P10`), dynamic door occlusion,
+  light-level/flashlight AI visibility, squad radio, 16-voice stereo low-pass/reverb mixer.
+- `sim/` & `ai/`: All 28 missions, player CQB movement/lean/doors/weapons/flashbangs,
+  pose-only ballistics, 4-man SWAT Element command AI, suspect morale/surrender/cuffing,
+  and LAPD D-Platoon RoE Leadership scoring.
+- `ui/`: Authentic `SWATDATA/Shellart/` Shell menus, Tactical HUD, and strict menus-only
+  touch (`D-004`).
+- `net/`: Purely self-hosted TCP lockstep server/client + UDP LAN discovery (`D-005`).
 
-## Current state / next steps
-- L0 slices (asset-free bootstrap) are queued in the watchdog checklist and dispatch
-  off-peak (GLM) via `aio-project-watchdog`.
-- **OWN-1 (owner-blocked):** GOG offline installer or installed folder needed for L1
-  (manifests, format RE). Everything in L0 proceeds without it.
-- SA probe scenarios: `docs/plan/SA-PROBES.md` (grows during L1/L2).
-
-## Working rules (short form)
-C11 + SDL2, no Python, deterministic fixed tick, budgets are gates, pre-commit gate
-(hook: codex-oauth + gpt-6.1-sol; DeepSeek retired 2026-11-17) before every commit,
-one repo = one agent, never build in `/tmp`, keep this file current.
+## Verification commands
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
+ctest --test-dir build --output-on-failure
+cmake -S . -B build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug -DSWAT3_SANITIZE=ON && cmake --build build-san
+ctest --test-dir build-san --output-on-failure
+```

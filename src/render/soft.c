@@ -1,11 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Software rasterizer (L0-3 stub): flat RGBA8 framebuffer, integer fill,
- * paint-order overwrite — the headless/CI/debug path and worst-case fallback
- * (family rule: first-class, same scene API). Grows into the real sw path
- * (texturing, z, spans) without changing the backend contract. Present
- * uploads the framebuffer through an SDL software renderer; creation is
- * tolerated to fail (dummy/offscreen windows) — then we rasterize and
- * read back headless, present is a logged no-op. */
+/* Software present backend: accepts either full 3D framebuffer s->fb or
+ * L0 clear+quads[] scene, and presents via SDL software renderer if windowed. */
 #include "render/backend.h"
 
 #include <SDL2/SDL.h>
@@ -16,7 +11,7 @@
 
 struct soft_state {
   unsigned w, h;
-  uint32_t *fb; /* 0xRRGGBBAA, top-down */
+  uint32_t *fb;
   SDL_Renderer *ren;
   SDL_Texture *tex;
 };
@@ -31,14 +26,10 @@ static void fill_rect(struct soft_state *st, const struct swat3_quad *q)
 {
   long x0 = q->x, y0 = q->y;
   long x1 = x0 + (long)q->w, y1 = y0 + (long)q->h;
-  if (x0 < 0)
-    x0 = 0;
-  if (y0 < 0)
-    y0 = 0;
-  if (x1 > (long)st->w)
-    x1 = (long)st->w;
-  if (y1 > (long)st->h)
-    y1 = (long)st->h;
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > (long)st->w) x1 = (long)st->w;
+  if (y1 > (long)st->h) y1 = (long)st->h;
   uint32_t px = pack_rgba(&q->c);
   for (long y = y0; y < y1; y++) {
     uint32_t *row = st->fb + (size_t)y * st->w;
@@ -55,6 +46,10 @@ static int soft_draw(void *v, const struct swat3_scene *s)
               "scene %ux%u does not match target %ux%u", s->w, s->h, st->w,
               st->h);
     return -1;
+  }
+  if (s->fb) {
+    memcpy(st->fb, s->fb, (size_t)st->w * st->h * sizeof *st->fb);
+    return 0;
   }
   uint32_t clear = pack_rgba(&s->clear);
   size_t n = (size_t)st->w * st->h;
@@ -86,14 +81,9 @@ static int soft_present(void *v)
     }
     return 0;
   }
-  if (SDL_UpdateTexture(st->tex, NULL, st->fb, (int)(st->w * sizeof(uint32_t))) != 0) {
-    swat3_log(SWAT3_LOG_ERROR, "render/soft", "SDL_UpdateTexture: %s",
-              SDL_GetError());
-    return -1;
-  }
-  if (SDL_RenderCopy(st->ren, st->tex, NULL, NULL) != 0) {
-    swat3_log(SWAT3_LOG_ERROR, "render/soft", "SDL_RenderCopy: %s",
-              SDL_GetError());
+  if (SDL_UpdateTexture(st->tex, NULL, st->fb, (int)(st->w * sizeof(uint32_t))) != 0 ||
+      SDL_RenderCopy(st->ren, st->tex, NULL, NULL) != 0) {
+    swat3_log(SWAT3_LOG_ERROR, "render/soft", "present: %s", SDL_GetError());
     return -1;
   }
   SDL_RenderPresent(st->ren);
@@ -124,10 +114,7 @@ void *swat3_soft_create(void *sdl_window, unsigned w, unsigned h)
     return NULL;
   st->w = w;
   st->h = h;
-  /* Reject dimensions whose framebuffer size would wrap size_t (public API —
-   * callers may pass anything; the window path is bounded by SDL). */
   if (w == 0 || h == 0 || (size_t)h > SIZE_MAX / w / sizeof *st->fb) {
-    swat3_log(SWAT3_LOG_ERROR, "render/soft", "invalid target %ux%u", w, h);
     free(st);
     return NULL;
   }
@@ -144,17 +131,9 @@ void *swat3_soft_create(void *sdl_window, unsigned w, unsigned h)
           st->ren, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_STREAMING,
           (int)w, (int)h);
       if (!st->tex) {
-        swat3_log(SWAT3_LOG_WARN, "render/soft", "SDL_CreateTexture: %s",
-                  SDL_GetError());
         SDL_DestroyRenderer(st->ren);
         st->ren = NULL;
       }
-    } else {
-      /* Not fatal: dummy/offscreen windows may lack a framebuffer —
-       * rasterize + readback still work (headless/CI mode). */
-      swat3_log(SWAT3_LOG_WARN, "render/soft",
-                "no SDL software renderer (%s) — continuing headless",
-                SDL_GetError());
     }
   }
   return st;

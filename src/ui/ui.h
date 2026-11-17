@@ -1,9 +1,71 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* ui: menus (mouse/controller/menus-touch), HUD, mission report (ARCHITECTURE.md). L0-1 skeleton. */
+/* ui: SWAT 3 Shell menus (Main, Briefing, Armory, Multiplayer, Options,
+ * Debrief), Tactical HUD + Element Command Menu, and menus-only touch (D-004). */
 #ifndef SWAT3_UI_H
 #define SWAT3_UI_H
 
-/* Component id as listed in ARCHITECTURE.md / swat3_components(). */
+#include <stdint.h>
+
+#include "core/settings.h"
+#include "net/net.h"
+#include "render/raster3d.h"
+#include "sim/sim.h"
+
 const char *swat3_ui_component(void);
+
+enum swat3_ui_screen {
+  SWAT3_UI_MAIN_MENU = 0,
+  SWAT3_UI_MISSION_SELECT,
+  SWAT3_UI_ARMORY,
+  SWAT3_UI_IN_GAME,
+  SWAT3_UI_DEBRIEF,
+  SWAT3_UI_MULTIPLAYER,
+  SWAT3_UI_OPTIONS,
+  SWAT3_UI_QUIT_REQUESTED
+};
+
+struct swat3_ui_btn {
+  int id;
+  int x, y, w, h;
+  char label[112];
+};
+
+struct swat3_ui {
+  enum swat3_ui_screen screen;
+  int selected_idx;
+  int local_slot; /* 0 = Element Lead / Host; 1..9 = Co-op Officer slot */
+  struct swat3_net *net;
+  size_t mission_cursor;
+  enum swat3_weapon_id chosen_primary;
+  enum swat3_roe_mode chosen_roe;
+  int cmd_menu_open;
+  int career_stage;
+  int career_total_score;
+  char mp_ip[64];
+  uint16_t mp_port;
+  char mp_status[192];
+  int last_w, last_h;
+  int nbtns;
+  struct swat3_ui_btn btns[16];
+};
+
+void swat3_ui_init(struct swat3_ui *ui);
+void swat3_ui_set_net(struct swat3_ui *ui, struct swat3_net *net);
+int swat3_ui_in_shell(const struct swat3_ui *ui);
+
+/* Menus-only touch/pointer click handler (D-004: returns 0 in IN_GAME). */
+int swat3_ui_pointer_tap(struct swat3_ui *ui, struct swat3_sim *sim,
+                         struct swat3_settings *settings,
+                         float norm_x, float norm_y);
+
+/* Keyboard navigation: in IN_GAME, returns SWAT3_ACT_EXT_* bitmask to queue
+ * into the deterministic lockstep input stream (never mutates sim directly!). */
+uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
+                          struct swat3_settings *settings, int scancode);
+
+void swat3_ui_render(struct swat3_ui *ui, const struct swat3_sim *sim,
+                     const struct swat3_settings *settings,
+                     struct swat3_canvas *canvas,
+                     struct swat3_tex_cache *tc);
 
 #endif

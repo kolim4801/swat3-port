@@ -6,7 +6,7 @@
 
 #include <stddef.h>
 
-#define SWAT3_VERSION "0.0.1"
+#define SWAT3_VERSION "0.1.0"
 
 /* Engine version string ("major.minor.patch"). */
 const char *swat3_version(void);

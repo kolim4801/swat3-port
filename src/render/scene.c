@@ -36,6 +36,7 @@ void swat3_scene_test_pattern(struct swat3_scene *s, unsigned w, unsigned h)
   s->w = w;
   s->h = h;
   s->nquads = 0;
+  s->fb = NULL;
   s->clear.r = 26;
   s->clear.g = 26;
   s->clear.b = 30;

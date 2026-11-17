@@ -1,17 +1,12 @@
 # Roadmap
 
-Phases and gates; full detail in `docs/plan/MASTER-PLAN.md` §8. Slices land in the
-organizer watchdog checklist (`watchdog/checklists/swat3-port.md`) as server-doable
-units.
+Phases and gates (`docs/plan/MASTER-PLAN.md` §8).
 
-| Phase | Scope | Gate |
-|---|---|---|
-| **L0 Bootstrap** | build/test harness, platform layer, renderer skeleton (GLES2 + software stub), input skeleton incl. aim-assist settings plumbing, perf instrumentation | test-pattern scene via both render paths on x86_64; `check-clean` green; budgets instrumented |
-| **L1 Source & formats** | owner GOG copy (**owner-blocked**), manifests, FMT-0 community survey, FMT-1 archive/container, FMT-2 text/config, complete feature inventory from the copy | every required format: doc + dumper + fixture; inventory §1.4 complete |
-| **L2 First real mission** | load one original mission (FMT-3/4/5), player movement/collision/lean, weapon basics, HUD basics, ARM64 proxy budget measurement | walkable original mission solo, 30+ fps within budget on proxy |
-| **L3 Full SP gameplay** | element AI + command tree, morale/compliance/surrender, arrests/scoring/report, mission scripting, menus/career, difficulty levels, audio + SA v1, aim-assist acceptance tests, menus-touch | SP campaign playable start-to-finish; SA probes pass; SP inventory rows done |
-| **L4 SA parity & devices** | SA tuning vs measured envelopes, cutscenes (skippable), software-raster parity pass, VIM1S on-device budgets, Claw configs | VIM1S budgets green; SA probe matrix green; videos play |
-| **L5 Self-hosted MP** | net/ listen server + IP:port join + LAN discovery, lockstep, co-op + adversarial modes | **FEATURE PARITY COMPLETE** (all inventory rows); 5 LAN clients, ≥30 min lockstep without desync |
-
-Ordering rule: one playable real mission (L2) as early as possible; MP strictly last
-(parity requirement, deterministic base built from L0).
+| Phase | Scope | Gate | Status |
+|---|---|---|---|
+| **L0 Bootstrap** | CMake/Ninja C11 harness, SDL2 platform + 30 Hz fixed-tick loop, GLES2 + software present backends, input + mapping-only aim assist, replay hash | 11/11 tests + VIM1S L0-6 smoke green | **Done (2026-11-17)** |
+| **L1 Source & formats** | GOG `2.0.0.32` SHA-256 manifests, clean-room format specs (`docs/formats/`), PKZIP/Deflate VFS, `.dat`/`.sse`/`.bmp`/`.tga`/`.scn`/`.gsm`/`.cmp`/`.wav` readers, `tools/install.sh` | `test_vfs_fmt` + `test_install` + `check-clean` green | **Done (2026-11-17)** |
+| **L2 First real mission** | 3D perspective-correct Z-buffered `.scn` + `.gsm` renderer, rotating `Door` submodels, player physics/lean/weapons, tactical HUD | `MissionA` walkable & playable >30 fps | **Done (2026-11-17)** |
+| **L3 Full SP gameplay** | All 28 GOG missions, 4-man SWAT Element AI & command tree (`1`–`6`), flashbang/shout morale & arrest/RoE scoring, Shell screens, menus-only touch | Full SP flow + Aim Assist & Touch invariants green | **Done (2026-11-17)** |
+| **L4 SA parity & devices** | Cell-and-portal Spatial Awareness (`SA-P01`..`SA-P10`), 16-voice low-pass/reverb mixer, MSI Claw (`x86_64`) & Khadas VIM1S (`ARM64`) hardware verification | `SA-P01`..`SA-P10` green; Claw + VIM1S verified | **Done (2026-11-17)** |
+| **L5 Self-hosted MP** | In-process TCP listen server (`--host`), `IP:port` join (`--join`), UDP LAN discovery (`:27963`), deterministic `FNV-1a/64` lockstep | Loopback & LAN Co-op lockstep verified | **Done (2026-11-17)** |

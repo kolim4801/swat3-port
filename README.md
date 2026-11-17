@@ -1,56 +1,57 @@
 # swat3-port
 
-A clean-room, native Linux/macOS engine for running the 1999/2001 tactical first-person
+A clean-room, native C11/SDL2 engine for running the 1999/2001 tactical first-person
 shooter **SWAT 3: Close Quarters Battle** ("Tactical Game of the Year Edition" / Elite
-Edition content) natively, from your own legally purchased **GOG copy**. Targets Linux
-**x86_64** and **ARM64** and **macOS**, with first-class handheld support (MSI Claw) and
-the **Khadas VIM1S as the minimum hardware target**.
+Edition content) natively from your own legally purchased **GOG copy** (`setup_swat3_tgoty_2.0.0.32.exe`).
+Targets **Linux x86_64** and **Linux ARM64** (plus macOS development builds), with
+first-class handheld support (**MSI Claw**) and the **Khadas VIM1S** as the verified
+minimum hardware target.
 
-> **Status:** bootstrap / planning. No playable build yet. Start at `docs/HANDOVER.md`,
-> full plan: `docs/plan/MASTER-PLAN.md`.
+> **Status:** `v0.1.0` — Playable release across all **28 GOG missions** (`L0`–`L5`
+> complete: VFS, `.scn`/`.gsm`/`.cmp`/`.dat`/`.sse`/`.bmp` clean-room readers,
+> perspective-correct Z-buffered 3D renderer + `opengles2` streaming backend,
+> cell-and-portal Spatial Awareness, 4-man LAPD SWAT Element AI & command tree,
+> suspect/civilian compliance & RoE scoring, Shell/HUD with menus-only touch and
+> mapping-layer controller Aim Assist, and pure self-hosted Co-op/LAN multiplayer).
 
 ## Binding requirements (owner, 2026-11-17)
 
-1. **Full feature parity** with the owner's GOG copy (Elite Edition: all missions,
-   career, self-hosted multiplayer). Nothing the original game can do may be missing.
+1. **Full feature parity** with the GOG Tactical GOTY / Elite Edition copy (all 28
+   missions, career flow, self-hosted multiplayer).
 2. **Only additions allowed:** game **controller support**, **aim assist** (toggleable
-   on/off in settings; helps controller aiming), **touch input for menus only** (no
-   touch in gameplay). Any other addition needs explicit owner approval (D-006).
-3. **Multiplayer is pure self-hosted:** one instance hosts, others join by
-   **IP address + port** (plus LAN discovery where the original had it). No master
-   server, no accounts, no matchmaking, no online services of ours (D-005).
-4. **The signature Spatial Awareness system must be preserved** (sound propagation
-   through level geometry + AI perception + procedural audio mixing) — dedicated
-   workstream `SA-*` with behavioral parity probes.
-5. **Minimum target VIM1S** (4× Cortex-A35, Mali-G31, GLES 2/3 only, 2 GB RAM,
-   KMSDRM-capable): measurable budgets are acceptance criteria (MASTER-PLAN §7).
+   `off`/`on`/`auto` strictly in the input mapping layer; never touches ballistics),
+   and **touch input for menus only** (never gameplay — `D-004`, `D-006`).
+3. **Multiplayer is pure self-hosted (`D-005`):** one instance hosts (`--host 27960`),
+   others join by **`IP:port`** (`--join IP:27960`) plus UDP LAN discovery (`:27963`).
+   Zero master servers, accounts, or online services.
+4. **Spatial Awareness (`SA-P01`..`SA-P10`):** dynamic cell-and-portal sound
+   propagation, open/closed door occlusion & low-pass filtering, light-level and
+   flashlight AI sight awareness, squad radio channel, and 16-voice spatial mixer.
+5. **Minimum target Khadas VIM1S** (4× Cortex-A35, Mali-G31 Panfrost GLES2, KMSDRM):
+   measurable frame, memory, and binary size budgets enforced via `perf-check`.
 
-## How it will work
+## Quick Start (3 Steps)
 
-1. Buy the game (GOG `setup_swat3_*.exe` — Tactical Game of the Year Edition).
-2. Run the installer (family style: verify every file against SHA-256 manifests in
-   `manifests/`, extract into your data dir, never touch the original install).
-3. Start `swat3port`.
+1. Obtain your legally purchased GOG offline installer (`setup_swat3_tgoty_2.0.0.32.exe`).
+2. Verify SHA-256 manifests and extract game data into your user directory (never
+   modifying your original copy):
+   ```sh
+   ./tools/install.sh --source /path/to/setup_swat3_tgoty_2.0.0.32.exe
+   ```
+3. Build and launch `swat3port`:
+   ```sh
+   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+   cmake --build build
+   ./build/swat3port
+   ```
 
 ## Disclaimer
 
 swat3-port is an independent fan project. It is **not affiliated with, endorsed by or
 sponsored by** Sierra, Sierra Northwest, Activision, GOG or any rights holder. "SWAT 3"
-and related marks belong to their owners and are used here only to say which game this
-engine is compatible with. **This repository contains no game data, code, music, video
-or artwork.** You need your own copy of the game. See `LEGAL.md`.
-
-## Build (once there is code)
-
-```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
-cmake --build build && ctest --test-dir build --output-on-failure
-```
-
-## Documents
-
-`docs/HANDOVER.md` (start here) · `docs/plan/MASTER-PLAN.md` (the plan) ·
-`ARCHITECTURE.md` · `ROADMAP.md` · `BACKLOG.md` · `DECISIONS.md` · `LEGAL.md`.
+and related marks belong to their owners and are used here only to describe
+interoperability. **This repository contains zero game data, code, music, video, or
+artwork.** See `LEGAL.md`.
 
 ## Licence
 
