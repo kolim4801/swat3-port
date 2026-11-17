@@ -2,7 +2,8 @@
 /* swat3port engine entry point — L0-3: identity smoke + settings load +
  * SDL2 window + fixed-tick loop rendering the test-pattern scene over the
  * selected present path (headless-friendly: SDL_VIDEODRIVER=dummy, AUTO
- * falls back to the software rasterizer there).
+ * falls back to the software rasterizer there). L0-4: input layer rides
+ * the platform event sink; each tick consumes one swat3_input_state.
  * CLI: --ticks N (exit after N sim ticks), --settings PATH,
  *      --render auto|gles2|soft. */
 #include <errno.h>
@@ -14,6 +15,7 @@
 #include "core/log.h"
 #include "core/loop.h"
 #include "core/settings.h"
+#include "input/input.h"
 #include "platform/platform.h"
 #include "render/render.h"
 
@@ -25,7 +27,12 @@ struct app {
 static void on_tick(void *ctx, uint64_t tickno)
 {
   (void)ctx;
-  swat3_log(SWAT3_LOG_DEBUG, "sim", "tick %llu", (unsigned long long)tickno);
+  struct swat3_input_state in;
+  if (swat3_input_tick(&in) == 0)
+    swat3_log(SWAT3_LOG_DEBUG, "input",
+              "tick %llu actions=0x%08x move=(%.2f,%.2f) look=(%.1f,%.1f)",
+              (unsigned long long)tickno, in.actions,
+              in.move_x, in.move_y, in.look_dx, in.look_dy);
 }
 
 static void on_render(void *ctx, double alpha)
@@ -125,8 +132,14 @@ int main(int argc, char **argv)
             swat3_renderer_name(a.ren), a.scene.w, a.scene.h);
 
   struct swat3_loop_callbacks cb = { &a, on_tick, on_render };
+  /* Gameplay needs continuous mouselook: capture relative motion (menus
+   * switch back when ui/ lands). Failure is non-fatal (dummy/KMSDRM). */
+  swat3_platform_set_relative_mouse(1);
+  swat3_input_init(&st);
+  swat3_platform_set_event_sink(swat3_input_sdl_event, NULL);
   int rc = swat3_platform_run_loop(&cb, max_ticks);
   swat3_log(SWAT3_LOG_INFO, "platform", "loop exit rc=%d", rc);
+  swat3_input_shutdown();
   swat3_renderer_destroy(a.ren);
   swat3_platform_shutdown();
   return rc == 0 ? 0 : 1;

@@ -23,6 +23,17 @@ void swat3_platform_close_window(void);
  * present into it; void* keeps this header SDL-free. */
 void *swat3_platform_window(void);
 
+/* Optional event sink, invoked for every polled SDL event before the
+ * platform's own handling (input layer consumes them). The event is passed
+ * as an opaque const void* (SDL_Event) — header stays SDL-free. */
+typedef void (*swat3_event_sink_fn)(void *ctx, const void *sdl_event);
+void swat3_platform_set_event_sink(swat3_event_sink_fn fn, void *ctx);
+
+/* Relative mouse mode for the mouselook path (gameplay); menus switch it
+ * back off when ui/ lands. 0 on success, -1 if the driver refuses (logged,
+ * non-fatal — dummy/KMSDRM edge cases). */
+int swat3_platform_set_relative_mouse(int on);
+
 /* Per-tick / per-frame callbacks of the fixed-tick loop. tickno starts at 1.
  * render() receives the interpolation alpha in [0,1]. */
 struct swat3_loop_callbacks {

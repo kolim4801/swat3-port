@@ -10,6 +10,24 @@
 #include "core/loop.h"
 
 static SDL_Window *g_window;
+static struct { swat3_event_sink_fn fn; void *ctx; } g_sink;
+
+void swat3_platform_set_event_sink(swat3_event_sink_fn fn, void *ctx)
+{
+  g_sink.fn = fn;
+  g_sink.ctx = ctx;
+}
+
+int swat3_platform_set_relative_mouse(int on)
+{
+  if (SDL_SetRelativeMouseMode(on ? SDL_TRUE : SDL_FALSE) != 0) {
+    swat3_log(SWAT3_LOG_WARN, "platform",
+              "relative mouse mode %s unsupported: %s", on ? "on" : "off",
+              SDL_GetError());
+    return -1;
+  }
+  return 0;
+}
 
 const char *swat3_platform_component(void)
 {
@@ -85,6 +103,8 @@ int swat3_platform_run_loop(const struct swat3_loop_callbacks *cb,
 
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
+      if (g_sink.fn)
+        g_sink.fn(g_sink.ctx, &ev);
       if (ev.type == SDL_QUIT ||
           (ev.type == SDL_WINDOWEVENT &&
            ev.window.event == SDL_WINDOWEVENT_CLOSE))

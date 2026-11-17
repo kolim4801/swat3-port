@@ -43,11 +43,18 @@ target_sources(swat3_render PRIVATE
   src/render/scene.c src/render/gles2.c src/render/soft.c)
 target_link_libraries(swat3_render PRIVATE PkgConfig::SDL2 swat3_core)
 
+# L0-4: input = mouse+KB path + data-driven SDL GameController mapping +
+# aim assist as a separate pure stage (MASTER-PLAN §4.1: mapping layer
+# ONLY). SDL2 stays inside input.c; assist.c is pure math.
+target_sources(swat3_input PRIVATE src/input/assist.c)
+target_link_libraries(swat3_input PRIVATE PkgConfig::SDL2 swat3_core m)
+
 # Engine entry point. Asset-free smoke at L0: settings load + SDL2 window +
 # fixed-tick loop (L0-2) rendering the test-pattern scene over the selected
 # present path (L0-3). --ticks N exits headless (dummy).
 add_executable(swat3port src/main.c)
-target_link_libraries(swat3port PRIVATE swat3_platform swat3_core swat3_render)
+target_link_libraries(swat3port PRIVATE
+  swat3_platform swat3_core swat3_render swat3_input)
 
 enable_testing()
 add_subdirectory(tests)

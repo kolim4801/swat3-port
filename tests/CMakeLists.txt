@@ -41,6 +41,20 @@ add_test(NAME render_e2e_gles2 COMMAND swat3port --ticks 2 --render gles2 --sett
 set_tests_properties(render_e2e_gles2 PROPERTIES
   ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0")
 
+# L0-4 gate (MASTER-PLAN §4.1): input mapping tables (every gameplay action
+# reachable on the pad), mouse/KB + controller paths, and the aim-assist
+# acceptance skeleton: assist OFF ⇒ view deltas bit-identical to the mouse
+# path; assist ON ⇒ same final pose is manually reachable and the hit test
+# depends only on the pose (comfort, never outcomes). Scripted input via
+# synthetic SDL events — no real devices needed (headless).
+add_executable(test_input test_input.c)
+target_include_directories(test_input PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_input PRIVATE
+  swat3_input swat3_core PkgConfig::SDL2)
+add_test(NAME input COMMAND test_input)
+set_tests_properties(input PROPERTIES
+  ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
+
 # Family rule (AGENTS.md rule 4): C11 only — no C++ sources under src/ or tests/.
 add_test(NAME no_cxx
   COMMAND ${CMAKE_COMMAND} -DSWAT3_ROOT=${CMAKE_SOURCE_DIR}
