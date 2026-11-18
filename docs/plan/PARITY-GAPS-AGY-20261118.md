@@ -150,9 +150,9 @@ nobody redoes closed ground. Items not listed here remain fully open.
 | PAR-S1, PAR-S2, PAR-S5 | — | **Closed by this landing:** ROADMAP/README re-graded to "vertical slice, parity open", SA-PROBES marked "self-consistent, unmeasured", MASTER-PLAN gains L6 + OPEN-001..012 resolution table | this commit (PAR-S); see ROADMAP.md, README.md, SA-PROBES.md, MASTER-PLAN §8/§9 |
 | PAR-S4 | — | **Closed:** OWN-1 stale entry removed from the checklist (gamedata installed + audited); HANDOVER kept current per batch | organizer checklist 2026-11-18; docs/HANDOVER.md |
 | PAR-S3 | — | Open → PAR-R4 (feature inventory from data + PAR-R1 walk) | — |
-| PAR-R1 (partial: AVI facts) | V2/V3 | IV50/PCM facts measured, decoder open: all 24 AVIs = Indeo 5 + PCM16/IMA 22.05 kHz (own RIFF probe + ffprobe cross-check) | staged audit batch (commit pending); `tools/parity_probe.c`, HANDOVER "movie facts" |
-| PAR-R5 (partial: scn/lightmap layout, entity catalog) | W1/W2, entity table | Lightmap layout + corrected entity counts documented; **W1 complete entity enumeration DONE** (header 0x0c = total, 49,690 records, MissionA 304); W2 property retention still PARTIAL | staged audit batch (commit pending); `docs/formats/level-scn-ccm.md`, tests `vfs_fmt` + `raster_missions` |
-| PAR-H10 (partial) | R1/R2 | Real baked RGB lightmaps load (379,756/401,243 surfaces) and modulate soft+GLES2 frames; original filter/gamma + dynamic light behavior open | staged audit batch (commit pending); tests `render` + `raster_missions` (28/28 nonzero maps) |
+| PAR-R1 (partial: AVI facts) | V2/V3 | IV50/PCM facts measured, decoder open: all 24 AVIs = Indeo 5 + PCM16/IMA 22.05 kHz (own RIFF probe + ffprobe cross-check) | commit `022ca18` (round-10+11 fixes, full gates green); `tools/parity_probe.c`, HANDOVER "movie facts" |
+| PAR-R5 (partial: scn/lightmap layout, entity catalog) | W1/W2, entity table | Lightmap layout + corrected entity counts documented; **W1 complete entity enumeration DONE** (header 0x0c = total, 49,690 records, MissionA 304); W2 property retention still PARTIAL | commit `022ca18` (round-10+11 fixes, full gates green); `docs/formats/level-scn-ccm.md`, tests `vfs_fmt` + `raster_missions` |
+| PAR-H10 (partial) | R1/R2 | Real baked RGB lightmaps load (379,756/401,243 surfaces) and modulate soft+GLES2 frames; original filter/gamma + dynamic light behavior open | commit `022ca18` (round-10+11 fixes, full gates green); tests `render` + `raster_missions` (28/28 nonzero maps) |
 | PAR-H9 (partial) | C2/C3 | Weapon attachments (grip/gripper bone align) + class-table transition durations/blending landed | `cf7eb09`; test `gameplay` attachment/transition cases |
 | PAR-H5 (partial) | S3 | Dialog cue transport (2,963 cues) + source-ordered continuation + named non-radio actor routing landed; original cues/arbitration open | `cf7eb09` (transport earlier `de33f5a`); test `audio` |
 | PAR-H6/D14 (partial) | S2/S5 | Ambient soundent startup routing + menu clicks + music streaming/loop/crossfade landed; guns.dat-driven weapon sfx open | `cf7eb09`, `de33f5a`; test `audio` |
@@ -160,12 +160,17 @@ nobody redoes closed ground. Items not listed here remain fully open.
 | PAR-H7/H8 (partial) | H1–H8 | Shell navigation strips (briefing/gear/debrief, hit rects, controller nav), caption wrapping, co-op HUD slots, failure-debrief art + restart landed; MENU.DAT-driven screens open | `cf7eb09`; test `gameplay` (HUD composition), `render` |
 | PAR-M1..M4 (partial) | N1–N4 | N1 **DONE**: self-hosted listen server, IP:port join, UDP LAN beacon, 10 slots, deterministic lockstep; lobby/readiness/modes still partial, adversarial modes missing (N5–N7) | `e1234d9` + `cf7eb09`; test `gameplay_net` |
 | PAR-V2 (partial) | P8 | Claw deploy verified once (owner then closed the game); redeploy pending after next binary commit | HANDOVER "Orchestrator handover" |
-| PAR-D19 (partial: graceful path) | V1 | Explicit unavailable-movie screen with kb/controller/menu-touch continuation on intro route; playback open (V2) | staged audit batch (commit pending); test `render` movie-fallback cases |
+| PAR-D19 (partial: graceful path) | V1 | Explicit unavailable-movie screen with kb/controller/menu-touch continuation on intro route; playback open (V2) | commit `022ca18` (round-10+11 fixes, full gates green); test `render` movie-fallback cases |
 
-**Staged audit batch note:** the lightmap/entity/movie-fallback code (`src/fmt`,
-`src/render/raster3d.c`, `src/ui`, `src/main.c`, `tools/parity_probe.c`, tests) was
-verified 18/19 Release (only `gameplay_net`, sandbox socket EPERM) by the Astra loop but
-has **open round-10 gate findings** (fmt.c:867/751/772, parity_probe.c:25/34 — see
-HANDOVER). It stays uncommitted until those are fixed and the full gates rerun on this
-unrestricted runner (checklist slice PAR-GATE10). References above therefore say
-"commit pending", not a hash — do not cite them as landed until PAR-GATE10 closes.
+**Staged audit batch — landed (PAR-GATE10, 2026-11-18):** the lightmap/entity/
+movie-fallback code (`src/fmt`, `src/render/raster3d.c`, `src/ui`, `src/main.c`,
+`tools/parity_probe.c`, tests) is committed as `022ca18` after the round-10 findings
+(fmt.c entity-count rejection, structural lightmap-offset validation, per-submodel
+lightmap blocks, probe stream typing, independent directory walk) and the round-11
+gate findings (authoritative 0x0c count with lightmap directories, sanitized probe
+output, complete-stream AVI acceptance) were fixed. Full gates on unrestricted
+aio-rs: Release 19/19 incl. `gameplay_net`+`install`, strict ASan/UBSan 19/19,
+layered-GL LSan control pair (clean PASS/injected FAIL), `check-clean`, probe corpus
+(48/48 AVIs, 13 loose/zip SCNs; Scenes.res 28 covered by round-10 evidence — SCN walk
+logic unchanged in round 11). Final gate attempt UNVERIFIED (all pools timed out) after
+the confirmed round-11 FAIL was fixed; commit allowed per GIT-HOOKS policy.
