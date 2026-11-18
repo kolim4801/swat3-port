@@ -1,0 +1,184 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* ballistics: data-driven AmmoDefs/AmmoVsBody/AmmoVsMaterials, 21-zone armor &
+ * injury model (Classes armor tables + config.dat), penetration, decals, breaching.
+ * Pure pose + deterministic sim->rng_state only (never reads Aim Assist, D-003). */
+#ifndef SWAT3_SIM_BALLISTICS_H
+#define SWAT3_SIM_BALLISTICS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "fmt/fmt.h"
+
+struct swat3_sim;
+struct swat3_vfs;
+struct swat3_weapon;
+
+#define SWAT3_MAX_AMMO_TYPES  48
+#define SWAT3_BODY_ZONE_COUNT 21
+#define SWAT3_MAT_COUNT       12
+#define SWAT3_MAX_ARMOR_TYPES 24
+#define SWAT3_MAX_DECALS      128
+
+enum swat3_body_zone {
+  SWAT3_ZONE_HEAD = 0,
+  SWAT3_ZONE_NECK,
+  SWAT3_ZONE_CHEST,
+  SWAT3_ZONE_ABDOMEN,
+  SWAT3_ZONE_PELVIS,
+  SWAT3_ZONE_R_SHOULDER,
+  SWAT3_ZONE_R_ELBOW,
+  SWAT3_ZONE_R_FOREARM,
+  SWAT3_ZONE_R_HAND,
+  SWAT3_ZONE_L_SHOULDER,
+  SWAT3_ZONE_L_ELBOW,
+  SWAT3_ZONE_L_FOREARM,
+  SWAT3_ZONE_L_HAND,
+  SWAT3_ZONE_R_THIGH,
+  SWAT3_ZONE_R_KNEE,
+  SWAT3_ZONE_R_SHIN,
+  SWAT3_ZONE_R_FOOT,
+  SWAT3_ZONE_L_THIGH,
+  SWAT3_ZONE_L_KNEE,
+  SWAT3_ZONE_L_SHIN,
+  SWAT3_ZONE_L_FOOT
+};
+
+enum swat3_mat_class {
+  SWAT3_MAT_DEFAULT = 0,
+  SWAT3_MAT_LIQUID,
+  SWAT3_MAT_MUD,
+  SWAT3_MAT_GRAVEL,
+  SWAT3_MAT_PLASTER,
+  SWAT3_MAT_CARPET,
+  SWAT3_MAT_GLASS,
+  SWAT3_MAT_WOOD,
+  SWAT3_MAT_CREAKY_WOOD,
+  SWAT3_MAT_BRICK,
+  SWAT3_MAT_SHEET_METAL,
+  SWAT3_MAT_STEEL
+};
+
+/* Explicitly-aligned 12-byte POD state included per actor in snapshots. */
+struct swat3_injury_state {
+  uint32_t wounded_zones; /* bitmask of 21 body zones */
+  uint16_t skill_loss;    /* accumulated skill_pct loss */
+  uint8_t  armor_id;      /* index in ballistics.armors[] */
+  uint8_t  leg_injury;    /* 0..100 movement speed penalty */
+  uint8_t  arm_injury;    /* 0..100 recoil / AI cooldown penalty */
+  uint8_t  gas_ticks;     /* remaining CS gas cough/suppression ticks */
+  uint8_t  last_hit_zone; /* 0..20 */
+  uint8_t  incap_lethal;  /* 0=ok, 1=incapacitated, 2=killed */
+};
+
+struct swat3_ammo_body_cell {
+  uint16_t health_pct; /* uint16_t required: Tier One 50cal reaches 200 */
+  uint16_t skill_pct;
+  uint8_t  wound_size; /* 0=ltl, 1=small, 2=large */
+  uint8_t  pad[3];
+};
+
+struct swat3_ammo_mat_cell {
+  uint16_t density_pct;
+  uint8_t  pad[2];
+  char     entry_decal[32];
+  char     exit_decal[32];
+};
+
+struct swat3_ammo_def {
+  char     key[48];
+  char     name_key[64];
+  float    point_blank_mul;
+  int      ap_pct;
+  int      less_lethal;
+  int      breaching;
+  int      buckshot;
+  float    muzzle_fps;
+  float    sound_vol;
+  int      has_body;
+  int      has_mat;
+  struct swat3_ammo_body_cell body[SWAT3_BODY_ZONE_COUNT];
+  struct swat3_ammo_mat_cell  mat[SWAT3_MAT_COUNT];
+};
+
+struct swat3_armor_zone {
+  uint8_t armor_pct;
+  char    ltl_entry[32];
+  char    ltl_exit[32];
+  char    small_entry[32];
+  char    small_exit[32];
+  char    large_entry[32];
+  char    large_exit[32];
+};
+
+struct swat3_armor_def {
+  char key[32];
+  struct swat3_armor_zone zones[SWAT3_BODY_ZONE_COUNT];
+};
+
+struct swat3_ballistics_config {
+  float max_door_breach_dist;
+  float c2_apply_time;
+  float toolkit_time;
+  float gas_affect_range;
+  float gas_delay_ms;
+  float flashbang_affect_range;
+  float flashbang_delay_ms;
+  float throw_distance;
+  float blow_open_door;
+  float shoot_open_door;
+  float gas_damage;
+};
+
+struct swat3_ballistics_catalog {
+  uint64_t               signature;
+  struct swat3_ammo_def  ammo[SWAT3_MAX_AMMO_TYPES];
+  size_t                 nammo;
+  struct swat3_armor_def armors[SWAT3_MAX_ARMOR_TYPES];
+  size_t                 narmors;
+  struct swat3_ballistics_config cfg;
+  int                    armor_swt;
+  int                    armor_default;
+};
+
+/* Presentation-only decal record on sim (excluded from snapshots/replay). */
+struct swat3_decal {
+  uint8_t active;
+  uint8_t is_exit;
+  uint8_t mat;
+  uint8_t pad;
+  struct swat3_vec3 pos;
+  struct swat3_vec3 normal;
+  char sprite[32];
+};
+
+int swat3_ballistics_load(struct swat3_ballistics_catalog *cat, struct swat3_vfs *vfs);
+int swat3_ballistics_find_ammo(const struct swat3_ballistics_catalog *cat, const char *key);
+int swat3_ballistics_find_armor(const struct swat3_ballistics_catalog *cat, const char *key);
+
+enum swat3_mat_class swat3_ballistics_classify_texture(const char *tex_name,
+                                                       float *out_default_thickness);
+enum swat3_body_zone swat3_ballistics_hit_zone(float hit_y, float foot_y,
+                                               float top_h, float lat_right);
+int swat3_ballistics_armor_damage(const struct swat3_ammo_def *ammo,
+                                  const struct swat3_armor_def *armor,
+                                  enum swat3_body_zone zone,
+                                  float dist, float energy_scale,
+                                  int *out_eff_armor, int *out_skill_pct);
+
+void swat3_ballistics_push_decal(struct swat3_sim *sim, const char *sprite,
+                                 enum swat3_mat_class mat, int is_exit,
+                                 struct swat3_vec3 pos, struct swat3_vec3 normal);
+
+void swat3_ballistics_apply_hit(struct swat3_sim *sim, int shooter_npc_idx,
+                                int target_npc_idx, int ammo_idx,
+                                enum swat3_body_zone zone, float dist,
+                                float energy_scale, struct swat3_vec3 hit_pos,
+                                struct swat3_vec3 normal);
+
+void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
+                           struct swat3_vec3 eye, float yaw_rad, float pitch_rad,
+                           const struct swat3_weapon *gun, int ammo_slot,
+                           float *out_first_block_dist);
+
+#endif

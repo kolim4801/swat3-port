@@ -1,0 +1,115 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* items: tactical utilities from Items.dat / moditems.dat (Flashbang, CSGas,
+ * Chemlite, Semtex/C2, Toolkit, Handcuffs, OptiWand) and config.dat timers. */
+#ifndef SWAT3_SIM_ITEMS_H
+#define SWAT3_SIM_ITEMS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "fmt/fmt.h"
+
+struct swat3_sim;
+struct swat3_vfs;
+
+/* Pcontrol.con default utility slot order (+F3 .. +F9). */
+enum swat3_util_id {
+  SWAT3_UTIL_FLASHBANG = 0,
+  SWAT3_UTIL_CSGAS     = 1,
+  SWAT3_UTIL_CHEMLITE  = 2,
+  SWAT3_UTIL_SEMTEX    = 3,
+  SWAT3_UTIL_TOOLKIT   = 4,
+  SWAT3_UTIL_HANDCUFFS = 5,
+  SWAT3_UTIL_OPTIWAND  = 6,
+  SWAT3_UTIL_COUNT     = 7
+};
+
+enum swat3_chan_kind {
+  SWAT3_CHAN_NONE = 0,
+  SWAT3_CHAN_SEMTEX = 1,
+  SWAT3_CHAN_TOOLKIT_DOOR = 2,
+  SWAT3_CHAN_TOOLKIT_DEVICE = 3
+};
+
+enum swat3_item_style {
+  SWAT3_ITEM_IMMEDIATE = 0,
+  SWAT3_ITEM_DELAYED = 1,
+  SWAT3_ITEM_THROWN = 2,
+  SWAT3_ITEM_USE_AFTER_DELAY = 3
+};
+
+#define SWAT3_MAX_ITEMS      128
+#define SWAT3_MAX_THROWN     8
+#define SWAT3_MAX_GAS_CLOUDS 6
+#define SWAT3_MAX_CHEMLITES  16
+
+struct swat3_item_def {
+  char key[48];
+  char sprite[48];
+  char reticle[48];
+  char dim_reticle[48];
+  char sel_reticle[48];
+  int use_counter;
+  int style;
+};
+
+struct swat3_item_catalog {
+  uint64_t signature;
+  struct swat3_item_def defs[SWAT3_MAX_ITEMS];
+  size_t count;
+  int util_idx[SWAT3_UTIL_COUNT]; /* index in defs[] or -1 */
+};
+
+/* Explicitly-aligned POD world utility state inside swat3_sim_snapshot. */
+struct swat3_thrown_item {
+  uint8_t active;
+  uint8_t kind;       /* enum swat3_util_id */
+  uint8_t owner_slot; /* 0 = lead, 1..9 = co-op */
+  uint8_t pad0;
+  struct swat3_vec3 pos;
+  struct swat3_vec3 vel;
+  uint16_t fuse_ticks;
+  uint16_t pad1;
+};
+
+struct swat3_gas_cloud {
+  uint8_t active;
+  uint8_t pad0[3];
+  struct swat3_vec3 pos;
+  float radius;
+  uint16_t ticks_left;
+  uint16_t pad1;
+};
+
+struct swat3_chemlite {
+  uint8_t active;
+  uint8_t pad0[3];
+  struct swat3_vec3 pos;
+};
+
+int swat3_items_load(struct swat3_item_catalog *cat, struct swat3_vfs *vfs);
+const struct swat3_item_def *swat3_items_find(const struct swat3_item_catalog *cat,
+                                              const char *key);
+const char *swat3_util_name(enum swat3_util_id id);
+
+void swat3_items_detonate_flashbang(struct swat3_sim *sim, struct swat3_vec3 pos);
+void swat3_items_spawn_gas(struct swat3_sim *sim, struct swat3_vec3 pos);
+
+/* Returns 1 when an active OptiWand mirror camera pose is resolved without
+ * opening the door or modifying sim state (safe inside renderer). */
+int swat3_items_optiwand_camera(const struct swat3_sim *sim, int slot,
+                                struct swat3_vec3 eye, float yaw_rad,
+                                struct swat3_vec3 *out_pos,
+                                float *out_yaw_rad);
+
+int swat3_items_resolve_device_ordinal(const struct swat3_sim *sim, int target_ord,
+                                     uint32_t *out_ent_idx);
+struct swat3_vec3 swat3_items_clamp_los(const struct swat3_sim *sim,
+                                        struct swat3_vec3 from,
+                                        struct swat3_vec3 to);
+
+void swat3_items_step_actor(struct swat3_sim *sim, int owner_slot,
+                            uint32_t actions, uint32_t prev_actions);
+void swat3_items_step_world(struct swat3_sim *sim);
+
+#endif

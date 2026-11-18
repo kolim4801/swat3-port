@@ -290,7 +290,7 @@ static int table_row(struct mission_reader *r, struct span line,
   const char *layout;
   switch (section) {
   case SWAT3_SECTION_GUNS: layout = "sssssssss((ssss(ssssssssss"; break;
-  case SWAT3_SECTION_AMMO_DEFS: layout = "sssbbbsss"; break;
+  case SWAT3_SECTION_AMMO_DEFS: layout = "sssbbbssr"; break;
   case SWAT3_SECTION_AMMO_BODY: layout = "s((((((((((((((((((((("; break;
   case SWAT3_SECTION_AMMO_MATERIALS: layout = "s(((((((((((("; break;
   case SWAT3_SECTION_ITEMS: layout = "sbssssssssu"; break;

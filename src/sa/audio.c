@@ -14,6 +14,7 @@
 #include "core/loop.h"
 #include "sa/dialog.h"
 #include "sa/music.h"
+#include "sim/items.h"
 
 #define CLIP_CAP 128
 #define EVENT_CAP 64
@@ -536,6 +537,7 @@ static void trigger_dialog(struct swat3_audio *a,const struct swat3_scn_entity *
 static void load_mission_dialog(struct swat3_audio *a,const struct swat3_sim *sim)
 {
   swat3_dialog_free(&a->mission_dialog);free(a->triggers);a->triggers=NULL;a->ntriggers=0;
+  a->nactivations=0;
   memset(&a->dialog_stats,0,sizeof a->dialog_stats);a->caption[0]=0;
   if(!a->vfs||sim->current_mission>=sim->nmissions)return;
   const char *map=sim->missions[sim->current_mission].map_name;
@@ -562,6 +564,13 @@ static void load_mission_dialog(struct swat3_audio *a,const struct swat3_sim *si
     double reset=asset_seconds(swat3_scn_ent_get(e,"ResetDelay"),0);
     t->once=reset<0;t->reset=(uint64_t)ceil(fmax(0,reset)*SWAT3_TICK_RATE_HZ);
     t->due=sim->tick+(t->state==2?t->reset:t->delay);
+  }
+  for (int ord = 0; ord < 64 && sim->disarmed_devices != 0ULL; ord++) {
+    if ((sim->disarmed_devices & (1ULL << (unsigned)ord)) == 0ULL) continue;
+    uint32_t ent_idx = 0;
+    if (swat3_items_resolve_device_ordinal(sim, ord, &ent_idx) &&
+        swat3_audio_scene_ready(a, ent_idx, SWAT3_AUDIO_TOOLKIT, sim->tick))
+      swat3_audio_activate(a, ent_idx, SWAT3_AUDIO_TOOLKIT);
   }
   (void)swat3_audio_dialog(a,"ENTER_MISSION","ALL",map);
   /* Older missions without a startup entity keep their entry exchange in

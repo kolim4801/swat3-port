@@ -11,6 +11,8 @@
 #include "fmt/fmt.h"
 #include "input/input.h"
 #include "sa/sa.h"
+#include "sim/ballistics.h"
+#include "sim/items.h"
 #include "sim/weapons.h"
 #include "vfs/vfs.h"
 
@@ -20,7 +22,7 @@ const char *swat3_sim_component(void);
 #define SWAT3_MAX_NPCS     24
 #define SWAT3_MAX_DROPS    24
 
-/* Extended deterministic lockstep action bits (bits 16..26 of in->actions) */
+/* Extended deterministic lockstep action bits (bits 16..31 of in->actions) */
 #define SWAT3_ACT_EXT_CMD_BASE   16
 #define SWAT3_ACT_EXT_CMD_BIT(c) (1u << (SWAT3_ACT_EXT_CMD_BASE + (c))) /* 16..21 */
 #define SWAT3_ACT_EXT_ROE        (1u << 22)
@@ -28,6 +30,11 @@ const char *swat3_sim_component(void);
 #define SWAT3_ACT_EXT_CROUCH     (1u << 24)
 #define SWAT3_ACT_EXT_FLASHBANG  (1u << 25)
 #define SWAT3_ACT_EXT_SHOUT      (1u << 26)
+#define SWAT3_ACT_EXT_UTIL_NEXT  (1u << 27)
+#define SWAT3_ACT_EXT_UTIL_USE   (1u << 28)
+#define SWAT3_ACT_EXT_UTIL_SEL_SHIFT 29
+#define SWAT3_ACT_EXT_UTIL_SELECT(u) ((((uint32_t)(u) + 1u) & 7u) << SWAT3_ACT_EXT_UTIL_SEL_SHIFT)
+#define SWAT3_ACT_EXT_UTIL_DECODE(a) ((int)(((a) >> SWAT3_ACT_EXT_UTIL_SEL_SHIFT) & 7u) - 1)
 
 struct swat3_kit {
   swat3_weapon_id active_wpn, primary_wpn, sidearm;
@@ -36,6 +43,13 @@ struct swat3_kit {
   int ammo_slot, flashbangs, zoomed;
   int fire_cooldown, reload_ticks, burst_left, muzzle_flash_ticks;
   float recoil;
+  uint8_t active_util;
+  uint8_t util_counts[SWAT3_UTIL_COUNT];
+  uint8_t channel_kind;
+  uint8_t optiwand_active;
+  uint8_t util_pad[2];
+  int16_t channel_target;
+  uint16_t channel_ticks;
 };
 
 enum swat3_npc_role {
@@ -93,6 +107,13 @@ struct swat3_door {
   float open_deg;
   float target_deg;
   int breached;
+  float thickness_in;
+  uint16_t spawnflags;
+  uint8_t locked;
+  uint8_t c2_planted;
+  uint8_t material;
+  uint8_t bang_pending;
+  uint8_t door_pad[2];
 };
 
 struct swat3_npc {
@@ -113,6 +134,7 @@ struct swat3_npc {
   int human_controlled;
   /* Each co-op officer owns its kit; lead inventory is never used for HUD. */
   struct swat3_kit kit;
+  struct swat3_injury_state inj;
 };
 
 struct swat3_dropped_evidence {
@@ -132,6 +154,7 @@ struct swat3_player {
   int health;
   struct swat3_kit kit;
   float walk_phase;
+  struct swat3_injury_state inj;
 };
 
 struct swat3_score_report {
@@ -143,6 +166,7 @@ struct swat3_score_report {
   int roe_penalties;
   int total_score;
   int mission_complete;
+  int officers_injured, suspects_killed, hostages_killed, mission_failed;
 };
 
 /* POD state snapshot for late-join lockstep synchronization */
@@ -150,6 +174,7 @@ struct swat3_sim_snapshot {
   char map_name[32];
   uint64_t tick;
   uint64_t weapon_signature;
+  uint64_t disarmed_devices;
   uint32_t rng_state;
   uint32_t prev_actions;
   uint32_t slot_prev_actions[10];
@@ -163,6 +188,13 @@ struct swat3_sim_snapshot {
   struct swat3_npc npcs[SWAT3_MAX_NPCS];
   uint32_t ndrops;
   struct swat3_dropped_evidence drops[SWAT3_MAX_DROPS];
+  uint32_t nthrown;
+  uint32_t ngas_clouds;
+  uint32_t nchemlites;
+  uint32_t snap_pad;
+  struct swat3_thrown_item thrown[SWAT3_MAX_THROWN];
+  struct swat3_gas_cloud gas_clouds[SWAT3_MAX_GAS_CLOUDS];
+  struct swat3_chemlite chemlites[SWAT3_MAX_CHEMLITES];
   struct swat3_score_report score;
 };
 
@@ -181,6 +213,8 @@ struct swat3_sim {
   uint64_t command_generation;
   struct swat3_vfs *vfs;
   struct swat3_weapon_catalog weapons;
+  struct swat3_ballistics_catalog ballistics;
+  struct swat3_item_catalog items;
   size_t nmissions;
   struct swat3_mission_entry *missions;
   struct swat3_vfs_listing scenarios, campaigns, mods;
@@ -206,6 +240,16 @@ struct swat3_sim {
   struct swat3_npc npcs[SWAT3_MAX_NPCS];
   size_t ndrops;
   struct swat3_dropped_evidence drops[SWAT3_MAX_DROPS];
+  uint64_t disarmed_devices;
+  size_t nthrown;
+  struct swat3_thrown_item thrown[SWAT3_MAX_THROWN];
+  size_t ngas_clouds;
+  struct swat3_gas_cloud gas_clouds[SWAT3_MAX_GAS_CLOUDS];
+  size_t nchemlites;
+  struct swat3_chemlite chemlites[SWAT3_MAX_CHEMLITES];
+  /* Presentation-only hit decals, excluded from snapshots and replay hashes. */
+  size_t ndecals, decal_cursor;
+  struct swat3_decal decals[SWAT3_MAX_DECALS];
 
   float flash_blind;
   uint64_t tick;

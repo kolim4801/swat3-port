@@ -334,6 +334,12 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
       return SWAT3_ACT_EXT_FLASHBANG;
     if (scancode == 44)
       return SWAT3_ACT_EXT_SHOUT;
+    if (scancode >= 60 && scancode <= 66)
+      return SWAT3_ACT_EXT_UTIL_SELECT(scancode - 60);
+    if (scancode == 48)
+      return SWAT3_ACT_EXT_UTIL_NEXT;
+    if (scancode == 25)
+      return SWAT3_ACT_EXT_UTIL_USE;
     return 0;
   }
 
@@ -556,6 +562,108 @@ static void blend_pose(struct swat3_bone_pose *pose,
     pose[i].pos.x=from[i].pos.x*(1-t)+pose[i].pos.x*t;
     pose[i].pos.y=from[i].pos.y*(1-t)+pose[i].pos.y*t;
     pose[i].pos.z=from[i].pos.z*(1-t)+pose[i].pos.z*t;
+  }
+}
+
+static void draw_quad3d(struct swat3_canvas *c, const struct swat3_camera *cam,
+                        struct swat3_vec3 center, struct swat3_vec3 right,
+                        struct swat3_vec3 up, float hx, float hy, uint32_t rgba,
+                        const struct swat3_image *tex)
+{
+  struct swat3_vtx3d q[4];
+  q[0] = (struct swat3_vtx3d){
+    { center.x - right.x * hx - up.x * hy,
+      center.y - right.y * hx - up.y * hy,
+      center.z - right.z * hx - up.z * hy }, 0.f, 0.f, rgba };
+  q[1] = (struct swat3_vtx3d){
+    { center.x + right.x * hx - up.x * hy,
+      center.y + right.y * hx - up.y * hy,
+      center.z + right.z * hx - up.z * hy }, 1.f, 0.f, rgba };
+  q[2] = (struct swat3_vtx3d){
+    { center.x + right.x * hx + up.x * hy,
+      center.y + right.y * hx + up.y * hy,
+      center.z + right.z * hx + up.z * hy }, 1.f, 1.f, rgba };
+  q[3] = (struct swat3_vtx3d){
+    { center.x - right.x * hx + up.x * hy,
+      center.y - right.y * hx + up.y * hy,
+      center.z - right.z * hx + up.z * hy }, 0.f, 1.f, rgba };
+  swat3_canvas_draw_poly3d(c, cam, q, 4, tex, 1);
+}
+
+static void draw_world_utility_fx(const struct swat3_sim *sim,
+                                  const struct swat3_camera *cam,
+                                  struct swat3_canvas *c,
+                                  struct swat3_tex_cache *tc)
+{
+  (void)tc;
+  struct swat3_vec3 cam_r = { sinf(cam->yaw_rad), 0.f, -cosf(cam->yaw_rad) };
+  struct swat3_vec3 cam_u = { 0.f, 1.f, 0.f };
+
+  for (size_t i = 0; i < SWAT3_MAX_DECALS; i++) {
+    const struct swat3_decal *dc = &sim->decals[i];
+    if (!dc->active) continue;
+    struct swat3_vec3 n = dc->normal;
+    float nl = sqrtf(n.x * n.x + n.y * n.y + n.z * n.z);
+    if (nl < 1e-4f) { n = (struct swat3_vec3){ 0.f, 1.f, 0.f }; nl = 1.f; }
+    n.x /= nl; n.y /= nl; n.z /= nl;
+    struct swat3_vec3 ref = (fabsf(n.y) < 0.9f) ? (struct swat3_vec3){ 0.f, 1.f, 0.f }
+                                               : (struct swat3_vec3){ 1.f, 0.f, 0.f };
+    struct swat3_vec3 t = {
+      ref.y * n.z - ref.z * n.y,
+      ref.z * n.x - ref.x * n.z,
+      ref.x * n.y - ref.y * n.x
+    };
+    float tl = sqrtf(t.x * t.x + t.y * t.y + t.z * t.z);
+    if (tl < 1e-4f) { t = cam_r; tl = 1.f; }
+    t.x /= tl; t.y /= tl; t.z /= tl;
+    struct swat3_vec3 b = {
+      n.y * t.z - n.z * t.y,
+      n.z * t.x - n.x * t.z,
+      n.x * t.y - n.y * t.x
+    };
+    struct swat3_vec3 pos = {
+      dc->pos.x + n.x * 0.6f, dc->pos.y + n.y * 0.6f, dc->pos.z + n.z * 0.6f
+    };
+    uint32_t col = 0x282624ffu;
+    if (dc->mat == SWAT3_MAT_DEFAULT)
+      col = strstr(dc->sprite, "vest") ? 0x383842ffu : 0xa81c1cffu;
+    else if (strstr(dc->sprite, "c2"))
+      col = 0x22201effu;
+    else if (dc->mat == SWAT3_MAT_GLASS)
+      col = 0xc8e4f0ffu;
+    else if (dc->is_exit)
+      col = 0x1c1a18ffu;
+    draw_quad3d(c, cam, pos, t, b, 2.5f, 2.5f, col, NULL);
+  }
+
+  for (size_t i = 0; i < sim->nchemlites && i < SWAT3_MAX_CHEMLITES; i++) {
+    const struct swat3_chemlite *cl = &sim->chemlites[i];
+    if (!cl->active) continue;
+    struct swat3_vec3 cp = { cl->pos.x, cl->pos.y + 1.5f, cl->pos.z };
+    struct swat3_vec3 sx = { 1.f, 0.f, 0.f }, sz = { 0.f, 0.f, 1.f };
+    draw_quad3d(c, cam, cp, sx, sz, 3.5f, 0.8f, 0x4cff72ffu, NULL);
+  }
+
+  for (size_t i = 0; i < SWAT3_MAX_THROWN; i++) {
+    const struct swat3_thrown_item *ti = &sim->thrown[i];
+    if (!ti->active) continue;
+    uint32_t col = (ti->kind == SWAT3_UTIL_CSGAS) ? 0x8fd8a0ffu : 0xd8dde4ffu;
+    draw_quad3d(c, cam, ti->pos, cam_r, cam_u, 2.0f, 2.0f, col, NULL);
+  }
+
+  for (size_t i = 0; i < SWAT3_MAX_GAS_CLOUDS; i++) {
+    const struct swat3_gas_cloud *gc = &sim->gas_clouds[i];
+    if (!gc->active) continue;
+    static const float ox[3] = { 0.f, -0.35f, 0.35f };
+    static const float oz[3] = { 0.f,  0.25f, -0.25f };
+    for (int k = 0; k < 3; k++) {
+      struct swat3_vec3 mp = {
+        gc->pos.x + gc->radius * ox[k],
+        gc->pos.y + 32.f,
+        gc->pos.z + gc->radius * oz[k]
+      };
+      draw_quad3d(c, cam, mp, cam_r, cam_u, gc->radius * 0.25f, 24.f, 0xb8d4c2ffu, NULL);
+    }
   }
 }
 
@@ -801,6 +909,8 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
     }
   }
 
+  draw_world_utility_fx(sim, &cam, c, tc);
+
   if (sim->has_gsm_wpn[w]) {
     float bx = sinf(local.walk_phase) * 0.35f;
     float by = -fabsf(cosf(local.walk_phase)) * 0.25f -
@@ -815,6 +925,59 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
   int asset_hud=render_asset_hud(ui,sim,&local,c,tc);
   int sc = (c->w >= 1360) ? 2 : 1;
   int pad = 10 * sc;
+
+  if (local.kit.optiwand_active) {
+    struct swat3_vec3 ow_pos = cam.pos;
+    float ow_yaw = cam.yaw_rad;
+    if (swat3_items_optiwand_camera(sim, ui->local_slot, cam.pos, cam.yaw_rad,
+                                    &ow_pos, &ow_yaw)) {
+      unsigned pw = c->w >= 640 ? (unsigned)(160 * sc) : c->w / 4;
+      unsigned ph = c->h >= 480 ? (unsigned)(112 * sc) : c->h / 4;
+      struct swat3_canvas pip;
+      if (pw >= 16 && ph >= 16 && swat3_canvas_init(&pip, pw, ph) == 0) {
+        struct swat3_camera ow_cam = cam;
+        ow_cam.pos = ow_pos;
+        ow_cam.yaw_rad = ow_yaw;
+        ow_cam.pitch_rad = 0.0f;
+        ow_cam.roll_rad = 0.0f;
+        ow_cam.fov_y_deg = 75.0f;
+        ow_cam.flashlight_on = 1;
+        if (sim->loaded == 1) {
+          swat3_canvas_draw_scn(&pip, &ow_cam, &sim->scn,
+                                (const struct swat3_submodel_xfm *)sim->sub_xfms, tc);
+        } else {
+          swat3_canvas_clear(&pip, 0x10221cffu);
+        }
+        if (self_npc_idx >= 0 && sim->has_gsm_officer) {
+          float sy_lead = sim->player.crouched ? 0.65f : 1.0f;
+          swat3_canvas_draw_gsm_world(&pip, &ow_cam, &sim->gsm_officer, sim->player.pos,
+                                      sim->player.yaw_rad, sy_lead, 0xffffffffu, tc);
+        }
+        for (size_t i = 0; i < sim->nnpcs; i++) {
+          if ((int)i == self_npc_idx || !sim->npcs[i].active) continue;
+          const struct swat3_npc *n = &sim->npcs[i];
+          const struct swat3_gsm *gm = (n->role == SWAT3_ROLE_OFFICER && sim->has_gsm_officer)
+                                       ? &sim->gsm_officer
+                                       : ((n->role == SWAT3_ROLE_HOSTAGE && sim->has_gsm_hostage)
+                                          ? &sim->gsm_hostage
+                                          : (sim->has_gsm_suspect ? &sim->gsm_suspect : NULL));
+          if (gm) {
+            float sy_n = (n->state == SWAT3_NPC_SURRENDERING || n->state == SWAT3_NPC_CUFFED)
+                         ? 0.62f : 1.0f;
+            swat3_canvas_draw_gsm_world(&pip, &ow_cam, gm, n->pos, n->yaw_rad,
+                                        sy_n, 0xd8f0d8ffu, tc);
+          }
+        }
+        struct swat3_image pimg = { pip.w, pip.h, pip.fb };
+        int px = ((int)c->w - (int)pw) / 2;
+        int py = pad;
+        swat3_canvas_blit_scaled(c, &pimg, px, py, (int)pw, (int)ph, 0);
+        swat3_canvas_stroke_rect(c, px, py, (int)pw, (int)ph, 0x56f278ffu);
+        swat3_canvas_draw_text(c, px + 4 * sc, py + 4 * sc, sc, 0x56f278ffu, "OPTIWAND");
+        swat3_canvas_free(&pip);
+      }
+    }
+  }
 
   swat3_canvas_fill_rect(c, pad, pad, 316 * sc, 64 * sc, 0x081322c8u);
   swat3_canvas_stroke_rect(c, pad, pad, 316 * sc, 64 * sc, 0x3b6e9effu);
@@ -909,6 +1072,39 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
            local.kit.mag_ammo[local.kit.ammo_slot][w],
            local.kit.reserve_ammo[local.kit.ammo_slot][w], local.kit.flashbangs, local.health);
     swat3_canvas_draw_text(c, ax + 6 * sc, by + 18 * sc, sc, 0xe2eef8ffu, hdr);
+
+    if (c->h >= 240 && local.kit.active_util < SWAT3_UTIL_COUNT) {
+      int uy = by - 15 * sc;
+      swat3_canvas_fill_rect(c, ax, uy, aw, 13 * sc, 0x081322c0u);
+      swat3_canvas_stroke_rect(c, ax, uy, aw, 13 * sc, 0x2d5378ffu);
+      snprintf(hdr, sizeof hdr, "UTIL: %s x%u%s",
+               swat3_util_name((enum swat3_util_id)local.kit.active_util),
+               (unsigned)local.kit.util_counts[local.kit.active_util],
+               (local.kit.active_util == SWAT3_UTIL_OPTIWAND && local.kit.optiwand_active)
+               ? " [ON]" : "");
+      swat3_canvas_draw_text(c, ax + 6 * sc, uy + 3 * sc, sc, 0x9ec5e8ffu, hdr);
+    }
+  }
+
+  if (local.kit.channel_kind != SWAT3_CHAN_NONE && local.kit.channel_ticks > 0) {
+    double cfg_sec = (local.kit.channel_kind == SWAT3_CHAN_SEMTEX)
+                     ? (double)sim->ballistics.cfg.c2_apply_time
+                     : (double)sim->ballistics.cfg.toolkit_time;
+    int tot = (local.kit.channel_kind == SWAT3_CHAN_SEMTEX) ? 75 : 150;
+    if (isfinite(cfg_sec) && cfg_sec > 0.0) {
+      double raw = cfg_sec * (double)SWAT3_TICK_RATE_HZ;
+      tot = (raw <= 1.0) ? 1 : (raw >= 1800.0) ? 1800 : (int)lround(raw);
+    }
+    if ((int)local.kit.channel_ticks > tot)
+      tot = (int)local.kit.channel_ticks;
+    int pct = ((tot - (int)local.kit.channel_ticks) * 100) / tot;
+    if (pct < 0) pct = 0; else if (pct > 100) pct = 100;
+    int bw = 160 * sc, bh = 12 * sc;
+    int bx0 = cx - bw / 2, by0 = by - 32 * sc;
+    swat3_canvas_fill_rect(c, bx0, by0, bw, bh, 0x081322d0u);
+    swat3_canvas_fill_rect(c, bx0 + 2 * sc, by0 + 2 * sc,
+                           ((bw - 4 * sc) * pct) / 100, bh - 4 * sc, 0x56f278ffu);
+    swat3_canvas_stroke_rect(c, bx0, by0, bw, bh, 0xf2c94cffu);
   }
 }
 
@@ -1031,6 +1227,10 @@ void swat3_ui_render(struct swat3_ui *ui, const struct swat3_sim *sim,
     swat3_canvas_stroke_rect(c, pad, pad, (int)c->w - pad * 2, (int)c->h - pad * 2, 0x4b79a6ffu);
     swat3_canvas_draw_text(c, pad + 14, pad + 14, sc, 0xf2c94cffu,
                            "D-PLATOON ARMORY & ELEMENT LOADOUT");
+    swat3_canvas_draw_text(c, pad + 14, pad + 34, 1, 0x9ec5e8ffu,
+                           c->w >= 640
+                           ? "TACTICAL KIT: BANGx4 CSx2 CHEMx6 C2x2 | TOOLKIT CUFFS OPTIWAND"
+                           : "KIT: BANGx4 CSx2 C2x2 TOOLKIT");
 
     swat3_weapon_id primary = ui->chosen_primary;
     swat3_weapon_id sidearm = ui->chosen_sidearm;
