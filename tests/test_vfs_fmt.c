@@ -135,7 +135,7 @@ static int test_bmp_and_scn_and_cmp(void)
   swat3_fmt_free_image(&img);
 
   /* Minimal NCSM .scn with 1 quad polygon, 4 verts, 4 uvs, 1 plane, 1 entity */
-  uint8_t scn[512];
+  uint8_t scn[1024];
   memset(scn, 0, sizeof scn);
   memcpy(scn, "NCSM", 4);
   put_u32(scn + 4, 0x10du);
@@ -167,6 +167,7 @@ static int test_bmp_and_scn_and_cmp(void)
   put_u32(scn + 0xbc, (uint32_t)(o - 0x98));
   put_u32(scn + 0x1c, (uint32_t)o);
   put_u32(scn + 0x28, (uint32_t)o);
+  size_t entity_off = o;
   put_u32(scn + 0x30, 1); /* 1 entity */
   put_u32(scn + o, 1); put_u32(scn + o + 4, 0xffffffffu); o += 8;
   put_u16(scn + o, 10); put_u16(scn + o + 2, 10); o += 4;
@@ -176,6 +177,107 @@ static int test_bmp_and_scn_and_cmp(void)
   CHECK(swat3_fmt_load_scn(scn, o, &lv) == 0);
   CHECK(lv.npolys == 1 && lv.nverts == 4 && lv.nentities == 1);
   CHECK(strcmp(swat3_scn_ent_get(&lv.entities[0], "classname"), "swt_start") == 0);
+  swat3_fmt_free_scn(&lv);
+  put_u32(scn + 0x0c, 16385);
+  CHECK(swat3_fmt_load_scn(scn, o, &lv) != 0);
+  put_u32(scn + 0x0c, 2);
+  CHECK(swat3_fmt_load_scn(scn, o, &lv) != 0);
+  put_u32(scn + 0x0c, 0);
+  put_u32(scn + 0x28, (uint32_t)o + 1);
+  CHECK(swat3_fmt_load_scn(scn, o, &lv) != 0);
+  put_u32(scn + 0x28, 0xc0); /* inside world geometry */
+  CHECK(swat3_fmt_load_scn(scn, o, &lv) != 0);
+  put_u32(scn + 0x28, (uint32_t)entity_off);
+  CHECK(swat3_fmt_load_scn(scn, o - 1, &lv) != 0);
+
+  /* An empty directory can look valid even inside an empty world model. */
+  uint8_t overlap[0xc0] = {0};
+  memcpy(overlap, scn, 8);
+  put_u32(overlap + 0x14, 0x98);
+  put_u32(overlap + 0x18, 40);
+  CHECK(swat3_fmt_load_scn(overlap, sizeof overlap, &lv) == 0);
+  swat3_fmt_free_scn(&lv);
+  put_u32(overlap + 0x40, 0x98);
+  CHECK(swat3_fmt_load_scn(overlap, sizeof overlap, &lv) != 0);
+
+  /* Header entity count is independent of primary entities and light links. */
+  memcpy(scn + o, scn + o - 32, 32); o += 32;
+  put_u32(scn + 0x0c, 2);
+  put_u32(scn + 0x3c, 1);
+  size_t lightmap_off = o;
+  put_u32(scn + 0x40, (uint32_t)o);
+  o += 24; /* one light/surface link */
+  size_t record = o;
+  put_u32(scn + 0xb4, 1); /* one world RGB payload block */
+  put_u16(scn + 0xc0 + 44, 2); put_u16(scn + 0xc0 + 46, 2);
+  put_u32(scn + record + 4, 1); /* zero is the no-map sentinel */
+  o += 28;
+  put_u32(scn + o, 13); put_u32(scn + o + 4, 1); o += 8;
+  scn[o++] = 0;
+  for (unsigned i = 0; i < 12; i++) scn[o++] = (uint8_t)(i * 19);
+  CHECK(swat3_fmt_load_scn(scn, o, &lv) == 0);
+  CHECK(lv.nentities == 2 && lv.polys[0].lightmap_rgb);
+  CHECK(lv.polys[0].lightmap_rgb[11] == 209);
+  scn[o-1] = 210; /* reader owns the payload, never borrows caller input */
+  CHECK(lv.polys[0].lightmap_rgb[11] == 209);
+  swat3_fmt_free_scn(&lv);
+  /* With a lightmap directory present, header 0x0c is authoritative: a zero
+   * entity count must not fall back to the legacy 0x30 field (garbage there
+   * may neither reject the scene nor load undeclared entities). */
+  put_u32(scn + 0x0c, 0);
+  put_u32(scn + 0x30, 999);
+  put_u32(scn + 0x28, (uint32_t)lightmap_off);
+  CHECK(swat3_fmt_load_scn(scn, o, &lv) == 0);
+  CHECK(lv.nentities == 0 && lv.polys[0].lightmap_rgb);
+  swat3_fmt_free_scn(&lv);
+  put_u32(scn + 0x0c, 2);
+  put_u32(scn + 0x30, 1);
+  put_u32(scn + 0x28, (uint32_t)entity_off);
+  put_u32(scn + 0x40, 0xc0);
+  CHECK(swat3_fmt_load_scn(scn, o, &lv) != 0);
+  put_u32(scn + 0x40, (uint32_t)lightmap_off - 1); /* inside final entity */
+  CHECK(swat3_fmt_load_scn(scn, o, &lv) != 0);
+  put_u32(scn + 0x40, (uint32_t)lightmap_off + 1); /* after entity boundary */
+  CHECK(swat3_fmt_load_scn(scn, o, &lv) != 0);
+  put_u32(scn + 0x40, (uint32_t)lightmap_off);
+  CHECK(swat3_fmt_load_scn(scn, o-1, &lv) != 0);
+  put_u32(scn + record + 4, 2); /* rectangle extends beyond the block */
+  CHECK(swat3_fmt_load_scn(scn, o, &lv) != 0);
+  put_u32(scn + record + 4, 1);
+  put_u16(scn + record + 8, 1); /* nonexistent block */
+  CHECK(swat3_fmt_load_scn(scn, o, &lv) != 0);
+  put_u16(scn + record + 8, 0);
+  put_u16(scn + 0xc0 + 44, 65535);
+  put_u16(scn + 0xc0 + 46, 65535);
+  CHECK(swat3_fmt_load_scn(scn, o, &lv) != 0);
+  put_u16(scn + 0xc0 + 44, 2);
+  put_u16(scn + 0xc0 + 46, 2);
+
+  /* Add a copy of the world brush with a different block at index zero. */
+  size_t model_bytes = entity_off - 0x98;
+  memmove(scn + entity_off + model_bytes, scn + entity_off, o - entity_off);
+  memcpy(scn + entity_off, scn + 0x98, model_bytes);
+  put_u32(scn + 0x20, (uint32_t)model_bytes);
+  put_u32(scn + 0x28, (uint32_t)(entity_off + model_bytes));
+  put_u32(scn + 0x40, (uint32_t)(lightmap_off + model_bytes));
+  o += model_bytes;
+  put_u32(scn + o + 4, 1);
+  o += 28;
+  put_u32(scn + o, 13);
+  put_u32(scn + o + 4, 1);
+  o += 9;
+  memset(scn + o, 77, 12);
+  o += 12;
+  CHECK(swat3_fmt_load_scn(scn, o, &lv) == 0);
+  CHECK(lv.nsubmodels == 1 && lv.submodels[0].npolys == 1);
+  CHECK(lv.polys[0].lightmap_rgb && lv.polys[0].lightmap_rgb[11] == 210);
+  const uint8_t *brush_light = lv.submodels[0].polys[0].lightmap_rgb;
+  CHECK(brush_light && brush_light[0] == 77 && brush_light[11] == 77);
+  swat3_fmt_free_scn(&lv);
+  CHECK(swat3_fmt_load_scn(scn, o - 1, &lv) != 0);
+  put_u32(scn + entity_off + 0x1c, 0); /* shipped brushes borrow world blocks */
+  CHECK(swat3_fmt_load_scn(scn, o - 21, &lv) == 0);
+  CHECK(lv.submodels[0].polys[0].lightmap_rgb == lv.polys[0].lightmap_rgb);
   swat3_fmt_free_scn(&lv);
 
   /* Minimal DNSE .cmp: 4 silence samples (w=0, 4 zero sign bits -> 1 word) */
@@ -203,6 +305,8 @@ static int test_bmp_and_scn_and_cmp(void)
     struct swat3_scn ma;
     CHECK(swat3_fmt_load_scn(mb, ml, &ma) == 0);
     CHECK(ma.npolys == 6981 && ma.nverts == 9757 && ma.nsubmodels == 19);
+    CHECK(ma.nentities == 304);
+    CHECK(ma.polys[0].lightmap_rgb && ma.submodels[0].polys[0].lightmap_rgb);
     CHECK(ma.submodels[0].nverts == 8 && ma.submodels[0].npolys == 6);
     swat3_fmt_free_scn(&ma);
     free(mb);

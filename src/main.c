@@ -561,6 +561,8 @@ int main(int argc, char **argv)
       swat3_ui_init(&a.ui);
       swat3_ui_set_net(&a.ui, a.net);
       a.has_game = 1;
+      if (!mission_name && !host_port && !join_spec && !max_ticks && !replay_ticks)
+        swat3_ui_movie_unavailable(&a.ui, "swat_intro.avi", SWAT3_UI_MAIN_MENU);
       a.start_mission = mission_name;
       a.script = script_spec;
       a.start_flashlight = start_fl;

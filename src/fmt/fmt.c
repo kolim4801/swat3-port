@@ -747,6 +747,80 @@ fail:
   return -1;
 }
 
+struct scn_lm_block { size_t offset, bytes; };
+
+static int scn_lightmap_model(const uint8_t *tail, size_t len, size_t *at,
+                              struct swat3_scn_poly *polys, uint32_t count,
+                              struct scn_lm_block *blocks, uint32_t block_count,
+                              uint32_t own_blocks)
+{
+  if (count > (len - *at) / 28u) return -1;
+  const uint8_t *record = tail + *at;
+  *at += (size_t)count * 28u;
+  for (uint32_t b = 0; b < own_blocks; b++) {
+    if (len - *at < 8u) return -1;
+    size_t bytes = rd32(tail + *at);
+    *at += 8u;
+    if (bytes > len - *at) return -1;
+    blocks[b] = (struct scn_lm_block){ *at, bytes };
+    *at += bytes;
+  }
+  for (uint32_t p = 0; p < count; p++, record += 28u) {
+    size_t off = rd32(record + 4);
+    if (!off) continue;
+    unsigned b = rd16(record + 8);
+    size_t pixels = (size_t)polys[p].lmap_w * polys[p].lmap_h;
+    if (b >= block_count || !pixels || off > blocks[b].bytes ||
+        pixels > (blocks[b].bytes - off) / 3u ||
+        !polys[p].tex_w || !polys[p].tex_h ||
+        !isfinite(polys[p].u_off) || !isfinite(polys[p].v_off))
+      return -1;
+    polys[p].lightmap_rgb = tail + blocks[b].offset + off;
+  }
+  return 0;
+}
+
+static int scn_lightmaps(const uint8_t *buf, size_t len, size_t start,
+                         struct swat3_scn *s)
+{
+  size_t links = rd32(buf + 0x3c);
+  size_t bytes = len - start;
+  uint32_t world_count = rd32(buf + 0x98u + 0x1c);
+  if (bytes > 64u * 1024u * 1024u || links > bytes / 24u || world_count > 4096u)
+    return -1;
+  s->lightmap_data = malloc(bytes ? bytes : 1u);
+  if (!s->lightmap_data) return -1;
+  s->lightmap_bytes = bytes;
+  memcpy(s->lightmap_data, buf + start, bytes);
+  const uint8_t *tail = s->lightmap_data;
+  struct scn_lm_block *world = world_count ? malloc(world_count * sizeof *world) : NULL;
+  if (world_count && !world) return -1;
+  size_t at = links * 24u;
+  int rc = scn_lightmap_model(tail, bytes, &at, s->polys, s->npolys,
+                              world, world_count, world_count);
+  size_t model = rd32(buf + 0x1c);
+  for (uint32_t m = 0; rc == 0 && m < s->nsubmodels; m++) {
+    uint32_t count = rd32(buf + model + 0x1c);
+    if (count > 4096u) {
+      rc = -1;
+      break;
+    }
+    /* Brushes without local blocks reference the world table. */
+    struct scn_lm_block *blocks = count ? malloc(count * sizeof *blocks) : world;
+    if (count && !blocks) {
+      rc = -1;
+      break;
+    }
+    rc = scn_lightmap_model(tail, bytes, &at, s->submodels[m].polys,
+                           s->submodels[m].npolys, blocks,
+                           count ? count : world_count, count);
+    if (count) free(blocks);
+    model += rd32(buf + model + 0x24);
+  }
+  free(world);
+  return at == bytes ? rc : -1;
+}
+
 int swat3_fmt_load_scn(const uint8_t *buf, size_t len, struct swat3_scn *out)
 {
   if (!buf || !out || len < 0xc0u)
@@ -759,7 +833,29 @@ int swat3_fmt_load_scn(const uint8_t *buf, size_t len, struct swat3_scn *out)
   uint32_t geom_len = rd32(buf + 0xbc);
   if (geom_len == 0)
     geom_len = rd32(buf + 0x18);
-  if (geom_off != 0x98u || (size_t)geom_off + geom_len > len)
+  size_t lightmap_off = rd32(buf + 0x40);
+  if (lightmap_off > len)
+    return -1;
+  size_t limit = lightmap_off ? lightmap_off : len;
+  if (geom_off != 0x98u || geom_off > limit || geom_len > limit - geom_off)
+    return -1;
+  size_t model_end = (size_t)geom_off + geom_len;
+  size_t sub_off = rd32(buf + 0x1c);
+  size_t sub_len = rd32(buf + 0x20);
+  if (sub_len) {
+    if (sub_off < model_end || sub_off > limit || sub_len > limit - sub_off)
+      return -1;
+    model_end = sub_off + sub_len;
+  }
+  size_t ent_off = rd32(buf + 0x28);
+  uint32_t nent = rd32(buf + 0x0c);
+  /* Older synthetic fixtures only populated the primary count; real files
+   * with a lightmap directory treat 0x0c as authoritative, so a zero count
+   * (a scene without entities is valid) must not fall back to 0x30. */
+  if (!nent && !lightmap_off) nent = rd32(buf + 0x30);
+  if (!ent_off && !nent) ent_off = model_end;
+  if (ent_off < model_end || ent_off > limit || nent > 16384u ||
+      nent > (limit - ent_off) / 8u)
     return -1;
 
   if (parse_bsp_model(buf + geom_off, geom_len,
@@ -769,73 +865,57 @@ int swat3_fmt_load_scn(const uint8_t *buf, size_t len, struct swat3_scn *out)
                       &out->bmin, &out->bmax) != 0)
     return -1;
 
-  uint32_t sub_off = rd32(buf + 0x1c);
-  uint32_t sub_len = rd32(buf + 0x20);
-  if (sub_len >= 40u && (size_t)sub_off + sub_len <= len) {
-    size_t sub_end = (size_t)sub_off + sub_len;
+  if (sub_len) {
     uint32_t count = 0;
-    for (size_t c = sub_off; c + 40u <= sub_end && count < 4096u;) {
+    for (size_t c = sub_off; c < model_end; count++) {
+      if (count == 4096u || model_end - c < 40u)
+        goto fail;
       uint32_t ssz = rd32(buf + c + 0x24);
-      if (ssz < 40u || c + ssz > sub_end)
-        break;
+      if (ssz < 40u || ssz > model_end - c)
+        goto fail;
       c += ssz;
-      count++;
     }
-    if (count > 0) {
-      out->submodels = calloc(count, sizeof *out->submodels);
-      if (!out->submodels) {
-        swat3_fmt_free_scn(out);
-        return -1;
-      }
-      size_t cur = sub_off;
-      uint32_t loaded = 0;
-      for (uint32_t s = 0; s < count; s++) {
-        uint32_t ssz = rd32(buf + cur + 0x24);
-        struct swat3_scn_submodel *sm = &out->submodels[s];
-        if (parse_bsp_model(buf + cur, ssz,
-                            &sm->npolys, &sm->nplanes, &sm->nverts, &sm->ncorners,
-                            &sm->polys, &sm->planes, &sm->verts, &sm->uvs,
-                            &sm->indices, &sm->corner_rgba,
-                            &sm->bmin, &sm->bmax) != 0)
-          break;
-        cur += ssz;
-        loaded++;
-      }
-      out->nsubmodels = loaded;
+    out->submodels = calloc(count, sizeof *out->submodels);
+    if (!out->submodels)
+      goto fail;
+    size_t cur = sub_off;
+    for (uint32_t s = 0; s < count; s++) {
+      uint32_t ssz = rd32(buf + cur + 0x24);
+      struct swat3_scn_submodel *sm = &out->submodels[s];
+      if (parse_bsp_model(buf + cur, ssz,
+                          &sm->npolys, &sm->nplanes, &sm->nverts, &sm->ncorners,
+                          &sm->polys, &sm->planes, &sm->verts, &sm->uvs,
+                          &sm->indices, &sm->corner_rgba,
+                          &sm->bmin, &sm->bmax) != 0)
+        goto fail;
+      cur += ssz;
+      out->nsubmodels++;
     }
   }
 
-  uint32_t ent_off = rd32(buf + 0x28);
-  uint32_t nent = rd32(buf + 0x30) + rd32(buf + 0x3c);
-  if (nent > 0 && nent <= 16384u && ent_off < len) {
+  size_t eo = ent_off;
+  if (nent) {
     out->entities = calloc(nent, sizeof *out->entities);
-    if (!out->entities) {
-      swat3_fmt_free_scn(out);
-      return -1;
-    }
-    size_t eo = ent_off;
-    uint32_t eloaded = 0;
-    for (uint32_t e = 0; e < nent && eo + 8u <= len; e++) {
+    if (!out->entities)
+      goto fail;
+    for (uint32_t e = 0; e < nent; e++) {
+      if (limit - eo < 8u)
+        goto fail;
       uint32_t nkv = rd32(buf + eo);
       int32_t mid = rds32(buf + eo + 4);
       if (nkv > 256u)
-        break;
+        goto fail;
       eo += 8u;
-      struct swat3_scn_entity *ent = &out->entities[eloaded];
+      struct swat3_scn_entity *ent = &out->entities[e];
       ent->model_idx = mid;
-      int ok = 1;
       for (uint32_t p = 0; p < nkv; p++) {
-        if (eo + 4u > len) {
-          ok = 0;
-          break;
-        }
+        if (limit - eo < 4u)
+          goto fail;
         uint16_t kl = rd16(buf + eo);
         uint16_t vl = rd16(buf + eo + 2);
         eo += 4u;
-        if (eo + kl + vl > len) {
-          ok = 0;
-          break;
-        }
+        if ((size_t)kl + vl > limit - eo)
+          goto fail;
         if (ent->nkv < SWAT3_ENT_MAX_KV && kl > 0) {
           struct swat3_scn_kv *kv = &ent->kv[ent->nkv++];
           size_t ck = kl < sizeof(kv->key) ? kl : sizeof(kv->key) - 1u;
@@ -848,14 +928,17 @@ int swat3_fmt_load_scn(const uint8_t *buf, size_t len, struct swat3_scn *out)
         }
         eo += (size_t)kl + vl;
       }
-      if (!ok)
-        break;
-      eloaded++;
     }
-    out->nentities = eloaded;
+    out->nentities = nent;
   }
 
+  if (lightmap_off && (eo != lightmap_off ||
+                       scn_lightmaps(buf, len, lightmap_off, out) != 0))
+    goto fail;
   return 0;
+fail:
+  swat3_fmt_free_scn(out);
+  return -1;
 }
 
 void swat3_fmt_free_scn(struct swat3_scn *scn)
@@ -878,6 +961,7 @@ void swat3_fmt_free_scn(struct swat3_scn *scn)
   }
   free(scn->submodels);
   free(scn->entities);
+  free(scn->lightmap_data);
   memset(scn, 0, sizeof *scn);
 }
 

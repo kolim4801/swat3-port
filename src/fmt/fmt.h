@@ -60,6 +60,7 @@ struct swat3_scn_poly {
   uint32_t cell_id;
   uint8_t vcolor_rgba[4]; /* average/base vertex tint when vcolor styles > 0 */
   uint8_t has_vcolor;
+  const uint8_t *lightmap_rgb; /* borrowed from scene lightmap_data; RGB8 */
 };
 
 struct swat3_scn_submodel {
@@ -94,6 +95,8 @@ struct swat3_scn {
   uint32_t *corner_rgba; /* per-corner 0xRRGGBBAA baked lightstyle color */
   struct swat3_scn_submodel *submodels;
   struct swat3_scn_entity *entities;
+  uint8_t *lightmap_data; /* owned tail storage; polygon views remain stable */
+  size_t lightmap_bytes;
   struct swat3_vec3 bmin, bmax;
 };
 

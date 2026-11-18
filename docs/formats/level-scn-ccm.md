@@ -52,16 +52,20 @@ additional entity count. Header `0x0c` is the complete entity count. Header
 `0x44` is not the number of lightmap payload blocks. Each model header's word
 7 (`+0x1c`) gives that model's block count.
 
-At header `0x40`, skip `header[0x3c] * 24` link bytes. Then, for each model
+Header `0x40` points immediately after the last entity record, beyond the
+world and submodel geometry lumps. Skip `header[0x3c] * 24` link bytes there.
+Then, for each model
 (world followed by submodels), read one 28-byte record per polygon followed
 by that model's payload blocks. Record fields: u16 atlas position, two unused
 bytes, u32 byte offset within block, u16 block index, i16 atlas page, then
 four f32 atlas UV scale/bias values. Each block is u32 byte length, u32 atlas
 page count, then length bytes. Offset zero denotes no baked map; nonzero
 offsets address tightly packed row-major RGB8 (`lmap_w * lmap_h * 3`).
+The final model's records and blocks end at EOF.
 The page/atlas packing is not needed when sampling the polygon's RGB rectangle.
-All 28 scenes have blocks on the world model only. Submodel records reference
-those same blocks; brushes do not own independent copies of their RGB data.
+All 28 shipped scenes have blocks on the world model only. A brush with zero
+blocks references the world table. If a brush declares its own blocks, its
+records use that brush's table.
 Local lightmap coordinates derive from texture UVs:
 `(u * tex_w - u_offset) / 16`, `(v * tex_h - v_offset) / 16`.
 These agree with the stored atlas transforms on all 379,756 mapped polygons

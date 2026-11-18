@@ -70,6 +70,52 @@ static int check_pattern(const uint32_t *fb, unsigned w, unsigned h)
 
 /* Return before scanning so stale engine pointers in exercise stack frames
  * cannot keep a broken teardown's allocations reachable. */
+static int lightmap_frame(struct swat3_canvas *c, struct swat3_tex_cache *cache)
+{
+  uint8_t light[] = {0,0,0, 200,100,50, 0,0,0, 200,100,50};
+  struct swat3_scn_poly poly = {0};
+  strcpy(poly.tex_name, "test-wall");
+  poly.num_verts=4; poly.alpha=255; poly.tex_w=poly.tex_h=128;
+  poly.lmap_w=poly.lmap_h=2; poly.lightmap_rgb=light;
+  struct swat3_vec3 verts[]={{64,32,32},{64,32,-32},{64,-32,-32},{64,-32,32}};
+  struct swat3_vec2 uv[]={{0,0},{.25f,0},{.25f,.25f},{0,.25f}};
+  uint32_t indices[]={0,1,2,3};
+  struct swat3_scn scn={0};
+  scn.npolys=1; scn.polys=&poly; scn.nverts=4; scn.verts=verts;
+  scn.ncorners=4; scn.indices=indices; scn.uvs=uv;
+  struct swat3_camera cam={0};cam.fov_y_deg=90;
+  swat3_canvas_draw_scn(c,&cam,&scn,NULL,NULL);
+  size_t mid=(size_t)(c->h/2)*c->w+c->w/2;
+  CHECK((c->fb[mid-c->h/6]>>24)==0); /* no artificial minimum brightness */
+  CHECK((c->fb[mid+c->h/6]>>24)==200);
+  CHECK(((c->fb[mid+c->h/6]>>16)&255)==100);
+  CHECK(((c->fb[mid+c->h/6]>>8)&255)==50);
+  CHECK((c->fb[mid]>>24)>90 && (c->fb[mid]>>24)<110); /* bilinear */
+  uint32_t center=c->fb[mid];
+  struct swat3_scn_submodel brush = {
+    .npolys = 1, .polys = &poly, .nverts = 4, .verts = verts,
+    .ncorners = 4, .indices = indices, .uvs = uv
+  };
+  scn.npolys = 0;
+  scn.nsubmodels = 1;
+  scn.submodels = &brush;
+  struct swat3_submodel_xfm xform = {0};
+  swat3_canvas_draw_scn(c,&cam,&scn,&xform,NULL);
+  CHECK(c->fb[mid]==center); /* brushes sample their polygon lightmap too */
+  cam.flashlight_on=1;
+  swat3_canvas_draw_scn(c,&cam,&scn,&xform,NULL);
+  CHECK((c->fb[mid]>>24)>(center>>24));
+  cam.flashlight_on=0;
+  const struct swat3_image *texture=swat3_tex_cache_get(cache,"test-wall",1);
+  CHECK(texture && texture->px);
+  for (size_t i=0;i<(size_t)texture->w*texture->h;i++) texture->px[i]=0x804020ff;
+  swat3_canvas_draw_scn(c,&cam,&scn,&xform,cache);
+  CHECK((c->fb[mid+c->h/6]>>24)==100);
+  CHECK(((c->fb[mid+c->h/6]>>16)&255)==25);
+  CHECK(((c->fb[mid+c->h/6]>>8)&255)==6);
+  return 0;
+}
+
 static int exercise(SDL_Window **windows, struct swat3_renderer_present *present)
 {
   /* Cropped strip sampling, clipping and invalid source regions. */
@@ -180,6 +226,11 @@ static int exercise(SDL_Window **windows, struct swat3_renderer_present *present
       CHECK(image && image->px);
       swat3_canvas_blit_scaled(&canvas, image, 0, 0, (int)w, (int)h, 0);
       s.fb = canvas.fb;
+      CHECK(swat3_renderer_draw(ren, &s) == 0);
+      CHECK(swat3_renderer_readback(ren, fb2, maxpx) == 0);
+      CHECK(memcmp(canvas.fb, fb2, (size_t)w * h * sizeof *fb2) == 0);
+      CHECK(swat3_renderer_present(ren) == 0);
+      CHECK(lightmap_frame(&canvas,&cache) == 0);
       CHECK(swat3_renderer_draw(ren, &s) == 0);
       CHECK(swat3_renderer_readback(ren, fb2, maxpx) == 0);
       CHECK(memcmp(canvas.fb, fb2, (size_t)w * h * sizeof *fb2) == 0);

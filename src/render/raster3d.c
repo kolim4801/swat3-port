@@ -236,12 +236,38 @@ struct pvtx {
   float rz, gz, bz;
 };
 
+static void sample_lightmap(const struct swat3_scn_poly *p, float u, float v,
+                            float *r, float *g, float *b)
+{
+  float x = (u * p->tex_w - p->u_off) * (1.f / 16.f) - 0.5f;
+  float y = (v * p->tex_h - p->v_off) * (1.f / 16.f) - 0.5f;
+  /* Clamp before integer conversion, including overflow from hostile UVs. */
+  float xmax = (float)p->lmap_w - 1, ymax = (float)p->lmap_h - 1;
+  if (!(x > 0)) x = 0; else if (x > xmax) x = xmax;
+  if (!(y > 0)) y = 0; else if (y > ymax) y = ymax;
+  unsigned ix = (unsigned)x, iy = (unsigned)y;
+  unsigned jx = ix + 1 < p->lmap_w ? ix + 1 : ix;
+  unsigned jy = iy + 1 < p->lmap_h ? iy + 1 : iy;
+  float fx = x - ix, fy = y - iy, rgb[3];
+  const uint8_t *a = p->lightmap_rgb + ((size_t)iy * p->lmap_w + ix) * 3;
+  const uint8_t *c = p->lightmap_rgb + ((size_t)jy * p->lmap_w + ix) * 3;
+  const uint8_t *d = p->lightmap_rgb + ((size_t)iy * p->lmap_w + jx) * 3;
+  const uint8_t *e = p->lightmap_rgb + ((size_t)jy * p->lmap_w + jx) * 3;
+  for (unsigned k = 0; k < 3; k++) {
+    float top = a[k] + (d[k] - a[k]) * fx;
+    float bottom = c[k] + (e[k] - c[k]) * fx;
+    rgb[k] = top + (bottom - top) * fy;
+  }
+  *r = rgb[0]; *g = rgb[1]; *b = rgb[2];
+}
+
 static void raster_tri_projected(struct swat3_canvas *c,
                                  const struct cam_basis *cb,
                                  const struct pvtx *v0,
                                  const struct pvtx *v1,
                                  const struct pvtx *v2,
-                                 const struct swat3_image *tex)
+                                 const struct swat3_image *tex,
+                                 const struct swat3_scn_poly *lightmap)
 {
   /* Sort vertices by sy ascending: a.sy <= b.sy <= d.sy */
   const struct pvtx *a = v0, *b = v1, *d = v2, *tmp;
@@ -384,6 +410,8 @@ static void raster_tri_projected(struct swat3_canvas *c,
           zb_row[x] = cur_iz;
 
           float lr = r, lg = g, lb = b_col;
+          if (lightmap)
+            sample_lightmap(lightmap, u, v, &lr, &lg, &lb);
           if (cb->flashlight_on) {
             float dx_c = ((float)x + 0.5f) - cb->half_w;
             float r2 = dx_c * dx_c + dy2;
@@ -423,7 +451,8 @@ static void raster_tri_projected(struct swat3_canvas *c,
 
 static void draw_cam_poly(struct swat3_canvas *c, const struct cam_basis *cb,
                           const struct cvtx *in_v, int nv,
-                          const struct swat3_image *tex)
+                          const struct swat3_image *tex,
+                          const struct swat3_scn_poly *lightmap)
 {
   if (nv < 3 || nv > 28)
     return;
@@ -488,7 +517,7 @@ static void draw_cam_poly(struct swat3_canvas *c, const struct cam_basis *cb,
     pv[i].bz = clp[i].b * iz;
   }
   for (int i = 1; i + 1 < nc; i++)
-    raster_tri_projected(c, cb, &pv[0], &pv[i], &pv[i + 1], tex);
+    raster_tri_projected(c, cb, &pv[0], &pv[i], &pv[i + 1], tex, lightmap);
 }
 
 void swat3_canvas_draw_poly3d(struct swat3_canvas *c,
@@ -516,7 +545,7 @@ void swat3_canvas_draw_poly3d(struct swat3_canvas *c,
     cv[i].g = (float)((verts[i].rgba >> 16) & 0xffu);
     cv[i].b = (float)((verts[i].rgba >> 8)  & 0xffu);
   }
-  draw_cam_poly(c, &cb, cv, nverts, tex);
+  draw_cam_poly(c, &cb, cv, nverts, tex, NULL);
 }
 
 static int is_tool_tex(const char *tname)
@@ -599,7 +628,8 @@ static void draw_bsp_polys(struct swat3_canvas *c, const struct cam_basis *cb,
       cv[k].r = r; cv[k].g = g; cv[k].b = b;
     }
     if (any_front)
-      draw_cam_poly(c, cb, cv, p->num_verts, tex);
+      draw_cam_poly(c, cb, cv, p->num_verts, tex,
+                    p->lightmap_rgb && p->lmap_w && p->lmap_h ? p : NULL);
   }
 }
 
@@ -717,7 +747,7 @@ void swat3_canvas_draw_gsm_world(struct swat3_canvas *c,
       cv[k].b = shade * tb;
     }
     if (front)
-      draw_cam_poly(c, &cb, cv, 3, tex);
+      draw_cam_poly(c, &cb, cv, 3, tex, NULL);
   }
 }
 
@@ -779,7 +809,7 @@ void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
       if (sh < 110.f) sh = 110.f; else if (sh > 255.f) sh = 255.f;
       cv[k].r = sh; cv[k].g = sh; cv[k].b = sh * 1.02f > 255.f ? 255.f : sh * 1.02f;
     }
-    draw_cam_poly(c, &cb, cv, 3, tex);
+    draw_cam_poly(c, &cb, cv, 3, tex, NULL);
   }
 }
 

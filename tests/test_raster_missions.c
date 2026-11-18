@@ -55,6 +55,10 @@ int main(void)
   double worst_ms = 0;
   for (size_t m = 0; m < sim->nmissions; m++) {
     if (swat3_sim_load_mission(sim, sim->missions[m].map_name)) return 1;
+    unsigned lightmapped = 0;
+    for (uint32_t p = 0; p < sim->scn.npolys; p++)
+      lightmapped += sim->scn.polys[p].lightmap_rgb != NULL;
+    if (!lightmapped) { fprintf(stderr,"mission has no decoded lightmaps\n"); return 1; }
     struct swat3_tex_cache tc;
     swat3_tex_cache_init(&tc, vfs);
     uint64_t before = digest(sim);

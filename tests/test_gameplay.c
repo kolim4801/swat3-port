@@ -296,6 +296,29 @@ static int test_sim_ai_ui_invariants(void)
   CHECK(swat3_ui_pointer_tap(&ui, &sim, &st, 0.5f, 0.5f) == 0);
   CHECK(sim.tick == tick_before && ui.screen == SWAT3_UI_IN_GAME);
 
+  /* Unsupported media is explicit, resumable by every menu input path,
+   * and never executes simulation actions or changes the return screen. */
+  const char *movies[] = {"swat_intro.avi", "career_won.avi", "career_lost.avi",
+                          "Educ_Movie_Ammo.avi"};
+  for (unsigned i=0; i<4; i++) {
+    swat3_ui_movie_unavailable(&ui,movies[i],SWAT3_UI_DEBRIEF);
+    CHECK(ui.screen==SWAT3_UI_MOVIE_UNAVAILABLE && swat3_ui_in_shell(&ui));
+    CHECK(!strcmp(ui.movie_name,movies[i]));
+    swat3_ui_render(&ui,&sim,&st,&cv,&tc);
+    CHECK(ui.nbtns==1 && ui.btns[0].id==0);
+    if (i==0) CHECK(!swat3_ui_key_nav(&ui,&sim,&st,40));
+    else if (i==1) CHECK(!swat3_ui_key_nav(&ui,&sim,&st,41));
+    else if (i==2) {
+      uint32_t actions=123;
+      CHECK(swat3_ui_pad_nav(&ui,&sim,&st,SDL_CONTROLLER_BUTTON_A,&actions));
+      CHECK(!actions);
+    } else {
+      bx=(ui.btns[0].x+5.f)/cv.w;by=(ui.btns[0].y+5.f)/cv.h;
+      CHECK(swat3_ui_pointer_tap(&ui,&sim,&st,bx,by));
+    }
+    CHECK(ui.screen==SWAT3_UI_DEBRIEF && sim.tick==tick_before);
+  }
+
   swat3_tex_cache_free(&tc);
   swat3_canvas_free(&cv);
   swat3_sim_shutdown(&sim);

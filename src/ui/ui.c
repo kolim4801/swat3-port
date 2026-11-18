@@ -109,11 +109,25 @@ static void draw_wrapped_text(struct swat3_canvas *c, int x, int y, int max_w,
   }
 }
 
+void swat3_ui_movie_unavailable(struct swat3_ui *ui, const char *name,
+                                enum swat3_ui_screen return_to)
+{
+  if (!ui || !name || !*name || return_to < SWAT3_UI_MAIN_MENU ||
+      return_to >= SWAT3_UI_MOVIE_UNAVAILABLE) return;
+  snprintf(ui->movie_name, sizeof ui->movie_name, "%s", name);
+  ui->movie_return = return_to;
+  ui->screen = SWAT3_UI_MOVIE_UNAVAILABLE;
+  ui->selected_idx = ui->nbtns = 0;
+}
+
 static void activate_btn(struct swat3_ui *ui, struct swat3_sim *sim,
                          struct swat3_settings *st, int btn_id)
 {
   enum swat3_ui_screen before = ui->screen;
   switch (ui->screen) {
+  case SWAT3_UI_MOVIE_UNAVAILABLE:
+    if (btn_id == 0) ui->screen = ui->movie_return;
+    break;
   case SWAT3_UI_MAIN_MENU:
     if (btn_id == 0) ui->screen = SWAT3_UI_MISSION_SELECT;
     else if (btn_id == 1) { ui->career_stage = 0; ui->mission_cursor = 0; ui->screen = SWAT3_UI_MISSION_SELECT; }
@@ -296,6 +310,7 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
   }
 
   int count = ui->nbtns>0 ? ui->nbtns :
+              ui->screen == SWAT3_UI_MOVIE_UNAVAILABLE ? 1 :
               ui->screen == SWAT3_UI_MAIN_MENU || ui->screen == SWAT3_UI_MISSION_SELECT ? 5
             : ui->screen == SWAT3_UI_ARMORY ? 4
             : 3;
@@ -307,7 +322,7 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
   else if (scancode == 40)
     activate_btn(ui, sim, settings, ui->nbtns>0?ui->btns[ui->selected_idx].id:ui->selected_idx);
   else if (scancode == 41) {
-    ui->screen = SWAT3_UI_MAIN_MENU;
+    ui->screen = ui->screen == SWAT3_UI_MOVIE_UNAVAILABLE ? ui->movie_return : SWAT3_UI_MAIN_MENU;
     ui->selected_idx = 0;
     ui->nbtns = 0;
   }
@@ -880,7 +895,17 @@ void swat3_ui_render(struct swat3_ui *ui, const struct swat3_sim *sim,
   if (bw < 140) bw = (int)c->w - 20;
   int bh = 22 * sc;
 
-  if (ui->screen == SWAT3_UI_MAIN_MENU) {
+  if (ui->screen == SWAT3_UI_MOVIE_UNAVAILABLE) {
+    swat3_canvas_clear(c, 0x081322ff);
+    swat3_canvas_draw_text(c, bx, (int)c->h/4, sc, 0xf2c94cff,
+                           "MOVIE UNAVAILABLE");
+    draw_wrapped_text(c, bx, (int)c->h/4 + 30*sc, (int)c->w-2*bx,
+                  1, 0xdde8f5ff, ui->movie_name);
+    draw_wrapped_text(c, bx, (int)c->h/2, (int)c->w-2*bx,
+                  1, 0xdde8f5ff, "This movie cannot be played. You can continue without it.");
+    add_btn(ui, 0, bx, (int)c->h*3/4, bw, bh, "CONTINUE");
+    draw_btns(ui,c,sc);
+  } else if (ui->screen == SWAT3_UI_MAIN_MENU) {
     if (render_asset_main(ui,c,tc)) return;
     draw_shell_bg(c, tc, "SWATDATA/Shellart/MainMenu/menumenu_background.bmp");
     swat3_canvas_fill_rect(c, bx - 10, (int)c->h / 10, (int)c->w - bx * 2 + 20,

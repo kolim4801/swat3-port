@@ -21,6 +21,7 @@ enum swat3_ui_screen {
   SWAT3_UI_DEBRIEF,
   SWAT3_UI_MULTIPLAYER,
   SWAT3_UI_OPTIONS,
+  SWAT3_UI_MOVIE_UNAVAILABLE,
   SWAT3_UI_QUIT_REQUESTED
 };
 
@@ -42,6 +43,8 @@ struct swat3_ui {
   int cmd_selected;
   int career_stage;
   int career_total_score;
+  enum swat3_ui_screen movie_return;
+  char movie_name[96];
   char mp_ip[64];
   uint16_t mp_port;
   char mp_status[192];
@@ -66,6 +69,9 @@ struct swat3_ui {
 };
 
 void swat3_ui_init(struct swat3_ui *ui);
+/* Honest continuation while native movie decoding is unavailable. */
+void swat3_ui_movie_unavailable(struct swat3_ui *ui, const char *name,
+                                enum swat3_ui_screen return_to);
 void swat3_ui_set_net(struct swat3_ui *ui, struct swat3_net *net);
 /* Returns whether UI consumes the button; actions stay in lockstep input. */
 int swat3_ui_pad_nav(struct swat3_ui *ui, struct swat3_sim *sim,
