@@ -140,3 +140,13 @@ LP_NUM_THREADS=2 ctest --test-dir build-san --output-on-failure --timeout 180 -j
   candidate redeploy (binaries predate the batch).
 - Follow-up queue lives in the organizer checklist (PAR-R1 … PAR-OWN); PAR-OWN
   (D-006 Tactics.exe/ScenarioEd scope) is the only owner-blocked row.
+
+## PAR-R4 data inventory (2026-11-18)
+
+[MASTER-PLAN §1.4](plan/MASTER-PLAN.md#14-feature-inventory-parity-source-of-truth)
+and its indexed appendices cover the SHA-256-verified GOG GOTY corpus.
+MENU.DAT has 3,123 block occurrences, including 714 screen/variant declarations.
+The CON inventory includes archive-root `lmsdebrief.con`. The five tactical
+UI DATs contain 625 contextual command rows and supply the source for PAR-G1.
+PAR-R1c owns the visual walk, reachability and the remaining AVI route checks.
+The checklist contains the newly identified runtime and reader acceptance slices.

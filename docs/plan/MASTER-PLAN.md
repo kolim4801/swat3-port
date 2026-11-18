@@ -63,39 +63,75 @@ publications for facts; **never copy their code or data into this repo**; note l
 
 ### 1.4 Feature inventory (parity source of truth)
 
-Current owner-data audit: [2026-11-18 inventory and gap queue](../formats/parity-20261118.md).
-It expands this bootstrap table with all 28 compiled scenes, entity classes,
-media codecs, command/options tables and verified ten-player/adversarial modes.
-Its unresolved rows are required parity work; the historical rows below must
-not be interpreted as the complete feature surface or as acceptance evidence.
+PAR-R4 checked the owner's GOG GOTY install against the
+[installed SHA-256 manifest](../../manifests/gog-2.0.0.32-en-installed.sha256).
+The appendices are part of this inventory. They index original occurrences
+with a source locator, phase, status, test and PAR owner.
 
-To be completed in L1 **from the owner's copy** (menus walked, manual + install tree
-extracted) — template below, every row gets `RE phase` + `status`. Initial rows from
-verified public facts; uncertain cells stay OPEN until checked in-game:
+| Data | Checked scope | Phase | Status | Test | PAR |
+|---|---|---|---|---|---|
+| [MENU.DAT](PAR-R4-MENU.md) | 24 groups, 714 screen/variant declarations and all nested blocks. 3,123 block occurrences, 723 distinct labels | L1 | Indexed | Tree | R4, R5c |
+| [CON files](PAR-R4-DATA.md#con-files) | 85 ConFiles members plus root `lmsdebrief.con` | L1 | Indexed | CON | R4, R5c |
+| [Text tables](PAR-R4-DATA.md#text-tables) | 607 MenuStrings multiline sections + 501 labels. 1,114 strings.dat records | L1 | Indexed | Text | R4, R5c |
+| [Equipment and character tables](PAR-R4-DATA.md#equipment-characters-and-ui-tables) | 46 guns, 11 ammo types with 11 body and 11 material rows, 43 items, 360 characters, plus mission character and mod overlays | L1 | Indexed | Gun, Ammo, Item, Character, Mod | R4, R5d |
+| [Careers](PAR-R4-DATA.md#campaign-graph) | maps.dat 28 load rows and 19 catalog rows. One loose Campaigns DAT with eight graph nodes | L1 | Indexed | Map entry, Career graph | R4, R5b |
+| [MP and tactical UI tables](PAR-R4-DATA.md#uideathmatchdat) | Five UI DATs with 55 buttons, 64 indicators and 625 command rows. 20 mpmodels rows and 45 CustomChat slots | L1 | Indexed | HUD, Command, MP model, Chat | R4, R5d |
+| [AVIs](PAR-R4-DATA.md#avi-catalog) | 24 clips, all IV50, 18 with audio. 12 explicit Education movie references in MENU.DAT | L1 | Indexed | Movie | R4, D19/D22 |
 
-| Area | Feature (Elite/GOTY baseline) | Phase | Status |
-|---|---|---|---|
-| Modes | Single-element mission play (select mission/scenario) | L2/L3 | planned |
-| Modes | Element-lead **career mode** (progression, ratings) | L3 | planned |
-| Modes | **Elite multiplayer**: co-op + adversarial (deathmatch/team/team-co-op; exact mode list **OPEN-005**; player cap unconfirmed — plan draft said 5, but the official 2.0 missions update mentions 10-man play/career, see `docs/formats/research-notes.md` §5), self-hosted | L5 | planned |
-| Missions | Original + Elite mission set with briefings (count/variants **OPEN-006**) | L2 (first), L3 (all) | planned |
-| Player | First-person movement, lean, speed control, weapon fire/reload/switch | L2 | planned |
-| Element | AI officer element (2 officers + player lead; callsigns, formations) | L3 | planned |
-| Element | Contextual command interface (open/breach, clear, cover, restrict/disperse, cuff, etc. — full command tree to extract in-game) | L3 | planned |
-| Suspects/Civs | Morale/compliance AI: surrender, hostage compliance, panic, fights/surrender decisions | L3 | planned |
-| Arrest | Handcuff/report-down mechanics, secure evidence/hostages | L3 | planned |
-| Scoring | Mission report & scoring (per-officer, per-suspect, rules-of-engagement) | L3 | planned |
-| Weapons | Period loadout (subguns/carbines/pistols/shotgun; LTL options — exact list **OPEN-007**), kit/loadout selection per mission | L2/L3 | planned |
-| Audio | Procedural/positional audio incl. **Spatial Awareness** propagation + radio chatter | L3/L4 | planned |
-| Video | Mission briefing/intro cutscenes (codec OPEN-003), skippable | L4 | planned |
-| UI | Menus, HUD (element status, ammo, objectives), settings/options screens, difficulty levels | L2 (HUD) / L3 (menus) | planned |
-| MP | Self-hosted listen server + join by IP:port + LAN discovery; deterministic sim base | L5 | planned |
-| Input | Mouse + keyboard (as original) | L2 | planned |
-| Input | **Controller support + aim assist (settings toggle)** — new, D-003/D-004 | L2 (mapping), L3 (assist polish) | planned (addition) |
-| Input | Touch for **menus only** (D-004) | L3 | planned (addition) |
+`Indexed` records completed data inspection. `Open` and `Partial` track port
+implementation, with `Partial` indicating a working subset. `Reference`
+requires observed reachability or behavior. `D-005` marks legacy Internet
+service routes governed by the self-hosted scope. Test entries are acceptance
+cases. The original screen walk, reachable branches, visuals and runtime
+timings are tracked by PAR-R1c. The earlier audit covers additional entity,
+asset and subsystem gaps. [2026-11-18 audit](../formats/parity-20261118.md) ·
+[PAR gap queue](PARITY-GAPS-AGY-20261118.md)
 
-Gate rule: **L5 = every inventory row shipped.** New rows discovered during RE get added
-here with OPEN id first, then planned.
+| Feature | Phase | Status | Acceptance test | PAR |
+|---|---|---|---|---|
+| Shell main, mission and custom selection, confirmation, PIS and SP debrief, credits and voiceovers | L3/L6 | Partial | Shell, CON. Walk each reachable screen and result branch with PAR-R1c | D16/H7, R6 |
+| 28 missions/scenarios, entry selection, brief tabs, objectives and TOC | L2/L3/L6 | Partial | Brief, Map entry. Compare selected entry, seeded spawns and success/failure per mission | R6, H1, H3/D10, D9 |
+| Standard five-man and custom careers, roster, medals, victory/defeat and save/restore | L3/L6 | Partial | Career, Roster, Career graph. Resume on the same node with the same roster and awards | D8, H2/D7 |
+| Gear per officer, armor/appearance slots, weapons and ammo selection, items | L2/L3/L6 | Partial | Kit, Gun, Ammo, Item. Reopen each officer's loadout and verify it carries into the mission | D1–D4, D16/H7 |
+| First-person movement, collision, lean, stance, speed, reload and switch | L2/L3/L6 | Partial | Replay original-input probes for movement, collision and action timing | D11/D12/G7, D1 |
+| Five-man element, squad commands and AI element leader | L3/L6 | Partial | Command. Start both as leader and as a subordinate to an AI leader | G1, G2, H2/D7 |
+| HUD indicators and context-sensitive command/response menus by role | L2/L5/L6 | Partial | HUD, Command. Exercise the five native source profiles across SP/MP | G1, M4b |
+| NPC identities, behavior, compliance, surrender, arrest and reporting | L3/L6 | Partial | Character. Compare seeded roster, state transitions, custody and TOC results | H3/D10, G3, R3/H11 |
+| Mission scoring, leadership, rules of engagement and per-officer debrief | L3/L6 | Partial | Match reference score and event totals for success, failure and penalties | D9, R3/H11 |
+| Positional sound, radio/dialog, stealth/dynamic music and Spatial Awareness | L3/L4/L6 | Partial | SA-P01..P10, cue/context playback and mission music transitions | R2, H5/H6/D14, D20 |
+| Education text/slides/voices/movies and MissionW training | L3/L4/L6 | Open | Education, Movie, Map entry. Visit each reachable lesson and launch training | D16/H7, D19/D22 |
+| Boot, career and other AVI routes | L4/L6 | Partial | Movie. Compare original routes, skip and return states | D19, R1c |
+| Device/graphics/audio/gameplay options, defaults, binding UI, local pause/resume | L2/L3/L6 | Partial | Options, Input. Restart with changed settings and compare the resumed simulation tick | D17/D18, P5, P6 |
+| Shipped mod overlays and selection | L3/L6 | Open | Mod. Switch among the four shipped mods and verify effective catalogs | D21 |
+| Self-hosted LAN/IP join, ten players, co-op and custom career co-op | L5/L6 | Partial | MP shell, Career graph. Run identical inputs across ten peers and progress a career | M1..M5 |
+| Deathmatch, team deathmatch and last man standing, match rules and team command routing | L5/L6 | Partial | MP rules, Command. Verify mode-specific win and respawn states | M1..M4, M6 |
+| 10-man observer mode and two entry-team viewports | L5/L6 | Open | MP observer. Switch teams and cycle the original officer views | M7 |
+| Local profiles, lobby/operations, skins, team/loadout selection, chat and debrief tabs | L5/L6 | Partial | MP shell, MP model, Chat. Exercise join through debrief with two teams | M1..M4 |
+| Legacy Internet service prompts | L5/L6 | D-005 | Scope. Exercise local equivalents and verify network destinations | M1..M4 |
+| Console/debug and UI-editor prompts | L1/L6 | Reference | Tools. Establish shipped retail reachability and record applicable owner scope | D26, OWN |
+| Controller, aim assist toggle and menus-only touch (D-003/D-004) | L2/L3 | Partial | Input. Verify mapping-only aim assist, pad shell navigation and touch exclusion from mission inputs | D17/D18 |
+
+**Acceptance tests used by the appendices**
+
+| Test | Acceptance case |
+|---|---|
+| Tree | Compare the ordered block paths, parents, depth counts, repeated labels, and direct child data coverage to the owner DAT |
+| Shell / CON | Resolve every authored block or prompt, consume its controls, and compare reachable enter, back and action transitions and captures in PAR-R1c |
+| Text | Resolve single- and multiline keys in context, preserve line breaks and embedded brackets, and test repeated/missing keys and mod overrides |
+| Brief / Map entry | Compare the selected mission's strings, tabs, profiles, objectives, loading art and entry index against the DATs and original behavior |
+| Career / Career graph / Roster | Follow standard order and every graph outcome, compare squad/debrief tabs and ensure officer and award state survive save/restore |
+| Kit / Gun / Ammo / Item | Verify eligible slots, localized names, authored equipment variants, in-game handling, body and material responses, and HUD feedback |
+| Character | Resolve the base and mission-specific identity, stats, armor, model and display name for each authored record |
+| HUD / Command | Drive each profile's authored slot, indicator and context predicate, follow its branch and compare the selected cue, team and response |
+| Education / Movie | Decode the full clip inventory, match each authored playback/slide/voice route, skip where the original allows it and confirm the return state |
+| Options / Input | Change each exposed value or binding, check defaults, apply/cancel and restart behavior, and exercise supported input invariants |
+| MP shell / MP model / Chat | Compare local prompt and scoreboard transitions, team/class eligibility, armor bindings and group/slot chat delivery |
+| MP rules / MP observer | Verify outcomes, limits, spawn locations, spectator viewport transitions and sync across ten connected clients |
+| Scope / Tools | Trace runtime entry points. Check the D-005 local-equivalent behavior and record which tool prompts need a D-006 scope decision |
+| Mod | Mount each shipped mod, check override/extension and teardown behavior, then reload base data |
+
+**L6 gate:** every in-scope inventory row has implementation and acceptance
+evidence. Add newly discovered gaps as PAR items in CHECKLIST.md.
 
 ---
 
@@ -316,11 +352,11 @@ runs at L4 gate; budgets are regression gates afterwards (`perf-check` target).
   software stub behind one scene API), input skeleton (mouse/kb/controller tables +
   aim-assist settings plumbing), perf instrumentation. **Gate:** test-pattern scene
   renders via both paths on x86_64; budgets instrumented; `check-clean` green.
-- **L1 — Source & formats:** owner GOG copy obtained (**blocked on owner** — offline
-  installer or installed folder), manifests built, archive/container RE (FMT-1),
-  text/config RE (FMT-2), community survey (FMT-0), complete feature inventory §1.4
-  from the actual menus/manual. **Gate:** all required formats documented + dumper +
-  fixtures; inventory complete with phases assigned.
+- **L1 — Source & formats:** owner GOG copy verified by manifest,
+  archive/container RE (FMT-1), text/config RE (FMT-2), community survey
+  (FMT-0), §1.4 inventory from the data (PAR-R4) and original menu walk
+  (PAR-R1c). **Gate:** all required formats documented + dumper + fixtures,
+  with inventory phases and tests assigned.
 - **L2 — First real mission:** load one original mission fully (geometry, textures,
   spawns via FMT-3/4/5), player movement/collision/lean, weapon basics + first-person
   hands, HUD basics, budgets measured on ARM64 proxy. **Gate:** walkable original
@@ -341,7 +377,7 @@ runs at L4 gate; budgets are regression gates afterwards (`perf-check` target).
   slice** — original data loads, but hardcoded substitutes and unmeasured behaviour
   remain; not feature parity.)*
 - **L6 — Parity completion** (added 2026-11-18, PAR-S): close every PAR item in
-  [PARITY-GAPS-AGY-20261118.md](PARITY-GAPS-AGY-20261118.md) — original reference
+  [PARITY-GAPS-AGY-20261118.md](PARITY-GAPS-AGY-20261118.md) and CHECKLIST.md — original reference
   harness + measured SA envelopes (PAR-R1/R2), data-driven weapons/items/characters/
   missions/shell/audio (PAR-H*, PAR-D*), full command tree & AI behaviours (PAR-G*),
   10-player Elite MP (PAR-M*), full-content VIM1S/Claw budgets (PAR-V*), owner scope
@@ -384,5 +420,5 @@ Resolved from the owner's installed copy + the Astra completeness audit
 | OPEN-008 | Character model/animation format | **Largely resolved:** GSM/GSA documented (community authority + own clean-room decoding), 855 GSA / 469 GSM; 2 low-detail GSM load failures remain | PAR-H9 / PAR-D24 |
 | OPEN-009 | Audio codec | **Resolved:** CMP + WAV; readers, bounded streaming, loop/crossfade shipped | PAR-D20 behaviour rules |
 | OPEN-010 | Sim tick rate | **Unresolved:** 30 Hz remains a documented provisional constant (`SWAT3_TICK_RATE_HZ`) | PAR-R1 (derive from original) |
-| OPEN-011 | Original key bindings/defaults | **Source identified:** `Keymap_{misc,move,weapons}.con` + `Swat.cfg` keys | PAR-D17/D18 |
+| OPEN-011 | Original key bindings/defaults | **Source identified:** `Console.con` loads `Pcontrol.con` (81 active bindings). `Keymap_{misc,move,weapons}.con` defines rebinding prompts, `Swat.cfg` stores options | PAR-D17/D18, PAR-P6 |
 | OPEN-012 | Original LAN server browsing | DirectPlay indicia (`research-notes.md`); own UDP beacon (:27963) is the D-005-compliant self-hosted replacement | verify browsing UX via PAR-R1 |
