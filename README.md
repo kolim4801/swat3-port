@@ -7,12 +7,15 @@ Targets **Linux x86_64** and **Linux ARM64** (plus macOS development builds), wi
 first-class handheld support (**MSI Claw**) and the **Khadas VIM1S** as the verified
 minimum hardware target.
 
-> **Status:** `v0.1.0` — Playable release across all **28 GOG missions** (`L0`–`L5`
-> complete: VFS, `.scn`/`.gsm`/`.cmp`/`.dat`/`.sse`/`.bmp` clean-room readers,
+> **Status:** `v0.1.0` — **Vertical slice** across all **28 GOG missions** (`L0`–`L5`:
+> VFS, `.scn`/`.gsm`/`.cmp`/`.dat`/`.sse`/`.bmp` clean-room readers,
 > perspective-correct Z-buffered 3D renderer + `opengles2` streaming backend,
 > cell-and-portal Spatial Awareness, 4-man LAPD SWAT Element AI & command tree,
 > suspect/civilian compliance & RoE scoring, Shell/HUD with menus-only touch and
 > mapping-layer controller Aim Assist, and pure self-hosted Co-op/LAN multiplayer).
+> **Parity with the original is open** — hardcoded substitutes and unmeasured
+> behaviour remain; the binding gap queue and L6 gate live in
+> [`docs/plan/PARITY-GAPS-AGY-20261118.md`](docs/plan/PARITY-GAPS-AGY-20261118.md).
 
 ## Binding requirements (owner, 2026-11-17)
 

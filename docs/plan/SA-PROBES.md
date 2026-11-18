@@ -5,6 +5,12 @@ internal constants. Each probe: run on the original (owner's copy), record numbe
 (alert latency, audible distance, tier behavior), then assert the reimplementation stays
 within tolerance in the sim test harness.
 
+> **Status (2026-11-18, PAR-S2): self-consistent, unmeasured.** The engine passes its
+> own SA probe tests on synthetic worlds (`test_gameplay.c` `test_sa_probes`) — that is
+> self-consistency, **not** parity. No probe has been measured on the original yet;
+> "green" claims for SA-P01..P10 are void until the measured envelopes land via PAR-R2
+> (reference harness, n≥3).
+
 ## Probe scenarios
 
 | ID | Scenario | Measure | Status |

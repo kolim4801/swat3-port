@@ -1,123 +1,142 @@
-# Handover — swat3-port
+# Handover — completeness audit and lightmaps, 2026-11-18
 
-2026-11-18 follow-up to the parity candidate, based on `14df24b`. **Uncommitted; not ready for
-parity sign-off or deployment.** The owner requires the Claw game to remain
-closed. Only the orchestrator handles final device deployment.
+**Not complete; not ready for parity sign-off or performance acceptance.**
+The orchestrator owns staging, review hook and commits. This run made no Git
+metadata writes, commits, deployment or MSI Claw launch. No new dependencies,
+original code, disassembly or assets were added to the repository.
 
-## Current changes
+## Completed work in this run
 
-Second finishing pass (2026-11-18): all five reported gate findings have fixes
-and deterministic regressions. Skinning checks blend lengths, bone/weight
-indices and hierarchy before writing; animation sampling validates every track
-before modifying a pose. Cuff playback finishes once per officer/order and
-returns to stance, including when restraint completes between renders. Audio
-flags/loop integers use checked clamped conversion. PNG captures use exclusive
-unique files, encode through the original descriptor, and cannot follow a
-preexisting capture-name symlink.
+- [Consolidated audit](formats/parity-20261118.md) supersedes the 20261117 status.
+  It inventories both private installs, every loose/archive extension, all 28
+  scene entity classes, original commands/options/media and all nine requested
+  domains. Each missing feature has an implementation plan, risk and data need.
+  Status: **17 MISSING / 47 PARTIAL / 4 DONE** domain rows. Entity table adds
+  **11 MISSING / 10 PARTIAL** dispatch details overlapping those domain rows.
+  No feature was reclassified as owner-blocked to empty the list.
+- Corrected SCN entity count: header 0x0c is the total; 0x3c counts light/surface
+  links. MissionA now exposes all 304 records instead of 265. The corpus has
+  49,690 records. This fixes omission, but scenario/profile selection remains
+  incomplete: sim.c still instantiates generic char_start actors up to its cap.
+- Real baked RGB lightmaps load for **379,756 / 401,243** world/brush surfaces.
+  All 28 scenes load. Moving brushes borrow the world cell blocks. One owned
+  tail allocation per scene; largest 8,466,453 bytes, input cap 64 MiB.
+  Atlas/local UV equations match every mapped polygon in the corpus.
+- Raster3d bilinearly samples the lightmap, modulates diffuse texels and adds
+  flashlight illumination. Mapped surfaces bypass the old artificial darkness
+  floor. The SDL GLES2 backend uploads that same CPU frame: no separate shader
+  path or dependency was introduced. Tests compare both display backends.
+- Own C RIFF probe confirms all 24 AVIs use Indeo 5 (IV50). The port now shows
+  an explicit unavailable-movie screen on normal interactive intro startup,
+  with keyboard, controller and menu-touch continuation. The reusable route is
+  tested with intro/career/training filenames and return destinations. Actual
+  career/training entry flows and decoding remain missing; this is not playback.
+  Command-line mission/replay/tick harnesses continue directly as before.
+- Reproducible asset-free probe source: `tools/parity_probe.c`. It reads private
+  SCN entities/lightmap counts and AVI RIFF stream metadata. Compile command is
+  in its header. Raw extraction/probe output remains outside the repository.
 
-Task 2 dialog transport is implemented but **full dialog parity remains open**.
-New `src/sa/dialog.{c,h}` parses sequences and captions; startup/touch scheduling,
-mode variants and radio FIFO playback are presentation-only. Tests assert exact
-cue counts for all 28 mission catalog entries (2,963 cues, 27 tables), trigger
-latches, rewind isolation, sequence order and bounded-cache eviction with live
-PCM retained. See [dialog facts and remaining work](formats/dialog-dat.md).
-Music, remaining shell/HUD parity and attachments/timing have not been started
-in this finishing pass; keep the requested block order.
+## Validation
 
-- Raster: bounded span progression, finite-value guards and proper viewport
-  clipping; adversarial polygons and streamed-frame GLES2/software equivalence.
-- Integration: all 28 missions × 48 seeded 800x600 frames, five-second per-frame
-  watchdog and D-009 hash checks. Owner data auto-detected locally; configurable
-  with `SWAT3_TEST_GAMEDATA`.
-- Characters: correct left-handed quaternion convention, Y-up world placement,
-  complete texture table and material diffuse references. MissionA image test
-  verifies visible pixels for all four officers, suspects and civilians. GSA
-  4.1/4.2 decoding, retained skeleton/skin weights, interpolated poses and
-  presentation playback now cover walk/aim/cuff and available compliance/death
-  clips. Tests cover pose/image changes, track layering and real UI selection.
-- Audio: startup soundent volume/range/loop through the SA playback mixer,
-  mission-scoped archive lookup, dynamic occlusion/pan, bounded PCM cache and
-  transition cleanup. Voice slots now increment a generation on every trigger;
-  ambient/radio owners validate it before updating/stopping/waiting. Regressions
-  cover identical-clip slot reuse, loop completion, stealing and radio reuse.
-- UI: original HUD font, reticles, health/mode sprites and original main shell
-  art/button placement. Menus-only touch and mapping-layer aim assist retained.
+Both Release and optimized ASan/UBSan builds succeed. Synthetic tests cover
+owned lightmap lifetime, truncation, bad block references, rectangle overflow,
+independent entity/link counts, black shadows, bilinear interpolation, colored
+texture modulation, flashlight composition, repeated frames, and identical
+software/GLES2 readbacks at 640x480 and 800x600. All 28 mission tests require
+nonzero decoded maps and preserve canonical simulation digests over 48 seeded
+frames each. Movie fallback tests exercise keyboard/escape/controller/touch
+without advancing simulation state.
 
-Findings and limitations: [formats/parity-20261117.md](formats/parity-20261117.md),
-[formats/model-gsm-gsa.md](formats/model-gsm-gsa.md).
+Full lightmap block Release: **18/19**, 78.06 seconds. Full movie block Release:
+**18/19**, 72.28 seconds. The sole failure is gameplay_net. A fresh independent
+C11 probe returns `socket(AF_INET, SOCK_STREAM): EPERM` (errno 1). Strict
+sanitizer suites encounter LeakSanitizer's fatal thread-attachment scan error;
+this is not a passing leak result. No leak-disable flag, suppression, root-scan
+relaxation or network skip was added.
 
-## Validation and environmental blockers
+Final post-optimization Release: **18/19**, 71.12 seconds. Final strict
+ASan/UBSan: **3/19**, 176.42 seconds; all 16 executable tests fail at LSan's
+attachment scan, with the additional network host assertion in gameplay_net.
+All 28 sanitizer mission cases reach seeded frame 47. No ASan access violation
+or UBSan runtime diagnostic appears. The strict run is still a failed gate,
+not proof of zero leaks. Source whitespace and clean-room checks pass.
 
-Git metadata was not written in this follow-up; staging, commits and the normal
-review hook belong to the orchestrator. The five new Task 1 fixes touch fmt,
-UI, audio, the PNG stream writer and character/audio tests. Task 2 additionally
-adds dialog sources, VFS audio scoping, caption plumbing and CMake entries.
-New files must be included when staging; all finishing-pass edits are unstaged.
-The identical-clip regression in the previous pass was observed failing before
-its fix.
-The pre-commit gate still needs rerunning; this is not a gate verdict.
+ARM64 static swat3port and test_vfs_fmt cross-build with the existing toolchain;
+QEMU format tests exit successfully. Static SDL/glibc emits its pre-existing
+optional-dlopen linker warning. This is portability evidence, not a VIM1S
+performance result. The required cgroup scope attempt fails with system-bus
+`Operation not permitted`. An unrestricted runner must measure the ARM64 proxy,
+then confirm the real VIM1S budgets before merge. No board was launched here.
 
-Second-pass full Release: **17/18**, 64.42 seconds, sequential. Full optimized
-ASan/UBSan: **17/18**, 123.88 seconds, `ASAN_OPTIONS=detect_leaks=0`. Both ran all 1344
-mission raster frames, characters and replay gates. The sole remaining failure
-is `gameplay_net`: a fresh C probe confirms `socket(AF_INET, SOCK_STREAM)` fails
-with `EPERM`. No test was skipped or weakened to conceal that failure. An
-earlier parallel Release installer check failed; its isolated retry and final
-sequential full-suite run both passed. Clean-room checks passed in both suites.
+A host GLES2 MissionA PNG was captured and inspected: baked wall/door/porch
+lighting is visible. It is private evidence, not original screenshot parity.
+Exact filter/gamma, light switching/dynamic shadows and original timing still
+need acceptance. Corrected entity enumeration changes mission contents; use
+matching builds for peers and do not compare old scene replay baselines blindly.
 
-Focused second-pass `audio` and `characters` passed in both builds, including
-synthetic cuff tests without owner data and private mission-table coverage.
-Owner-data `vfs_fmt` also passed in both full suites. Synthetic tests check interpolation,
-weighted skinning, root orientation, truncated streams and same-tick rendering;
-pose evaluation/rendering preserve canonical sim digests. Leak checking and
-VIM1S performance acceptance remain outstanding.
+Private evidence directory: `/srv/storage/tmp/swat3-audit-20261118/`.
 
-Private corpus probes under ASan/UBSan decoded all **855 GSA files / 14,123
-frames**. Of 455 GSM files, 453 load; the same two low-detail meshes fail in the
-pre-follow-up staged reader, so those are inherited format gaps. Probes/sources
-are private; no owner data was added to the repository.
+- `corpus.txt`, `entities-corrected.txt`, `archive-files.tsv`, `loose-types.txt`:
+  corpus inventory; `uvcheck.log`: complete atlas-transform checks.
+- `avi-riff.txt`, `avi.log`: own RIFF facts and independent ffprobe comparison.
+- `release.log`, `san.log`: initial lightmap block gates.
+- `final-release.log`, `final-san.log`: movie block gates before sampler tuning.
+- `gate-release.log`, `gate-san.log`, `gate-build*.log`: final source gates.
+- `socket.log`, `cgroup.log`: current sandbox restrictions.
+- `lightmapped-missiona.png`, `capture.log`: inspected host capture.
+- Original binary analysis stays private and must never be staged.
 
-Second-pass logs: `/srv/storage/tmp/swat3-second-pass-release-serial.P5BVxZ`
-and `/srv/storage/tmp/swat3-second-pass-asan.57AAO1`. New private captures are
-`/srv/storage/tmp/swat3-character-XXXXXX`, with unique suffixes and paths printed
-by the test. Previous-pass animation PNGs were inspected as host evidence;
-captures are never assets for committing or device acceptance.
+## Next work
 
-Real-data ambient probes produced nonzero PCM in both MissionA and
-AbandonedGOTY without any effect/radio events, and preserved the sim digest.
-Evidence: `/srv/storage/tmp/swat3-ambient-real.log`. The original main-menu
-capture, `/srv/storage/tmp/swat3-shell-assets.png`, was also visually inspected.
-
-## Required next work
-
-1. Orchestrator: stage the fixes and rerun the normal pre-commit hook. Obtain
-   complete green Release/sanitizer suites on a socket/LSan-capable runner.
-   Never bypass the hook or mark denied network checks skipped.
-2. Finish dialog scripts: bracketed actor/follow-on directives, target graph,
-   shot/use/toolkit triggers, original radio timing/mix and measured caption
-   layout. Startup/touch transport and table coverage do not close this block.
-3. Implement music streams/transitions after verifying original loading/shell/
-   debrief behavior. Then close the remaining shell/HUD deltas and comparisons.
-4. Finish character parity: weapon attachments, original action/transition
-   selection and timing, per-NPC skins and remaining format variants. Core
-   GSA decoding, rigid/blended skinning and walk/aim/cuff playback are implemented;
-   this is still not full animation parity sign-off.
-   Animation-linked cues and triggered sound objects remain open too.
-   Transparency, lighting/dithering and exact texture projection still need RE.
-5. Re-run VIM1S performance acceptance. Host hang tests are not board budgets.
-
-## Commands
+1. Orchestrator: run unrestricted full Release/sanitizer/network/LSan gates,
+   including the earlier clean-control/injected-leak check described in
+   [seventh-pass notes](formats/parity-20261118-seventh.md). Measure the new
+   rendering/data memory cost under the prescribed ARM64 cgroup and VIM1S gates.
+   Review/stage new files as well as modifications through the normal hook.
+2. Close AVI entry-point handling as career/training screens are implemented;
+   build a native decoder separately if retaining SDL2-only dependencies.
+   Graceful skip is explicitly allowed by this run's mandate, not a movie waiver.
+3. Implement actual career persistence/restoration, settings writeback and
+   pause/resume. Current New Career resets counters; Escape enters debrief.
+4. Implement original scenario/profile/objective execution and the contextual
+   command hierarchy. Remove invented fallback contacts as authored mission
+   selection replaces the generic spawn loop; retain deterministic RNG/state.
+5. Finish entity dispatch, skins/animation events, audio routing, shell pages,
+   adversarial/coop lobby/rules and platform acceptance from the consolidated
+   table. Keep D-009/D-004/D-006/D-005; do not silently drop PARTIAL gaps.
 
 ```sh
 export TMPDIR=/srv/storage/tmp
-export SWAT3_TEST_GAMEDATA=/root/.local/share/swat3port/gamedata
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-ctest --test-dir build --output-on-failure
-cmake -S . -B build-san -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSWAT3_SANITIZE=ON
-cmake --build build-san
-ctest --test-dir build-san --output-on-failure
+cmake --build build -j4
+cmake --build build-san -j4
+LP_NUM_THREADS=2 ctest --test-dir build --output-on-failure --timeout 180 -j1
+LP_NUM_THREADS=2 ctest --test-dir build-san --output-on-failure --timeout 180 -j1
 ```
 
-Use leak detection normally on the unrestricted runner. The sandbox-only
-`detect_leaks=0` workaround must be stated in any validation report.
+## Orchestrator handover to AGY (2026-11-18, session stop)
+
+- HEAD `cf7eb09` (all gates green 19/19+19/19 at commit time, pre-commit gate PASS).
+- **Uncommitted in tree** (astra r1+r2, gates verified 19/19+19/19 before gate review): real SCN lightmaps in soft+GLES2, entity enumeration hardening, intro-movie skip, `docs/formats/parity-20261118.md` audit (17 MISSING / 47 PARTIAL / 4 DONE), partial r2 work (persistence/pause/objectives — check `git status` and `docs/formats/parity-20261118*.md`).
+- **Open gate findings (round 10)** on the lightmap batch: fmt.c:867 silent empty-load on impossible entity counts; fmt.c:751 lightmap offset needs structural region validation; fmt.c:772 per-submodel lightmap blocks must not reject scene; parity_probe.c:25 stream-type heuristic; parity_probe.c:34 probe must decode lightmap dir independently. Full briefs: `/srv/storage/tmp/astra-audit-r2.md`, `/srv/storage/tmp/astra-completeness-brief.md`.
+- Claw: game CLOSED (owner request), launcher `/home/michael/.local/bin/claw-swat3` works, binary sha dbc58323 predates lightmap batch — redeploy after next commit. VIM1S: board-verified candidate in `/root/swat3port-candidate` (also pre-lightmap).
+- Rules that held all session: one worker per repo, ctest Release+ASan green before commit, pre-commit gate (no bypasses), Claw never launched by agents.
+
+## PAR-S landing (2026-11-18, orchestrator)
+
+- **Docs committed** (this commit): `docs/plan/PARITY-GAPS-AGY-20261118.md` taken over
+  from the AGY audit and cross-checked against the Astra loop (§8 table: what is
+  closed/advanced with commit + test, incl. "commit pending" markers for the staged
+  batch). ROADMAP/README re-graded to **vertical slice, parity open** (PAR-S1);
+  MASTER-PLAN §8 → L0..**L6 Parity completion** (gate = zero open PAR items) and §9.1
+  OPEN-001..012 resolution table (PAR-S5; OPEN-002/010 stay open via PAR-R1);
+  SA-PROBES.md marked **self-consistent, unmeasured** (PAR-S2).
+- **Code batch intentionally NOT committed**: the staged Astra r1+r2 work (lightmaps,
+  entity enumeration, movie fallback, `tools/parity_probe.c`) has open round-10 gate
+  findings — fmt.c:867, fmt.c:751, fmt.c:772, parity_probe.c:25, parity_probe.c:34.
+  It stays in the working tree/index for the dedicated **PAR-GATE10** checklist slice:
+  fix findings → full Release + strict ASan + `gameplay_net` on this unrestricted
+  runner (19/19 expected here — prior 18/19 was sandbox socket EPERM) → commit via
+  gate → update the "commit pending" references in PARITY-GAPS-AGY §8 → Claw/VIM1S
+  candidate redeploy (binaries predate the batch).
+- Follow-up queue lives in the organizer checklist (PAR-R1 … PAR-OWN); PAR-OWN
+  (D-006 Tactics.exe/ScenarioEd scope) is the only owner-blocked row.

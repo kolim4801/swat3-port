@@ -63,6 +63,12 @@ publications for facts; **never copy their code or data into this repo**; note l
 
 ### 1.4 Feature inventory (parity source of truth)
 
+Current owner-data audit: [2026-11-18 inventory and gap queue](../formats/parity-20261118.md).
+It expands this bootstrap table with all 28 compiled scenes, entity classes,
+media codecs, command/options tables and verified ten-player/adversarial modes.
+Its unresolved rows are required parity work; the historical rows below must
+not be interpreted as the complete feature surface or as acceptance evidence.
+
 To be completed in L1 **from the owner's copy** (menus walked, manual + install tree
 extracted) — template below, every row gets `RE phase` + `status`. Initial rows from
 verified public facts; uncertain cells stay OPEN until checked in-game:
@@ -303,7 +309,7 @@ runs at L4 gate; budgets are regression gates afterwards (`perf-check` target).
 
 ---
 
-## 8. Roadmap L0..L5 (gates = acceptance criteria)
+## 8. Roadmap L0..L6 (gates = acceptance criteria)
 
 - **L0 — Bootstrap:** repo, build (CMake/Ninja, C11), test harness, platform layer
   (SDL2 window, fixed-tick loop, logging, settings ini), renderer skeleton (GLES2 +
@@ -330,8 +336,18 @@ runs at L4 gate; budgets are regression gates afterwards (`perf-check` target).
   green on VIM1S; SA probe matrix green; videos play.
 - **L5 — Self-hosted multiplayer:** net/ (listen server, IP:port join, LAN discovery),
   lockstep on fixed-tick sim, co-op + adversarial modes, MP parity rows. **Gate:**
-  **FEATURE PARITY COMPLETE** — every §1.4 row shipped; MP: 5 clients on LAN hold
-  lockstep ≥ 30 min without desync.
+  loopback + LAN co-op lockstep holds ≥ 30 min without desync (5 clients; raised to
+  10 at L6 per PAR-M5). *(Re-grade 2026-11-18, PAR-S1: L1–L5 shipped a **vertical
+  slice** — original data loads, but hardcoded substitutes and unmeasured behaviour
+  remain; not feature parity.)*
+- **L6 — Parity completion** (added 2026-11-18, PAR-S): close every PAR item in
+  [PARITY-GAPS-AGY-20261118.md](PARITY-GAPS-AGY-20261118.md) — original reference
+  harness + measured SA envelopes (PAR-R1/R2), data-driven weapons/items/characters/
+  missions/shell/audio (PAR-H*, PAR-D*), full command tree & AI behaviours (PAR-G*),
+  10-player Elite MP (PAR-M*), full-content VIM1S/Claw budgets (PAR-V*), owner scope
+  decisions D-006. **Gate: FEATURE PARITY COMPLETE — all PAR items closed with
+  evidence (data source + implementation + regression test + parity evidence); zero
+  open PAR rows; every §1.4 row shipped.**
 
 ## 9. Risks & open questions (top 10)
 
@@ -349,4 +365,24 @@ runs at L4 gate; budgets are regression gates afterwards (`perf-check` target).
 | 10 | Key-person/bus-factor | HANDOVER.md kept current after every slice (family rule) |
 
 Open questions to resolve with the owner's copy in L1: OPEN-001..OPEN-012 as tagged
-above.
+above — formally resolved 2026-11-18 (PAR-S5), see §9.1.
+
+### 9.1 OPEN-001..012 resolution table (2026-11-18, PAR-S5)
+
+Resolved from the owner's installed copy + the Astra completeness audit
+(`docs/formats/parity-20261118.md`); residuals became PAR items.
+
+| ID | Question | Resolution / evidence | Residual work |
+|---|---|---|---|
+| OPEN-001 | Exact engine version/build in the GOG installer | Installer `2.0.0.32`, installed tree reports `Version 2.1.0.0` — documented discrepancy; runtime baseline is the installed tree | none (recorded) |
+| OPEN-002 | Did the original ship a software rendering mode? | **Unresolved** — not covered by the data audit; needs original observation | PAR-R1 |
+| OPEN-003 | Cutscene codec/container | **Resolved:** AVI; all 24 files Indeo 5 (IV50); 18 carry audio (17× PCM16, `sierra` IMA ADPCM), 22.05 kHz; 240x180 / 96x128 / 640x480 | PAR-D19 decoder + wiring |
+| OPEN-004 | Data layout (archive/container formats) | **Resolved:** `Swatdata.res`/`Scenes.res`/`Sound.res` + `Missions/*.zip` + loose DAT/CON families; complete inventory in parity-20261118.md | PAR-R5 (readers for unread families) |
+| OPEN-005 | MP mode list + player cap | **Resolved:** ReadMe confirms 10 players, co-op, deathmatch, team deathmatch, last-man-standing, AI opponents, custom missions/careers | PAR-M1..M5 |
+| OPEN-006 | Mission count/variants | **Resolved:** 28 missions (28 SCN/SSE, all load and rasterize) | PAR-R4 per-feature rows |
+| OPEN-007 | Weapon list | **Resolved as data:** guns.dat = 46 entries, ammodefs.dat = 11, Items.dat = 43 | PAR-D1/D2/D3 |
+| OPEN-008 | Character model/animation format | **Largely resolved:** GSM/GSA documented (community authority + own clean-room decoding), 855 GSA / 469 GSM; 2 low-detail GSM load failures remain | PAR-H9 / PAR-D24 |
+| OPEN-009 | Audio codec | **Resolved:** CMP + WAV; readers, bounded streaming, loop/crossfade shipped | PAR-D20 behaviour rules |
+| OPEN-010 | Sim tick rate | **Unresolved:** 30 Hz remains a documented provisional constant (`SWAT3_TICK_RATE_HZ`) | PAR-R1 (derive from original) |
+| OPEN-011 | Original key bindings/defaults | **Source identified:** `Keymap_{misc,move,weapons}.con` + `Swat.cfg` keys | PAR-D17/D18 |
+| OPEN-012 | Original LAN server browsing | DirectPlay indicia (`research-notes.md`); own UDP beacon (:27963) is the D-005-compliant self-hosted replacement | verify browsing UX via PAR-R1 |
