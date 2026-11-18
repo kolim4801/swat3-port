@@ -1160,8 +1160,12 @@ int swat3_write_png(const char *path, const uint32_t *rgba_px,
   snprintf(pending,len+8,"%s.XXXXXX",path);
   int fd=mkstemp(pending);
   if(fd<0){free(pending);return -1;}
+  char iobuf[512];
   FILE *fp=fdopen(fd,"wb");
   if(!fp){close(fd);unlink(pending);free(pending);return -1;}
+  if(setvbuf(fp,iobuf,_IOFBF,sizeof iobuf)!=0){
+    fclose(fp);unlink(pending);free(pending);return -1;
+  }
   int rc=swat3_write_png_stream(fp,rgba_px,w,h);
   if(fclose(fp))rc=-1;
   if(!rc&&rename(pending,path))rc=-1;

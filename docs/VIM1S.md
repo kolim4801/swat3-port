@@ -134,6 +134,19 @@ identical qemu↔board↔historical L0-6. The audio/vsync candidate is
 board-verified; minimum-hardware budgets per §7 remain the standing
 `perf-check` regression gates.
 
+Verified `PAR-V1a` (2026-11-18): deployed `dist/swat3-port-0.1.0-arm64.tar.gz`
+(SHA-256 `05033eebc657e06e4e4422f818634954e2beb030031efb8323d346d33798fc19`) via
+`board-cp` to an isolated staging directory under `/root` on VIM1S (removed and
+verified absent after the run): static `bin/swat3port-static --ticks 60` (`rc=0`)
+and `--replay 300` (`8c35f757fdf08a60 MATCH`) matched QEMU, and dynamic
+`--render auto --replay 300` matched (`8c35f757fdf08a60`). Cgroup-scoped ARM64
+static `ctest -E '^render|^raster_missions$'` (`MemoryMax=1600M`,
+`CPUQuota=400%`) passes **24/24**, including `png_failure` (caller-scoped
+`setvbuf` in `swat3_write_png` avoids optional stdio buffer allocations under
+`-static` `libc.a`; `-Wl,--wrap=malloc` faults linker-wrapped `malloc` calls
+only, so internal shared-`libc` allocations remain uninstrumented on dynamic
+builds).
+
 ## 6. PAR-D1a weapon measurements (2026-11-18)
 
 The Release `weapon_bench` target uses MissionA with the private GOTY install.
@@ -149,35 +162,94 @@ ticks apart. The mod order is Classic Gunshots, Commander Pack, M79, Tier One.
 | x86_64, stacked (81) | 3.782 / 7.457 | 0.015 / 0.072 | 0.711 / 1.097 |
 | ARM64 QEMU, base (46) | 24.903 / 28.055 | 0.125 / 2.386 | 7.730 / 9.016 |
 | ARM64 QEMU, stacked (81) | 35.334 / 46.534 | 0.129 / 2.887 | 8.259 / 11.349 |
+| ARM64 QEMU cgroup (`1600M`/`400%`), base (46) | 24.674 / 29.152 | 0.121 / 2.529 | 7.846 / 10.465 |
+| ARM64 QEMU cgroup (`1600M`/`400%`), stacked (81) | 29.730 / 38.423 | 0.120 / 2.665 | 7.104 / 9.957 |
+| Khadas VIM1S (native Cortex-A35, MissionA), base (46) | 14.624 / 14.748 | 0.041 / 0.071 | 6.695 / 6.721 |
+| Khadas VIM1S (native Cortex-A35, MissionA), stacked (81) | 18.676 / 18.815 | 0.041 / 0.104 | 6.659 / 6.681 |
+| Khadas VIM1S (native SD, `AbandonedGOTY`), base (46) | 21.887 / 22.821 | 16.411 / 16.486 | 7.844 / 8.042 |
+| Khadas VIM1S (native SD, `AbandonedGOTY`), stacked (81) | 26.027 / 26.434 | 16.387 / 16.645 | 7.816 / 7.867 |
 
-On both architectures, two 36-tick engine replays matched for each catalog
-(`cdead1bc3a909bc2` base, `fb1ad1b6cc7228de` stacked with `rifl_win70_blk`).
-The 34,056-byte in-process Co-op snapshot preserved both players' input latches
-and weapon state across a mid-burst join, including the modded officer's loadout.
-Both peers agreed at each subsequent step through a weapon switch. The final
-digests also agreed across architectures (`5edf01d5a71fe879` base,
-`d7fc822732eab314` stacked). The stacked client rejected the base catalog signature.
-`weapons` and `weapons_owner` passed on both architectures.
+On x86_64, ARM64 cgroup QEMU, and native Khadas VIM1S (`MissionA`), two 36-tick
+engine replays matched for each catalog (`cdead1bc3a909bc2` base,
+`fb1ad1b6cc7228de` stacked with `rifl_win70_blk`), and the 34,056-byte Co-op
+snapshot digests agreed bit-identically (`5edf01d5a71fe879` base,
+`d7fc822732eab314` stacked; `14,604 KB` / `15,296 KB` RSS). On the VIM1S SD
+card's read-only `/mnt/games/games/SWAT3/game-xdg/swat3port/gamedata` image
+(`25.9M` `Scenes.res`, 11 missions, `MissionA` absent), `weapon_bench` falls back
+to mission 0 (`AbandonedGOTY`) and measures `23,608 KB` (`64e2f756f8af2e8f`,
+`4416 ms`) base and `24,180 KB` (`f33c349c3f58b42c`, `4807 ms`) stacked.
+The stacked client rejects the base catalog signature. `weapons` and
+`weapons_owner` pass across host and ARM64.
 
-The QEMU samples ran in the inherited watchdog cgroup with unlimited CPU and
-memory. The required systemd scope failed with `Operation not permitted` and
-the cgroup mount was read-only. `ssh vim1s`, `board-ssh` and `board-cp` all hit
-`socket: operation not permitted` at the local bridge. `gameplay_net` failed
-to start its TCP listener. The cgroup and board measurements remain pending.
-
-On a runner with system-scope access, use the static ARM64 build from §5 and
-the private install path in `SWAT3_TEST_GAMEDATA`.
+Commands used to repeat ARM64 cgroup (`systemd-run`) and native VIM1S runs
+against `SWAT3_TEST_GAMEDATA` (VIM1S mounts `/mnt/games` read-only and rootfs in
+RAM; the single-session board pipeline streams `weapon_bench` plus the complete
+`33 MB` `Scenes.res` into an ephemeral `/root/.swat3-bench.*` directory while
+symlinking `Swatdata.res` and reading `Mods/*.zip` directly off the read-only SD
+partition, reproducing both the `MissionA` and as-installed SD rows without
+writing to `/tmp`):
 
 ```bash
+set -euo pipefail
 export TMPDIR=/srv/storage/tmp
-cmake --build build-arm64-static --target weapon_bench
-data=$SWAT3_TEST_GAMEDATA
+build="${BUILD_ARM64_STATIC:-build-arm64-static}"
+cmake --build "$build" --target swat3port weapon_bench
+data="${SWAT3_TEST_GAMEDATA:?set SWAT3_TEST_GAMEDATA}"
 mods=("$data/Mods/Classic Gunshots.zip" "$data/Mods/Commander Pack.zip"
       "$data/Mods/M79.zip" "$data/Mods/Tier_One_Pack.zip")
 proxy=(systemd-run --scope --quiet -p MemoryMax=1600M -p CPUQuota=400% qemu-aarch64)
-"${proxy[@]}" build-arm64-static/weapon_bench "$data"
-"${proxy[@]}" build-arm64-static/weapon_bench "$data" "${mods[@]}"
+"${proxy[@]}" "$build/weapon_bench" "$data"
+"${proxy[@]}" "$build/weapon_bench" "$data" "${mods[@]}"
+
+# Native Khadas VIM1S runs (1: full MissionA via Scenes.res + SD Swatdata.res;
+# 2: read-only SD install as-is -> AbandonedGOTY fallback):
+board_data="${VIM1S_GAMEDATA:-/mnt/games/games/SWAT3/game-xdg/swat3port/gamedata}"
+[[ "$board_data" =~ ^/[A-Za-z0-9._/\ -]+$ ]]
+tar -cf - -C "$build" weapon_bench -C "$data" Scenes.res | board-ssh "
+  set -eu
+  board_dir=\"\$(mktemp -d /root/.swat3-bench.XXXXXX)\"
+  cleanup() {
+    rc=\$?
+    if ! rm -rf -- \"\$board_dir\" || test -e \"\$board_dir\"; then
+      echo \"ERROR: failed to clean \$board_dir\" >&2
+      rc=1
+    fi
+    exit \"\$rc\"
+  }
+  trap cleanup EXIT
+  tar -xf - -C \"\$board_dir\"
+  chmod 700 \"\$board_dir/weapon_bench\"
+  mkdir \"\$board_dir/gd\"
+  ln -s '$board_data/Swatdata.res' \"\$board_dir/gd/Swatdata.res\"
+  ln -s \"\$board_dir/Scenes.res\" \"\$board_dir/gd/Scenes.res\"
+  \"\$board_dir/weapon_bench\" \"\$board_dir/gd\"
+  \"\$board_dir/weapon_bench\" \"\$board_dir/gd\" \
+    '$board_data/Mods/Classic Gunshots.zip' \
+    '$board_data/Mods/Commander Pack.zip' \
+    '$board_data/Mods/M79.zip' '$board_data/Mods/Tier_One_Pack.zip'
+  \"\$board_dir/weapon_bench\" '$board_data'
+  \"\$board_dir/weapon_bench\" '$board_data' \
+    '$board_data/Mods/Classic Gunshots.zip' \
+    '$board_data/Mods/Commander Pack.zip' \
+    '$board_data/Mods/M79.zip' '$board_data/Mods/Tier_One_Pack.zip'
+"
 ```
 
-Transfer `build-arm64-static/weapon_bench` via `board-cp push` and repeat both
-invocations natively on the VIM1S with its private GOTY path.
+## 7. PAR-W2a MissionJ load & memory budget (2026-11-18)
+
+Measured against `MASTER-PLAN.md` §7 hardware gates (Khadas VIM1S: steady RSS
+`<= 192 MB`, peak RSS `<= 384 MB`, stripped binary `<= 12 MB`) using `rusage_run` /
+`rusage_run_arm64`. `PAR-W2` compacted SCN entity heap allocations from
+`15,211,144 B` to `1,039,263 B` on `MissionJ` (`191,207,120 B` ->
+`13,481,616 B` across the 28-SCN corpus); the 10-tick sample below verifies
+peak RSS and binary size (`<= 384 MB` / `<= 12 MB`) and falls well under the
+`192 MB` steady reference, while full sustained `>= 30 min` steady-state RSS
+is gated in `PAR-M5/V1`.
+
+| Run | Wall time (ms) | Peak RSS (KB / MB) | Budget / Digest |
+|---|---:|---:|---|
+| Stripped static ARM64 `swat3port` binary | — | 2,651,344 B (2.53 MB) | `<= 12 MB` PASS |
+| ARM64 QEMU cgroup (`--mission MissionJ --screen ingame --ticks 10 --render soft`) | 5173.7 | 55,556 KB (54.25 MB) | `<= 384 MB` peak PASS (10-tick sample < 192 MB) |
+| Khadas VIM1S native (`--ticks 60`, dummy) | 2131.7 | 10,744 KB (10.49 MB) | `<= 384 MB` peak PASS (< 192 MB sample) |
+| Khadas VIM1S native (`--replay 300`, x2) | 20169.6 / 20166.2 | 10,744 KB (10.49 MB) | `8c35f757fdf08a60 MATCH` |
+| Khadas VIM1S native (`MissionJ` SD GOTY, `--screen ingame --ticks 10 --render soft`) | 3042.2 | 42,596 KB (41.60 MB) | `<= 384 MB` peak PASS (10-tick sample < 192 MB) |
