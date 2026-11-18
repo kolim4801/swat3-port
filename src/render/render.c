@@ -6,8 +6,10 @@
 #include "render/render.h"
 
 #include <stdlib.h>
+#include <SDL2/SDL.h>
 
 #include "core/log.h"
+#include "core/lsan.h"
 #include "render/backend.h"
 
 const char *swat3_render_component(void)
@@ -51,12 +53,30 @@ struct swat3_renderer *swat3_renderer_create(enum swat3_render_path path,
   return r;
 }
 
+struct swat3_renderer_present swat3_renderer_teardown(struct swat3_renderer *r)
+{
+  struct swat3_renderer_present present = { NULL };
+  if (!r)
+    return present;
+  present.sdl_renderer = r->ops->teardown(r->state);
+  free(r);
+  return present;
+}
+
+void swat3_renderer_destroy_present(struct swat3_renderer_present *present)
+{
+  if (!present || !present->sdl_renderer)
+    return;
+  swat3_lsan_external_begin();
+  SDL_DestroyRenderer(present->sdl_renderer);
+  swat3_lsan_external_end();
+  present->sdl_renderer = NULL;
+}
+
 void swat3_renderer_destroy(struct swat3_renderer *r)
 {
-  if (!r)
-    return;
-  r->ops->destroy(r->state);
-  free(r);
+  struct swat3_renderer_present present = swat3_renderer_teardown(r);
+  swat3_renderer_destroy_present(&present);
 }
 
 int swat3_renderer_draw(struct swat3_renderer *r, const struct swat3_scene *s)

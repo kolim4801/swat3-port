@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* render/raster3d: perspective-correct Z-buffered 3D software rasterizer,
  * VFS texture cache, 2D Shell/HUD blitter + 8x8 ASCII font, and PNG writer. */
+#define _POSIX_C_SOURCE 200809L
 #include "render/raster3d.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static char r_lo(char c)
 {
@@ -130,16 +132,19 @@ const struct swat3_image *swat3_tex_cache_get(struct swat3_tex_cache *tc,
 {
   if (!tc || !name || !*name)
     return NULL;
+  if (strlen(name) >= sizeof tc->entries[0].name)
+    return NULL;
   for (size_t i = 0; i < tc->count; i++) {
-    if (r_ieq(tc->entries[i].name, name))
+    if (r_ieq(tc->entries[i].name, name) && tc->entries[i].colorkey_mode == colorkey_mode)
       return tc->entries[i].loaded ? &tc->entries[i].img : NULL;
   }
   if (tc->count >= SWAT3_TEX_CACHE_MAX)
-    return &tc->entries[0].img;
+    return NULL;
 
   struct swat3_tex_entry *e = &tc->entries[tc->count++];
   snprintf(e->name, sizeof e->name, "%s", name);
   e->loaded = 0;
+  e->colorkey_mode = colorkey_mode;
 
   if (tc->vfs) {
     uint8_t *buf = NULL;
@@ -330,10 +335,9 @@ static void raster_tri_projected(struct swat3_canvas *c,
     float dy_c = py - cb->half_h;
     float dy2 = dy_c * dy_c;
 
-    /* Subdivide into 16-pixel perspective-correct spans */
-    int x = x_start;
-    while (x <= x_end) {
-      int chunk = x_end - x + 1;
+    /* Counted spans: progress never depends on the inner pixel loop. */
+    for (int base = x_start; base <= x_end; base += 16) {
+      int chunk = x_end - base + 1;
       if (chunk > 16)
         chunk = 16;
 
@@ -354,12 +358,19 @@ static void raster_tri_projected(struct swat3_canvas *c,
       float sr = (r1 - r0) * inv_c, sg = (g1 - g0) * inv_c, sb = (b1 - b0) * inv_c;
 
       float u = u0, v = v0_c, r = r0, g = g0, b_col = b0;
-      for (int k = 0; k < chunk; k++, x++) {
+      for (int k = 0; k < chunk; k++) {
+        int x = base + k;
         if (cur_iz > zb_row[x]) {
           uint32_t tr = 255u, tg = 255u, tb_c = 255u, ta_c = 255u;
           if (tpx && tw > 0 && th > 0) {
-            int tx = (int)floorf(u * (float)tw) % tw;
-            int ty = (int)floorf(v * (float)th) % th;
+            if (!isfinite(u) || !isfinite(v))
+              goto skip_px;
+            /* Reduce before conversion: very large UVs must not overflow int. */
+            float wu = u - floorf(u), wv = v - floorf(v);
+            int tx = (int)(wu * (float)tw);
+            int ty = (int)(wv * (float)th);
+            if (tx >= tw) tx = 0;
+            if (ty >= th) ty = 0;
             if (tx < 0) tx += tw;
             if (ty < 0) ty += th;
             uint32_t texel = tpx[ty * tw + tx];
@@ -387,9 +398,12 @@ static void raster_tri_projected(struct swat3_canvas *c,
             }
           }
 
-          int fr = (int)((float)tr * lr * (1.0f / 255.0f));
-          int fg = (int)((float)tg * lg * (1.0f / 255.0f));
-          int fb = (int)((float)tb_c * lb * (1.0f / 255.0f));
+          float cr = (float)tr * lr * (1.0f / 255.0f);
+          float cg = (float)tg * lg * (1.0f / 255.0f);
+          float cb_c = (float)tb_c * lb * (1.0f / 255.0f);
+          int fr = cr > 0.f ? (cr < 255.f ? (int)cr : 255) : 0;
+          int fg = cg > 0.f ? (cg < 255.f ? (int)cg : 255) : 0;
+          int fb = cb_c > 0.f ? (cb_c < 255.f ? (int)cb_c : 255) : 0;
           if (fr < 0) fr = 0; else if (fr > 255) fr = 255;
           if (fg < 0) fg = 0; else if (fg > 255) fg = 255;
           if (fb < 0) fb = 0; else if (fb > 255) fb = 255;
@@ -413,44 +427,60 @@ static void draw_cam_poly(struct swat3_canvas *c, const struct cam_basis *cb,
 {
   if (nv < 3 || nv > 28)
     return;
-  const float z_near = 2.5f;
-  struct cvtx clp[32];
-  int nc = 0;
-  for (int i = 0; i < nv && nc < 31; i++) {
-    const struct cvtx *cur = &in_v[i];
-    const struct cvtx *nxt = &in_v[(i + 1) % nv];
-    int in_c = cur->cz >= z_near;
-    int in_n = nxt->cz >= z_near;
-    if (in_c)
-      clp[nc++] = *cur;
-    if (in_c != in_n && nc < 31) {
-      float t = (z_near - cur->cz) / (nxt->cz - cur->cz);
-      struct cvtx m;
-      m.cx = cur->cx + (nxt->cx - cur->cx) * t;
-      m.cy = cur->cy + (nxt->cy - cur->cy) * t;
-      m.cz = z_near;
-      m.u  = cur->u  + (nxt->u  - cur->u)  * t;
-      m.v  = cur->v  + (nxt->v  - cur->v)  * t;
-      m.r  = cur->r  + (nxt->r  - cur->r)  * t;
-      m.g  = cur->g  + (nxt->g  - cur->g)  * t;
-      m.b  = cur->b  + (nxt->b  - cur->b)  * t;
-      clp[nc++] = m;
-    }
+  /* Clip in camera space, including the four viewport planes. Clamping each
+   * projected vertex separately distorts geometry and texture interpolation.
+   * Reject non-finite input before any float-to-int conversion in scan setup. */
+  struct cvtx work[2][40];
+  for (int i = 0; i < nv; i++) {
+    const struct cvtx *v = &in_v[i];
+    if (!isfinite(v->cx) || !isfinite(v->cy) || !isfinite(v->cz) ||
+        !isfinite(v->u) || !isfinite(v->v) || !isfinite(v->r) ||
+        !isfinite(v->g) || !isfinite(v->b))
+      return;
+    work[0][i] = *v;
   }
-  if (nc < 3)
-    return;
-
-  struct pvtx pv[32];
+  const double planes[5][4] = {
+    {0, 0, 1, -2.5},
+    {cb->focal_x, 0, cb->half_w, 0},
+    {-cb->focal_x, 0, cb->half_w, 0},
+    {0, cb->focal_y, cb->half_h, 0},
+    {0, -cb->focal_y, cb->half_h, 0}
+  };
+  int nc = nv, src = 0;
+  for (int p = 0; p < 5; p++, src ^= 1) {
+    int count = 0;
+    for (int i = 0; i < nc; i++) {
+      const struct cvtx *a = &work[src][i], *b = &work[src][(i + 1) % nc];
+      double da = planes[p][0]*a->cx + planes[p][1]*a->cy + planes[p][2]*a->cz + planes[p][3];
+      double db = planes[p][0]*b->cx + planes[p][1]*b->cy + planes[p][2]*b->cz + planes[p][3];
+      if (da >= 0) {
+        if (count == 40) return;
+        work[src ^ 1][count++] = *a;
+      }
+      if ((da >= 0) != (db >= 0)) {
+        if (count == 40) return;
+        double t = da / (da - db);
+        struct cvtx *m = &work[src ^ 1][count++];
+#define INTERP(field) m->field = (float)((1.0 - t)*a->field + t*b->field)
+        INTERP(cx); INTERP(cy); INTERP(cz); INTERP(u); INTERP(v);
+        INTERP(r); INTERP(g); INTERP(b);
+#undef INTERP
+      }
+    }
+    nc = count;
+    if (nc < 3) return;
+  }
+  const struct cvtx *clp = work[src];
+  struct pvtx pv[40];
   for (int i = 0; i < nc; i++) {
     float iz = 1.0f / clp[i].cz;
     pv[i].inv_z = iz;
     pv[i].sx = cb->half_w + clp[i].cx * cb->focal_x * iz;
     pv[i].sy = cb->half_h - clp[i].cy * cb->focal_y * iz;
-    /* Guard extreme off-screen projections against float overflow */
-    if (pv[i].sx < -16384.f) pv[i].sx = -16384.f;
-    if (pv[i].sx >  16384.f) pv[i].sx =  16384.f;
-    if (pv[i].sy < -16384.f) pv[i].sy = -16384.f;
-    if (pv[i].sy >  16384.f) pv[i].sy =  16384.f;
+    if (!isfinite(pv[i].sx) || !isfinite(pv[i].sy)) return;
+    /* Only roundoff remains after clipping; constrain before integer setup. */
+    pv[i].sx = fminf((float)c->w, fmaxf(0.f, pv[i].sx));
+    pv[i].sy = fminf((float)c->h, fmaxf(0.f, pv[i].sy));
     pv[i].uz = clp[i].u * iz;
     pv[i].vz = clp[i].v * iz;
     pv[i].rz = clp[i].r * iz;
@@ -658,10 +688,10 @@ void swat3_canvas_draw_gsm_world(struct swat3_canvas *c,
       const struct swat3_gsm_corner *cor = &gsm->corners[cs[k]];
       struct swat3_vec3 gp = gsm->pos[cor->pos_idx];
       float cx_m = 0.5f * (gsm->bmin.x + gsm->bmax.x);
-      float cy_m = 0.5f * (gsm->bmin.y + gsm->bmax.y);
+      float cz_m = 0.5f * (gsm->bmin.z + gsm->bmax.z);
       float lat = gp.x - cx_m;
-      float fwd = -(gp.y - cy_m);
-      float up  = (gp.z - gsm->bmin.z) * scale_y;
+      float fwd = -(gp.z - cz_m);
+      float up  = (gp.y - gsm->bmin.y) * scale_y;
       struct swat3_vec3 wp = {
         foot_pos.x + lat * rx + fwd * fx,
         foot_pos.y + up,
@@ -798,21 +828,29 @@ void swat3_canvas_blit_scaled(struct swat3_canvas *c,
                               const struct swat3_image *img,
                               int dx, int dy, int dw, int dh, int alpha_blend)
 {
-  if (!c || !img || !img->px || dw <= 0 || dh <= 0)
+  if (img) swat3_canvas_blit_region_scaled(c,img,0,0,img->w,img->h,dx,dy,dw,dh,alpha_blend);
+}
+
+void swat3_canvas_blit_region_scaled(struct swat3_canvas *c,
+                              const struct swat3_image *img,
+                              unsigned sx, unsigned sy, unsigned sw, unsigned sh,
+                              int dx, int dy, int dw, int dh, int alpha_blend)
+{
+  if (!c || !c->fb || !img || !img->px || dw <= 0 || dh <= 0 ||
+      !sw || !sh || sx>img->w || sy>img->h || sw>img->w-sx || sh>img->h-sy)
     return;
   int x0 = dx < 0 ? 0 : dx;
   int y0 = dy < 0 ? 0 : dy;
-  int x1 = dx + dw > (int)c->w ? (int)c->w : dx + dw;
-  int y1 = dy + dh > (int)c->h ? (int)c->h : dy + dh;
+  int64_t right = (int64_t)dx + dw, bottom = (int64_t)dy + dh;
+  int x1 = right > (int)c->w ? (int)c->w : (int)right;
+  int y1 = bottom > (int)c->h ? (int)c->h : (int)bottom;
   for (int py = y0; py < y1; py++) {
-    unsigned sy = (unsigned)(((py - dy) * (int)img->h) / dh);
-    if (sy >= img->h) sy = img->h - 1u;
-    const uint32_t *srow = img->px + (size_t)sy * img->w;
+    unsigned iy = sy + (unsigned)(((int64_t)py - dy) * sh / dh);
+    const uint32_t *srow = img->px + (size_t)iy * img->w;
     uint32_t *drow = c->fb + (size_t)py * c->w;
     for (int px = x0; px < x1; px++) {
-      unsigned sx = (unsigned)(((px - dx) * (int)img->w) / dw);
-      if (sx >= img->w) sx = img->w - 1u;
-      uint32_t sp = srow[sx];
+      unsigned ix = sx + (unsigned)(((int64_t)px - dx) * sw / dw);
+      uint32_t sp = srow[ix];
       drow[px] = alpha_blend ? blend_px(drow[px], sp) : (sp | 0xffu);
     }
   }
@@ -999,10 +1037,10 @@ static int write_png_chunk(FILE *fp, const char type[4],
   return fwrite(crc_b, 1, 4, fp) == 4 ? 0 : -1;
 }
 
-int swat3_write_png(const char *path, const uint32_t *rgba_px,
+int swat3_write_png_stream(FILE *fp, const uint32_t *rgba_px,
                     unsigned w, unsigned h)
 {
-  if (!path || !rgba_px || w == 0 || h == 0 || w > 4096 || h > 4096)
+  if (!fp || !rgba_px || w == 0 || h == 0 || w > 4096 || h > 4096)
     return -1;
 
   size_t raw_row = 1u + (size_t)w * 4u;
@@ -1055,11 +1093,6 @@ int swat3_write_png(const char *path, const uint32_t *rgba_px,
   put_be32(zbuf + zp, (s2 << 16) | s1);
   zp += 4u;
 
-  FILE *fp = fopen(path, "wb");
-  if (!fp) {
-    free(zbuf);
-    return -1;
-  }
   static const uint8_t sig[8] = { 0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a };
   uint8_t ihdr[13] = { 0 };
   put_be32(ihdr + 0, w);
@@ -1074,7 +1107,29 @@ int swat3_write_png(const char *path, const uint32_t *rgba_px,
       write_png_chunk(fp, "IEND", NULL, 0) != 0)
     rc = -1;
 
-  fclose(fp);
   free(zbuf);
+  return rc;
+}
+
+int swat3_write_png(const char *path, const uint32_t *rgba_px,
+                    unsigned w, unsigned h)
+{
+  if(!path||!rgba_px||!w||!h||w>4096||h>4096)return -1;
+  /* Encode beside the destination, then atomically replace it. All encoder,
+   * allocation and stream failures leave the previous capture untouched. */
+  size_t len=strlen(path);
+  if(len>SIZE_MAX-8)return -1;
+  char *pending=malloc(len+8);
+  if(!pending)return -1;
+  snprintf(pending,len+8,"%s.XXXXXX",path);
+  int fd=mkstemp(pending);
+  if(fd<0){free(pending);return -1;}
+  FILE *fp=fdopen(fd,"wb");
+  if(!fp){close(fd);unlink(pending);free(pending);return -1;}
+  int rc=swat3_write_png_stream(fp,rgba_px,w,h);
+  if(fclose(fp))rc=-1;
+  if(!rc&&rename(pending,path))rc=-1;
+  if(rc)unlink(pending);
+  free(pending);
   return rc;
 }

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 
 #include "core/log.h"
+#include "core/lsan.h"
 
 struct gles2_state {
   unsigned w, h;
@@ -47,6 +48,14 @@ static int gles2_draw(void *v, const struct swat3_scene *s)
                   "SDL_CreateTexture: %s", SDL_GetError());
         return -1;
       }
+      /* A framebuffer is an opaque replacement, including pixels whose
+       * source alpha happens to be zero. Never blend with the previous frame. */
+      if (SDL_SetTextureBlendMode(st->stream_tex, SDL_BLENDMODE_NONE) != 0)
+        return -1;
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+      if (SDL_SetTextureScaleMode(st->stream_tex, SDL_ScaleModeNearest) != 0)
+        return -1;
+#endif
     }
     void *dst_pixels = NULL;
     int pitch = 0;
@@ -117,20 +126,20 @@ static int gles2_present(void *v)
   return 0;
 }
 
-static void gles2_destroy(void *v)
+static void *gles2_teardown(void *v)
 {
   struct gles2_state *st = v;
   if (!st)
-    return;
+    return NULL;
   if (st->stream_tex)
     SDL_DestroyTexture(st->stream_tex);
-  if (st->ren)
-    SDL_DestroyRenderer(st->ren);
+  SDL_Renderer *ren = st->ren;
   free(st);
+  return ren;
 }
 
 const struct swat3_backend_ops swat3_gles2_ops = {
-  "gles2", gles2_draw, gles2_readback, gles2_present, gles2_destroy
+  "gles2", gles2_draw, gles2_readback, gles2_present, gles2_teardown
 };
 
 void *swat3_gles2_create(void *sdl_window, unsigned w, unsigned h)
@@ -143,9 +152,12 @@ void *swat3_gles2_create(void *sdl_window, unsigned w, unsigned h)
               "SDL build has no opengles2 render driver");
     return NULL;
   }
+  SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+  swat3_lsan_external_begin();
   SDL_Renderer *ren = SDL_CreateRenderer((SDL_Window *)sdl_window, idx, SDL_RENDERER_PRESENTVSYNC);
   if (!ren) /* Headless/older drivers may not expose swap interval support. */
     ren = SDL_CreateRenderer((SDL_Window *)sdl_window, idx, 0);
+  swat3_lsan_external_end();
   if (!ren) {
     swat3_log(SWAT3_LOG_WARN, "render/gles2",
               "opengles2 renderer unavailable: %s", SDL_GetError());
@@ -153,7 +165,9 @@ void *swat3_gles2_create(void *sdl_window, unsigned w, unsigned h)
   }
   struct gles2_state *st = calloc(1, sizeof *st);
   if (!st) {
+    swat3_lsan_external_begin();
     SDL_DestroyRenderer(ren);
+    swat3_lsan_external_end();
     return NULL;
   }
   st->w = w;

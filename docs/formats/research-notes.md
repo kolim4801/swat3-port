@@ -2,6 +2,15 @@
 
 Survey date: **2026-11-17**. Task: `MASTER-PLAN.md` §1.3 (FMT-0), checklist L1-0.
 
+**Correction from parity follow-up, 2026-11-17:** the original “no format
+documentation” conclusion below was too broad. [furrycat documents GSM](https://swat3.furrycat.net/gsm/gsm.html)
+and describes GSA in the [animation tooling reference](https://swat3.furrycat.net/gsm/gsmhacking.html).
+These are format authorities, not a full SWAT 3 decompilation. Repeated web and
+GitHub-specific searches did not identify a credible complete SWAT 3 port/decomp
+repository. This is a search result, not proof none exists. Only factual format
+notes were used; no community code or game assets were imported. See
+[model corrections](model-gsm-gsa.md) and [parity findings](parity-20261117.md).
+
 **Rules (binding):** this file contains *facts and links only* — names, dates, versions,
 URLs, licences — written in our own words from public sources. Nothing copied from game
 data, community tools, or decompiler output (AGENTS rule 1 / clean-room discipline,

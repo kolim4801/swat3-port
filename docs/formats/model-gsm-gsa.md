@@ -4,8 +4,8 @@
 3D characters (`SWATDATA/Characters/**/*.GSM`) and weapons/tactical items (`SWATDATA/Items/**/*.GSM`) use the `GSM` (`v0x0405`) skeletal/rigid mesh container; animations (`*.GSA`) use the `GSA` (`v0x0402`) bone keyframe container.
 
 ## `.gsm` Binary Layout (little-endian)
-1. **Header:** 16-byte format GUID (`72 f6 63 1e 5e 47 d2 11 87 99 00 20 af e6 36 ee`), `u16 version` (`0x0405`), `u32 flags`, `u16 root_name_len`, `char root_name[root_name_len]`.
-2. **Skeleton (`u32 nbones`):** Each bone stores `u16 name_len`, `char name[name_len]`, `i16 parent_idx` (`-1` for root), `f32 pos[3]`, `f32 quat[4]` (`x, y, z, w`), `u16 bone_meta`.
+1. **Header:** 16-byte format GUID, `u16 version` (`0x0405`), `u16 skeleton_count`, `u16 skeleton_id`, `u16 root_name_len`, then root name bytes.
+2. **Skeleton (`u16 nbones`):** Each bone stores `u16 bone_id`, `u16 name_len`, name bytes, `i16 parent_idx` (`-1` for root), `f32 pos[3]`, `f32 quat[4]` (`x, y, z, w`). The old reader consumed the next ID as trailing metadata; this happened to align sequential single-skeleton owner files, but is not a general layout specification.
 3. **Rigid Bone Vertex Ranges:** Sequence of 8-byte entries `(u16 bone_id, u16 start_vert, u32 vert_count)` while `bone_id < nbones`; skinned meshes terminate the table with a sentinel entry `bone_id == 0xeeee` carrying `(start_vert, blended_count)`.
 4. **Rigid 3D Positions:** `u16 npos_rigid`, followed by `npos_rigid * 12` bytes of bone-local `f32 x, y, z`.
 5. **Blended Skin Weights:** `u16 nblend`, `u32 blend_byte_len`, followed by `blend_byte_len` bytes (`nblend` records of `u16 nweights` + `nweights * (u16 rigid_pos_idx, f32 weight)`). Total model vertices `npos = npos_rigid + nblend`.
@@ -14,4 +14,85 @@
 8. **Triangles:** `u16 ntris`, followed by `ntris * 8` bytes of `(u16 c0, u16 c1, u16 c2, u16 tri_flags)`.
 9. **Material Triangle Groups:** `u16 nmat_groups`, followed by `nmat_groups * 8` bytes of `(u16 mat_id, u16 start_tri, u32 tri_count)`.
 10. **Vertex-Triangle Adjacency:** `u32 total_adj_u16s`, `u16 nlists`, followed by `nlists` variable-length lists (`u16 deg`, `deg * u16 tri_idx`).
-11. **Material & Texture Table:** `u16 nmats`, followed for each material by two `u16`-length-prefixed strings (`diffuse_path`, `env_path`; diffuse basenames resolve via VFS `.bmp`), material shading parameters, and named attachment grip points (`Grip1`..`Grip3`).
+11. **Textures:** `u16 ntextures`, then each `u16 path_length`, path bytes and two terminator bytes **outside** that length (confirmed on the owner's M4/officer assets). There is no second environment-path string.
+12. **Materials:** separate count and material records: ID, length-prefixed name, map count, pairs of map-type/texture-ID, then 59 bytes of shading properties. Map type 1 selects diffuse texture. Materials and textures are not interchangeable indices.
+
+## Authority and verified corrections (2026-11-17)
+
+[furrycat's GSM format documentation](https://swat3.furrycat.net/gsm/gsm.html)
+is the published format authority; no community implementation was imported.
+The GOG probes confirm separate texture/material tables. Left-handed rotations
+require conjugation for our column-vector matrices. Reconstructed characters
+are Y-up; the old world renderer incorrectly used Z as height.
+
+The previous 16-texture limit truncated the officer's 19-entry table. Capacity
+is now 64 and diffuse material references resolve through the full table.
+The reader supports the owner's sequential, parent-first single-skeleton layout;
+unsupported IDs/hierarchies are rejected. Material opacity requires further work.
+
+## GSA playback (2026-11-18)
+
+[furrycat's animation tooling documentation](https://swat3.furrycat.net/gsm/gsmhacking.html)
+describes animation events (`sound`, `itemsound`) and skeleton classes. The
+linked dedicated GSA page remains unavailable. The layout below was independently
+checked using private C probes on the owner's files, without importing any tool
+implementation or original code. All **855 GSA files / 14,123 frames** in the
+owner's Swatdata.res decode with exact end-of-stream consumption.
+
+- Header: 16-byte magic, little-endian version `0x0401` or `0x0402`, two opaque
+  bytes, `u16 fps`, two opaque bytes, then the GSM-style skeleton table. The
+  tested files have one skeleton. SWT/TAC/BF1 classes have 52/37/34 bones.
+- After the final bone: `u16 0xffff`, `u16 animated_count`, that many `u16` bone
+  IDs, then `u16 frame_count`. A zero animated count selects every bone.
+- Each frame: float position[3], orientation quaternion[4], root position[3],
+  then one float XYZW quaternion[4] for each animated bone, in track order.
+- Version 4.2 appends `u16 event_count` to each frame, then length-prefixed
+  event strings (`u16 length`, bytes including the observed NUL terminator).
+  Version 4.1 omits the entire event section. Events are validated/skipped;
+  animation-linked sound dispatch remains open.
+
+GSM now retains named bones, parent/local bind transforms, bone-local rigid
+vertices, vertex ownership and blend weights. Skinning recomputes rigid
+positions from the evaluated bone hierarchy before evaluating blended vertices.
+Shared bind meshes remain immutable. GSA playback overlays only named tracks,
+interpolating normalized quaternions along the short arc; endpoints clamp for
+one-shot clips and wrap for loops. Frame orientation applies at the root.
+Frame translation is left to deterministic locomotion; local root bob is visual.
+GSM local offsets preserve model proportions when applying animation rotations.
+
+The UI selects idle/walk from presentation position history, overlays rifle aim
+using pitch, plays handcuff motion for nearby restraint orders, and selects
+compliance, secured and death clips where available. It uses sim ticks for time,
+without writing to the sim or consuming its RNG. Tests assert exact bind-pose
+reconstruction, interpolation, weighted skinning, track isolation, visible
+walk/aim/cuff frame differences and unchanged replay digests. Missing installs
+still run synthetic decoder/skinning checks before reporting the integration skip.
+
+## Grip tables and transitions (seventh pass, 2026-11-18)
+
+Private C11 probes of the owner's models establish two consecutive tables after
+materials: item grips, then character grippers. Each has a little-endian `u16`
+count and records of `u16 name_length`, name bytes, twelve floats (three basis
+vectors and origin), then a `u16` parent bone. The three current character meshes
+have zero grips and three grippers; the M4 has two grips and zero grippers. The
+officer's Grip1 binds to right hand bone 28, Grip2 to left hand bone 9, and Grip3
+to spine bone 1. These are metadata observations, not original code.
+
+The reader retains bounded tables and validates names, finite transforms, bone
+indices and complete suffix consumption. Attachment evaluates the character's
+gripper through its current bone hierarchy, multiplies by the inverse of the
+item's bind-space grip, and transforms item vertices into character model space.
+World rendering retains the character's placement origin and bounds, avoiding
+item recentering. Held weapons follow idle/walk/aim poses; mesh assets remain
+immutable. Synthetic tests cover translation, hand rotation, invalid hierarchy,
+missing grips and singular transforms; owner-data tests require visible held
+weapon pixels and changes between walk and aim attachment poses.
+
+Class `*_data.dat` Transitions tables provide a default duration and exact
+clip-pair overrides. The presentation layer blends supported state transitions
+at fixed-tick elapsed times, with shortest-arc normalized quaternion blending.
+Synthetic rendered tests cover the switch boundary, exact duration deadline,
+same-tick redraw and unchanged sim hashes. Original scheduling, interrupted
+blends, aim transitions, takeout/putaway, holstered items, reload link/unlink
+events, per-NPC loadouts/skins and animation-linked sounds remain open. Static
+table durations and these regressions do not establish original visual timing.

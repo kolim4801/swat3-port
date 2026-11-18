@@ -9,6 +9,7 @@
 
 #include "core/core.h"
 #include "core/log.h"
+#include "core/lsan.h"
 #include "core/loop.h"
 #include "core/replay.h"
 #include "core/settings.h"
@@ -376,9 +377,11 @@ static void on_tick(void *ctx, uint64_t tickno)
     a->ui.nbtns = 0;
     swat3_input_clear();
   }
-  if (a->has_game)
+  if (a->has_game) {
     swat3_audio_update(a->audio, &a->sim, a->ui.screen == SWAT3_UI_IN_GAME,
                        a->ui.local_slot);
+    snprintf(a->ui.radio_caption,sizeof a->ui.radio_caption,"%s",swat3_audio_caption(a->audio));
+  }
 
   if (a->replay) {
     swat3_replay_mix_tick(&a->replay_hash, tickno, in.actions,
@@ -459,6 +462,7 @@ int main(int argc, char **argv)
   const char *join_spec = NULL;
   uint16_t host_port = 0;
   int start_fl = 0;
+  int lsan_check = 0;
   int has_wpn = 0;
   enum swat3_weapon_id wpn_id = SWAT3_WPN_M4A1;
   enum swat3_render_path path = SWAT3_RENDER_AUTO;
@@ -489,6 +493,8 @@ int main(int argc, char **argv)
     } else if (!strcmp(argv[i], "--weapon") && i + 1 < argc) {
       wpn_id = parse_wpn_name(argv[++i]);
       has_wpn = 1;
+    } else if (!strcmp(argv[i], "--lsan-check")) {
+      lsan_check = 1;
     } else if (!strcmp(argv[i], "--flashlight")) {
       start_fl = 1;
     } else if (!strcmp(argv[i], "--script") && i + 1 < argc) {
@@ -636,9 +642,13 @@ int main(int argc, char **argv)
   struct swat3_loop_callbacks cb = { &a, on_tick, on_render };
   if (a.has_game) {
     a.audio = swat3_audio_create(a.vfs);
+    /* Failed open selects audio_update's silent tick clock for captions. */
     (void)swat3_audio_open(a.audio);
     a.sim.sound_sink = swat3_audio_event;
     a.sim.sound_ctx = a.audio;
+    a.sim.scene_sink = swat3_audio_scene_event;
+    a.sim.scene_ready = swat3_audio_scene_ready;
+    a.sim.scene_ctx = a.audio;
     if (a.ui.screen == SWAT3_UI_IN_GAME && a.sim.radio_log[3][0])
       swat3_audio_event(a.audio, SWAT3_SA_RADIO, a.sim.player.pos, -1, a.sim.radio_log[3]);
   }
@@ -711,7 +721,13 @@ int main(int argc, char **argv)
     swat3_canvas_free(&a.canvas);
     swat3_vfs_destroy(a.vfs);
   }
-  swat3_renderer_destroy(a.ren);
+  struct swat3_renderer_present present = swat3_renderer_teardown(a.ren);
+  /* Drop presentation/sim roots as well as freeing their ownership above. */
+  swat3_platform_set_event_sink(NULL, NULL);
+  memset(&a, 0, sizeof a);
+  if (lsan_check) swat3_lsan_engine_check("swat3port");
+  swat3_renderer_destroy_present(&present);
+  swat3_platform_close_window();
   swat3_platform_shutdown();
   return rc == 0 ? 0 : 1;
 }

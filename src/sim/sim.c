@@ -208,6 +208,55 @@ static void try_load_gsm_asset(struct swat3_vfs *vfs, const char *name,
   }
 }
 
+static void load_character_anims(struct swat3_sim *sim)
+{
+  const struct swat3_gsm *meshes[]={&sim->gsm_officer,&sim->gsm_suspect,&sim->gsm_hostage};
+  for(int role=0;role<3;role++) {
+    unsigned bones=meshes[role]->nbones;
+    const char *prefix=bones==52?"SWT":bones==37?"TAC":bones==34?"BF1":NULL;
+    if(!prefix)continue;
+    const char *suffix[]={"Base_0","Move_F_Slow",bones==52?"Rifle_Aim_High":"Rifle_Aim",
+        "Rifle_Aim_Low", "Handcuffs_Use", "Comply", "Secure_Base_0", bones==52?"Base_Die":"Die_F"};
+    char names[SWAT3_CHAR_ANIM_COUNT][96];
+    for (int j=0;j<SWAT3_CHAR_ANIM_COUNT;j++)
+      snprintf(names[j],sizeof names[j],"%s_%s",prefix,suffix[j]);
+    char data_name[96];snprintf(data_name,sizeof data_name,"%s_data.dat",prefix);
+    uint8_t *data=NULL;size_t data_len=0;
+    if (!swat3_vfs_slurp_basename(sim->vfs,data_name,&data,&data_len)) {
+      struct swat3_dat_table table;
+      if (!swat3_fmt_parse_dat((const char *)data,data_len,&table)) {
+        /* The default establishes the table; exact pairs override it even
+         * if a mod places its default row after the pair-specific rows. */
+        for (int pass=0;pass<2;pass++) for (size_t r=0;r<table.nrows;r++) {
+          const struct swat3_dat_row *row=&table.rows[r];
+          if (!sm_ieq(row->block,"Transitions") || row->ncols!=3) continue;
+          int fallback=sm_ieq(row->cols[0],"default")&&sm_ieq(row->cols[1],"default");
+          if (fallback != (pass==0)) continue;
+          char *end=NULL;float seconds=strtof(row->cols[2],&end);
+          if (!end || end==row->cols[2] || *end || !isfinite(seconds) || seconds<0 || seconds>10) continue;
+          for (int from=0;from<SWAT3_CHAR_ANIM_COUNT;from++)
+            for (int to=0;to<SWAT3_CHAR_ANIM_COUNT;to++)
+              if (fallback || (sm_ieq(row->cols[0],names[from])&&sm_ieq(row->cols[1],names[to])))
+                sim->character_transitions[role][from][to]=seconds;
+        }
+        swat3_fmt_free_dat(&table);
+      }
+      free(data);
+    }
+    for(int j=0;j<SWAT3_CHAR_ANIM_COUNT;j++) {
+      if(bones==52&&(j==SWAT3_CHAR_COMPLY||j==SWAT3_CHAR_SECURED))continue;
+      if(bones!=52&&j==SWAT3_CHAR_CUFF)continue;
+      char name[96];snprintf(name,sizeof name,"%s_%s.GSA",prefix,suffix[j]);
+      uint8_t *buf=NULL;size_t len=0;
+      if(!swat3_vfs_slurp_basename(sim->vfs,name,&buf,&len)) {
+        struct swat3_gsa *a=&sim->character_anims[role][j];
+        if(!swat3_fmt_load_gsa(buf,len,a)&&a->nbones!=bones)swat3_fmt_free_gsa(a);
+        free(buf);
+      }
+    }
+  }
+}
+
 int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs)
 {
   if (!sim)
@@ -340,6 +389,8 @@ int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs)
   try_load_gsm_asset(vfs, "1911.GSM",      &sim->gsm_wpns[SWAT3_WPN_M1911],     &sim->has_gsm_wpn[SWAT3_WPN_M1911]);
   try_load_gsm_asset(vfs, "CLITE_GRN.GSM", &sim->gsm_wpns[SWAT3_WPN_FLASHBANG], &sim->has_gsm_wpn[SWAT3_WPN_FLASHBANG]);
 
+  load_character_anims(sim);
+
   return 0;
 }
 
@@ -356,6 +407,8 @@ void swat3_sim_shutdown(struct swat3_sim *sim)
     if (sim->has_gsm_wpn[i])
       swat3_fmt_free_gsm(&sim->gsm_wpns[i]);
   }
+  for(int role=0;role<3;role++)for(int j=0;j<SWAT3_CHAR_ANIM_COUNT;j++)
+    swat3_fmt_free_gsa(&sim->character_anims[role][j]);
   memset(sim, 0, sizeof *sim);
 }
 
@@ -450,6 +503,10 @@ int swat3_sim_load_mission(struct swat3_sim *sim, const char *map_or_idx)
       snprintf(o->name, sizeof o->name, "%s", onames[i]);
       o->pos = (struct swat3_vec3){ -40.f, 0.f, i == 0 ? -24.f : 24.f };
       o->health = 100;
+      o->active_wpn = sim->player.primary_wpn;
+      o->primary_wpn = sim->player.primary_wpn;
+      memcpy(o->mag_ammo, sim->player.mag_ammo, sizeof o->mag_ammo);
+      memcpy(o->reserve_ammo, sim->player.reserve_ammo, sizeof o->reserve_ammo);
     }
     struct swat3_npc *sus = &sim->npcs[sim->nnpcs++];
     sus->active = 1;
@@ -601,6 +658,10 @@ int swat3_sim_load_mission(struct swat3_sim *sim, const char *map_or_idx)
     }
     o->yaw_rad = sim->player.yaw_rad;
     o->health = 100;
+    o->active_wpn = sim->player.primary_wpn;
+    o->primary_wpn = sim->player.primary_wpn;
+    memcpy(o->mag_ammo, sim->player.mag_ammo, sizeof o->mag_ammo);
+    memcpy(o->reserve_ammo, sim->player.reserve_ammo, sizeof o->reserve_ammo);
   }
 
   /* Spawn char_start entities + populate interior cells for full CQB sweep */
@@ -837,10 +898,59 @@ void swat3_sim_deploy_flashbang(struct swat3_sim *sim)
   swat3_ai_notify_event(sim, SWAT3_SA_FLASHBANG, bpos);
 }
 
+/* Presentation observation of the same pose/occlusion used by gameplay. This
+ * does not change the raycast result, consume RNG, or alter an interaction. */
+static void notify_trigger_ray(struct swat3_sim *sim,struct swat3_vec3 eye,
+                                float yaw,float pitch,float limit,unsigned cause)
+{
+  if(!sim->scene_sink||sim->loaded!=1)return;
+  float origin[3]={eye.x,eye.y,eye.z};
+  float cp=cosf(pitch),dir[3]={cosf(yaw)*cp,sinf(pitch),sinf(yaw)*cp};
+  int nearest=-1;float distance=limit;
+  for(uint32_t i=0;i<sim->scn.nentities;i++) {
+    const struct swat3_scn_entity *e=&sim->scn.entities[i];
+    const char *cls=swat3_scn_ent_get(e,"classname"),*flags=swat3_scn_ent_get(e,"spawnflags");
+    if((!sm_ieq(cls,"Trigger")&&!sm_ieq(cls,"Trigger_Device"))||!flags||
+       e->model_idx<=0||(uint32_t)e->model_idx>sim->scn.nsubmodels)continue;
+    char *end;unsigned long bits=strtoul(flags,&end,10);
+    while(*end==' '||*end=='\t')end++;
+    if(end==flags||*end||*flags=='-'||bits>0x7fffffffUL||!(bits&cause))continue;
+    const struct swat3_scn_submodel *m=&sim->scn.submodels[e->model_idx-1];
+    float low[3]={m->bmin.x,m->bmin.y,m->bmin.z},high[3]={m->bmax.x,m->bmax.y,m->bmax.z};
+    float enter=0,leave=distance;int intersects=1;
+    for(int axis=0;axis<3;axis++) {
+      if(!isfinite(low[axis])||!isfinite(high[axis])||low[axis]>high[axis]){intersects=0;break;}
+      if(fabsf(dir[axis])<1e-6f) {
+        if(origin[axis]<low[axis]||origin[axis]>high[axis]){intersects=0;break;}
+      } else {
+        float a=(low[axis]-origin[axis])/dir[axis],b=(high[axis]-origin[axis])/dir[axis];
+        if(a>b){float swap=a;a=b;b=swap;}
+        enter=fmaxf(enter,a);leave=fminf(leave,b);
+        if(enter>leave){intersects=0;break;}
+      }
+    }
+    if(intersects&&(nearest<0||enter<distance)) {
+      if(sim->scene_ready&&!sim->scene_ready(sim->scene_ctx,i,cause,sim->tick))continue;
+      nearest=(int)i;distance=enter;
+    }
+  }
+  if(nearest>=0)sim->scene_sink(sim->scene_ctx,(uint32_t)nearest,cause);
+}
+
+static void notify_trigger_use(struct swat3_sim *sim,struct swat3_vec3 pos,float yaw,float pitch,float height)
+{
+  if(!sim->scene_sink)return;
+  pos.y+=height;float distance=125;
+  (void)swat3_sim_raycast_pose(sim,pos,yaw,pitch,distance,NULL,&distance);
+  notify_trigger_ray(sim,pos,yaw,pitch,distance,16);
+}
+
 void swat3_sim_use_interact(struct swat3_sim *sim)
 {
   if (!sim)
     return;
+  notify_trigger_use(sim,sim->player.pos,sim->player.yaw_rad,sim->player.pitch_rad,
+                     sim->player.crouched?38:60);
   /* 1. Restrain nearby surrendering suspect/hostage */
   for (size_t i = 0; i < sim->nnpcs; i++) {
     struct swat3_npc *n = &sim->npcs[i];
@@ -898,6 +1008,7 @@ void swat3_sim_issue_command(struct swat3_sim *sim, enum swat3_elem_cmd cmd)
   if (!sim || cmd < 0 || cmd >= SWAT3_CMD_COUNT)
     return;
   sim->active_cmd = cmd;
+  sim->command_generation++;
   sim->cmd_target.x = sim->player.pos.x + cosf(sim->player.yaw_rad) * 165.0f;
   sim->cmd_target.y = sim->player.pos.y;
   sim->cmd_target.z = sim->player.pos.z + sinf(sim->player.yaw_rad) * 165.0f;
@@ -1164,6 +1275,7 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
           sim->score.officers_down++;
       }
     }
+    notify_trigger_ray(sim,eye,sim->player.yaw_rad,sim->player.pitch_rad,hit_dist,8);
   }
 
 step_world:
@@ -1266,6 +1378,14 @@ void swat3_sim_mix_replay(const struct swat3_sim *sim, struct swat3_replay *r)
     swat3_replay_mix_f32(r, 0x27, sim->npcs[i].pos.x);
     swat3_replay_mix_f32(r, 0x28, sim->npcs[i].pos.z);
     swat3_replay_mix_f32(r, 0x29, sim->npcs[i].yaw_rad);
+    swat3_replay_mix_i32(r, 0x2b, sim->npcs[i].active_wpn);
+    swat3_replay_mix_i32(r, 0x2c, sim->npcs[i].primary_wpn);
+    for(int w=0;w<SWAT3_WPN_COUNT;w++) {
+      swat3_replay_mix_i32(r, 0x2d, sim->npcs[i].mag_ammo[w]);
+      swat3_replay_mix_i32(r, 0x2e, sim->npcs[i].reserve_ammo[w]);
+    }
+    swat3_replay_mix_i32(r, 0x2f, sim->npcs[i].reload_ticks);
+    swat3_replay_mix_i32(r, 0x30, sim->npcs[i].health);
   }
   for (size_t d = 0; d < sim->ndoors; d++)
     swat3_replay_mix_f32(r, 0x2a, sim->doors[d].open_deg);
@@ -1273,6 +1393,7 @@ void swat3_sim_mix_replay(const struct swat3_sim *sim, struct swat3_replay *r)
 
 static void npc_use_interact(struct swat3_sim *sim, struct swat3_npc *o)
 {
+  notify_trigger_use(sim,o->pos,o->yaw_rad,o->pitch_rad,58);
   for (size_t i = 0; i < sim->nnpcs; i++) {
     struct swat3_npc *n = &sim->npcs[i];
     if (!n->active || n->role == SWAT3_ROLE_OFFICER ||
@@ -1328,6 +1449,17 @@ void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
       const struct swat3_input_state *ci = &slots[slot_id];
       uint32_t pressed = ci->actions & ~sim->slot_prev_actions[slot_id];
       sim->slot_prev_actions[slot_id] = ci->actions;
+      if(pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_SWAP_WEAPON))
+        o->active_wpn=o->active_wpn==SWAT3_WPN_M1911?o->primary_wpn:SWAT3_WPN_M1911;
+      enum swat3_weapon_id w=o->active_wpn;
+      if((pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_RELOAD))&&
+         !o->reload_ticks&&o->reserve_ammo[w]>0)o->reload_ticks=28;
+      if(o->reload_ticks>0&&!--o->reload_ticks) {
+        int cap=(w==SWAT3_WPN_BENELLI||w==SWAT3_WPN_M1911)?8:30;
+        int need=cap-o->mag_ammo[w];
+        if(need>o->reserve_ammo[w])need=o->reserve_ammo[w];
+        if(need>0){o->mag_ammo[w]+=need;o->reserve_ammo[w]-=need;}
+      }
 
       o->yaw_rad   -= ci->look_dx * 0.0045f;
       o->pitch_rad -= ci->look_dy * 0.0040f;
@@ -1354,13 +1486,17 @@ void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
         npc_use_interact(sim, o);
       if (pressed & (SWAT3_ACTION_BIT(SWAT3_ACTION_ORDER_WHEEL) | SWAT3_ACT_EXT_SHOUT))
         swat3_ai_notify_event(sim, SWAT3_SA_SHOUT, o->pos);
-      if (pressed & SWAT3_ACT_EXT_FLASHBANG)
+      if ((pressed & SWAT3_ACT_EXT_FLASHBANG)&&o->mag_ammo[SWAT3_WPN_FLASHBANG]>0) {
+        o->mag_ammo[SWAT3_WPN_FLASHBANG]--;
         swat3_ai_notify_event(sim, SWAT3_SA_FLASHBANG, o->pos);
+      }
 
-      if ((ci->actions & SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE)) && o->fire_cooldown == 0) {
+      if ((ci->actions & SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE)) && o->fire_cooldown == 0 &&
+          !o->reload_ticks&&o->mag_ammo[w]>0) {
+        o->mag_ammo[w]--;
         o->fire_cooldown = 6;
         swat3_sim_emit_sound(sim, SWAT3_SA_GUNSHOT_UNSUPPRESSED, o->pos,
-                              SWAT3_WPN_M4A1, NULL);
+                              w, NULL);
         struct swat3_vec3 o_eye = { o->pos.x, o->pos.y + 58.f, o->pos.z };
         int hit = -1;
         float hd = 0.f;
@@ -1372,6 +1508,7 @@ void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
             sim->npcs[hit].state = SWAT3_NPC_INCAPACITATED;
           }
         }
+        notify_trigger_ray(sim,o_eye,o->yaw_rad,o->pitch_rad,hd,8);
       }
       if (o->fire_cooldown > 0)
         o->fire_cooldown--;
@@ -1493,6 +1630,13 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
     if (n->health < 0) n->health = 0;
     else if (n->health > 200) n->health = 200;
     if (n->fire_cooldown < 0) n->fire_cooldown = 0;
+    if ((unsigned)n->active_wpn >= SWAT3_WPN_COUNT)n->active_wpn=SWAT3_WPN_M4A1;
+    if ((unsigned)n->primary_wpn >= SWAT3_WPN_COUNT)n->primary_wpn=SWAT3_WPN_M4A1;
+    if (n->reload_ticks < 0)n->reload_ticks=0;
+    for(int w=0;w<SWAT3_WPN_COUNT;w++) {
+      if(n->mag_ammo[w]<0)n->mag_ammo[w]=0;
+      if(n->reserve_ammo[w]<0)n->reserve_ammo[w]=0;
+    }
   }
 
   sim->ndrops = snap->ndrops <= SWAT3_MAX_DROPS ? snap->ndrops : SWAT3_MAX_DROPS;

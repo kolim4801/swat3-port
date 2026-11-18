@@ -110,6 +110,22 @@ struct swat3_gsm_corner {
   uint16_t pos_idx;
   uint16_t uv_idx;
 };
+#define SWAT3_MAX_BONES 256
+struct swat3_bone {
+  char name[64];
+  int16_t parent;
+  struct swat3_vec3 pos;
+  float quat[4];
+};
+struct swat3_bone_pose {
+  struct swat3_vec3 pos;
+  float quat[4];
+};
+struct swat3_gsm_grip {
+  char name[64];
+  float axes[12]; /* three basis vectors, then origin; bone-local */
+  uint16_t bone;
+};
 struct swat3_gsm {
   char root_name[32];
   uint32_t nbones, npos, nuvs, ncorners, ntris, ntex;
@@ -117,11 +133,46 @@ struct swat3_gsm {
   struct swat3_vec2 *uvs;
   struct swat3_gsm_corner *corners;
   struct swat3_gsm_tri *tris;
-  char tex_names[16][64]; /* basenames indexed by mat_id */
+  char tex_names[64][64]; /* diffuse basenames indexed by material ID */
   struct swat3_vec3 bmin, bmax;
+  struct swat3_bone *bones;
+  uint32_t nrigid;
+  struct swat3_vec3 *local_pos;
+  uint16_t *vertex_bone;
+  uint8_t *blend_stream;
+  size_t blend_size;
+  uint16_t ngrips, ngrippers;
+  struct swat3_gsm_grip *grips, *grippers;
 };
 int swat3_fmt_load_gsm(const uint8_t *buf, size_t len, struct swat3_gsm *out);
 void swat3_fmt_free_gsm(struct swat3_gsm *m);
+/* Presentation only: caller owns the pose/output; shared bind mesh is immutable. */
+void swat3_gsm_bind_pose(const struct swat3_gsm *m, struct swat3_bone_pose *pose);
+int swat3_gsm_skin(const struct swat3_gsm *m, const struct swat3_bone_pose *pose,
+                    struct swat3_vec3 *positions, size_t capacity);
+/* Align an item's named grip with the character's evaluated gripper.
+ * Output stays in character model space; shared meshes remain immutable. */
+int swat3_gsm_attach(const struct swat3_gsm *character,
+                      const struct swat3_bone_pose *pose,
+                      const struct swat3_gsm *item, const char *grip,
+                      struct swat3_vec3 *positions, size_t capacity);
+
+struct swat3_gsa_frame {
+  struct swat3_vec3 position, root_position;
+  float orientation[4];
+};
+struct swat3_gsa {
+  uint16_t nbones, ntracks, nframes, fps;
+  struct swat3_bone *bones;
+  uint16_t *tracks;
+  struct swat3_gsa_frame *frames;
+  float *rotations; /* frame-major, ntracks XYZW quaternions per frame */
+};
+int swat3_fmt_load_gsa(const uint8_t *buf, size_t len, struct swat3_gsa *out);
+void swat3_fmt_free_gsa(struct swat3_gsa *a);
+/* Overlay only named tracks on an existing pose, for locomotion + upper body. */
+int swat3_gsa_sample(const struct swat3_gsa *a, const struct swat3_gsm *m,
+                      double seconds, int loop, struct swat3_bone_pose *pose);
 
 /* ---- FMT-6: .cmp (DNSE) & .wav 16-bit mono PCM audio -------------------- */
 struct swat3_pcm {

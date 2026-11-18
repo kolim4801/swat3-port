@@ -31,11 +31,12 @@ struct swat3_camera {
 };
 
 /* Texture cache backed by VFS */
-#define SWAT3_TEX_CACHE_MAX 256
+#define SWAT3_TEX_CACHE_MAX 1024
 struct swat3_tex_entry {
-  char name[64];
+  char name[128]; /* Shell paths exceed 63 bytes; never truncate cache keys. */
   struct swat3_image img;
   int loaded;
+  int colorkey_mode;
 };
 struct swat3_tex_cache {
   struct swat3_vfs *vfs;
@@ -96,10 +97,18 @@ void swat3_canvas_stroke_rect(struct swat3_canvas *c, int x, int y, int w, int h
 void swat3_canvas_blit_scaled(struct swat3_canvas *c,
                               const struct swat3_image *img,
                               int dx, int dy, int dw, int dh, int alpha_blend);
+void swat3_canvas_blit_region_scaled(struct swat3_canvas *c,
+                              const struct swat3_image *img,
+                              unsigned sx, unsigned sy, unsigned sw, unsigned sh,
+                              int dx, int dy, int dw, int dh, int alpha_blend);
 void swat3_canvas_draw_text(struct swat3_canvas *c, int x, int y, int scale,
                             uint32_t rgba, const char *text);
 
 /* Lossless PNG writer (pure C11, zero external libraries) */
+#include <stdio.h>
+/* Writes to an already-open stream; caller owns and closes the stream. */
+int swat3_write_png_stream(FILE *fp, const uint32_t *rgba_px,
+                           unsigned w, unsigned h);
 int swat3_write_png(const char *path, const uint32_t *rgba_px,
                     unsigned w, unsigned h);
 

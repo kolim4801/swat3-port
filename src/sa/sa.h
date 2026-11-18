@@ -55,7 +55,9 @@ struct swat3_sa_hearing {
 };
 
 struct swat3_sa_voice {
+  uint64_t generation; /* Changes on every slot reuse, including voice stealing. */
   int active;
+  int loop;
   const int16_t *pcm;
   size_t nsamples;
   size_t cursor;

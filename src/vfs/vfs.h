@@ -32,12 +32,22 @@ int swat3_vfs_mount_gamedata(struct swat3_vfs *v, const char *gamedata_dir);
  * for text convenience). Caller frees *out_buf. Returns 0 on success, -1 if missing/corrupt. */
 int swat3_vfs_slurp(struct swat3_vfs *v, const char *vpath,
                     uint8_t **out_buf, size_t *out_len);
+/* Resolve repeated data/mission*.dat names only inside <map>.zip. */
+int swat3_vfs_slurp_mission(struct swat3_vfs *v, const char *map,
+                            const char *vpath, uint8_t **out_buf, size_t *out_len);
 
 /* Look up by basename (e.g. "a_kitstucco.bmp" or "missiona.scn"), optionally
  * matching extension-insensitively when vbase has no extension (tries .bmp,
  * .tga). Highest-priority mount wins. Returns 0 on hit. */
 int swat3_vfs_slurp_basename(struct swat3_vfs *v, const char *basename,
                              uint8_t **out_buf, size_t *out_len);
+/* Audio basenames honor loose/mod/core overrides but exclude other missions. */
+int swat3_vfs_slurp_audio(struct swat3_vfs *v, const char *map,
+                           const char *basename, uint8_t **out_buf, size_t *out_len);
+/* Bound both archive scratch and encoded output before allocation. */
+int swat3_vfs_slurp_audio_limit(struct swat3_vfs *v, const char *map,
+                           const char *basename, size_t limit,
+                           uint8_t **out_buf, size_t *out_len);
 
 /* Pure RFC 1951 raw Deflate decompressor (exposed for unit tests). */
 int swat3_vfs_inflate(const uint8_t *src, size_t src_len,

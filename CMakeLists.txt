@@ -13,6 +13,7 @@ option(SWAT3_SANITIZE "ASan+UBSan" OFF)
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
   if(SWAT3_SANITIZE)
+    add_compile_definitions(SWAT3_LSAN=1)
     add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
     add_link_options(-fsanitize=address,undefined)
   endif()
@@ -32,6 +33,8 @@ target_sources(swat3_core PRIVATE
   src/core/log.c src/core/settings.c src/core/loop.c src/core/replay.c)
 target_link_libraries(swat3_vfs PUBLIC swat3_core)
 target_link_libraries(swat3_fmt PUBLIC m)
+target_sources(swat3_fmt PRIVATE src/fmt/stream.c)
+target_sources(swat3_fmt PRIVATE src/fmt/stream.c)
 target_link_libraries(swat3_platform PUBLIC PkgConfig::SDL2 swat3_core)
 
 target_sources(swat3_render PRIVATE
@@ -40,7 +43,7 @@ target_link_libraries(swat3_render PUBLIC swat3_fmt swat3_vfs m
   PRIVATE PkgConfig::SDL2 swat3_core)
 
 target_link_libraries(swat3_sa PUBLIC swat3_fmt m)
-add_library(swat3_audio STATIC src/sa/audio.c)
+add_library(swat3_audio STATIC src/sa/audio.c src/sa/dialog.c src/sa/music.c)
 target_include_directories(swat3_audio PUBLIC src)
 target_link_libraries(swat3_audio PUBLIC swat3_sim swat3_sa swat3_vfs swat3_core PkgConfig::SDL2)
 target_link_libraries(swat3_sim PUBLIC swat3_sa swat3_ai swat3_fmt swat3_vfs swat3_input swat3_core m)

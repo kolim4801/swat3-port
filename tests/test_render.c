@@ -13,6 +13,8 @@
 #include <string.h>
 
 #include "render/render.h"
+#include "render/raster3d.h"
+#include "core/lsan.h"
 
 #define CHECK(cond) do { if (!(cond)) { \
   fprintf(stderr, "FAIL %s:%d [%s]: %s\n", __FILE__, __LINE__, g_ctx, #cond); \
@@ -66,8 +68,20 @@ static int check_pattern(const uint32_t *fb, unsigned w, unsigned h)
   return 0;
 }
 
-int main(void)
+/* Return before scanning so stale engine pointers in exercise stack frames
+ * cannot keep a broken teardown's allocations reachable. */
+static int exercise(SDL_Window **windows, struct swat3_renderer_present *present)
 {
+  /* Cropped strip sampling, clipping and invalid source regions. */
+  struct swat3_canvas crop;CHECK(swat3_canvas_init(&crop,4,2)==0);
+  uint32_t strip[]={0xff0000ff,0xff0000ff,0x00ff00ff,0x0000ffff};
+  struct swat3_image image_strip={4,1,strip};
+  swat3_canvas_clear(&crop,0x112233ff);
+  swat3_canvas_blit_region_scaled(&crop,&image_strip,2,0,2,1,-2,0,4,2,0);
+  CHECK(crop.fb[0]==0x0000ffff&&crop.fb[1]==0x0000ffff&&crop.fb[2]==0x112233ff);
+  swat3_canvas_blit_region_scaled(&crop,&image_strip,3,0,2,1,0,0,4,2,0);
+  CHECK(crop.fb[0]==0x0000ffff&&crop.fb[2]==0x112233ff);
+  swat3_canvas_free(&crop);
   static const struct {
     unsigned w, h;
   } k_res[] = { { 640, 480 }, { 800, 600 } };
@@ -121,9 +135,11 @@ int main(void)
       snprintf(ctx, sizeof ctx, "%s %ux%u", want_name[p], w, h);
       g_ctx = ctx;
 
+      swat3_lsan_external_begin();
       SDL_Window *win = SDL_CreateWindow(
           "swat3port-testpattern", 0, 0, (int)w, (int)h,
           SDL_WINDOW_HIDDEN | SDL_WINDOW_OPENGL);
+      swat3_lsan_external_end();
       CHECK(win != NULL);
       struct swat3_renderer *ren =
           swat3_renderer_create(paths[p], win, w, h);
@@ -135,14 +151,65 @@ int main(void)
       CHECK(swat3_renderer_readback(ren, fb, maxpx) == 0);
       CHECK(check_pattern(fb, w, h) == 0);
       CHECK(swat3_renderer_present(ren) == 0);
-      swat3_renderer_destroy(ren);
-      SDL_DestroyWindow(win);
+      /* Moving streamed framebuffer: exercise row pitch, RGBA channel order,
+       * complete replacement after present, and alpha-independent RGB. The
+       * original test-pattern only exercised SDL rectangles, never uploads. */
+      for (unsigned frame = 0; frame < 8; frame++) {
+        for (unsigned y = 0; y < h; y++) {
+          for (unsigned x = 0; x < w; x++) {
+            unsigned red = (x + frame * 37u) & 255u;
+            unsigned green = (y + frame * 53u) & 255u;
+            unsigned blue = ((x ^ y) + frame * 71u) & 255u;
+            fb[(size_t)y*w+x] = red<<24 | green<<16 | blue<<8 | ((x + frame) & 255u);
+          }
+        }
+        s.fb = fb;
+        CHECK(swat3_renderer_draw(ren, &s) == 0);
+        CHECK(swat3_renderer_readback(ren, fb2, maxpx) == 0);
+        for (size_t i = 0; i < (size_t)w*h; i++)
+          CHECK((fb[i] >> 8) == (fb2[i] >> 8));
+        CHECK(swat3_renderer_present(ren) == 0);
+      }
+      /* The production GL path also owns a CPU canvas and decoded cache.
+       * Exercise their allocations, then free them before the strict check. */
+      struct swat3_canvas canvas;
+      struct swat3_tex_cache cache;
+      CHECK(swat3_canvas_init(&canvas, w, h) == 0);
+      swat3_tex_cache_init(&cache, NULL);
+      const struct swat3_image *image = swat3_tex_cache_get(&cache, "synthetic", 0);
+      CHECK(image && image->px);
+      swat3_canvas_blit_scaled(&canvas, image, 0, 0, (int)w, (int)h, 0);
+      s.fb = canvas.fb;
+      CHECK(swat3_renderer_draw(ren, &s) == 0);
+      CHECK(swat3_renderer_readback(ren, fb2, maxpx) == 0);
+      CHECK(memcmp(canvas.fb, fb2, (size_t)w * h * sizeof *fb2) == 0);
+      CHECK(swat3_renderer_present(ren) == 0);
+      swat3_tex_cache_free(&cache);
+      swat3_canvas_free(&canvas);
+      windows[p * nres + r] = win;
+      present[p * nres + r] = swat3_renderer_teardown(ren);
     }
   }
-  SDL_Quit();
-
   free(fb);
   free(fb2);
-  puts("test_render OK");
   return 0;
+}
+
+int main(void)
+{
+  SDL_Window *windows[6] = { NULL };
+  struct swat3_renderer_present present[6] = { { NULL } };
+  int rc = exercise(windows, present);
+  if (!rc) swat3_lsan_engine_check("test_render");
+  for (size_t i = 0; i < 6; i++) {
+    swat3_renderer_destroy_present(&present[i]);
+    /* SDL cleanup is idempotent; the token no longer owns the renderer. */
+    swat3_renderer_destroy_present(&present[i]);
+    swat3_lsan_external_begin();
+    SDL_DestroyWindow(windows[i]);
+    swat3_lsan_external_end();
+  }
+  SDL_Quit();
+  if (!rc) puts("test_render OK");
+  return rc;
 }

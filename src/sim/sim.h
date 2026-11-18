@@ -55,6 +55,12 @@ enum swat3_npc_state {
   SWAT3_NPC_INCAPACITATED
 };
 
+enum swat3_character_anim {
+  SWAT3_CHAR_IDLE, SWAT3_CHAR_WALK, SWAT3_CHAR_AIM_HIGH, SWAT3_CHAR_AIM_LOW,
+  SWAT3_CHAR_CUFF, SWAT3_CHAR_COMPLY, SWAT3_CHAR_SECURED, SWAT3_CHAR_DIE,
+  SWAT3_CHAR_ANIM_COUNT
+};
+
 enum swat3_elem_cmd {
   SWAT3_CMD_FALL_IN = 0,
   SWAT3_CMD_MOVE_CLEAR,
@@ -104,6 +110,12 @@ struct swat3_npc {
   int reported_toc;
   int fire_cooldown;
   int human_controlled;
+  /* Each co-op officer owns its kit; lead inventory is never used for HUD. */
+  enum swat3_weapon_id active_wpn;
+  enum swat3_weapon_id primary_wpn;
+  int mag_ammo[SWAT3_WPN_COUNT];
+  int reserve_ammo[SWAT3_WPN_COUNT];
+  int reload_ticks;
 };
 
 struct swat3_dropped_evidence {
@@ -169,6 +181,13 @@ struct swat3_sim {
   void (*sound_sink)(void *ctx, enum swat3_sa_event_kind kind,
                      struct swat3_vec3 pos, int weapon, const char *radio);
   void *sound_ctx;
+  /* One-way trigger observations (FGD shot/use/toolkit bits), presentation only. */
+  void (*scene_sink)(void *ctx, uint32_t entity, unsigned cause);
+  /* Optional read-only scheduler filter, excluded from canonical sim state. */
+  int (*scene_ready)(void *ctx, uint32_t entity, unsigned cause, uint64_t tick);
+  void *scene_ctx;
+  /* Presentation order identity, excluded from snapshots and replay hashes. */
+  uint64_t command_generation;
   struct swat3_vfs *vfs;
   size_t nmissions;
   struct swat3_mission_entry missions[SWAT3_MAX_MISSIONS];
@@ -209,6 +228,9 @@ struct swat3_sim {
   struct swat3_gsm gsm_wpns[SWAT3_WPN_COUNT];
   int has_gsm_officer, has_gsm_suspect, has_gsm_hostage;
   int has_gsm_wpn[SWAT3_WPN_COUNT];
+  /* Read-only presentation assets, excluded from canonical replay state. */
+  struct swat3_gsa character_anims[3][SWAT3_CHAR_ANIM_COUNT];
+  float character_transitions[3][SWAT3_CHAR_ANIM_COUNT][SWAT3_CHAR_ANIM_COUNT];
 };
 
 void swat3_sim_emit_sound(struct swat3_sim *sim, enum swat3_sa_event_kind kind,

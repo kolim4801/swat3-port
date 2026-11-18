@@ -561,10 +561,10 @@ int swat3_vfs_mount_gamedata(struct swat3_vfs *v, const char *gamedata_dir)
   return mounted > 0 ? 0 : -1;
 }
 
-static int extract_zip_entry(struct vfs_mount *m, const struct zip_entry *e,
-                             uint8_t **out_buf, size_t *out_len)
+static int extract_zip_entry_limit(struct vfs_mount *m, const struct zip_entry *e,
+                             uint8_t **out_buf, size_t *out_len, size_t limit)
 {
-  if (e->uncomp_sz > 128u * 1024u * 1024u || e->comp_sz > 128u * 1024u * 1024u)
+  if (e->uncomp_sz > limit || e->comp_sz > limit)
     return -1;
   uint8_t lhdr[30];
   if (mread(m, e->lhdr_off, lhdr, 30) != 0 || rd32(lhdr) != 0x04034b50u)
@@ -608,9 +608,15 @@ static int extract_zip_entry(struct vfs_mount *m, const struct zip_entry *e,
   return 0;
 }
 
+static int extract_zip_entry(struct vfs_mount *m, const struct zip_entry *e,
+                             uint8_t **out_buf, size_t *out_len)
+{
+  return extract_zip_entry_limit(m,e,out_buf,out_len,128u*1024u*1024u);
+}
+
 /* Case-insensitive recursive step over a loose directory for a normalized vpath. */
-static int slurp_loose_ci(const char *cur_dir, const char *rem,
-                          uint8_t **out_buf, size_t *out_len)
+static int slurp_loose_ci_limit(const char *cur_dir, const char *rem,
+                          uint8_t **out_buf, size_t *out_len, size_t limit)
 {
   const char *slash = strchr(rem, 47);
   size_t seg_len = slash ? (size_t)(slash - rem) : strlen(rem);
@@ -634,13 +640,13 @@ static int slurp_loose_ci(const char *cur_dir, const char *rem,
     char next[1024];
     snprintf(next, sizeof next, "%s/%s", cur_dir, de->d_name);
     if (slash) {
-      rc = slurp_loose_ci(next, slash + 1, out_buf, out_len);
+      rc = slurp_loose_ci_limit(next, slash + 1, out_buf, out_len,limit);
     } else {
       FILE *f = fopen(next, "rb");
       if (f) {
         if (fseek(f, 0, SEEK_END) == 0) {
           long sz = ftell(f);
-          if (sz >= 0 && sz <= 128L * 1024L * 1024L &&
+          if (sz >= 0 && (unsigned long)sz <= limit &&
               fseek(f, 0, SEEK_SET) == 0) {
             uint8_t *buf = malloc((size_t)sz + 1u);
             if (buf && (sz == 0 || fread(buf, 1, (size_t)sz, f) == (size_t)sz)) {
@@ -661,6 +667,12 @@ static int slurp_loose_ci(const char *cur_dir, const char *rem,
   }
   closedir(d);
   return rc;
+}
+
+static int slurp_loose_ci(const char *cur_dir, const char *rem,
+                          uint8_t **out_buf, size_t *out_len)
+{
+  return slurp_loose_ci_limit(cur_dir,rem,out_buf,out_len,128u*1024u*1024u);
 }
 
 int swat3_vfs_slurp(struct swat3_vfs *v, const char *vpath,
@@ -687,6 +699,26 @@ int swat3_vfs_slurp(struct swat3_vfs *v, const char *vpath,
   return -1;
 }
 
+int swat3_vfs_slurp_mission(struct swat3_vfs *v, const char *map,
+                            const char *vpath, uint8_t **out_buf, size_t *out_len)
+{
+  if (!v || !map || !vpath || !out_buf || !out_len) return -1;
+  char archive[160], want[160], root[1024], name[160];
+  snprintf(name, sizeof name, "%s.zip", map);
+  norm_path(archive, sizeof archive, name, strlen(name));
+  norm_path(want, sizeof want, vpath, strlen(vpath));
+  for (size_t mi = v->nmounts; mi > 0; mi--) {
+    struct vfs_mount *m = &v->mounts[mi - 1];
+    if (m->kind == MOUNT_DIR) continue;
+    norm_path(root, sizeof root, m->root, strlen(m->root));
+    if (strcmp(base_part(root), archive)) continue;
+    for (size_t ei = m->nentries; ei > 0; ei--)
+      if (!strcmp(m->entries[ei - 1].path, want))
+        return extract_zip_entry(m, &m->entries[ei - 1], out_buf, out_len);
+  }
+  return -1;
+}
+
 static int try_basename_once(struct swat3_vfs *v, const char *wbase,
                              uint8_t **out_buf, size_t *out_len)
 {
@@ -701,6 +733,36 @@ static int try_basename_once(struct swat3_vfs *v, const char *wbase,
         if (strcmp(bp, wbase) == 0)
           return extract_zip_entry(m, &m->entries[ei - 1], out_buf, out_len);
       }
+    }
+  }
+  return -1;
+}
+
+int swat3_vfs_slurp_audio(struct swat3_vfs *v,const char *map,const char *basename,
+                           uint8_t **out_buf,size_t *out_len)
+{
+  return swat3_vfs_slurp_audio_limit(v,map,basename,128u*1024u*1024u,out_buf,out_len);
+}
+
+int swat3_vfs_slurp_audio_limit(struct swat3_vfs *v,const char *map,const char *basename,
+                           size_t limit,uint8_t **out_buf,size_t *out_len)
+{
+  if(!v||!map||!basename||!out_buf||!out_len)return -1;
+  char archive[160],name[160],want[128];
+  snprintf(name,sizeof name,"%s.zip",map);
+  norm_path(archive,sizeof archive,name,strlen(name));
+  norm_path(want,sizeof want,basename,strlen(basename));
+  for(size_t mi=v->nmounts;mi>0;mi--) {
+    struct vfs_mount *m=&v->mounts[mi-1];
+    if(m->kind==MOUNT_DIR) {
+      if(!slurp_loose_ci_limit(m->root,want,out_buf,out_len,limit))return 0;
+    } else {
+      char root[1024];norm_path(root,sizeof root,m->root,strlen(m->root));
+      int mission=strstr(root,"/missions/")!=NULL||!strncmp(root,"missions/",9);
+      if(mission&&strcmp(base_part(root),archive))continue;
+      for(size_t ei=m->nentries;ei>0;ei--)
+        if(!strcmp(base_part(m->entries[ei-1].path),want))
+          return extract_zip_entry_limit(m,&m->entries[ei-1],out_buf,out_len,limit);
     }
   }
   return -1;

@@ -90,21 +90,21 @@ static int soft_present(void *v)
   return 0;
 }
 
-static void soft_destroy(void *v)
+static void *soft_teardown(void *v)
 {
   struct soft_state *st = v;
   if (!st)
-    return;
+    return NULL;
   if (st->tex)
     SDL_DestroyTexture(st->tex);
-  if (st->ren)
-    SDL_DestroyRenderer(st->ren);
+  SDL_Renderer *ren = st->ren;
   free(st->fb);
   free(st);
+  return ren;
 }
 
 const struct swat3_backend_ops swat3_soft_ops = {
-  "soft", soft_draw, soft_readback, soft_present, soft_destroy
+  "soft", soft_draw, soft_readback, soft_present, soft_teardown
 };
 
 void *swat3_soft_create(void *sdl_window, unsigned w, unsigned h)

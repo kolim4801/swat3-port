@@ -4,6 +4,7 @@
  * (D-004), self-hosted loopback lockstep MP (D-005), and GOG MissionA render. */
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,6 +66,25 @@ static int test_raster3d_and_png(void)
 
   uint32_t center = cv.fb[60 * 160 + 80];
   CHECK(((center >> 24) & 0xffu) > 200u && ((center >> 8) & 0xffu) < 40u);
+
+  /* Adversarial clipping: repeated/horizontal vertices, camera-plane edges,
+   * extreme coordinates and invalid floats must terminate without UB. */
+  static const float edge[] = {0.f, 2.5f, -2.5f, 1e-30f, FLT_MAX, -FLT_MAX,
+                               INFINITY, -INFINITY, NAN};
+  for (size_t i = 0; i < sizeof edge / sizeof edge[0]; i++) {
+    struct swat3_vtx3d q[4];
+    memcpy(q, near_q, sizeof q);
+    q[0].pos.x = edge[i]; q[1].pos.y = edge[i]; q[2].pos.z = edge[i];
+    q[3] = q[2];
+    swat3_canvas_draw_poly3d(&cv, &cam, q, 4, NULL, 1);
+    q[0].pos = q[1].pos = q[2].pos = q[3].pos;
+    swat3_canvas_draw_poly3d(&cv, &cam, q, 4, NULL, 1);
+  }
+  uint32_t texel = 0xff00ffffu;
+  struct swat3_image tex = {1, 1, &texel};
+  for (int i = 0; i < 4; i++) near_q[i].u = near_q[i].v = FLT_MAX;
+  swat3_canvas_clear(&cv, 0);
+  swat3_canvas_draw_poly3d(&cv, &cam, near_q, 4, &tex, 1);
 
   char png_path[1024];
   snprintf(png_path, sizeof png_path, "%s/swat3_png_XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : ".");

@@ -45,9 +45,24 @@ struct swat3_ui {
   char mp_ip[64];
   uint16_t mp_port;
   char mp_status[192];
+  char radio_caption[512]; /* Spoken asset text; presentation-only lifetime. */
   int last_w, last_h;
   int nbtns;
   struct swat3_ui_btn btns[16];
+  /* Render history only; never enters sim state or lockstep inputs. */
+  uint64_t anim_tick;
+  uint64_t anim_command_generation;
+  size_t anim_mission;
+  int anim_valid;
+  struct {
+    struct swat3_vec3 pos;
+    int moving, kind, cuff_consumed, last_state;
+    uint64_t started, cuff_started;
+    int previous_kind;
+    uint64_t previous_started;
+    unsigned death_bones;
+    struct swat3_bone_pose death_pose[SWAT3_MAX_BONES];
+  } anim[SWAT3_MAX_NPCS];
 };
 
 void swat3_ui_init(struct swat3_ui *ui);

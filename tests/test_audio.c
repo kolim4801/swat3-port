@@ -6,8 +6,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <math.h>
 
 #include "sa/audio.h"
+#include "sa/dialog.h"
+#include "sa/music.h"
+#include "fmt/stream.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); return 1; } } while (0)
 
@@ -38,12 +43,866 @@ static int write_wave(const char *dir, const char *name, uint32_t rate)
   return 0;
 }
 
+static void stream_bit(uint8_t *data,size_t *bit,unsigned value,unsigned count)
+{
+  for(unsigned i=0;i<count;i++,(*bit)++)data[*bit/8]|=((value>>i)&1u)<<(*bit%8);
+}
+static int test_stream_decoder(void)
+{
+  uint8_t cmp[128]={0};memcpy(cmp,"DNSE",4);put32(cmp+4,0x100);
+  put32(cmp+12,346);put32(cmp+20,16);size_t bit=32*8;
+  stream_bit(cmp,&bit,1,1);stream_bit(cmp,&bit,1,4); /* Switch to one-bit steps. */
+  for(int i=0;i<173;i++){stream_bit(cmp,&bit,0,1);stream_bit(cmp,&bit,1,1);}
+  size_t bytes=(bit+7)/8;put32(cmp+8,(uint32_t)(bytes-32));
+  const unsigned rates[]={11025,22050,44100};
+  for(int r=0;r<3;r++) {
+    put32(cmp+16,rates[r]);struct swat3_pcm pcm={0};CHECK(!swat3_fmt_load_cmp(cmp,bytes,&pcm));
+    struct swat3_pcm_stream s;CHECK(!swat3_pcm_stream_init(&s,cmp,bytes,SWAT3_AUDIO_RATE));
+    int16_t got[400],again[400];size_t n=0;
+    while(n<s.output_samples) {
+      size_t count=1+n%13;if(count>s.output_samples-n)count=s.output_samples-n;
+      CHECK(swat3_pcm_stream_read(&s,got+n,count)==count);n+=count;
+    }
+    CHECK(n==pcm.nsamples*SWAT3_AUDIO_RATE/pcm.sample_rate);
+    for(size_t i=0;i<n;i++) {
+      uint64_t phase=(uint64_t)i*pcm.sample_rate;size_t at=phase/SWAT3_AUDIO_RATE;
+      size_t next=at+1<pcm.nsamples?at+1:at;int64_t frac=phase%SWAT3_AUDIO_RATE;
+      CHECK(got[i]==(int16_t)((pcm.samples[at]*(SWAT3_AUDIO_RATE-frac)+pcm.samples[next]*frac)/SWAT3_AUDIO_RATE));
+    }
+    swat3_pcm_stream_rewind(&s);CHECK(swat3_pcm_stream_read(&s,again,n)==n&&!memcmp(got,again,n*sizeof *got));
+    CHECK(!swat3_pcm_stream_read(&s,again,1));swat3_fmt_free_pcm(&pcm);
+  }
+  struct swat3_pcm_stream bad;CHECK(swat3_pcm_stream_init(&bad,cmp,bytes-1,SWAT3_AUDIO_RATE)!=0);
+  put32(cmp+8,1);CHECK(!swat3_pcm_stream_init(&bad,cmp,33,SWAT3_AUDIO_RATE));
+  int16_t scratch[400];CHECK(swat3_pcm_stream_read(&bad,scratch,400)<bad.output_samples&&bad.failed);
+  return 0;
+}
+
+static int test_music_streams(struct swat3_vfs *v)
+{
+  struct swat3_music m={0},control={0};int16_t lr[1470],expected[1470];
+  struct swat3_music_track *t=swat3_music_load(v,"","Click",.25f,1,.1f,.2f);CHECK(t);
+  swat3_music_select(&m,t,"A");CHECK(!swat3_music_can_select(&m,"A"));
+  t=swat3_music_load(v,"","Click",.25f,1,.1f,.2f);CHECK(t);swat3_music_select(&control,t,"A");
+  for(int tick=0;tick<40;tick++) {
+    swat3_music_pump(&m);swat3_music_pump(&control);memset(lr,0,sizeof lr);memset(expected,0,sizeof expected);
+    swat3_music_mix(&m,lr,735);
+    for(int off=0;off<735;) {int n=1+off%97;if(n>735-off)n=735-off;swat3_music_mix(&control,expected+off*2,(size_t)n);off+=n;}
+    CHECK(!memcmp(lr,expected,sizeof lr));
+    struct swat3_music_stats s=swat3_music_stats(&m);
+    CHECK(s.streams==1&&s.loops>0&&!s.underruns&&s.buffered_frames<=SWAT3_MUSIC_RING);
+    CHECK(s.encoded_bytes==172&&s.gain[0]>=0&&s.gain[0]<=.25f);
+  }
+  swat3_music_reset(&control);
+  CHECK(swat3_music_can_select(&m,"B"));
+  t=swat3_music_load(v,"","Gunshot_MP5_SUP",.5f,1,.1f,.2f);CHECK(t);
+  swat3_music_select(&m,t,"B");CHECK(!swat3_music_can_select(&m,"C"));
+  for(int tick=0;tick<6;tick++) {
+    memset(lr,0,sizeof lr);swat3_music_pump(&m);swat3_music_mix(&m,lr,735);
+    struct swat3_music_stats s=swat3_music_stats(&m);
+    CHECK(s.streams==(tick==5?1u:2u));
+    CHECK(fabsf(s.gain[0]-.25f*(5-tick)/6)<.0001f);
+    CHECK(fabsf(s.gain[1]-.5f*fminf(1,(tick+1)/3.f))<.0001f);
+    CHECK(!s.underruns&&s.buffered_frames<=2*SWAT3_MUSIC_RING);
+  }
+  swat3_music_collect(&m);CHECK(swat3_music_can_select(&m,"C"));
+  /* One-shot completion must not restart merely because the route is unchanged. */
+  swat3_music_reset(&m);t=swat3_music_load(v,"","Click",1,0,0,0);CHECK(t);
+  swat3_music_select(&m,t,"ONCE");memset(lr,0,sizeof lr);swat3_music_mix(&m,lr,735);
+  CHECK(lr[0]!=0&&lr[256]==0&&!swat3_music_stats(&m).streams);
+  swat3_music_collect(&m);CHECK(!swat3_music_can_select(&m,"ONCE"));
+  /* Silence fades the current track using its own outgoing duration. */
+  t=swat3_music_load(v,"","Click",1,1,0,.1f);CHECK(t);swat3_music_select(&m,t,"LOOP");
+  swat3_music_select(&m,NULL,"");
+  for(int tick=0;tick<3;tick++){memset(lr,0,sizeof lr);swat3_music_pump(&m);swat3_music_mix(&m,lr,735);}
+  CHECK(!swat3_music_stats(&m).streams);swat3_music_reset(&m);
+  CHECK(!swat3_music_load(v,"","MissingMusic",1,1,0,0));
+  CHECK(!swat3_music_load(v,"","Click",NAN,1,0,0));return 0;
+}
+
 static uint64_t digest(const struct swat3_sim *sim)
 {
   struct swat3_replay r;
   swat3_replay_init(&r);
   swat3_sim_mix_replay(sim, &r);
   return swat3_replay_digest(&r);
+}
+
+/* One stored entry, used to test mission isolation without external ZIP tools. */
+static int mount_entry(struct swat3_vfs *v,const char *label,const char *name,
+                        const void *data,size_t len)
+{
+  size_t nl=strlen(name),cd=30+nl+len,total=cd+46+nl+22;
+  uint8_t *b=calloc(1,total);CHECK(b&&nl<256&&len<UINT32_MAX);
+  put32(b,0x04034b50);b[4]=20;put32(b+18,(uint32_t)len);put32(b+22,(uint32_t)len);
+  b[26]=(uint8_t)nl;memcpy(b+30,name,nl);memcpy(b+30+nl,data,len);
+  put32(b+cd,0x02014b50);put32(b+cd+20,(uint32_t)len);put32(b+cd+24,(uint32_t)len);
+  b[cd+28]=(uint8_t)nl;memcpy(b+cd+46,name,nl);
+  size_t end=cd+46+nl;put32(b+end,0x06054b50);b[end+8]=b[end+10]=1;
+  put32(b+end+12,(uint32_t)(46+nl));put32(b+end+16,(uint32_t)cd);
+  int rc=swat3_vfs_mount_zip_mem(v,b,total,label);free(b);CHECK(!rc);return 0;
+}
+
+static int test_dialog_parser(void)
+{
+  const char *text="// synthetic sequence\r\nHIGHGROUND START_MISSION\r\n  ALL\r\n"
+    "   1 TOC \"Entry\r\n   TESTCUE1.001 authorized.\"\r\n"
+    "   2 ELEMENT \"Copy.\"\r\n   TESTCUE1.001\r\n"
+    "TRIGGER TRIGGER_1\n  ALL\n   1 TOC \"Room\n   TESTCUE1.001 clear.\"\n";
+  struct swat3_dialog d;CHECK(!swat3_dialog_parse(text,strlen(text),&d));
+  CHECK(d.count==3&&swat3_dialog_matches(&d.cues[0],"highground","all","start_mission"));
+  CHECK(!strcmp(d.cues[0].wave,"TESTCUE1001")&&!strcmp(d.cues[0].text,"Entry authorized."));
+  CHECK(!strcmp(d.cues[1].text,"Copy.")&&!strcmp(d.cues[2].text,"Room clear."));
+  CHECK(!swat3_dialog_matches(&d.cues[2],"TRIGGER","ALL","TRIGGER_2"));swat3_dialog_free(&d);
+  const char *bad="NOUN CASE\n  ALL\n   BAD!CUE1.001\n";
+  CHECK(swat3_dialog_parse(bad,strlen(bad),&d)!=0&&d.count==0&&d.cues==NULL);
+  const char *digits="NOUN CASE\n  ALL\n   1 TOC \"Proceed to\n"
+    "   123 Main Street\n   TESTCUE1.001 at\n   0900 hours.\"\n"
+    "   2 ELEMENT \"Copy.\"\n   TESTCUE1.001\n";
+  CHECK(!swat3_dialog_parse(digits,strlen(digits),&d)&&d.count==2);
+  CHECK(!strcmp(d.cues[0].text,"Proceed to 123 Main Street at 0900 hours."));
+  CHECK(!strcmp(d.cues[1].text,"Copy."));swat3_dialog_free(&d);
+  /* Shipped tables include unterminated quotes; structural headers recover. */
+  const char *unclosed="OLD CASE\n  ALL\n   1 TOC \"Unclosed\n   TESTCUE1.001\n"
+    "   [FOLLOW ALL CASE]\n"
+    "NEW CASE\n  ALL\n   1 TOC \"New.\"\n   TESTCUE1.001\n";
+  CHECK(!swat3_dialog_parse(unclosed,strlen(unclosed),&d)&&d.count==2);
+  CHECK(d.ninstructions==1&&!strcmp(d.cues[0].text,"Unclosed"));
+  CHECK(swat3_dialog_matches(&d.cues[1],"NEW","ALL","CASE"));swat3_dialog_free(&d);
+  const char *script="NOUN CASE\n  ALL\n   1 ACTOR [S] \"At\n"
+    "   123 Main.\"\n   TESTCUE1.001\n   [FOLLOW ALL CASE]\n"
+    "   2 TOC [N] \"Copy.\"\n   TESTCUE1.001\n   [OTHER NEXT ALL]\n";
+  CHECK(!swat3_dialog_parse(script,strlen(script),&d)&&d.count==2&&d.ninstructions==2);
+  CHECK(!strcmp(d.cues[0].speaker,"ACTOR")&&!strcmp(d.cues[0].delivery,"[S]"));
+  CHECK(!strcmp(d.cues[0].text,"At 123 Main.")&&!strcmp(d.cues[1].speaker,"TOC"));
+  CHECK(d.instructions[0].after_cue==0&&!strcmp(d.instructions[0].noun,"FOLLOW"));
+  CHECK(d.instructions[1].after_cue==1&&!strcmp(d.instructions[1].verb,"NEXT"));
+  swat3_dialog_free(&d);
+  return 0;
+}
+
+static void kv(struct swat3_scn_entity *e,const char *key,const char *val)
+{
+  struct swat3_scn_kv *p=NULL;
+  for(uint32_t i=0;i<e->nkv;i++)if(!strcmp(e->kv[i].key,key)){p=&e->kv[i];break;}
+  if(!p)p=&e->kv[e->nkv++];
+  snprintf(p->key,sizeof p->key,"%s",key);snprintf(p->val,sizeof p->val,"%s",val);
+}
+
+static int test_scene_music(const char *dir)
+{
+  struct swat3_vfs *v=swat3_vfs_create();CHECK(v&&!swat3_vfs_mount_dir(v,dir));
+  char table[10000]="Sounds\n{\n";size_t used=strlen(table);
+  for(int i=0;i<150;i++)used+=(size_t)snprintf(table+used,sizeof table-used," Effect%d Click 100 0 0 0\n",i);
+  snprintf(table+used,sizeof table-used," A Gunshot_AR15 25 0 0 1 .1 .2\n B Gunshot_MP5_SUP 25 0 0 1 .1 .2\n}\n");
+  CHECK(!mount_entry(v,"global","SWATDATA/Data/Global/SOUNDS.DAT",table,strlen(table)));
+  const char *mission="Sounds\n{\n A Click 50 0 0 1 .1 .2\n}\n";
+  CHECK(!mount_entry(v,"missions/Music.zip","data/missionsounds.dat",mission,strlen(mission)));
+  const char *other="Sounds\n{\n A MissingMusic 100 0 0 1 0 0\n}\n";
+  CHECK(!mount_entry(v,"missions/Other.zip","data/missionsounds.dat",other,strlen(other)));
+  struct swat3_sim *s=calloc(1,sizeof *s);CHECK(s);
+  CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
+  snprintf(s->missions[0].map_name,sizeof s->missions[0].map_name,"Music");
+  s->loaded=1;s->scn.nentities=3;s->scn.entities=calloc(3,sizeof *s->scn.entities);CHECK(s->scn.entities);
+  kv(&s->scn.entities[0],"classname","worldspawn");
+  kv(&s->scn.entities[0],"music","A");kv(&s->scn.entities[0],"dynamicmusic","B");
+  for(int i=1;i<3;i++) {
+    kv(&s->scn.entities[i],"classname","cell");kv(&s->scn.entities[i],"targetname",i==1?"room":"quiet");
+  }
+  kv(&s->scn.entities[2],"music","None");kv(&s->scn.entities[2],"dynamicmusic","0");
+  swat3_sa_init(&s->sa);
+  CHECK(swat3_sa_add_cell(&s->sa,"room",(struct swat3_vec3){-10,-10,-10},(struct swat3_vec3){10,100,10},1,0,0)==0);
+  CHECK(swat3_sa_add_cell(&s->sa,"quiet",(struct swat3_vec3){90,-10,-10},(struct swat3_vec3){110,100,10},1,0,0)==1);
+  s->player.pos=(struct swat3_vec3){0};s->npcs[0].pos=(struct swat3_vec3){100,0,0};
+  struct swat3_audio *a=swat3_audio_create(v);CHECK(a);
+  struct swat3_music control={0};
+  struct swat3_music_track *t=swat3_music_load(v,"Music","Click",.5f,1,.1f,.2f);CHECK(t);
+  swat3_music_select(&control,t,"A");int16_t lr[1470],expected[1470];
+  for(int tick=0;tick<4;tick++) {
+    s->tick++;uint64_t before=digest(s);swat3_audio_update(a,s,1,0);CHECK(digest(s)==before);
+    swat3_audio_mix(a,lr,735);memset(expected,0,sizeof expected);swat3_music_pump(&control);
+    swat3_music_mix(&control,expected,735);CHECK(!memcmp(lr,expected,sizeof lr));
+  }
+  /* Co-op listener enters a silent cell while the lead stays in the room. */
+  swat3_music_select(&control,NULL,"");
+  for(int tick=0;tick<7;tick++) {
+    s->tick++;swat3_audio_update(a,s,1,1);swat3_audio_mix(a,lr,735);
+    memset(expected,0,sizeof expected);swat3_music_pump(&control);swat3_music_mix(&control,expected,735);
+    CHECK(!memcmp(lr,expected,sizeof lr));
+  }
+  for(int i=0;i<1470;i++)CHECK(!lr[i]);
+  s->roe_mode=SWAT3_ROE_DYNAMIC;
+  swat3_music_reset(&control);t=swat3_music_load(v,"Music","Gunshot_MP5_SUP",.25f,1,.1f,.2f);CHECK(t);
+  swat3_music_select(&control,t,"B");s->tick++;swat3_audio_update(a,s,1,0);swat3_audio_mix(a,lr,735);
+  memset(expected,0,sizeof expected);swat3_music_mix(&control,expected,735);CHECK(!memcmp(lr,expected,sizeof lr));
+  swat3_audio_update(a,s,0,0);swat3_audio_mix(a,lr,735);for(int i=0;i<1470;i++)CHECK(!lr[i]);
+  s->tick=0;swat3_audio_update(a,s,1,0);swat3_audio_mix(a,lr,735);CHECK(!memcmp(lr,expected,sizeof lr));
+  /* Real callback consumes the same rings while main-thread pumps continue. */
+  CHECK(!swat3_audio_open(a));
+  for(int tick=0;tick<32;tick++){s->tick++;swat3_audio_update(a,s,1,0);SDL_Delay(2);}
+  swat3_audio_destroy(a);swat3_music_reset(&control);
+  uint8_t *raw=NULL;size_t bytes=0;
+  CHECK(swat3_vfs_slurp_audio_limit(v,"Music","Click.wav",171,&raw,&bytes)!=0&&!raw);
+  CHECK(!swat3_vfs_slurp_audio_limit(v,"Music","Click.wav",172,&raw,&bytes)&&bytes==172);
+  CHECK(!mount_entry(v,"limit","Bound.wav",raw,bytes));
+  uint8_t *bounded=NULL;size_t bounded_bytes=0;
+  CHECK(swat3_vfs_slurp_audio_limit(v,"Music","Bound.wav",171,&bounded,&bounded_bytes)!=0&&!bounded);
+  CHECK(!swat3_vfs_slurp_audio_limit(v,"Music","Bound.wav",172,&bounded,&bounded_bytes)&&bounded_bytes==172);
+  free(bounded);
+  struct swat3_pcm_stream stream;struct swat3_pcm pcm={0};
+  CHECK(!swat3_pcm_stream_init(&stream,raw,bytes,SWAT3_AUDIO_RATE)&&!swat3_fmt_load_wav(raw,bytes,&pcm));
+  int16_t decoded[128];CHECK(swat3_pcm_stream_read(&stream,decoded,128)==128);
+  for(int i=0;i<128;i++) {
+    int at=i/2,next=at<63?at+1:at;
+    CHECK(decoded[i]==(int16_t)((pcm.samples[at]*(2-i%2)+pcm.samples[next]*(i%2))/2));
+  }
+  swat3_fmt_free_pcm(&pcm);free(raw);
+  swat3_sim_shutdown(s);free(s);swat3_vfs_destroy(v);return 0;
+}
+
+static int test_trigger_ready(const char *dir)
+{
+  const char *text="TRIGGER CASE\n  ALL\n   TESTCUE1.001\n";
+  struct swat3_vfs *v=swat3_vfs_create();CHECK(v&&!swat3_vfs_mount_dir(v,dir));
+  CHECK(!mount_entry(v,"missions/Ready.zip","data/missiondialog.dat",text,strlen(text)));
+  for(int state=1;state<=2;state++)for(int reverse=0;reverse<2;reverse++) {
+    struct swat3_sim *s=calloc(1,sizeof *s);CHECK(s);
+    CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
+    snprintf(s->missions[0].map_name,sizeof s->missions[0].map_name,"Ready");
+    s->scn.nentities=1;s->scn.entities=calloc(1,sizeof *s->scn.entities);CHECK(s->scn.entities);
+    s->scn.nsubmodels=1;s->scn.submodels=calloc(1,sizeof *s->scn.submodels);CHECK(s->scn.submodels);
+    s->scn.submodels[0].bmin=(struct swat3_vec3){100,0,-5};
+    s->scn.submodels[0].bmax=(struct swat3_vec3){110,80,5};
+    struct swat3_scn_entity *e=s->scn.entities;e->model_idx=1;
+    kv(e,"classname","Trigger");kv(e,"State",state==1?"1":"2");kv(e,"spawnflags","1");
+    kv(e,"TriggerDelay",reverse?".2":".1");kv(e,"ResetDelay",reverse?".1":".2");
+    kv(e,"Dialog","TRIGGER ALL CASE");
+    struct swat3_audio *a=swat3_audio_create(v);CHECK(a);swat3_audio_update(a,s,1,0);
+    unsigned delay=reverse?6:3,reset=reverse?3:6;
+    if(state==2) {
+      /* A touch before ResetDelay expires must not arm the trigger. */
+      s->tick=reset-2;s->player.pos.x=100;swat3_audio_update(a,s,1,0);
+      s->tick=reset-1;s->player.pos.x=0;swat3_audio_update(a,s,1,0);
+      CHECK(swat3_audio_dialog_stats(a).triggers==0);
+      s->tick=reset;s->player.pos.x=100;swat3_audio_update(a,s,1,0);
+    }
+    s->tick=(state==2?reset:0)+delay-1;swat3_audio_update(a,s,1,0);
+    CHECK(swat3_audio_dialog_stats(a).triggers==0);
+    s->tick++;uint64_t before=digest(s);swat3_audio_update(a,s,1,0);
+    CHECK(swat3_audio_dialog_stats(a).triggers==1&&digest(s)==before);
+    swat3_audio_destroy(a);
+    /* Synthetic scenes (loaded=2) do not transfer fixture arrays to sim. */
+    swat3_fmt_free_scn(&s->scn);swat3_sim_shutdown(s);free(s);
+  }
+  swat3_vfs_destroy(v);return 0;
+}
+
+static int test_failed_radio(const char *dir)
+{
+  const char *text="TEST ALL\n  SEQUENCE\n   TESTCUE1.001\n   CORRUPT1.001\n"
+    "TEST ALL\n  BAD\n   CORRUPT1.001\nTEST ALL\n  MISSING\n   MISSING1.001\n";
+  struct swat3_vfs *v=swat3_vfs_create();CHECK(v&&!swat3_vfs_mount_dir(v,dir));
+  CHECK(!mount_entry(v,"missions/Failure.zip","data/missiondialog.dat",text,strlen(text)));
+  CHECK(!mount_entry(v,"bad.res","CORRUPT1001.cmp","corrupt",7));
+  CHECK(!mount_entry(v,"bad.res","CORRUPT1001.wav","corrupt",7));
+  struct swat3_sim *s=calloc(1,sizeof *s);CHECK(s);
+  CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
+  snprintf(s->missions[0].map_name,sizeof s->missions[0].map_name,"Failure");
+  struct swat3_audio *a=swat3_audio_create(v);CHECK(a);swat3_audio_update(a,s,1,0);
+  CHECK(swat3_audio_dialog(a,"TEST","SEQUENCE","ALL")==2);
+  swat3_audio_update(a,s,1,0);CHECK(swat3_audio_dialog_stats(a).load_attempts==1);
+  /* Without mixing, the first voice remains active across every tick. */
+  for(int i=0;i<1000;i++){s->tick++;swat3_audio_update(a,s,1,0);}
+  CHECK(swat3_audio_dialog_stats(a).load_attempts==1);
+  int16_t lr[130];swat3_audio_mix(a,lr,65);
+  s->tick++;swat3_audio_update(a,s,1,0);
+  CHECK(swat3_audio_dialog_stats(a).load_attempts==2&&swat3_audio_dialog_stats(a).failed==1);
+  for(int i=0;i<1000;i++) {
+    /* The same failed cue remains failed until a mission/reset reload. */
+    CHECK(swat3_audio_dialog(a,"TEST","SEQUENCE","ALL")==2);
+    swat3_audio_update(a,s,1,0);swat3_audio_mix(a,lr,65);
+    swat3_audio_update(a,s,1,0);
+  }
+  CHECK(swat3_audio_dialog_stats(a).load_attempts==1002&&swat3_audio_dialog_stats(a).failed==1);
+  CHECK(swat3_audio_dialog(a,"TEST","MISSING","ALL")==1);swat3_audio_update(a,s,1,0);
+  CHECK(swat3_audio_dialog_stats(a).failed==2);
+  for(int i=0;i<1000;i++) {
+    CHECK(swat3_audio_dialog(a,"TEST","MISSING","ALL")==1);swat3_audio_update(a,s,1,0);
+  }
+  CHECK(swat3_audio_dialog_stats(a).load_attempts==1003);
+  size_t loads=swat3_audio_dialog_stats(a).clip_load_attempts;
+  CHECK(swat3_audio_dialog(a,"TEST","BAD","ALL")==1);swat3_audio_update(a,s,1,0);
+  CHECK(swat3_audio_dialog_stats(a).load_attempts==1004);
+  CHECK(swat3_audio_dialog_stats(a).failed==3);
+  CHECK(swat3_audio_dialog_stats(a).clip_load_attempts==loads); /* Same corrupt wave, different cue. */
+  swat3_audio_destroy(a);swat3_sim_shutdown(s);free(s);swat3_vfs_destroy(v);return 0;
+}
+
+static int test_negative_effects(void)
+{
+  struct swat3_vfs *v=swat3_vfs_create();CHECK(v);
+  CHECK(!mount_entry(v,"broken.res","Movement_HardwoodFloor_1.cmp","bad",3));
+  CHECK(!mount_entry(v,"broken.res","Movement_HardwoodFloor_1.wav","bad",3));
+  struct swat3_sim *s=calloc(1,sizeof *s);CHECK(s);
+  CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
+  struct swat3_audio *a=swat3_audio_create(v);CHECK(a);swat3_audio_update(a,s,1,0);
+  for(int i=0;i<1000;i++) {
+    swat3_audio_event(a,SWAT3_SA_DOOR,s->player.pos,0,NULL);
+    swat3_audio_event(a,SWAT3_SA_FOOTSTEP_RUN,s->player.pos,0,NULL);
+    s->tick++;swat3_audio_update(a,s,1,0);
+  }
+  CHECK(swat3_audio_dialog_stats(a).clip_load_attempts==2);
+  CHECK(swat3_audio_dialog_stats(a).negative_hits==1998);
+  /* A new mission/reset lifetime may resolve assets again. */
+  s->tick=0;swat3_audio_update(a,s,1,0);
+  swat3_audio_event(a,SWAT3_SA_DOOR,s->player.pos,0,NULL);
+  swat3_audio_event(a,SWAT3_SA_FOOTSTEP_RUN,s->player.pos,0,NULL);
+  swat3_audio_update(a,s,1,0);
+  CHECK(swat3_audio_dialog_stats(a).clip_load_attempts==2);
+  CHECK(swat3_audio_dialog_stats(a).negative_hits==0);
+  swat3_audio_destroy(a);swat3_sim_shutdown(s);free(s);swat3_vfs_destroy(v);
+  return 0;
+}
+
+static int test_coop_touch(void)
+{
+  struct swat3_vfs *v=swat3_vfs_create();struct swat3_sim *s=calloc(1,sizeof *s);CHECK(v&&s);
+  CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
+  s->scn.nentities=2;s->scn.entities=calloc(2,sizeof *s->scn.entities);CHECK(s->scn.entities);
+  s->scn.nsubmodels=1;s->scn.submodels=calloc(1,sizeof *s->scn.submodels);CHECK(s->scn.submodels);
+  s->scn.submodels[0].bmin=(struct swat3_vec3){100,0,-5};
+  s->scn.submodels[0].bmax=(struct swat3_vec3){110,80,5};
+  for(int i=0;i<2;i++) {
+    struct swat3_scn_entity *e=&s->scn.entities[i];e->model_idx=1;
+    kv(e,"classname","Trigger");kv(e,"spawnflags",i?"2":"1");
+    kv(e,"ResetDelay","-1");
+  }
+  CHECK(s->npcs[0].role==SWAT3_ROLE_OFFICER);
+  for(int remote=0;remote<2;remote++) {
+    /* Local slot is human even before the first co-op sim step sets its flag;
+     * remote humans are identified by the replicated human_controlled flag. */
+    int local_slot=remote?0:1;
+    s->npcs[0].human_controlled=remote;
+    s->npcs[0].pos.x=s->npcs[1].pos.x=-40;
+    struct swat3_audio *a=swat3_audio_create(v);CHECK(a);
+    swat3_audio_update(a,s,1,local_slot);CHECK(swat3_audio_dialog_stats(a).triggers==0);
+    s->npcs[0].pos.x=100;s->npcs[0].pos.z=0;
+    s->tick++;uint64_t before=digest(s);swat3_audio_update(a,s,1,local_slot);
+    CHECK(swat3_audio_dialog_stats(a).triggers==1&&digest(s)==before);
+    /* Officer-only remains ready until an actual AI officer enters. */
+    s->npcs[1].pos=s->npcs[0].pos;s->tick++;swat3_audio_update(a,s,1,local_slot);
+    CHECK(swat3_audio_dialog_stats(a).triggers==2);
+    swat3_audio_destroy(a);
+  }
+  swat3_fmt_free_scn(&s->scn);swat3_sim_shutdown(s);free(s);
+  swat3_vfs_destroy(v);return 0;
+}
+
+static int test_cache_pressure(const char *dir)
+{
+  struct swat3_vfs *v=swat3_vfs_create();CHECK(v&&!swat3_vfs_mount_dir(v,dir));
+  const char *text="PRESSURE ALL\n  LINE\n   PRESSURE.001\n";
+  CHECK(!mount_entry(v,"missions/Pressure.zip","data/missiondialog.dat",text,strlen(text)));
+  size_t samples=SWAT3_AUDIO_RATE*100u,len=44+samples*2;
+  uint8_t *wave=calloc(1,len);CHECK(wave);
+  memcpy(wave,"RIFF",4);put32(wave+4,(uint32_t)len-8);memcpy(wave+8,"WAVEfmt ",8);
+  put32(wave+16,16);wave[20]=wave[22]=1;put32(wave+24,SWAT3_AUDIO_RATE);
+  put32(wave+28,SWAT3_AUDIO_RATE*2);wave[32]=2;wave[34]=16;
+  memcpy(wave+36,"data",4);put32(wave+40,(uint32_t)samples*2);
+  for(size_t i=44;i<len;i+=2){wave[i]=0xe8;wave[i+1]=3;}
+  const char *names[]={"Gunshot_AR15.wav","Gunshot_MP5_SUP.wav","Gunshot_Semtex.wav","PRESSURE001.wav"};
+  for(size_t i=0;i<4;i++)CHECK(!mount_entry(v,"pressure.res",names[i],wave,len));
+  free(wave);
+  struct swat3_sim *s=calloc(1,sizeof *s);CHECK(s);
+  CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
+  snprintf(s->missions[0].map_name,sizeof s->missions[0].map_name,"Pressure");
+  struct swat3_audio *a=swat3_audio_create(v);CHECK(a);swat3_audio_update(a,s,1,0);
+  swat3_audio_event(a,SWAT3_SA_GUNSHOT_UNSUPPRESSED,s->player.pos,SWAT3_WPN_M4A1,NULL);
+  swat3_audio_event(a,SWAT3_SA_GUNSHOT_SUPPRESSED,s->player.pos,0,NULL);
+  swat3_audio_event(a,SWAT3_SA_BREACH_C2,s->player.pos,0,NULL);
+  swat3_audio_update(a,s,1,0);CHECK(swat3_audio_dialog(a,"PRESSURE","LINE","ALL")==1);
+  swat3_audio_update(a,s,1,0);
+  CHECK(swat3_audio_dialog_stats(a).cache_waits==1&&swat3_audio_dialog_stats(a).failed==0);
+  size_t attempts=swat3_audio_dialog_stats(a).clip_load_attempts;
+  for(int i=0;i<29;i++){s->tick++;swat3_audio_update(a,s,1,0);}
+  CHECK(swat3_audio_dialog_stats(a).clip_load_attempts==attempts);
+  int16_t lr[2048];
+  for(size_t i=0;i<samples;i+=1024)swat3_audio_mix(a,lr,1024);
+  s->tick++;swat3_audio_update(a,s,1,0);
+  CHECK(swat3_audio_dialog_stats(a).started==1&&swat3_audio_dialog_stats(a).failed==0);
+  swat3_audio_mix(a,lr,1);CHECK(lr[0]!=0);
+  swat3_audio_destroy(a);
+  /* Ambient PCM stays pinned even out of range and without active voices.
+   * Two queued long lines must both progress despite permanent pressure. */
+  const char *sounds="Sounds\n{\none Gunshot_AR15 100 1 10 1\n"
+    "two Gunshot_MP5_SUP 100 1 10 1\nthree Gunshot_Semtex 100 1 10 1\n}\n";
+  CHECK(!mount_entry(v,"missions/Pressure.zip","data/missionsounds.dat",sounds,strlen(sounds)));
+  s->loaded=1;s->scn.nentities=3;s->scn.entities=calloc(3,sizeof *s->scn.entities);CHECK(s->scn.entities);
+  const char *keys[]={"one","two","three"};
+  for(int i=0;i<3;i++) {
+    struct swat3_scn_entity *e=&s->scn.entities[i];
+    kv(e,"classname","soundent");kv(e,"spawnflags","1");
+    kv(e,"SoundName",keys[i]);kv(e,"origin","1000 0 0");
+  }
+  a=swat3_audio_create(v);CHECK(a);s->tick=0;swat3_audio_update(a,s,1,0);
+  CHECK(swat3_audio_dialog(a,"PRESSURE","LINE","ALL")==1);
+  CHECK(swat3_audio_dialog(a,"PRESSURE","LINE","ALL")==1);
+  for(s->tick=0;s->tick<=60;s->tick++) {
+    uint64_t before=digest(s);swat3_audio_update(a,s,1,0);CHECK(digest(s)==before);
+    CHECK(swat3_audio_dialog_stats(a).started==(s->tick==60?1u:0u));
+  }
+  CHECK(swat3_audio_dialog_stats(a).cache_waits==2);
+  swat3_audio_mix(a,lr,1);CHECK(lr[0]!=0);
+  for(size_t i=0;i<samples;i+=1024)swat3_audio_mix(a,lr,1024);
+  for(;s->tick<=121;s->tick++)swat3_audio_update(a,s,1,0);
+  CHECK(swat3_audio_dialog_stats(a).started==2&&swat3_audio_dialog_stats(a).failed==0);
+  swat3_audio_mix(a,lr,1);CHECK(lr[0]!=0);
+  swat3_audio_destroy(a);swat3_sim_shutdown(s);free(s);swat3_vfs_destroy(v);return 0;
+}
+
+static int test_activation_graph(const char *dir)
+{
+  const char *text="TRIGGER PRIMARY\n  ALL\n   TESTCUE1.001\n"
+    "TRIGGER CHAIN\n  ALL\n   TESTCUE1.001\nTRIGGER TOOL\n  ALL\n   TESTCUE1.001\n";
+  struct swat3_vfs *v=swat3_vfs_create();CHECK(v&&!swat3_vfs_mount_dir(v,dir));
+  CHECK(!mount_entry(v,"missions/Graph.zip","data/missiondialog.dat",text,strlen(text)));
+  struct swat3_sim *s=calloc(1,sizeof *s);CHECK(s);
+  CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
+  snprintf(s->missions[0].map_name,sizeof s->missions[0].map_name,"Graph");
+  s->scn.nentities=5;s->scn.entities=calloc(5,sizeof *s->scn.entities);CHECK(s->scn.entities);
+  for(int i=0;i<5;i++) {
+    struct swat3_scn_entity *e=&s->scn.entities[i];e->model_idx=-1;
+    kv(e,"classname",i==3?"Trigger_Device":"Info_Trigger");
+    kv(e,"ResetDelay",i==0||i==1?"-1":"0");
+  }
+  struct swat3_scn_entity *e=s->scn.entities;
+  kv(e,"targetname","tool");kv(e,"TriggerDelay",".1");kv(e,"Dialog","TRIGGER ALL TOOL");
+  e++;kv(e,"targetname","primary");kv(e,"target","chain");kv(e,"Dialog","TRIGGER ALL PRIMARY");
+  e++;kv(e,"targetname","chain");kv(e,"target","primary");kv(e,"Dialog","TRIGGER ALL CHAIN");
+  e++;kv(e,"spawnflags","56");kv(e,"target","primary");kv(e,"Target2","tool");
+  e++;kv(e,"spawnflags","8");kv(e,"State","3");kv(e,"Dialog","TRIGGER ALL PRIMARY");
+  struct swat3_audio *a=swat3_audio_create(v);CHECK(a);swat3_audio_update(a,s,1,0);
+  swat3_audio_activate(a,0,SWAT3_AUDIO_SHOT);swat3_audio_activate(a,4,SWAT3_AUDIO_SHOT);
+  swat3_audio_update(a,s,1,0);CHECK(swat3_audio_dialog_stats(a).triggers==0);
+  uint64_t before=digest(s);swat3_audio_activate(a,3,SWAT3_AUDIO_SHOT);swat3_audio_update(a,s,1,0);
+  CHECK(digest(s)==before&&swat3_audio_dialog_stats(a).triggers==3);
+  CHECK(swat3_audio_dialog_stats(a).queued==2); /* Backward target + cycle. */
+  s->tick=1;swat3_audio_activate(a,3,SWAT3_AUDIO_TOOLKIT);swat3_audio_update(a,s,1,0);
+  CHECK(swat3_audio_dialog_stats(a).triggers==4&&swat3_audio_dialog_stats(a).queued==2);
+  s->tick=3;swat3_audio_update(a,s,1,0);CHECK(swat3_audio_dialog_stats(a).triggers==4);
+  s->tick=4;swat3_audio_update(a,s,1,0);CHECK(swat3_audio_dialog_stats(a).triggers==5);
+  CHECK(swat3_audio_dialog_stats(a).queued==3);
+  s->tick=5;swat3_audio_activate(a,3,SWAT3_AUDIO_USE);swat3_audio_update(a,s,1,0);
+  CHECK(swat3_audio_dialog_stats(a).triggers==6&&swat3_audio_dialog_stats(a).queued==3);
+  s->tick=0;swat3_audio_update(a,s,1,0);CHECK(swat3_audio_dialog_stats(a).triggers==0);
+  swat3_audio_activate(a,3,SWAT3_AUDIO_TARGET);swat3_audio_update(a,s,1,0);
+  CHECK(swat3_audio_dialog_stats(a).triggers==3);
+  swat3_audio_destroy(a);swat3_fmt_free_scn(&s->scn);swat3_sim_shutdown(s);free(s);
+  swat3_vfs_destroy(v);return 0;
+}
+
+struct scene_probe { unsigned count,cause;uint32_t entity; };
+static void record_scene(void *ctx,uint32_t entity,unsigned cause)
+{
+  struct scene_probe *probe=ctx;probe->count++;probe->entity=entity;probe->cause=cause;
+}
+
+static int test_trigger_ray(const char *dir)
+{
+  struct swat3_sim *s=calloc(1,sizeof *s),*control=malloc(sizeof *control);CHECK(s&&control);
+  CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
+  s->loaded=1;s->nnpcs=0;s->ndoors=0;s->player.pos=(struct swat3_vec3){0};
+  s->player.yaw_rad=s->player.pitch_rad=0;
+  s->scn.nentities=s->scn.nsubmodels=2;
+  s->scn.entities=calloc(2,sizeof *s->scn.entities);s->scn.submodels=calloc(2,sizeof *s->scn.submodels);
+  CHECK(s->scn.entities&&s->scn.submodels);
+  for(int i=0;i<2;i++) {
+    struct swat3_scn_entity *e=&s->scn.entities[i];e->model_idx=i+1;
+    kv(e,"classname","Trigger");kv(e,"spawnflags","24");
+    float x=i?50:80;s->scn.submodels[i].bmin=(struct swat3_vec3){x,0,-5};
+    s->scn.submodels[i].bmax=(struct swat3_vec3){x+10,100,5};
+  }
+  struct scene_probe probe={0};s->scene_sink=record_scene;s->scene_ctx=&probe;
+  uint64_t before=digest(s);swat3_sim_use_interact(s);
+  CHECK(probe.count==1&&probe.entity==1&&probe.cause==16&&digest(s)==before);
+  /* A solid actor in front occludes the use ray. */
+  s->nnpcs=1;s->npcs[0]=(struct swat3_npc){0};s->npcs[0].active=1;
+  s->npcs[0].pos.x=25;s->npcs[0].health=100;
+  swat3_sim_use_interact(s);CHECK(probe.count==1);
+  s->nnpcs=0;s->player.yaw_rad=3.14159265f;
+  swat3_sim_use_interact(s);CHECK(probe.count==1);
+  s->player.yaw_rad=0;
+  *control=*s;control->scene_sink=NULL;control->scene_ctx=NULL;
+  struct swat3_input_state in={0};in.actions=SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE);
+  swat3_sim_step(s,&in);swat3_sim_step(control,&in);
+  CHECK(probe.count==2&&probe.entity==1&&probe.cause==8);
+  CHECK(digest(s)==digest(control));
+  struct swat3_sim_snapshot *one=malloc(sizeof *one),*two=malloc(sizeof *two);CHECK(one&&two);
+  swat3_sim_export_snapshot(s,one);swat3_sim_export_snapshot(control,two);
+  CHECK(!memcmp(one,two,sizeof *one));free(one);free(two);
+  /* Exercise the actual scheduler, including a spent/disabled/pending front
+   * volume and its cooldown becoming ready at the notification tick. */
+  struct swat3_vfs *v=swat3_vfs_create();CHECK(v&&!swat3_vfs_mount_dir(v,dir));
+  struct swat3_audio *a=swat3_audio_create(v);CHECK(a);
+  s->scene_sink=swat3_audio_scene_event;s->scene_ready=swat3_audio_scene_ready;s->scene_ctx=a;
+  kv(&s->scn.entities[1],"ResetDelay","-1");
+  swat3_audio_update(a,s,1,0);
+  swat3_sim_use_interact(s);swat3_audio_update(a,s,1,0);
+  CHECK(swat3_audio_dialog_stats(a).triggers==1);
+  CHECK(!swat3_audio_scene_ready(a,1,16,s->tick));
+  swat3_sim_use_interact(s);swat3_audio_update(a,s,1,0);
+  CHECK(swat3_audio_dialog_stats(a).triggers==2); /* Ready volume behind spent front. */
+  for(int state=1;state<=3;state++) {
+    char value[2]={(char)('0'+state),0};kv(&s->scn.entities[1],"State",value);
+    kv(&s->scn.entities[1],"TriggerDelay","10");kv(&s->scn.entities[1],"ResetDelay","10");
+    swat3_audio_update(a,s,0,0);swat3_audio_update(a,s,1,0);
+    CHECK(!swat3_audio_scene_ready(a,1,16,s->tick));
+    swat3_sim_use_interact(s);swat3_audio_update(a,s,1,0);
+    CHECK(swat3_audio_dialog_stats(a).triggers==1);
+  }
+  swat3_audio_destroy(a);swat3_vfs_destroy(v);
+  swat3_sim_shutdown(s);free(s);free(control);return 0;
+}
+
+static int test_trigger_work_budget(void)
+{
+  struct swat3_vfs *v=swat3_vfs_create();struct swat3_sim *s=calloc(1,sizeof *s);CHECK(v&&s);
+  CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
+  s->scn.nentities=65;s->scn.entities=calloc(65,sizeof *s->scn.entities);CHECK(s->scn.entities);
+  for(unsigned i=0;i<65;i++) {
+    struct swat3_scn_entity *e=&s->scn.entities[i];e->model_idx=-1;
+    kv(e,"classname","Info_Trigger");kv(e,"State","1");kv(e,"ResetDelay","-1");
+  }
+  struct swat3_audio *a=swat3_audio_create(v);CHECK(a);
+  swat3_audio_update(a,s,1,0);CHECK(swat3_audio_dialog_stats(a).triggers==64);
+  s->tick++;swat3_audio_update(a,s,1,0);CHECK(swat3_audio_dialog_stats(a).triggers==65);
+  s->tick++;swat3_audio_update(a,s,1,0);CHECK(swat3_audio_dialog_stats(a).triggers==65);
+  swat3_audio_destroy(a);swat3_fmt_free_scn(&s->scn);swat3_sim_shutdown(s);free(s);
+  swat3_vfs_destroy(v);return 0;
+}
+
+struct ray_work { size_t calls,comparisons; uint32_t hit; };
+static int ray_ready_budget(void *ctx,uint32_t entity,unsigned cause,uint64_t tick)
+{
+  struct ray_work *w=ctx;(void)cause;(void)tick;w->calls++;
+  /* Model the scheduler's linear trigger lookup, counting actual work. */
+  for(uint32_t i=0;i<1024;i++){w->comparisons++;if(i==entity)return 1;}
+  return 0;
+}
+static void ray_hit_budget(void *ctx,uint32_t entity,unsigned cause)
+{
+  struct ray_work *w=ctx;(void)cause;w->hit=entity;
+}
+static int test_ray_work_budget(void)
+{
+  struct swat3_sim *s=calloc(1,sizeof *s);CHECK(s);
+  CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
+  s->loaded=1;s->nnpcs=s->ndoors=0;s->player.pos=(struct swat3_vec3){0};
+  s->player.yaw_rad=s->player.pitch_rad=0;
+  s->scn.nentities=s->scn.nsubmodels=2048;
+  s->scn.entities=calloc(2048,sizeof *s->scn.entities);
+  s->scn.submodels=calloc(2048,sizeof *s->scn.submodels);CHECK(s->scn.entities&&s->scn.submodels);
+  for(uint32_t i=0;i<2048;i++) {
+    struct swat3_scn_entity *e=&s->scn.entities[i];e->model_idx=(int)i+1;
+    kv(e,"classname",i<1024?"Trigger":"soundent");kv(e,"spawnflags","24");
+    /* Most triggers miss; some are on the ray beyond its use limit. */
+    float z=i%2?100:0;
+    s->scn.submodels[i].bmin=(struct swat3_vec3){200,0,z};
+    s->scn.submodels[i].bmax=(struct swat3_vec3){210,100,z+5};
+  }
+  s->scn.submodels[1023].bmin=(struct swat3_vec3){50,0,-5};
+  s->scn.submodels[1023].bmax=(struct swat3_vec3){60,100,5};
+  struct ray_work w={0};s->scene_ready=ray_ready_budget;s->scene_sink=ray_hit_budget;s->scene_ctx=&w;
+  swat3_sim_use_interact(s);CHECK(w.hit==1023&&w.calls==1&&w.comparisons==1024);
+  /* Backwards ray: even with thousands of entities, zero table comparisons. */
+  s->player.yaw_rad=3.14159265f;w=(struct ray_work){0};
+  swat3_sim_use_interact(s);CHECK(!w.calls&&!w.comparisons);
+  swat3_sim_shutdown(s);free(s);return 0;
+}
+
+static int test_failed_device(struct swat3_vfs *v)
+{
+  const char *text="PROBE ALL\n LINES\n  1 TOC \"First.\"\n  TESTCUE1.001\n"
+    "  2 ELEMENT \"Second.\"\n  TESTCUE1.001\n";
+  CHECK(!mount_entry(v,"failure","SWATDATA/Data/Global/dialog.dat",text,strlen(text)));
+  struct swat3_audio *a=swat3_audio_create(v);CHECK(a);
+  CHECK(!SDL_setenv("SDL_AUDIODRIVER","swat3-no-device",1));
+  CHECK(swat3_audio_open(a)!=0);
+  struct swat3_sim *s=calloc(1,sizeof *s);CHECK(s);
+  CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
+  swat3_audio_update(a,s,1,0);CHECK(swat3_audio_dialog(a,"PROBE","LINES","ALL")==2);
+  uint64_t before=digest(s);swat3_audio_update(a,s,1,0);
+  CHECK(!strcmp(swat3_audio_caption(a),"First.")&&digest(s)==before);
+  swat3_audio_update(a,s,1,0);CHECK(!strcmp(swat3_audio_caption(a),"First."));
+  s->tick++;before=digest(s);swat3_audio_update(a,s,1,0);
+  CHECK(!strcmp(swat3_audio_caption(a),"Second.")&&digest(s)==before);
+  s->tick++;swat3_audio_update(a,s,1,0);
+  CHECK(!*swat3_audio_caption(a)&&swat3_audio_dialog_stats(a).started==2);
+  swat3_audio_destroy(a);swat3_sim_shutdown(s);free(s);
+  CHECK(!SDL_setenv("SDL_AUDIODRIVER","dummy",1));return 0;
+}
+
+static int test_dialog_execution(const char *dir)
+{
+ const char *text="FLOW ALL\n  START\n   1 TOC R . \"First\"\n   TESTCUE1.001\n"
+   "   [FLOW BRANCH ALL]\n   2 TOC R . \"Last\"\n   TESTCUE1.001\n"
+   "FLOW ALL\n  BRANCH\n   1 Witness . \"Branch\"\n   TESTCUE1.001\n"
+   "FLOW ALL\n  CYCLE\n   1 TOC R . \"Cycle\"\n   TESTCUE1.001\n   [FLOW CYCLE ALL]\n"
+   "FLOW ALL\n  MISSING\n   1 TOC R . \"Missing\"\n   NOFILE00.001\n   [FLOW BRANCH ALL]\n";
+ struct swat3_vfs *v=swat3_vfs_create();CHECK(v&&!swat3_vfs_mount_dir(v,dir));
+ CHECK(!mount_entry(v,"missions/ExecTest.zip","data/missiondialog.dat",text,strlen(text)));
+ struct swat3_sim *s=calloc(1,sizeof *s);CHECK(s);
+ CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
+ s->loaded=1;s->nmissions=1;strcpy(s->missions[0].map_name,"ExecTest");
+ s->nnpcs=1;s->npcs[0].active=1;s->npcs[0].state=SWAT3_NPC_IDLE;
+ strcpy(s->npcs[0].name,"Witness");s->npcs[0].pos=s->player.pos;s->npcs[0].pos.z+=56;
+ s->player.yaw_rad=0;
+ struct swat3_audio *a=swat3_audio_create(v);CHECK(a);swat3_audio_update(a,s,1,0);
+ CHECK(swat3_audio_dialog(a,"FLOW","START","ALL")==2);
+ uint64_t before=digest(s);swat3_audio_update(a,s,1,0);CHECK(digest(s)==before);
+ CHECK(!strcmp(swat3_audio_caption(a),"First"));
+ int16_t lr[130];swat3_audio_mix(a,lr,32);swat3_audio_update(a,s,1,0);
+ CHECK(!strcmp(swat3_audio_caption(a),"First")&&swat3_audio_dialog_stats(a).script_requests==0);
+ swat3_audio_mix(a,lr,33);swat3_audio_update(a,s,1,0);
+ CHECK(!strcmp(swat3_audio_caption(a),"Branch")&&swat3_audio_dialog_stats(a).script_requests==1);
+ CHECK(swat3_audio_dialog_stats(a).actor_lines==1);
+ swat3_audio_mix(a,lr,65);CHECK(abs(lr[0])!=abs(lr[1]));swat3_audio_update(a,s,1,0);
+ CHECK(!strcmp(swat3_audio_caption(a),"Last"));swat3_audio_mix(a,lr,65);
+ swat3_audio_update(a,s,1,0);CHECK(!*swat3_audio_caption(a));
+ CHECK(swat3_audio_dialog(a,"FLOW","CYCLE","ALL")==1);
+ for(unsigned i=0;i<12;i++){swat3_audio_update(a,s,1,0);swat3_audio_mix(a,lr,65);}
+ CHECK(swat3_audio_dialog_stats(a).script_requests==9);
+ CHECK(swat3_audio_dialog_stats(a).script_dropped==1&&! *swat3_audio_caption(a));
+ CHECK(swat3_audio_dialog(a,"FLOW","MISSING","ALL")==1);
+ swat3_audio_update(a,s,1,0);swat3_audio_update(a,s,1,0);
+ CHECK(!strcmp(swat3_audio_caption(a),"Branch")&&digest(s)==before);
+ /* Rewind clears continuations and actor routing along with the voice. */
+ s->tick=2;swat3_audio_update(a,s,1,0);s->tick=0;swat3_audio_update(a,s,1,0);
+ CHECK(!*swat3_audio_caption(a)&&swat3_audio_dialog_stats(a).script_requests==0);
+ swat3_audio_destroy(a);swat3_sim_shutdown(s);free(s);swat3_vfs_destroy(v);return 0;
+}
+
+static int test_scripted_dialog(const char *dir)
+{
+  const char *text="HIGHGROUND START_MISSION\n  ALL\n"
+    "   1 TOC \"Entry authorized.\"\n   TESTCUE1.001\n"
+    "   2 ELEMENT \"Copy.\"\n   TESTCUE1.001\n"
+    "TRIGGER TRIGGER_1\n  ALL\n   1 TOC \"Touch stealth.\"\n   TESTCUE1.001\n"
+    "TRIGGER TRIGGER_2\n  ALL\n   1 TOC \"Touch dynamic.\"\n   TESTCUE1.001\n";
+  const char *other="ENTER_MISSION ProbeTwo\n  ALL\n   1 TOC \"Other mission.\"\n   TESTCUE1.001\n";
+  struct swat3_vfs *v=swat3_vfs_create();CHECK(v&&!swat3_vfs_mount_dir(v,dir));
+  CHECK(!mount_entry(v,"missions/ProbeOne.zip","data/missiondialog.dat",text,strlen(text)));
+  CHECK(!mount_entry(v,"missions/ProbeTwo.zip","data/missiondialog.dat",other,strlen(other)));
+  CHECK(!mount_entry(v,"core.res","sound/shared.cmp","C",1));
+  CHECK(!mount_entry(v,"missions/ProbeOne.zip","sound/shared.cmp","A",1));
+  CHECK(!mount_entry(v,"missions/ProbeTwo.zip","sound/shared.cmp","B",1));
+  uint8_t *bytes=NULL;size_t len=0;
+  CHECK(!swat3_vfs_slurp_audio(v,"ProbeOne","shared.cmp",&bytes,&len)&&len==1&&bytes[0]=='A');free(bytes);
+  CHECK(!swat3_vfs_slurp_audio(v,"ProbeTwo","shared.cmp",&bytes,&len)&&bytes[0]=='B');free(bytes);
+  CHECK(!swat3_vfs_slurp_audio(v,"Other","shared.cmp",&bytes,&len)&&bytes[0]=='C');free(bytes);
+  struct swat3_sim *s=calloc(1,sizeof *s);CHECK(s);
+  CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
+  s->loaded=1;s->nmissions=2;
+  snprintf(s->missions[0].map_name,sizeof s->missions[0].map_name,"ProbeOne");
+  snprintf(s->missions[1].map_name,sizeof s->missions[1].map_name,"ProbeTwo");
+  s->scn.nentities=2;s->scn.entities=calloc(2,sizeof *s->scn.entities);CHECK(s->scn.entities);
+  struct swat3_scn_entity *e=&s->scn.entities[0];e->model_idx=-1;
+  kv(e,"classname","Info_Trigger");kv(e,"State","1");kv(e,"TriggerDelay",".1");kv(e,"ResetDelay","-1");
+  kv(e,"Dialog","HIGHGROUND ALL START_MISSION");kv(e,"DynamicDialog","HIGHGROUND ALL START_MISSION");
+  e++;e->model_idx=1;kv(e,"classname","Trigger");kv(e,"spawnflags","1");kv(e,"ResetDelay","-1");
+  kv(e,"Dialog","TRIGGER ALL TRIGGER_1");kv(e,"DynamicDialog","TRIGGER ALL TRIGGER_2");
+  s->scn.nsubmodels=1;s->scn.submodels=calloc(1,sizeof *s->scn.submodels);CHECK(s->scn.submodels);
+  s->scn.submodels[0].bmin=(struct swat3_vec3){100,0,-5};s->scn.submodels[0].bmax=(struct swat3_vec3){110,80,5};
+  s->sa.cells[0].reverb=0;
+  struct swat3_audio *a=swat3_audio_create(v);CHECK(a);int16_t lr[130];
+  uint64_t before=digest(s);swat3_audio_update(a,s,1,0);CHECK(digest(s)==before);
+  struct swat3_audio_dialog_stats stats=swat3_audio_dialog_stats(a);
+  CHECK(stats.mission_cues==4&&stats.queued==0&&stats.started==0);
+  s->tick=2;swat3_audio_update(a,s,1,0);CHECK(swat3_audio_dialog_stats(a).queued==0);
+  s->tick=3;before=digest(s);swat3_audio_update(a,s,1,0);CHECK(digest(s)==before);
+  stats=swat3_audio_dialog_stats(a);CHECK(stats.triggers==1&&stats.queued==2&&stats.started==1);
+  CHECK(!strcmp(swat3_audio_caption(a),"Entry authorized."));
+  swat3_audio_mix(a,lr,65);CHECK(lr[0]!=0&&lr[128]==0);
+  s->tick++;swat3_audio_update(a,s,1,0);CHECK(swat3_audio_dialog_stats(a).started==2);
+  CHECK(!strcmp(swat3_audio_caption(a),"Copy."));swat3_audio_mix(a,lr,65);
+  s->tick++;swat3_audio_update(a,s,1,0);CHECK(!*swat3_audio_caption(a));
+  s->player.pos.x=100;s->tick++;before=digest(s);swat3_audio_update(a,s,1,0);CHECK(digest(s)==before);
+  CHECK(!strcmp(swat3_audio_caption(a),"Touch stealth."));swat3_audio_mix(a,lr,65);
+  for(int t=0;t<5;t++){s->tick++;swat3_audio_update(a,s,1,0);}
+  CHECK(swat3_audio_dialog_stats(a).queued==3&&swat3_audio_dialog_stats(a).triggers==2);
+  s->player.pos.x=0;s->tick++;swat3_audio_update(a,s,1,0);
+  s->player.pos.x=100;s->tick++;swat3_audio_update(a,s,1,0);CHECK(swat3_audio_dialog_stats(a).queued==3);
+  for(int i=0;i<63;i++)CHECK(swat3_audio_dialog(a,"TRIGGER","ALL","TRIGGER_1")==1);
+  size_t queued=swat3_audio_dialog_stats(a).queued;
+  CHECK(swat3_audio_dialog(a,"HIGHGROUND","ALL","START_MISSION")==0);
+  CHECK(swat3_audio_dialog_stats(a).queued==queued); /* No truncated sequence. */
+  /* Rewind resets presentation latches/queue without mutating replay state. */
+  s->player.pos.x=0;s->tick=0;s->roe_mode=SWAT3_ROE_DYNAMIC;
+  before=digest(s);swat3_audio_update(a,s,1,0);CHECK(digest(s)==before);
+  CHECK(swat3_audio_dialog_stats(a).queued==0);swat3_audio_mix(a,lr,65);CHECK(lr[0]==0);
+  s->tick=3;swat3_audio_update(a,s,1,0);swat3_audio_mix(a,lr,65);
+  s->tick=4;swat3_audio_update(a,s,1,0);swat3_audio_mix(a,lr,65);
+  s->player.pos.x=100;s->tick=5;swat3_audio_update(a,s,1,0);
+  CHECK(!strcmp(swat3_audio_caption(a),"Touch dynamic."));
+  CHECK(swat3_audio_dialog(a,"UNKNOWN","ALL","NONE")==0);
+  s->current_mission=1;s->tick=0;before=digest(s);swat3_audio_update(a,s,1,0);CHECK(digest(s)==before);
+  CHECK(swat3_audio_dialog_stats(a).mission_cues==1&&!strcmp(swat3_audio_caption(a),"Other mission."));
+  swat3_audio_update(a,s,0,0);CHECK(!*swat3_audio_caption(a));swat3_audio_mix(a,lr,65);CHECK(lr[0]==0);
+  swat3_audio_destroy(a);swat3_sim_shutdown(s);free(s);swat3_vfs_destroy(v);return 0;
+}
+
+static int test_dialog_cache(const char *dir)
+{
+  char table[32768],name[32],base[32];size_t used=0;
+  for(int i=0;i<130;i++) {
+    snprintf(base,sizeof base,"CACHE%03d001",i);CHECK(!write_wave(dir,base,22050));
+    int n=snprintf(table+used,sizeof table-used,"CACHE ALL\n  LINE_%d\n   CACHE%03d.001\n",i,i);
+    CHECK(n>0&&(size_t)n<sizeof table-used);used+=(size_t)n;
+  }
+  struct swat3_vfs *v=swat3_vfs_create();CHECK(v&&!swat3_vfs_mount_dir(v,dir));
+  CHECK(!mount_entry(v,"missions/CacheTest.zip","data/missiondialog.dat",table,used));
+  /* Keep a separate voice alive through eviction. Its PCM allocation must
+   * remain pinned even though the radio scheduler does not own that voice. */
+  size_t wave_size=44+16384*2;uint8_t *wave=calloc(1,wave_size);CHECK(wave);
+  memcpy(wave,"RIFF",4);put32(wave+4,(uint32_t)wave_size-8);memcpy(wave+8,"WAVEfmt ",8);
+  put32(wave+16,16);wave[20]=wave[22]=1;put32(wave+24,22050);put32(wave+28,44100);
+  wave[32]=2;wave[34]=16;memcpy(wave+36,"data",4);put32(wave+40,16384*2);
+  for(size_t i=44;i<wave_size;i+=2){wave[i]=0xe8;wave[i+1]=3;}
+  CHECK(!mount_entry(v,"long-menu.res","sound/Click.wav",wave,wave_size));free(wave);
+  struct swat3_sim *s=calloc(1,sizeof *s);CHECK(s);
+  CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));s->sa.cells[0].reverb=0;
+  snprintf(s->missions[0].map_name,sizeof s->missions[0].map_name,"CacheTest");
+  struct swat3_audio *a=swat3_audio_create(v);CHECK(a);swat3_audio_update(a,s,1,0);
+  CHECK(swat3_audio_dialog_stats(a).mission_cues==130);
+  swat3_audio_menu(a,1);
+  for(int i=0;i<130;i++) {
+    snprintf(name,sizeof name,"LINE_%d",i);CHECK(swat3_audio_dialog(a,"CACHE",name,"ALL")==1);
+    uint64_t before=digest(s);swat3_audio_update(a,s,1,0);int16_t lr[130];swat3_audio_mix(a,lr,65);
+    if(!lr[0]||swat3_audio_dialog_stats(a).started!=(size_t)i+1)
+      fprintf(stderr,"cache cue %d: first=%d tail=%d started=%zu\n",i,lr[0],lr[128],swat3_audio_dialog_stats(a).started);
+    CHECK(lr[0]!=0&&swat3_audio_dialog_stats(a).started==(size_t)i+1&&digest(s)==before);
+  }
+  swat3_audio_destroy(a);swat3_sim_shutdown(s);free(s);swat3_vfs_destroy(v);
+  for(int i=0;i<130;i++) {
+    char path[1024];snprintf(path,sizeof path,"%s/CACHE%03d001.wav",dir,i);CHECK(!unlink(path));
+  }
+  return 0;
+}
+
+static int test_voice_generations(void)
+{
+  struct swat3_sa_world mixer;swat3_sa_init(&mixer);
+  int16_t samples[2]={1000,-1000},lr[8];
+  struct swat3_pcm pcm={SWAT3_AUDIO_RATE,2,samples};
+  struct swat3_vec3 zero={0};
+  int slot=swat3_sa_trigger_voice(&mixer,&pcm,SWAT3_SA_RADIO,zero,zero,0);
+  CHECK(slot==0);uint64_t first=mixer.voices[slot].generation;CHECK(first!=0);
+  mixer.voices[slot].loop=1;swat3_sa_mix_stereo(&mixer,lr,4);
+  CHECK(mixer.voices[slot].active&&mixer.voices[slot].generation==first);
+  mixer.voices[slot].loop=0;swat3_sa_mix_stereo(&mixer,lr,1);
+  CHECK(!mixer.voices[slot].active);
+  CHECK(swat3_sa_trigger_voice(&mixer,&pcm,SWAT3_SA_RADIO,zero,zero,0)==slot);
+  CHECK(mixer.voices[slot].generation!=first);
+  uint64_t reused=mixer.voices[slot].generation;
+  for(int i=1;i<SWAT3_SA_MAX_VOICES;i++)
+    CHECK(swat3_sa_trigger_voice(&mixer,&pcm,SWAT3_SA_RADIO,zero,zero,0)==i);
+  CHECK(swat3_sa_trigger_voice(&mixer,&pcm,SWAT3_SA_RADIO,zero,zero,0)==slot);
+  CHECK(mixer.voices[slot].generation!=reused);
+  return 0;
+}
+
+static int test_ambient(const char *dir, struct swat3_vfs *vfs)
+{
+  const char *parts[] = {"SWATDATA", "SWATDATA/Data", "SWATDATA/Data/Mission", "SWATDATA/Data/Mission/Sound"};
+  char path[1024];
+  for(size_t i=0;i<4;i++){snprintf(path,sizeof path,"%s/%s",dir,parts[i]);CHECK(!mkdir(path,0700));}
+  snprintf(path,sizeof path,"%s/SWATDATA/Data/Mission/Sound/a_Sounds.dat",dir);
+  FILE *f=fopen(path,"w");CHECK(f);
+  fputs("Sounds\n{\nprobe Gunshot_AR15 25 20 100 1\nonce Gunshot_AR15 25 20 100 0\n"
+        "huge Gunshot_AR15 25 20 100 9999999999999999999999999999999\n"
+        "negative Gunshot_AR15 25 20 100 -9999999999999999999999999999999\n"
+        "garbage Gunshot_AR15 25 20 100 1junk\n}\n",f);CHECK(!fclose(f));
+  struct swat3_sim *sim=calloc(1,sizeof *sim);CHECK(sim);
+  CHECK(!swat3_sim_init(sim,NULL)&&!swat3_sim_load_mission(sim,"synthetic"));
+  snprintf(sim->missions[0].map_name,sizeof sim->missions[0].map_name,"MissionA");
+  sim->loaded=1;sim->scn.nentities=1;sim->scn.entities=calloc(1,sizeof *sim->scn.entities);CHECK(sim->scn.entities);
+  struct swat3_scn_entity *e=sim->scn.entities;e->nkv=4;
+  const char *keys[]={"classname","spawnflags","SoundName","origin"};
+  const char *vals[]={"soundent","1","probe","0 0 0"};
+  for(int i=0;i<4;i++){snprintf(e->kv[i].key,sizeof e->kv[i].key,"%s",keys[i]);snprintf(e->kv[i].val,sizeof e->kv[i].val,"%s",vals[i]);}
+  sim->sa.cells[0].reverb=0;
+  struct swat3_audio *a=swat3_audio_create(vfs);CHECK(a);
+  uint64_t before=digest(sim);swat3_audio_update(a,sim,1,0);
+  int16_t lr[640];swat3_audio_mix(a,lr,320);
+  CHECK(lr[0]!=0&&lr[256*2]!=0); /* Five complete cycles, no frame-boundary gap. */
+  CHECK(abs(lr[0])<2500&&digest(sim)==before); /* 25% volume. */
+  sim->player.pos.x=101;before=digest(sim);swat3_audio_update(a,sim,1,0);swat3_audio_mix(a,lr,320);
+  for(int i=0;i<640;i++)CHECK(lr[i]==0);
+  CHECK(digest(sim)==before);
+  sim->player.pos.x=0;swat3_audio_update(a,sim,1,0);swat3_audio_mix(a,lr,320);CHECK(lr[0]!=0);
+  swat3_audio_update(a,sim,0,0);swat3_audio_mix(a,lr,320);for(int i=0;i<640;i++)CHECK(lr[i]==0);
+  swat3_audio_destroy(a);
+  const char *flag_tests[]={"9999999999999999999999999999999","-9999999999999999999999999999999","1junk","garbage","1","1","1"};
+  const char *cue_tests[]={"probe","probe","probe","probe","huge","negative","garbage"};
+  for(size_t k=0;k<7;k++) {
+    snprintf(e->kv[1].val,sizeof e->kv[1].val,"%s",flag_tests[k]);
+    snprintf(e->kv[2].val,sizeof e->kv[2].val,"%s",cue_tests[k]);
+    a=swat3_audio_create(vfs);CHECK(a);before=digest(sim);
+    swat3_audio_update(a,sim,1,0);swat3_audio_mix(a,lr,65);
+    CHECK((lr[0]!=0)==(k==0||k>=4));
+    CHECK((lr[128]!=0)==(k==0||k==4));
+    CHECK(digest(sim)==before);swat3_audio_destroy(a);
+  }
+  snprintf(e->kv[1].val,sizeof e->kv[1].val,"1");
+  /* A finishes, then B reuses its slot with the very same PCM and loop flag.
+   * A's stale handle must neither stop B out of range nor adopt it on return. */
+  sim->scn.entities=realloc(sim->scn.entities,2*sizeof *e);CHECK(sim->scn.entities);
+  e=sim->scn.entities;sim->scn.nentities=2;e[1]=e[0];
+  for(int i=0;i<2;i++)snprintf(e[i].kv[2].val,sizeof e[i].kv[2].val,"once");
+  snprintf(e[1].kv[3].val,sizeof e[1].kv[3].val,"150 0 0");
+  a=swat3_audio_create(vfs);CHECK(a);
+  sim->player.pos.x=0;swat3_audio_update(a,sim,1,0);swat3_audio_mix(a,lr,65);
+  CHECK(lr[0]!=0&&lr[128]==0);
+  sim->player.pos.x=75;swat3_audio_update(a,sim,1,0);
+  swat3_audio_mix(a,lr,1);CHECK(lr[0]!=0);
+  sim->player.pos.x=150;
+  swat3_audio_update(a,sim,1,0);swat3_audio_mix(a,lr,1);
+  CHECK(lr[0]!=0); /* A cannot stop B while A is out of range. */
+  sim->player.pos.x=0;swat3_audio_update(a,sim,1,0);swat3_audio_mix(a,lr,65);
+  for(int i=0;i<130;i++)CHECK(lr[i]==0); /* Neither one-shot restarts. */
+  swat3_audio_destroy(a);swat3_sim_shutdown(sim);free(sim);CHECK(!unlink(path));
+  for(int i=3;i>=0;i--){snprintf(path,sizeof path,"%s/%s",dir,parts[i]);CHECK(!rmdir(path));}
+  return 0;
+}
+
+static int test_radio_reuse(const char *dir,struct swat3_vfs *vfs)
+{
+  const char *parts[]={"SWATDATA","SWATDATA/Data","SWATDATA/Data/Global"};
+  char path[1024];
+  for(int i=0;i<3;i++){snprintf(path,sizeof path,"%s/%s",dir,parts[i]);CHECK(!mkdir(path,0700));}
+  snprintf(path,sizeof path,"%s/SWATDATA/Data/Global/dialog.dat",dir);
+  FILE *f=fopen(path,"w");CHECK(f);
+  fputs("ELEMENT ALL\n  FALL_IN\n   TESTCUE1.001\n",f);CHECK(!fclose(f));
+  struct swat3_audio *a=swat3_audio_create(vfs),*control=swat3_audio_create(vfs);CHECK(a&&control);
+  struct swat3_sim sim;CHECK(!swat3_sim_init(&sim,NULL)&&!swat3_sim_load_mission(&sim,"synthetic"));
+  sim.sa.cells[0].reverb=0;
+  swat3_audio_event(a,SWAT3_SA_RADIO,sim.player.pos,0,"Element: fall in");
+  swat3_audio_update(a,&sim,1,0);
+  int16_t lr[130],expected[130];swat3_audio_mix(a,lr,65);CHECK(lr[0]!=0&&lr[128]==0);
+  uint64_t before=digest(&sim);
+  struct swat3_audio *outputs[]={a,control};
+  for(int i=0;i<2;i++) {
+    swat3_audio_event(outputs[i],SWAT3_SA_GUNSHOT_UNSUPPRESSED,sim.player.pos,0,NULL);
+    swat3_audio_event(outputs[i],SWAT3_SA_RADIO,sim.player.pos,0,"Element: fall in");
+    swat3_audio_update(outputs[i],&sim,1,0);
+  }
+  /* The shot reuses the finished radio's slot. The next radio cue must start
+   * immediately, just as it does in the control with no stale radio handle. */
+  swat3_audio_mix(a,lr,65);swat3_audio_mix(control,expected,65);
+  CHECK(!memcmp(lr,expected,sizeof lr)&&digest(&sim)==before);
+  swat3_audio_destroy(a);swat3_audio_destroy(control);swat3_sim_shutdown(&sim);
+  CHECK(!unlink(path));for(int i=2;i>=0;i--){snprintf(path,sizeof path,"%s/%s",dir,parts[i]);CHECK(!rmdir(path));}
+  return 0;
 }
 
 /* Optional owner-data integration: no assets copied into the source tree. */
@@ -83,16 +942,65 @@ static int test_gamedata(void)
   return 0;
 }
 
+static int test_mission_cue_coverage(void)
+{
+  const char *root=getenv("SWAT3_TEST_GAMEDATA");if(!root||!*root)return 0;
+  /* Counts are format facts from the owner's GOTY tables, not bundled data.
+   * MissionW has no mission-specific dialog table in that installation. */
+  static const struct {const char *map;size_t cues;} expected[]={
+    {"MissionA",48},{"MissionB",82},{"MissionL",54},{"MissionD",113},
+    {"MissionN",142},{"MissionG",62},{"MissionC",199},{"MissionI",141},
+    {"MissionM",89},{"MissionX",53},{"MissionP",38},{"MissionF",60},
+    {"MissionO",195},{"MissionS",260},{"MissionR",129},{"MissionY",90},
+    {"MissionW",0},{"MissionE",49},{"MissionH",389},{"MissionJ",183},
+    {"MissionK",1},{"MissionQGOTY",243},{"MissionT",272},{"MissionUGOTY",1},
+    {"MissionV",1},{"MissionZGOTY",1},{"AbandonedGOTY",67},{"CivilUnrest",1}
+  };
+  struct swat3_vfs *v=swat3_vfs_create();struct swat3_sim *s=calloc(1,sizeof *s);CHECK(v&&s);
+  CHECK(!swat3_vfs_mount_gamedata(v,root)&&!swat3_sim_init(s,v)&&!swat3_sim_load_mission(s,"synthetic"));
+  struct swat3_audio *a=swat3_audio_create(v);CHECK(a);
+  CHECK(s->nmissions==sizeof expected/sizeof expected[0]);
+  for(size_t i=0;i<s->nmissions;i++) {
+    CHECK(!strcmp(s->missions[i].map_name,expected[i].map));s->current_mission=i;
+    uint64_t before=digest(s);swat3_audio_update(a,s,1,0);CHECK(digest(s)==before);
+    struct swat3_audio_dialog_stats stats=swat3_audio_dialog_stats(a);
+    if(stats.mission_cues!=expected[i].cues)fprintf(stderr,"%s: got %zu cues, expected %zu\n",expected[i].map,stats.mission_cues,expected[i].cues);
+    CHECK(stats.mission_cues==expected[i].cues);
+  }
+  swat3_audio_destroy(a);swat3_sim_shutdown(s);free(s);swat3_vfs_destroy(v);return 0;
+}
+
 int main(void)
 {
+  CHECK(!test_dialog_parser());
+  CHECK(!test_stream_decoder());
+  CHECK(!test_voice_generations());
   char dir[256];
   snprintf(dir, sizeof dir, "%s/swat3_audio_XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : ".");
   CHECK(mkdtemp(dir));
   CHECK(write_wave(dir, "Click", 11025) == 0);
   CHECK(write_wave(dir, "Gunshot_AR15", 22050) == 0);
   CHECK(write_wave(dir, "Gunshot_MP5_SUP", 44100) == 0);
+  CHECK(write_wave(dir, "TESTCUE1001", 22050) == 0);
+  CHECK(!test_scene_music(dir));
+  CHECK(!test_trigger_ready(dir));
+  CHECK(!test_failed_radio(dir));
+  CHECK(!test_negative_effects());
+  CHECK(!test_coop_touch());
+  CHECK(!test_cache_pressure(dir));
+  CHECK(!test_activation_graph(dir));
+  CHECK(!test_trigger_ray(dir));
+  CHECK(!test_trigger_work_budget());
+  CHECK(!test_ray_work_budget());
+  CHECK(!test_scripted_dialog(dir));
+  CHECK(!test_dialog_execution(dir));
+  CHECK(!test_dialog_cache(dir));
   struct swat3_vfs *vfs = swat3_vfs_create();
   CHECK(vfs && swat3_vfs_mount_dir(vfs, dir) == 0);
+  CHECK(!test_music_streams(vfs));
+  CHECK(!test_ambient(dir,vfs));
+  CHECK(!test_radio_reuse(dir,vfs));
+  CHECK(!test_failed_device(vfs));
   struct swat3_audio *a = swat3_audio_create(vfs);
   CHECK(a);
   int16_t lr[4096];
@@ -143,7 +1051,7 @@ int main(void)
   swat3_sim_shutdown(&sim);
   swat3_sim_shutdown(&control);
   swat3_vfs_destroy(vfs);
-  const char *files[] = {"Click", "Gunshot_AR15", "Gunshot_MP5_SUP"};
+  const char *files[] = {"Click", "Gunshot_AR15", "Gunshot_MP5_SUP", "TESTCUE1001"};
   for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
     char path[1024];
     snprintf(path, sizeof path, "%s/%s.wav", dir, files[i]);
@@ -151,6 +1059,7 @@ int main(void)
   }
   CHECK(rmdir(dir) == 0);
   CHECK(test_gamedata() == 0);
+  CHECK(!test_mission_cue_coverage());
   SDL_Quit();
   puts("test_audio OK");
   return 0;

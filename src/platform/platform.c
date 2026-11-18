@@ -8,6 +8,7 @@
 
 #include "core/log.h"
 #include "core/loop.h"
+#include "core/lsan.h"
 
 static SDL_Window *g_window;
 static struct { swat3_event_sink_fn fn; void *ctx; } g_sink;
@@ -58,9 +59,11 @@ int swat3_platform_open_window(int w, int h, int fullscreen)
   if (fullscreen)
     flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
 
+  swat3_lsan_external_begin();
   g_window = SDL_CreateWindow("swat3port",
                               SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                               w, h, flags);
+  swat3_lsan_external_end();
   if (!g_window) {
     swat3_log(SWAT3_LOG_ERROR, "platform", "SDL_CreateWindow: %s",
               SDL_GetError());
@@ -72,7 +75,9 @@ int swat3_platform_open_window(int w, int h, int fullscreen)
 void swat3_platform_close_window(void)
 {
   if (g_window) {
+    swat3_lsan_external_begin();
     SDL_DestroyWindow(g_window);
+    swat3_lsan_external_end();
     g_window = NULL;
   }
 }

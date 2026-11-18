@@ -40,10 +40,21 @@ enum swat3_render_path {
 
 struct swat3_renderer;
 
+/* Caller-owned SDL cleanup token. No engine allocation survives teardown.
+ * The window remains owned by its creator, as with renderer_destroy(). */
+struct swat3_renderer_present {
+  void *sdl_renderer;
+};
+
 struct swat3_renderer *swat3_renderer_create(enum swat3_render_path path,
                                             void *sdl_window, unsigned w,
                                             unsigned h);
 void swat3_renderer_destroy(struct swat3_renderer *r);
+/* Consumes r (including its wrapper); only the SDL renderer/window stay live.
+ * After an optional engine leak check, release the token, then the window.
+ * Do not pass the consumed r to any API, including renderer_destroy(). */
+struct swat3_renderer_present swat3_renderer_teardown(struct swat3_renderer *r);
+void swat3_renderer_destroy_present(struct swat3_renderer_present *present);
 
 int swat3_renderer_draw(struct swat3_renderer *r, const struct swat3_scene *s);
 int swat3_renderer_readback(struct swat3_renderer *r, uint32_t *px, size_t n);

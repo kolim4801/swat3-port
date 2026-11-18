@@ -613,7 +613,10 @@ int swat3_sa_trigger_voice(struct swat3_sa_world *sa,
   if (gain < 0.05f) gain = 0.05f; else if (gain > 1.0f) gain = 1.0f;
 
   struct swat3_sa_voice *v = &sa->voices[slot];
+  uint64_t generation = v->generation + 1u;
+  if (!generation) generation = 1;
   memset(v, 0, sizeof *v);
+  v->generation = generation;
   v->active = 1;
   v->pcm = clip->samples;
   v->nsamples = clip->nsamples;
@@ -638,8 +641,8 @@ void swat3_sa_mix_stereo(struct swat3_sa_world *sa, int16_t *out_lr,
       if (!v->active)
         continue;
       if (v->cursor >= v->nsamples) {
-        v->active = 0;
-        continue;
+        if (v->loop && v->nsamples) v->cursor = 0;
+        else { v->active = 0; continue; }
       }
       float s = (float)v->pcm[v->cursor++];
       float a = v->lowpass_cutoff;

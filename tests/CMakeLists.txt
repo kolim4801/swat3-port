@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # ctest harness (L0-1). Plain C11 tests, no framework: the CHECK macro returns
 # nonzero on first failure (NDEBUG-safe, unlike assert()).
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/test-tmp")
 add_executable(test_components test_components.c)
 target_include_directories(test_components PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_components PRIVATE
@@ -30,16 +31,17 @@ target_include_directories(test_render PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_render PRIVATE
   swat3_render swat3_core PkgConfig::SDL2)
 add_test(NAME render COMMAND test_render)
-# ASAN_OPTIONS=detect_leaks=0: bringing up EGL/llvmpipe (offscreen GLES2)
-# leaves one-time Mesa driver allocations past SDL_Quit — LSan sees only
-# those (<unknown module>, no engine frames). ASan memory-bug checks stay on.
+# LSan stays enabled, including in the two GL tests. Exempt only the exit
+# scan: destroying SDL renderers/windows makes Mesa/llvmpipe caches unreachable.
+# Both tests free ALL engine allocations (including wrappers) and explicitly
+# check before destroying ANY SDL renderer/window. Only the SDL/Mesa present
+# layer survives that check. ASAN_OPTIONS=detect_leaks=0 disables explicit
+# checks too, so use LSAN_OPTIONS=leak_check_at_exit=0 for the exit exemption.
 set_tests_properties(render PROPERTIES
-  ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0")
-add_test(NAME render_e2e_gles2 COMMAND swat3port --ticks 2 --render gles2 --settings ${CMAKE_SOURCE_DIR}/config/defaults/settings.ini)
-# detect_leaks=0: Mesa/EGL keeps ~56 bytes of one-time driver state past
-# SDL_Quit — third-party, not engine memory (test_render keeps LSan on).
+  ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIODRIVER=dummy;$<$<BOOL:${SWAT3_SANITIZE}>:ASAN_OPTIONS=detect_leaks=1;LSAN_OPTIONS=leak_check_at_exit=0>")
+add_test(NAME render_e2e_gles2 COMMAND swat3port --ticks 2 --render gles2 --lsan-check --settings ${CMAKE_SOURCE_DIR}/config/defaults/settings.ini)
 set_tests_properties(render_e2e_gles2 PROPERTIES
-  ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIODRIVER=dummy;ASAN_OPTIONS=detect_leaks=0")
+  ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIODRIVER=dummy;$<$<BOOL:${SWAT3_SANITIZE}>:ASAN_OPTIONS=detect_leaks=1;LSAN_OPTIONS=leak_check_at_exit=0>")
 
 # L0-4 gate (MASTER-PLAN §4.1): input mapping tables (every gameplay action
 # reachable on the pad), mouse/KB + controller paths, and the aim-assist
@@ -114,7 +116,40 @@ set_tests_properties(gameplay PROPERTIES LABELS "perf")
 add_test(NAME gameplay_net COMMAND test_gameplay --net)
 set_tests_properties(gameplay_net PROPERTIES LABELS "network")
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test_png test_png.c)
+  target_link_libraries(test_png PRIVATE swat3_render)
+  target_link_options(test_png PRIVATE -Wl,--wrap=malloc)
+  add_test(NAME png_failure COMMAND test_png)
+  set_tests_properties(png_failure PROPERTIES ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+endif()
+
 add_executable(test_audio test_audio.c)
 target_link_libraries(test_audio PRIVATE swat3_audio PkgConfig::SDL2)
 add_test(NAME audio COMMAND test_audio)
-set_tests_properties(audio PROPERTIES ENVIRONMENT "SDL_AUDIODRIVER=dummy")
+set_tests_properties(audio PROPERTIES
+  ENVIRONMENT "SDL_AUDIODRIVER=dummy;TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+
+# Owner-data coverage: explicit skip when no install is supplied; never bundles assets.
+add_executable(test_raster_missions test_raster_missions.c)
+target_link_libraries(test_raster_missions PRIVATE swat3_sim swat3_render)
+add_test(NAME raster_missions COMMAND test_raster_missions)
+set_tests_properties(raster_missions PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+add_executable(test_characters test_characters.c)
+target_link_libraries(test_characters PRIVATE swat3_ui)
+add_test(NAME characters COMMAND test_characters)
+set_tests_properties(characters PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
+  ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+
+# Detect the developer's private install; CI without assets still reports skips.
+set(SWAT3_TEST_GAMEDATA "$ENV{SWAT3_TEST_GAMEDATA}" CACHE PATH "Private GOG install for integration tests")
+if(NOT SWAT3_TEST_GAMEDATA AND EXISTS "$ENV{HOME}/.local/share/swat3port/gamedata/Swatdata.res")
+  set(SWAT3_TEST_GAMEDATA "$ENV{HOME}/.local/share/swat3port/gamedata")
+endif()
+if(SWAT3_TEST_GAMEDATA)
+  set_tests_properties(audio PROPERTIES
+    ENVIRONMENT "SDL_AUDIODRIVER=dummy;SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+  set_tests_properties(raster_missions characters PROPERTIES
+    ENVIRONMENT "SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+endif()

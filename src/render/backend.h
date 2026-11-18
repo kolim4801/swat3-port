@@ -14,7 +14,8 @@ struct swat3_backend_ops {
   int (*draw)(void *state, const struct swat3_scene *s);
   int (*readback)(void *state, uint32_t *px, size_t n);
   int (*present)(void *state);
-  void (*destroy)(void *state);
+  /* Free engine state/textures, return the live SDL renderer (or NULL). */
+  void *(*teardown)(void *state);
 };
 
 /* Both return NULL on failure (reason logged). soft_create tolerates

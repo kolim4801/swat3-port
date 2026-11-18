@@ -901,6 +901,9 @@ struct mat34 {
 static void mat34_from_quat_pos(struct mat34 *out, float qx, float qy,
                                 float qz, float qw, float px, float py, float pz)
 {
+  /* GSM stores the left-handed rotation convention. Our column-vector
+   * matrix must use the conjugate (see docs/formats/model-gsm-gsa.md). */
+  qx = -qx; qy = -qy; qz = -qz;
   float n2 = qx * qx + qy * qy + qz * qz + qw * qw;
   if (n2 > 1e-8f) {
     float inv = 1.0f / sqrtf(n2);
@@ -953,6 +956,29 @@ static struct swat3_vec3 mat34_xfm(const struct mat34 *m, struct swat3_vec3 v)
   return r;
 }
 
+/* Sequential, parent-first skeletons used by the published exporter. Reject
+ * unsupported IDs/hierarchies instead of silently assigning the wrong bone. */
+static int read_bones(const uint8_t *buf, size_t len, size_t *offset,
+                       struct swat3_bone *bones, uint32_t count)
+{
+  size_t o = *offset;
+  for (uint32_t i = 0; i < count; i++) {
+    if (o > len || len-o < 4 || rd16(buf+o) != i) return -1;
+    uint16_t nl = rd16(buf+o+2); o += 4;
+    if (len-o < (size_t)nl+30 || nl >= sizeof bones[i].name) return -1;
+    memcpy(bones[i].name, buf+o, nl); o += nl;
+    bones[i].parent = rds16(buf+o); o += 2;
+    if (bones[i].parent < -1 || bones[i].parent >= (int)i) return -1;
+    float v[7];
+    for (int k=0;k<7;k++,o+=4) {
+      v[k]=rdf32(buf+o); if(!isfinite(v[k]))return -1;
+    }
+    bones[i].pos=(struct swat3_vec3){v[0],v[1],v[2]};
+    memcpy(bones[i].quat,v+3,sizeof bones[i].quat);
+  }
+  *offset=o; return 0;
+}
+
 int swat3_fmt_load_gsm(const uint8_t *buf, size_t len, struct swat3_gsm *out)
 {
   static const uint8_t gsm_guid[16] = {
@@ -977,36 +1003,27 @@ int swat3_fmt_load_gsm(const uint8_t *buf, size_t len, struct swat3_gsm *out)
   out->root_name[cr] = '\0';
   o += rlen;
 
-  uint32_t nbones = rd32(buf + o);
-  o += 4u;
+  uint32_t nbones = rd16(buf + o);
+  o += 2u;
   if (nbones == 0 || nbones > 256u)
     return -1;
   out->nbones = nbones;
 
   struct mat34 *bworld = calloc(nbones, sizeof *bworld);
-  if (!bworld)
+  out->bones = calloc(nbones, sizeof *out->bones);
+  if (!bworld || !out->bones) {
+    free(bworld); swat3_fmt_free_gsm(out);
     return -1;
-
+  }
+  if (rd16(buf+18)!=1 || read_bones(buf,len,&o,out->bones,nbones)) {
+    free(bworld); swat3_fmt_free_gsm(out); return -1;
+  }
   for (uint32_t i = 0; i < nbones; i++) {
-    if (o + 2u > len) {
-      free(bworld);
-      return -1;
-    }
-    uint16_t nl = rd16(buf + o);
-    o += 2u;
-    if (o + nl + 32u > len) {
-      free(bworld);
-      return -1;
-    }
-    o += nl;
-    int16_t par = rds16(buf + o);
-    float px = rdf32(buf + o + 2), py = rdf32(buf + o + 6), pz = rdf32(buf + o + 10);
-    float qx = rdf32(buf + o + 14), qy = rdf32(buf + o + 18);
-    float qz = rdf32(buf + o + 22), qw = rdf32(buf + o + 26);
-    o += 32u;
-
+    const struct swat3_bone *b=&out->bones[i];
+    int16_t par=b->parent;
     struct mat34 loc;
-    mat34_from_quat_pos(&loc, qx, qy, qz, qw, px, py, pz);
+    mat34_from_quat_pos(&loc,b->quat[0],b->quat[1],b->quat[2],b->quat[3],
+                         b->pos.x,b->pos.y,b->pos.z);
     if (par >= 0 && (uint32_t)par < i)
       mat34_mul(&bworld[i], &bworld[par], &loc);
     else
@@ -1017,6 +1034,8 @@ int swat3_fmt_load_gsm(const uint8_t *buf, size_t len, struct swat3_gsm *out)
   uint16_t *vbone = NULL;
   uint32_t vbone_cap = 0;
   uint32_t sum_v = 0;
+  if(o+2>len)goto gsm_fail;
+  o+=2; /* advertised assignment count; blended meshes can end early */
   while (o + 8u <= len) {
     uint16_t bid = rd16(buf + o);
     uint16_t vst = rd16(buf + o + 2);
@@ -1033,6 +1052,7 @@ int swat3_fmt_load_gsm(const uint8_t *buf, size_t len, struct swat3_gsm *out)
       if (!nb) {
         free(vbone);
         free(bworld);
+        swat3_fmt_free_gsm(out);
         return -1;
       }
       vbone = nb;
@@ -1065,9 +1085,15 @@ int swat3_fmt_load_gsm(const uint8_t *buf, size_t len, struct swat3_gsm *out)
   if (total_pos == 0 || total_pos > 65535u)
     goto gsm_fail;
   out->npos = total_pos;
+  out->nrigid = nr;
+  out->local_pos = calloc(nr,sizeof *out->local_pos);
+  out->vertex_bone = calloc(nr,sizeof *out->vertex_bone);
+  out->blend_stream = malloc(bsz ? bsz : 1);
+  out->blend_size = bsz;
   out->pos = calloc(total_pos, sizeof *out->pos);
-  if (!out->pos)
+  if (!out->pos || !out->local_pos || !out->vertex_bone || !out->blend_stream || sum_v!=nr)
     goto gsm_fail;
+  memcpy(out->blend_stream,buf+blend_off,bsz);
 
   for (uint16_t i = 0; i < nr; i++) {
     struct swat3_vec3 lp = {
@@ -1076,6 +1102,8 @@ int swat3_fmt_load_gsm(const uint8_t *buf, size_t len, struct swat3_gsm *out)
       rdf32(buf + rigid_off + (size_t)i * 12u + 8)
     };
     uint16_t bid = (i < sum_v && vbone) ? vbone[i] : 0;
+    if(!isfinite(lp.x)||!isfinite(lp.y)||!isfinite(lp.z))goto gsm_fail;
+    out->local_pos[i]=lp; out->vertex_bone[i]=bid;
     out->pos[i] = mat34_xfm(&bworld[bid], lp);
   }
 
@@ -1091,6 +1119,7 @@ int swat3_fmt_load_gsm(const uint8_t *buf, size_t len, struct swat3_gsm *out)
     for (uint16_t w = 0; w < nw; w++, bp += 6u) {
       uint16_t ridx = rd16(buf + bp);
       float wt = rdf32(buf + bp + 2u);
+      if(ridx>=nr||!isfinite(wt)||wt<0||wt>1)goto gsm_fail;
       if (ridx < nr) {
         acc.x += out->pos[ridx].x * wt;
         acc.y += out->pos[ridx].y * wt;
@@ -1168,7 +1197,7 @@ int swat3_fmt_load_gsm(const uint8_t *buf, size_t len, struct swat3_gsm *out)
       uint16_t st = rd16(buf + o + 2);
       uint32_t cnt = rd32(buf + o + 4);
       for (uint32_t t = 0; t < cnt && (uint32_t)st + t < ntri; t++)
-        out->tris[st + t].mat_id = (mid < 16u) ? mid : 0;
+        out->tris[st + t].mat_id = (mid < 64u) ? mid : 0;
     }
     /* Skip adjacency (u32 total_adj_u16s, u16 nlists, nlists * [deg, deg*u16]) */
     if (o + 6u <= len) {
@@ -1179,18 +1208,18 @@ int swat3_fmt_load_gsm(const uint8_t *buf, size_t len, struct swat3_gsm *out)
         o += 2u + (size_t)deg * 2u;
       }
       if (o + 2u <= len) {
-        uint16_t nmats = rd16(buf + o);
+        uint16_t ntextures = rd16(buf + o);
         o += 2u;
-        out->ntex = nmats < 16u ? nmats : 16u;
-        for (uint16_t m = 0; m < nmats && o + 2u <= len; m++) {
-          for (int slot = 0; slot < 2; slot++) {
+        char textures[64][64] = {{0}};
+        if (ntextures > 64) goto gsm_fail;
+        for (uint16_t m = 0; m < ntextures; m++) {
             if (o + 2u > len)
-              break;
+              goto gsm_fail;
             uint16_t slen = rd16(buf + o);
             o += 2u;
-            if (o + slen > len)
-              break;
-            if (slot == 0 && m < 16u && slen > 0) {
+            if (o + slen + 2u > len)
+              goto gsm_fail;
+            if (slen > 0) {
               const uint8_t *sp = buf + o;
               size_t bs = 0;
               for (size_t k = 0; k < slen; k++) {
@@ -1200,18 +1229,65 @@ int swat3_fmt_load_gsm(const uint8_t *buf, size_t len, struct swat3_gsm *out)
               size_t bl = slen - bs;
               while (bl > 0 && sp[bs + bl - 1u] == '\0')
                 bl--;
-              if (bl >= sizeof(out->tex_names[m]))
-                bl = sizeof(out->tex_names[m]) - 1u;
-              memcpy(out->tex_names[m], sp + bs, bl);
-              out->tex_names[m][bl] = '\0';
+              if (bl >= sizeof textures[m]) bl = sizeof textures[m] - 1u;
+              memcpy(textures[m], sp + bs, bl);
+              textures[m][bl] = '\0';
             }
-            o += slen;
+            /* The two terminators are outside the advertised path length. */
+            o += slen + 2u;
+        }
+        if (o + 2u > len) goto gsm_fail;
+        uint16_t nmats = rd16(buf + o); o += 2u;
+        if (nmats > 64) goto gsm_fail;
+        out->ntex = nmats;
+        for (uint16_t m = 0; m < nmats; m++) {
+          if (o + 4u > len) goto gsm_fail;
+          uint16_t id = rd16(buf + o), nl = rd16(buf + o + 2u); o += 4u;
+          if (id >= 64 || o + nl + 2u > len) goto gsm_fail;
+          o += nl;
+          uint16_t maps = rd16(buf + o); o += 2u;
+          if (o + (size_t)maps * 4u + 59u > len) goto gsm_fail;
+          for (uint16_t k = 0; k < maps; k++, o += 4u) {
+            uint16_t type = rd16(buf + o), tid = rd16(buf + o + 2u);
+            if (type == 1 && tid < ntextures)
+              memcpy(out->tex_names[id], textures[tid], sizeof textures[tid]);
           }
+          /* map type, diffuse/ambient/specular RGB, falloff/transparency,
+           * two-sided byte, self illumination/shininess/strength. */
+          o += 59u;
         }
       }
     }
   }
 
+  /* Two trailing tables: item grips, then character grippers. Older minimal
+   * meshes may end at the material table. See model-gsm-gsa.md. */
+  if (o < len) {
+    for (unsigned table = 0; table < 2; table++) {
+      if (len - o < 2) goto gsm_fail;
+      uint16_t count = rd16(buf + o); o += 2;
+      if (count > 64) goto gsm_fail;
+      struct swat3_gsm_grip **entries = table ? &out->grippers : &out->grips;
+      if (table) out->ngrippers = count; else out->ngrips = count;
+      *entries = count ? calloc(count, sizeof **entries) : NULL;
+      if (count && !*entries) goto gsm_fail;
+      for (uint16_t i = 0; i < count; i++) {
+        if (len - o < 2) goto gsm_fail;
+        uint16_t n = rd16(buf + o); o += 2;
+        struct swat3_gsm_grip *g = &(*entries)[i];
+        if (!n || n >= sizeof g->name || len - o < (size_t)n + 50) goto gsm_fail;
+        memcpy(g->name, buf + o, n); o += n;
+        if (memchr(g->name, 0, n)) goto gsm_fail;
+        for (unsigned k = 0; k < 12; k++, o += 4) {
+          g->axes[k] = rdf32(buf + o);
+          if (!isfinite(g->axes[k])) goto gsm_fail;
+        }
+        g->bone = rd16(buf + o); o += 2;
+        if (g->bone >= out->nbones) goto gsm_fail;
+      }
+    }
+    if (o != len) goto gsm_fail;
+  }
   free(vbone);
   free(bworld);
   return 0;
@@ -1231,7 +1307,266 @@ void swat3_fmt_free_gsm(struct swat3_gsm *m)
   free(m->uvs);
   free(m->corners);
   free(m->tris);
+  free(m->bones);
+  free(m->local_pos);
+  free(m->vertex_bone);
+  free(m->blend_stream);
+  free(m->grips);
+  free(m->grippers);
   memset(m, 0, sizeof *m);
+}
+
+void swat3_gsm_bind_pose(const struct swat3_gsm *m, struct swat3_bone_pose *pose)
+{
+  if(!m||!m->bones||!pose)return;
+  for(uint32_t i=0;i<m->nbones;i++) {
+    pose[i].pos=m->bones[i].pos;
+    memcpy(pose[i].quat,m->bones[i].quat,sizeof pose[i].quat);
+  }
+}
+
+int swat3_gsm_skin(const struct swat3_gsm *m, const struct swat3_bone_pose *pose,
+                    struct swat3_vec3 *positions, size_t capacity)
+{
+  if(!m||!pose||!positions||capacity<m->npos||!m->bones||
+     !m->local_pos||!m->vertex_bone||!m->nbones||
+     m->nbones>SWAT3_MAX_BONES||m->nrigid>m->npos)return -1;
+  /* Public callers need the same bounds checks as the file loader. Validate
+   * everything before touching output, including parent-before-child order. */
+  for(uint32_t i=0;i<m->nbones;i++)
+    if(m->bones[i].parent < -1 || m->bones[i].parent >= (int)i)return -1;
+  for(uint32_t i=0;i<m->nrigid;i++)
+    if(m->vertex_bone[i]>=m->nbones)return -1;
+  size_t checked=0;
+  for(uint32_t i=m->nrigid;i<m->npos;i++) {
+    if(!m->blend_stream||checked>m->blend_size||m->blend_size-checked<2)return -1;
+    uint16_t count=rd16(m->blend_stream+checked);checked+=2;
+    if((m->blend_size-checked)/6<count)return -1;
+    for(uint16_t k=0;k<count;k++,checked+=6) {
+      uint16_t idx=rd16(m->blend_stream+checked);
+      float w=rdf32(m->blend_stream+checked+2);
+      if(idx>=m->nrigid||!isfinite(w)||w<0||w>1)return -1;
+    }
+  }
+  struct mat34 world[SWAT3_MAX_BONES];
+  for(uint32_t i=0;i<m->nbones;i++) {
+    struct mat34 local;
+    const struct swat3_bone_pose *b=&pose[i];
+    mat34_from_quat_pos(&local,b->quat[0],b->quat[1],b->quat[2],b->quat[3],
+                        b->pos.x,b->pos.y,b->pos.z);
+    int p=m->bones[i].parent;
+    if(p>=0)mat34_mul(&world[i],&world[p],&local);else world[i]=local;
+  }
+  for(uint32_t i=0;i<m->nrigid;i++)
+    positions[i]=mat34_xfm(&world[m->vertex_bone[i]],m->local_pos[i]);
+  size_t at=0;
+  for(uint32_t i=m->nrigid;i<m->npos;i++) {
+    uint16_t count=rd16(m->blend_stream+at);at+=2;
+    struct swat3_vec3 v={0};
+    for(uint16_t k=0;k<count;k++,at+=6) {
+      uint16_t idx=rd16(m->blend_stream+at);float w=rdf32(m->blend_stream+at+2);
+      v.x+=positions[idx].x*w;v.y+=positions[idx].y*w;v.z+=positions[idx].z*w;
+    }
+    positions[i]=v;
+  }
+  return 0;
+}
+
+static int grip_world(const struct swat3_gsm *m,
+                        const struct swat3_bone_pose *pose,
+                        const struct swat3_gsm_grip *g, struct mat34 *out)
+{
+  if (!m->bones || !m->nbones || m->nbones > SWAT3_MAX_BONES ||
+      g->bone >= m->nbones) return -1;
+  struct mat34 world[SWAT3_MAX_BONES], local;
+  for (unsigned i = 0; i <= g->bone; i++) {
+    const struct swat3_bone *b = &m->bones[i];
+    const float *q = pose ? pose[i].quat : b->quat;
+    struct swat3_vec3 p = pose ? pose[i].pos : b->pos;
+    if (b->parent < -1 || b->parent >= (int)i ||
+        !isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z)) return -1;
+    for (unsigned k = 0; k < 4; k++) if (!isfinite(q[k])) return -1;
+    mat34_from_quat_pos(&local,q[0],q[1],q[2],q[3],p.x,p.y,p.z);
+    if (b->parent >= 0) mat34_mul(&world[i], &world[b->parent], &local);
+    else world[i] = local;
+  }
+  for (unsigned k = 0; k < 12; k++) if (!isfinite(g->axes[k])) return -1;
+  for (unsigned i = 0; i < 3; i++) {
+    for (unsigned j = 0; j < 3; j++) local.m[i][j] = g->axes[j * 3 + i];
+    local.m[i][3] = g->axes[9 + i];
+  }
+  mat34_mul(out, &world[g->bone], &local);
+  return 0;
+}
+
+int swat3_gsm_attach(const struct swat3_gsm *character,
+                      const struct swat3_bone_pose *pose,
+                      const struct swat3_gsm *item, const char *grip,
+                      struct swat3_vec3 *positions, size_t capacity)
+{
+  if (!character || !pose || !item || !grip || !positions || !item->pos ||
+      capacity < item->npos || !character->grippers || !item->grips ||
+      character->ngrippers > 64 || item->ngrips > 64) return -1;
+  const struct swat3_gsm_grip *to = NULL, *from = NULL;
+  for (unsigned i = 0; i < character->ngrippers; i++)
+    if (!strncmp(character->grippers[i].name,grip,64)) to = &character->grippers[i];
+  for (unsigned i = 0; i < item->ngrips; i++)
+    if (!strncmp(item->grips[i].name,grip,64)) from = &item->grips[i];
+  if (!to || !from) return -1;
+  struct mat34 target, source, inverse, transform;
+  if (grip_world(character,pose,to,&target) || grip_world(item,NULL,from,&source)) return -1;
+  /* Invert the complete affine basis, including exporter scale/shear. */
+  float (*a)[4] = source.m;
+  float det = a[0][0]*(a[1][1]*a[2][2]-a[1][2]*a[2][1]) -
+              a[0][1]*(a[1][0]*a[2][2]-a[1][2]*a[2][0]) +
+              a[0][2]*(a[1][0]*a[2][1]-a[1][1]*a[2][0]);
+  if (!isfinite(det) || fabsf(det) < 1e-6f) return -1;
+  for (unsigned i = 0; i < 3; i++) for (unsigned j = 0; j < 3; j++) {
+    unsigned r = (j+1)%3, s = (j+2)%3, u = (i+1)%3, v = (i+2)%3;
+    inverse.m[i][j] = (a[r][u]*a[s][v]-a[r][v]*a[s][u])/det;
+  }
+  for (unsigned i = 0; i < 3; i++)
+    inverse.m[i][3] = -(inverse.m[i][0]*a[0][3]+inverse.m[i][1]*a[1][3]+inverse.m[i][2]*a[2][3]);
+  mat34_mul(&transform,&target,&inverse);
+  for (unsigned i = 0; i < item->npos; i++) {
+    const struct swat3_vec3 p = item->pos[i];
+    if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z)) return -1;
+  }
+  for (unsigned i = 0; i < item->npos; i++) positions[i] = mat34_xfm(&transform,item->pos[i]);
+  return 0;
+}
+
+/* GSA 4.1/4.2 facts verified with private C probes; see model-gsm-gsa.md.
+ * Bound allocations to 32 MiB of quaternion data and reject partial streams. */
+int swat3_fmt_load_gsa(const uint8_t *buf, size_t len, struct swat3_gsa *out)
+{
+  static const uint8_t magic[16]={0xcf,0xd0,0x09,0xa8,0x2a,0x1f,0xd2,0x11,
+                                 0x87,0x49,0,0x20,0xaf,0xe6,0x36,0xee};
+  if(!out)return -1;
+  memset(out,0,sizeof *out);
+  if(!buf||len<32||memcmp(buf,magic,16)||
+     (rd16(buf+16)!=0x401&&rd16(buf+16)!=0x402)||rd16(buf+24)!=1)return -1;
+  out->fps=rd16(buf+20);
+  if(!out->fps||out->fps>240)return -1;
+  size_t o=30u+rd16(buf+28);
+  if(o>len||len-o<2)return -1;
+  out->nbones=rd16(buf+o);o+=2;
+  if(!out->nbones||out->nbones>SWAT3_MAX_BONES)return -1;
+  out->bones=calloc(out->nbones,sizeof *out->bones);
+  if(!out->bones||read_bones(buf,len,&o,out->bones,out->nbones))goto fail;
+  if(len-o<4||rd16(buf+o)!=0xffff)goto fail;
+  out->ntracks=rd16(buf+o+2);o+=4;
+  if(out->ntracks>out->nbones||len-o<(size_t)out->ntracks*2+2)goto fail;
+  uint16_t stored=out->ntracks;
+  if(!out->ntracks)out->ntracks=out->nbones;
+  out->tracks=calloc(out->ntracks,sizeof *out->tracks);
+  if(!out->tracks)goto fail;
+  uint8_t seen[SWAT3_MAX_BONES]={0};
+  for(uint16_t i=0;i<out->ntracks;i++) {
+    unsigned id=stored?rd16(buf+o):i;if(stored)o+=2;
+    if(id>=out->nbones||seen[id])goto fail;
+    seen[id]=1;out->tracks[i]=(uint16_t)id;
+  }
+  out->nframes=rd16(buf+o);o+=2;
+  size_t nrot=(size_t)out->nframes*out->ntracks*4;
+  if(!out->nframes||nrot>8u*1024u*1024u||
+     (len-o)/((size_t)out->ntracks*16+40)<out->nframes)goto fail;
+  out->frames=calloc(out->nframes,sizeof *out->frames);
+  out->rotations=calloc(nrot,sizeof *out->rotations);
+  if(!out->frames||!out->rotations)goto fail;
+  for(uint16_t f=0;f<out->nframes;f++) {
+    size_t bytes=40u+(size_t)out->ntracks*16u;
+    if(len-o<bytes)goto fail;
+    float header[10];
+    for(int k=0;k<10;k++,o+=4){header[k]=rdf32(buf+o);if(!isfinite(header[k]))goto fail;}
+    out->frames[f].position=(struct swat3_vec3){header[0],header[1],header[2]};
+    memcpy(out->frames[f].orientation,header+3,4*sizeof(float));
+    out->frames[f].root_position=(struct swat3_vec3){header[7],header[8],header[9]};
+    for(size_t k=0;k<(size_t)out->ntracks*4;k++,o+=4) {
+      float v=rdf32(buf+o);if(!isfinite(v))goto fail;
+      out->rotations[(size_t)f*out->ntracks*4+k]=v;
+    }
+    if(rd16(buf+16)==0x402) {
+      if(len-o<2)goto fail;
+      uint16_t events=rd16(buf+o);o+=2;
+      for(uint16_t k=0;k<events;k++) {
+        if(len-o<2)goto fail;
+        uint16_t n=rd16(buf+o);o+=2;
+        if(len-o<n)goto fail;
+        o+=n;
+      }
+    }
+  }
+  if(o!=len)goto fail;
+  return 0;
+fail:
+  swat3_fmt_free_gsa(out);return -1;
+}
+
+void swat3_fmt_free_gsa(struct swat3_gsa *a)
+{
+  if(!a)return;
+  free(a->bones);free(a->tracks);free(a->frames);free(a->rotations);
+  memset(a,0,sizeof *a);
+}
+
+static void quat_lerp(float *out,const float *a,const float *b,float t)
+{
+  float dot=0,n=0;for(int k=0;k<4;k++)dot+=a[k]*b[k];
+  for(int k=0;k<4;k++){out[k]=a[k]*(1-t)+b[k]*(dot<0?-t:t);n+=out[k]*out[k];}
+  if(n>1e-12f){float r=1/sqrtf(n);for(int k=0;k<4;k++)out[k]*=r;}
+  else {out[0]=out[1]=out[2]=0;out[3]=1;}
+}
+
+static void quat_mul(float *out,const float *a,const float *b)
+{
+  float q[4]={a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1],
+              a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0],
+              a[3]*b[2]+a[0]*b[1]-a[1]*b[0]+a[2]*b[3],
+              a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]};
+  memcpy(out,q,sizeof q);
+}
+
+int swat3_gsa_sample(const struct swat3_gsa *a,const struct swat3_gsm *m,
+                      double seconds,int loop,struct swat3_bone_pose *pose)
+{
+  if(!a||!m||!pose||!a->nframes||!a->fps||!a->frames||!a->rotations||!m->bones||
+     !a->bones||!a->tracks||!a->ntracks||a->ntracks>a->nbones||
+     a->nbones>SWAT3_MAX_BONES||!isfinite(seconds)||seconds<0||a->nbones!=m->nbones)return -1;
+  uint32_t ids[SWAT3_MAX_BONES];
+  for(uint16_t k=0;k<a->ntracks;k++) {
+    if(a->tracks[k]>=a->nbones)return -1;
+    const struct swat3_bone *bone=&a->bones[a->tracks[k]];
+    uint32_t id=0;
+    while(id<m->nbones&&strncmp(m->bones[id].name,bone->name,sizeof bone->name))id++;
+    if(id==m->nbones)return -1;
+    ids[k]=id;
+  }
+  double frame=seconds*a->fps;
+  if(!isfinite(frame))return -1;
+  if(loop)frame=fmod(frame,a->nframes);
+  else if(frame>a->nframes-1)frame=a->nframes-1;
+  size_t first=(size_t)frame,next=first+1;
+  if(next>=a->nframes)next=loop?0:first;
+  float t=(float)(frame-first);
+  for(uint16_t k=0;k<a->ntracks;k++) {
+    uint32_t id=ids[k];
+    quat_lerp(pose[id].quat,a->rotations+(first*a->ntracks+k)*4,
+                              a->rotations+(next*a->ntracks+k)*4,t);
+    if(m->bones[id].parent<0) {
+      struct swat3_vec3 p=a->frames[first].root_position,q=a->frames[next].root_position;
+      /* Frame translation is locomotion owned by the sim. Root-local bob
+       * remains visual, anchored to the initial horizontal root position. */
+      pose[id].pos=(struct swat3_vec3){m->bones[id].pos.x+p.x*(1-t)+q.x*t-a->frames[0].root_position.x,
+                         p.y*(1-t)+q.y*t,
+                         m->bones[id].pos.z+p.z*(1-t)+q.z*t-a->frames[0].root_position.z};
+      float orientation[4];
+      quat_lerp(orientation,a->frames[first].orientation,a->frames[next].orientation,t);
+      /* Conjugated column-vector convention reverses quaternion products. */
+      quat_mul(pose[id].quat,pose[id].quat,orientation);
+    }
+  }
+  return 0;
 }
 
 /* ---- FMT-6: .cmp (DNSE) & .wav 16-bit mono PCM audio -------------------- */
