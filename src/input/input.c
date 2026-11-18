@@ -22,7 +22,10 @@ static const char *const g_action_names[SWAT3_ACTION_COUNT] = {
   "fire", "aim_step", "reload", "swap_weapon", "order_wheel",
   "cmd_up", "cmd_down", "cmd_left", "cmd_right",
   "lean_left", "lean_right", "use", "run",
-  "move", "look"
+  "move", "look",
+  [SWAT3_ACTION_ZOOM] = "zoom",
+  [SWAT3_ACTION_AMMO1] = "ammo1",
+  [SWAT3_ACTION_AMMO2] = "ammo2"
 };
 
 /* Data-driven default mapping (MASTER-PLAN §4.1 controller layout; the
@@ -43,7 +46,10 @@ static const struct swat3_action_bind g_binds_default[] = {
   { SWAT3_ACTION_LEAN_LEFT,   SDL_SCANCODE_Q,      0,  SDL_CONTROLLER_BUTTON_LEFTSHOULDER },
   { SWAT3_ACTION_LEAN_RIGHT,  SDL_SCANCODE_E,      0,  SDL_CONTROLLER_BUTTON_RIGHTSHOULDER },
   { SWAT3_ACTION_USE,         SDL_SCANCODE_F,      0,  SDL_CONTROLLER_BUTTON_A },
-  { SWAT3_ACTION_RUN,         SDL_SCANCODE_LSHIFT, 0,  SDL_CONTROLLER_BUTTON_LEFTSTICK }
+  { SWAT3_ACTION_RUN,         SDL_SCANCODE_LSHIFT, 0,  SDL_CONTROLLER_BUTTON_LEFTSTICK },
+  { SWAT3_ACTION_ZOOM,        SDL_SCANCODE_N,      0, SDL_CONTROLLER_BUTTON_RIGHTSTICK },
+  { SWAT3_ACTION_AMMO1,       SDL_SCANCODE_F11,    0, -1 },
+  { SWAT3_ACTION_AMMO2,       SDL_SCANCODE_F12,    0, -1 }
 };
 
 /* Analog roles (fixed per §4.1): sticks and triggers; keyboard move axes
@@ -100,7 +106,7 @@ const char *swat3_input_component(void)
 
 const char *swat3_action_name(enum swat3_action a)
 {
-  if ((unsigned)a >= (unsigned)SWAT3_ACTION_COUNT)
+  if ((unsigned)a >= (unsigned)SWAT3_ACTION_COUNT || !g_action_names[a])
     return "??";
   return g_action_names[a];
 }

@@ -590,8 +590,204 @@ void swat3_fmt_free_image(struct swat3_image *img)
   memset(img, 0, sizeof *img);
 }
 
+/* ---- FMT-3: WAL indexed mips and JASC JBF thumbnail caches ------------- */
+
+int swat3_fmt_load_wal(const uint8_t *buf, size_t len, struct swat3_wal *out)
+{
+  if (!out) return -1;
+  *out = (struct swat3_wal){0};
+  size_t end = 100;
+  if (!buf || len < end) return -1;
+  struct swat3_wal wal = {0};
+  memcpy(wal.name, buf, 32);
+  memcpy(wal.next_name, buf + 56, 32);
+  wal.flags = rd32(buf + 88);
+  wal.contents = rd32(buf + 92);
+  wal.value = rd32(buf + 96);
+  uint32_t w = rd32(buf + 32), h = rd32(buf + 36);
+  for (size_t i = 0; i < SWAT3_WAL_MIP_LEVELS; i++, w >>= 1, h >>= 1) {
+    size_t offset = rd32(buf + 40 + 4 * i);
+    if (!w || !h || offset < end || offset > len || w > (len - offset) / h)
+      return -1;
+    wal.mips[i] = (struct swat3_wal_mip){ w, h, buf + offset };
+    end = offset + (size_t)w * h;
+  }
+  *out = wal;
+  return 0;
+}
+
+/* JBF uses count bytes with the high bit selecting a repeated value. */
+static int jbf_packets(const uint8_t *src, size_t len, uint8_t *dst,
+                       size_t size, size_t *used)
+{
+  size_t at = 0, written = 0;
+  while (written < size) {
+    if (at == len) return -1;
+    unsigned control = src[at++];
+    size_t count = control & 127u;
+    size_t payload = control & 128u ? 1 : count;
+    if (!count || count > size - written || payload > len - at) return -1;
+    if (dst) {
+      if (control & 128u) memset(dst + written, src[at], count);
+      else memcpy(dst + written, src + at, count);
+    }
+    written += count;
+    at += payload;
+  }
+  *used = at;
+  return 0;
+}
+
+int swat3_fmt_load_jbf(const uint8_t *buf, size_t len, struct swat3_jbf *out)
+{
+  enum { HEADER = 1024, DIRECTORY = 23, ENTRY_HEADER = 64 };
+  if (!out) return -1;
+  *out = (struct swat3_jbf){0};
+  if (!buf || len < HEADER || memcmp(buf, "JASC BROWS FILE", 16) ||
+      rd16(buf + 16) != 1 || buf[18] != 3 ||
+      !memchr(buf + DIRECTORY, 0, HEADER - DIRECTORY))
+    return -1;
+  size_t n = rd32(buf + 19);
+  if (n > (len - HEADER) / (4 + ENTRY_HEADER + 1 + 2) ||
+      n > SIZE_MAX / sizeof(struct swat3_jbf_entry)) return -1;
+  struct swat3_jbf_entry *entries = n ? calloc(n, sizeof *entries) : NULL;
+  if (n && !entries) return -1;
+  size_t at = HEADER;
+  for (size_t i = 0; i < n; i++) {
+    if (len - at < 4 + ENTRY_HEADER) goto fail;
+    uint32_t name_len = rd32(buf + at);
+    at += 4;
+    if (!name_len || name_len > len - at - ENTRY_HEADER ||
+        memchr(buf + at, 0, name_len)) goto fail;
+    const char *name = (const char *)(buf + at);
+    const uint8_t *meta = buf + at + name_len;
+    const uint8_t *dib = meta + 24;
+    uint32_t w = rd32(dib + 4), h = rd32(dib + 8);
+    uint32_t size = rd32(dib + 20);
+    if (rd32(dib) != 40 || !w || !h || w > INT32_MAX || h > INT32_MAX ||
+        rd16(dib + 12) != 1 || rd16(dib + 14) != 8 || rd32(dib + 16) != 0)
+      goto fail;
+    size_t stride = ((size_t)w + 3u) & ~(size_t)3u;
+    if (stride > size / h || stride * h != size) goto fail;
+    at += name_len + ENTRY_HEADER;
+    size_t packed;
+    if (jbf_packets(buf + at, len - at, NULL, size, &packed)) goto fail;
+    entries[i] = (struct swat3_jbf_entry){
+      .name = name, .name_len = name_len,
+      .source_w = rd32(meta), .source_h = rd32(meta + 4),
+      .source_bits = rd32(meta + 8), .source_bytes = rd32(meta + 12),
+      .timestamp = rd32(meta + 16), .ordinal = rd32(meta + 20),
+      .w = w, .h = h, .stride = stride, .image_bytes = size,
+      .packed = buf + at, .packed_bytes = packed
+    };
+    at += packed;
+  }
+  if (at != len) goto fail;
+  *out = (struct swat3_jbf){ (const char *)(buf + DIRECTORY), entries, n };
+  return 0;
+
+fail:
+  free(entries);
+  return -1;
+}
+
+void swat3_fmt_free_jbf(struct swat3_jbf *cache)
+{
+  if (!cache) return;
+  free(cache->entries);
+  *cache = (struct swat3_jbf){0};
+}
+
+int swat3_fmt_unpack_jbf_thumbnail(const struct swat3_jbf_entry *entry,
+                                  uint8_t *indices, size_t cap)
+{
+  size_t used;
+  if (!entry || !entry->packed || !indices || !entry->image_bytes ||
+      cap < entry->image_bytes ||
+      jbf_packets(entry->packed, entry->packed_bytes, indices, entry->image_bytes, &used))
+    return -1;
+  return used == entry->packed_bytes ? 0 : -1;
+}
+
+/* ---- FMT-4: .ccm Cube Cell Map for AI navigation ------------------------ */
+
+enum { CCM_CUBE_BYTES = 72, CCM_TRAILER_BYTES = 4 };
+
+int swat3_fmt_load_ccm(const uint8_t *buf, size_t len, struct swat3_ccm *out)
+{
+  if (!out)
+    return -1;
+  *out = (struct swat3_ccm){0};
+  if (!buf || len < CCM_TRAILER_BYTES)
+    return -1;
+  size_t bytes = len - CCM_TRAILER_BYTES;
+  if (bytes % CCM_CUBE_BYTES || rd32(buf + bytes) != 0x3925348fu)
+    return -1;
+  *out = (struct swat3_ccm){ .data = buf, .ncubes = bytes / CCM_CUBE_BYTES };
+  return 0;
+}
+
+int swat3_ccm_get_cube(const struct swat3_ccm *ccm, size_t index,
+                      struct swat3_ccm_cube *out)
+{
+  if (!ccm || !ccm->data || !out || index >= ccm->ncubes)
+    return -1;
+  const uint8_t *p = ccm->data + index * CCM_CUBE_BYTES;
+  memcpy(out->groups, p, sizeof out->groups);
+  memcpy(out->bytes_2d, p + 0x2d, sizeof out->bytes_2d);
+  out->cell_idx = rds16(p + 0x34);
+  for (size_t i = 0; i < 3; i++) {
+    out->words_36[i] = rd16(p + 0x36 + i * 2);
+    out->words_3c[i] = rd32(p + 0x3c + i * 4);
+  }
+  return 0;
+}
+
 /* ---- FMT-4: .scn (NCSM v0x10d) 3D mission scenes ------------------------ */
 
+static int decode_bsp_nodes(const uint8_t *data, uint32_t count,
+                            uint32_t planes, uint32_t polys,
+                            struct swat3_bsp_node *nodes)
+{
+  for (uint32_t i = 0; i < count; i++, data += 16u) {
+    struct swat3_bsp_node *node = &nodes[i];
+    node->plane_idx = rd16(data);
+    node->word_02 = rd16(data + 2);
+    uint16_t first = rd16(data + 4), second = rd16(data + 6);
+    node->parent = rd16(data + 8);
+    node->cell_idx = rd16(data + 10);
+    node->word_0c = rd16(data + 12);
+    node->word_0e = rd16(data + 14);
+    if (i == 0) {
+      if (node->parent != SWAT3_BSP_NO_INDEX)
+        return -1;
+    } else {
+      if (node->parent >= i || node->parent == SWAT3_BSP_NO_INDEX)
+        return -1;
+      const struct swat3_bsp_node *parent = &nodes[node->parent];
+      if (parent->plane_idx == SWAT3_BSP_NO_INDEX ||
+          (parent->branch.first_child != i && parent->branch.second_child != i))
+        return -1;
+    }
+    if (node->plane_idx == SWAT3_BSP_NO_INDEX) {
+      if (first ? second == SWAT3_BSP_NO_INDEX || (uint32_t)second + first > polys
+                : second != SWAT3_BSP_NO_INDEX)
+        return -1;
+      node->leaf.polygon_count = first;
+      node->leaf.first_polygon = second;
+    } else {
+      if (node->plane_idx >= planes || first <= i || second <= i ||
+          first >= count || second >= count || first == second ||
+          first == SWAT3_BSP_NO_INDEX || second == SWAT3_BSP_NO_INDEX ||
+          rd16(data + (size_t)(first - i) * 16u + 8u) != i ||
+          rd16(data + (size_t)(second - i) * 16u + 8u) != i)
+        return -1;
+      node->branch.first_child = first;
+      node->branch.second_child = second;
+    }
+  }
+  return 0;
+}
 
 static int parse_bsp_model(const uint8_t *sec, size_t sec_len,
                            uint32_t *out_npolys, uint32_t *out_nplanes,
@@ -602,7 +798,8 @@ static int parse_bsp_model(const uint8_t *sec, size_t sec_len,
                            struct swat3_vec2 **out_uvs,
                            uint32_t **out_indices,
                            uint32_t **out_crgba,
-                           struct swat3_vec3 *bmin, struct swat3_vec3 *bmax)
+                           struct swat3_vec3 *bmin, struct swat3_vec3 *bmax,
+                           uint32_t *out_nnodes, struct swat3_bsp_node **out_nodes)
 {
   if (sec_len < 40)
     return -1;
@@ -614,7 +811,8 @@ static int parse_bsp_model(const uint8_t *sec, size_t sec_len,
   uint32_t npolys   = rd32(sec + 0x18);
 
   if (npolys > 200000u || nverts > 500000u || nuvs > 1000000u ||
-      ncorners > 1000000u || nplanes > 200000u || nnodes > 500000u)
+      ncorners > 1000000u || nplanes > 200000u || nnodes > 500000u ||
+      (out_nodes && nnodes > SWAT3_BSP_NO_INDEX))
     return -1;
 
   struct swat3_scn_poly *polys = npolys ? calloc(npolys, sizeof *polys) : NULL;
@@ -623,12 +821,11 @@ static int parse_bsp_model(const uint8_t *sec, size_t sec_len,
   struct swat3_vec2 *uvs       = ncorners ? calloc(ncorners, sizeof *uvs) : NULL;
   uint32_t *indices            = ncorners ? calloc(ncorners, sizeof *indices) : NULL;
   uint32_t *crgba              = ncorners ? malloc(ncorners * sizeof *crgba) : NULL;
+  struct swat3_bsp_node *nodes = NULL;
 
   if ((npolys && !polys) || (nplanes && !planes) || (nverts && !verts) ||
-      (ncorners && (!uvs || !indices || !crgba))) {
-    free(polys); free(planes); free(verts); free(uvs); free(indices); free(crgba);
-    return -1;
-  }
+      (ncorners && (!uvs || !indices || !crgba)))
+    goto fail;
   for (uint32_t i = 0; i < ncorners; i++)
     crgba[i] = 0xffffffffu;
 
@@ -653,7 +850,8 @@ static int parse_bsp_model(const uint8_t *sec, size_t sec_len,
     dst->num_verts = rd16(p + 0x3a);
     uint32_t nstyles = rd32(p + 0x3c);
     dst->cell_id = rd32(p + 0x40);
-    if (nstyles > 16u || dst->first_corner + dst->num_verts > ncorners)
+    if (nstyles > 16u || dst->first_corner > ncorners ||
+        dst->num_verts > ncorners - dst->first_corner)
       goto fail;
     size_t vc_bytes = (size_t)nstyles * dst->num_verts * 4u;
     if (o + 72u + vc_bytes > sec_len)
@@ -687,6 +885,11 @@ static int parse_bsp_model(const uint8_t *sec, size_t sec_len,
   if (o + need_tail > sec_len)
     goto fail;
 
+  if (out_nodes && nnodes) {
+    nodes = malloc(nnodes * sizeof *nodes);
+    if (!nodes || decode_bsp_nodes(sec + o, nnodes, nplanes, npolys, nodes))
+      goto fail;
+  }
   o += (size_t)nnodes * 16u;
   for (uint32_t i = 0; i < nplanes; i++, o += 16u) {
     planes[i].nx = rdf32(sec + o + 0);
@@ -740,10 +943,14 @@ static int parse_bsp_model(const uint8_t *sec, size_t sec_len,
   *out_uvs = uvs;
   *out_indices = indices;
   *out_crgba = crgba;
+  *out_nnodes = nnodes;
+  if (out_nodes)
+    *out_nodes = nodes;
   return 0;
 
 fail:
   free(polys); free(planes); free(verts); free(uvs); free(indices); free(crgba);
+  free(nodes);
   return -1;
 }
 
@@ -821,7 +1028,96 @@ static int scn_lightmaps(const uint8_t *buf, size_t len, size_t start,
   return at == bytes ? rc : -1;
 }
 
-int swat3_fmt_load_scn(const uint8_t *buf, size_t len, struct swat3_scn *out)
+struct scn_entity_layout {
+  size_t used, pairs, text;
+};
+
+/* A sizing pass validates the same records before the scene allocates storage. */
+static int walk_scn_entities(const uint8_t *buf, size_t len, uint32_t count,
+                             struct swat3_scn_entity *entities,
+                             struct swat3_scn_kv *pairs, char *text,
+                             struct scn_entity_layout *layout)
+{
+  size_t at = 0, npairs = 0, ntext = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    if (len - at < 8u)
+      return -1;
+    uint32_t nkv = rd32(buf + at);
+    if (nkv > 256u)
+      return -1;
+    if (entities) {
+      entities[i].model_idx = rds32(buf + at + 4);
+      entities[i].nkv = nkv;
+      entities[i].kv = nkv ? pairs + npairs : NULL;
+    }
+    at += 8u;
+    for (uint32_t p = 0; p < nkv; p++, npairs++) {
+      if (len - at < 4u)
+        return -1;
+      uint16_t kl = rd16(buf + at), vl = rd16(buf + at + 2);
+      at += 4u;
+      if ((size_t)kl + vl > len - at)
+        return -1;
+
+      const uint8_t *key = buf + at, *val = key + kl;
+      size_t kb = kl + (kl && key[kl - 1] != 0);
+      size_t vb = vl + (!vl || val[vl - 1] != 0);
+      if (kb + vb > SIZE_MAX - ntext)
+        return -1;
+      if (pairs) {
+        char *key_out = text + ntext, *val_out = key_out + kb;
+        pairs[npairs] = (struct swat3_scn_kv){
+          .key = kl ? key_out : NULL, .val = val_out,
+          .key_len = kl, .val_len = vl,
+        };
+        if (kl) {
+          memcpy(key_out, key, kl);
+          key_out[kb - 1] = '\0';
+        }
+        memcpy(val_out, val, vl);
+        val_out[vb - 1] = '\0';
+      }
+      ntext += kb + vb;
+      at += (size_t)kl + vl;
+    }
+  }
+  *layout = (struct scn_entity_layout){ at, npairs, ntext };
+  return 0;
+}
+
+static int load_scn_entities(const uint8_t *buf, size_t len, uint32_t count,
+                             struct swat3_scn *scn, size_t *used)
+{
+  struct scn_entity_layout layout;
+  if (walk_scn_entities(buf, len, count, NULL, NULL, NULL, &layout))
+    return -1;
+  *used = layout.used;
+  if (!count)
+    return 0;
+
+  size_t esize = count * sizeof *scn->entities;
+  size_t psize = layout.pairs * sizeof *scn->entity_kv;
+  if (layout.text > SIZE_MAX - esize - psize)
+    return -1;
+  scn->entities = malloc(esize);
+  if (!scn->entities)
+    return -1;
+  char *text = NULL;
+  if (psize) {
+    scn->entity_kv = malloc(psize + layout.text);
+    if (!scn->entity_kv)
+      return -1;
+    text = (char *)scn->entity_kv + psize;
+  }
+  if (walk_scn_entities(buf, len, count, scn->entities, scn->entity_kv, text, &layout))
+    return -1;
+  scn->nentities = count;
+  scn->entity_bytes = esize + psize + layout.text;
+  return 0;
+}
+
+static int load_scn(const uint8_t *buf, size_t len, struct swat3_scn *out,
+                    int decode_nodes)
 {
   if (!buf || !out || len < 0xc0u)
     return -1;
@@ -862,7 +1158,8 @@ int swat3_fmt_load_scn(const uint8_t *buf, size_t len, struct swat3_scn *out)
                       &out->npolys, &out->nplanes, &out->nverts, &out->ncorners,
                       &out->polys, &out->planes, &out->verts, &out->uvs,
                       &out->indices, &out->corner_rgba,
-                      &out->bmin, &out->bmax) != 0)
+                      &out->bmin, &out->bmax,
+                      &out->nnodes, decode_nodes ? &out->nodes : NULL) != 0)
     return -1;
 
   if (sub_len) {
@@ -886,53 +1183,19 @@ int swat3_fmt_load_scn(const uint8_t *buf, size_t len, struct swat3_scn *out)
                           &sm->npolys, &sm->nplanes, &sm->nverts, &sm->ncorners,
                           &sm->polys, &sm->planes, &sm->verts, &sm->uvs,
                           &sm->indices, &sm->corner_rgba,
-                          &sm->bmin, &sm->bmax) != 0)
+                          &sm->bmin, &sm->bmax,
+                          &sm->nnodes, decode_nodes ? &sm->nodes : NULL) != 0)
         goto fail;
       cur += ssz;
       out->nsubmodels++;
     }
   }
 
-  size_t eo = ent_off;
-  if (nent) {
-    out->entities = calloc(nent, sizeof *out->entities);
-    if (!out->entities)
-      goto fail;
-    for (uint32_t e = 0; e < nent; e++) {
-      if (limit - eo < 8u)
-        goto fail;
-      uint32_t nkv = rd32(buf + eo);
-      int32_t mid = rds32(buf + eo + 4);
-      if (nkv > 256u)
-        goto fail;
-      eo += 8u;
-      struct swat3_scn_entity *ent = &out->entities[e];
-      ent->model_idx = mid;
-      for (uint32_t p = 0; p < nkv; p++) {
-        if (limit - eo < 4u)
-          goto fail;
-        uint16_t kl = rd16(buf + eo);
-        uint16_t vl = rd16(buf + eo + 2);
-        eo += 4u;
-        if ((size_t)kl + vl > limit - eo)
-          goto fail;
-        if (ent->nkv < SWAT3_ENT_MAX_KV && kl > 0) {
-          struct swat3_scn_kv *kv = &ent->kv[ent->nkv++];
-          size_t ck = kl < sizeof(kv->key) ? kl : sizeof(kv->key) - 1u;
-          size_t cv = vl < sizeof(kv->val) ? vl : sizeof(kv->val) - 1u;
-          memcpy(kv->key, buf + eo, ck);
-          kv->key[ck] = '\0';
-          if (cv > 0)
-            memcpy(kv->val, buf + eo + kl, cv);
-          kv->val[cv] = '\0';
-        }
-        eo += (size_t)kl + vl;
-      }
-    }
-    out->nentities = nent;
-  }
+  size_t entity_used;
+  if (load_scn_entities(buf + ent_off, limit - ent_off, nent, out, &entity_used))
+    goto fail;
 
-  if (lightmap_off && (eo != lightmap_off ||
+  if (lightmap_off && (entity_used != limit - ent_off ||
                        scn_lightmaps(buf, len, lightmap_off, out) != 0))
     goto fail;
   return 0;
@@ -941,10 +1204,21 @@ fail:
   return -1;
 }
 
+int swat3_fmt_load_scn(const uint8_t *buf, size_t len, struct swat3_scn *out)
+{
+  return load_scn(buf, len, out, 0);
+}
+
+int swat3_fmt_load_scn_bsp(const uint8_t *buf, size_t len, struct swat3_scn *out)
+{
+  return load_scn(buf, len, out, 1);
+}
+
 void swat3_fmt_free_scn(struct swat3_scn *scn)
 {
   if (!scn)
     return;
+  free(scn->nodes);
   free(scn->polys);
   free(scn->planes);
   free(scn->verts);
@@ -952,6 +1226,7 @@ void swat3_fmt_free_scn(struct swat3_scn *scn)
   free(scn->indices);
   free(scn->corner_rgba);
   for (uint32_t i = 0; i < scn->nsubmodels; i++) {
+    free(scn->submodels[i].nodes);
     free(scn->submodels[i].polys);
     free(scn->submodels[i].planes);
     free(scn->submodels[i].verts);
@@ -960,6 +1235,7 @@ void swat3_fmt_free_scn(struct swat3_scn *scn)
     free(scn->submodels[i].corner_rgba);
   }
   free(scn->submodels);
+  free(scn->entity_kv);
   free(scn->entities);
   free(scn->lightmap_data);
   memset(scn, 0, sizeof *scn);

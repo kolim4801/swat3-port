@@ -2,6 +2,9 @@
 
 [Feature inventory and test definitions](MASTER-PLAN.md#14-feature-inventory-parity-source-of-truth) · [Data and media index](PAR-R4-DATA.md)
 
+The [MENU.DAT format notes](../formats/shell-menu-dat.md) describe the reader
+and the corpus test for this index.
+
 Source: `SWATDATA/Data/Global/MENU.DAT` in the SHA-256-verified GOG GOTY
 `Swatdata.res`. Lines are 1-based in the original CRLF file. The lines column
 starts at the declaration and ends with its closing brace. Parent identifies

@@ -14,7 +14,8 @@ coordinates, opcodes, and media remain in the owner copy.
 
 85 members under `SWATDATA/ConFiles/` plus root `lmsdebrief.con`, for 86
 total. Controls and bindings count active `promptctrl` and `mapkey`
-directives respectively. The two scripts `Console.con` and `Pcontrol.con`
+directives respectively. See the [CON format notes](../formats/shell-con.md)
+for the reader. The two scripts `Console.con` and `Pcontrol.con`
 form the boot/default-binding path. `Keymap_*.con` are prompts, with zero
 `mapkey` directives of their own. Prompt IDs can repeat across files,
 e.g. the progress and text editors share one.
@@ -113,8 +114,10 @@ test. The editor/debug entries retain an original reachability test.
 ## Text tables
 
 `MenuStrings.dat` has 607 multiline sections and 501 single-line labels.
-The multiline scan retains six bracketed prose lines inside their containing
-section and closes only at a standalone, case-insensitive `[End]`.
+The multiline scan retains seven bracket-prefixed prose lines inside
+their containing section and closes only at a standalone, case-insensitive
+`[End]`. See the [string and credits format notes](../formats/shell-text-dat.md)
+for the readers.
 `strings.dat` has 1,114 single-line records and 1,113 case-insensitive keys.
 `Loading_default` occurs at lines 262 and 284 with the same value. The
 reader test must preserve deterministic resolution and the original missing-key

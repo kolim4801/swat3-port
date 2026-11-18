@@ -44,8 +44,7 @@ struct app {
   const char *start_mission;
   const char *script;
   int start_flashlight;
-  enum swat3_weapon_id start_wpn;
-  int has_start_wpn;
+  swat3_weapon_id start_wpn;
 
   int replay;
   struct swat3_replay replay_hash;
@@ -440,13 +439,15 @@ static enum swat3_ui_screen parse_screen_name(const char *s)
   return SWAT3_UI_MAIN_MENU;
 }
 
-static enum swat3_weapon_id parse_wpn_name(const char *s)
+static int mount_mods(struct swat3_vfs *vfs, const char *const *paths, size_t count)
 {
-  if (!strcmp(s, "mp5"))     return SWAT3_WPN_MP5;
-  if (!strcmp(s, "mp5sd"))   return SWAT3_WPN_MP5SD;
-  if (!strcmp(s, "benelli")) return SWAT3_WPN_BENELLI;
-  if (!strcmp(s, "1911"))    return SWAT3_WPN_M1911;
-  return SWAT3_WPN_M4A1;
+  for (size_t i = 0; i < count; i++) {
+    if (swat3_vfs_mount_zip(vfs, paths[i]) != 0) {
+      fprintf(stderr, "swat3port: cannot mount mod '%s'\n", paths[i]);
+      return -1;
+    }
+  }
+  return 0;
 }
 
 int main(int argc, char **argv)
@@ -463,8 +464,8 @@ int main(int argc, char **argv)
   uint16_t host_port = 0;
   int start_fl = 0;
   int lsan_check = 0;
-  int has_wpn = 0;
-  enum swat3_weapon_id wpn_id = SWAT3_WPN_M4A1;
+  const char *weapon_key = NULL, *mod_paths[32];
+  size_t mod_count = 0;
   enum swat3_render_path path = SWAT3_RENDER_AUTO;
 
   for (int i = 1; i < argc; i++) {
@@ -491,8 +492,13 @@ int main(int argc, char **argv)
     } else if (!strcmp(argv[i], "--screen") && i + 1 < argc) {
       screen_arg = argv[++i];
     } else if (!strcmp(argv[i], "--weapon") && i + 1 < argc) {
-      wpn_id = parse_wpn_name(argv[++i]);
-      has_wpn = 1;
+      weapon_key = argv[++i];
+    } else if (!strcmp(argv[i], "--mod")) {
+      if (i + 1 == argc || mod_count == sizeof mod_paths / sizeof mod_paths[0]) {
+        fprintf(stderr, "swat3port: --mod requires an archive path (max 32)\n");
+        return 2;
+      }
+      mod_paths[mod_count++] = argv[++i];
     } else if (!strcmp(argv[i], "--lsan-check")) {
       lsan_check = 1;
     } else if (!strcmp(argv[i], "--flashlight")) {
@@ -524,6 +530,7 @@ int main(int argc, char **argv)
 
   struct app a;
   memset(&a, 0, sizeof a);
+  a.start_wpn = SWAT3_NO_WEAPON;
   a.dirty = 1;
   swat3_settings_defaults(&a.st);
   if (swat3_settings_load_ini(&a.st, settings_path) == 0)
@@ -535,7 +542,7 @@ int main(int argc, char **argv)
   a.net = swat3_net_create();
 
   char auto_gd[512] = "";
-  if (!gamedata_dir && replay_ticks == 0 && max_ticks == 0) {
+  if (!gamedata_dir && ((replay_ticks == 0 && max_ticks == 0) || mod_count || weapon_key)) {
     const char *env_gd = getenv("SWAT3_GAMEDATA");
     if (env_gd && *env_gd) {
       gamedata_dir = env_gd;
@@ -554,6 +561,7 @@ int main(int argc, char **argv)
   if (gamedata_dir && *gamedata_dir) {
     a.vfs = swat3_vfs_create();
     if (a.vfs && swat3_vfs_mount_gamedata(a.vfs, gamedata_dir) == 0 &&
+        mount_mods(a.vfs, mod_paths, mod_count) == 0 &&
         swat3_canvas_init(&a.canvas, (unsigned)a.st.window_w,
                           (unsigned)a.st.window_h) == 0 &&
         swat3_sim_init(&a.sim, a.vfs) == 0) {
@@ -566,17 +574,31 @@ int main(int argc, char **argv)
       a.start_mission = mission_name;
       a.script = script_spec;
       a.start_flashlight = start_fl;
-      a.start_wpn = wpn_id;
-      a.has_start_wpn = has_wpn;
-      if (has_wpn) {
-        a.ui.chosen_primary = wpn_id;
-        a.sim.player.primary_wpn = wpn_id;
+      if (weapon_key) {
+        swat3_weapon_id id = swat3_weapon_find(&a.sim.weapons, weapon_key);
+        const struct swat3_weapon *gun = swat3_weapon_get(&a.sim.weapons, id);
+        if (!gun) {
+          fprintf(stderr, "swat3port: unknown weapon '%s'\n", weapon_key);
+          swat3_sim_shutdown(&a.sim);
+          swat3_tex_cache_free(&a.tc);
+          swat3_canvas_free(&a.canvas);
+          swat3_vfs_destroy(a.vfs);
+          swat3_net_destroy(a.net);
+          return 2;
+        }
+        a.start_wpn = id;
+        if (gun->gun_class == SWAT3_GUN_PISTOL) {
+          a.ui.chosen_sidearm = id;
+          a.sim.player.kit.sidearm = id;
+        } else {
+          a.ui.chosen_primary = id;
+          a.sim.player.kit.primary_wpn = id;
+        }
       }
       if (mission_name) {
         if (swat3_sim_load_mission(&a.sim, mission_name) == 0) {
           a.ui.screen = SWAT3_UI_IN_GAME;
-          if (has_wpn)
-            swat3_sim_select_weapon(&a.sim, wpn_id);
+          swat3_sim_select_weapon(&a.sim, a.start_wpn);
           if (start_fl)
             a.sim.player.flashlight_on = 1;
         }
@@ -586,9 +608,16 @@ int main(int argc, char **argv)
       swat3_log(SWAT3_LOG_INFO, "vfs", "mounted gamedata '%s' (%zu missions)",
                 gamedata_dir, a.sim.nmissions);
     } else {
+      swat3_canvas_free(&a.canvas);
       swat3_vfs_destroy(a.vfs);
       a.vfs = NULL;
     }
+  }
+
+  if (!a.has_game && (mod_count || weapon_key)) {
+    fprintf(stderr, "swat3port: weapon and mod options require loadable game data\n");
+    swat3_net_destroy(a.net);
+    return 2;
   }
 
   if (a.net && (host_port > 0 || join_spec)) {
@@ -664,8 +693,7 @@ int main(int argc, char **argv)
       if (a.has_game && a.start_mission) {
         (void)swat3_sim_load_mission(&a.sim, a.start_mission);
         a.ui.screen = SWAT3_UI_IN_GAME;
-        if (a.has_start_wpn)
-          swat3_sim_select_weapon(&a.sim, a.start_wpn);
+        swat3_sim_select_weapon(&a.sim, a.start_wpn);
         if (a.start_flashlight)
           a.sim.player.flashlight_on = 1;
       }

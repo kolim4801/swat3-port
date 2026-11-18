@@ -22,10 +22,26 @@ int swat3_vfs_mount_zip(struct swat3_vfs *v, const char *zip_path);
 int swat3_vfs_mount_zip_mem(struct swat3_vfs *v, const uint8_t *buf, size_t len,
                             const char *label);
 
-/* Convenience: mount a full SWAT 3 gamedata root (Swatdata.res, Scenes.res,
- * Sound.res, plus loose root override). Returns 0 if at least one core layer
- * mounted cleanly. */
+/* Mount the core archives, the discovered mission ZIP archives and the
+ * loose root override. Returns 0 if at least one layer mounted cleanly. */
 int swat3_vfs_mount_gamedata(struct swat3_vfs *v, const char *gamedata_dir);
+
+/* Visit the last matching file per mounted layer, in increasing priority.
+ * The callback borrows data for the duration of the call. */
+int swat3_vfs_visit_basename(struct swat3_vfs *v, const char *basename,
+                             int (*visit)(const char *, size_t, void *), void *ctx);
+
+struct swat3_vfs_listing {
+  size_t count;
+  char **paths;
+};
+
+/* List direct files under a top-level virtual directory with the given suffix.
+ * Paths are normalized, sorted and unique across loose and archive mounts.
+ * A missing directory yields an empty list. Free with swat3_vfs_free_listing. */
+int swat3_vfs_list(const struct swat3_vfs *v, const char *dir, const char *suffix,
+                   struct swat3_vfs_listing *out);
+void swat3_vfs_free_listing(struct swat3_vfs_listing *listing);
 
 /* Read an entire virtual path (case-insensitive, / and \ interchangeable)
  * into a freshly malloc'd buffer (*out_buf, NUL-terminated at (*out_buf)[*out_len]
@@ -41,6 +57,8 @@ int swat3_vfs_slurp_mission(struct swat3_vfs *v, const char *map,
  * .tga). Highest-priority mount wins. Returns 0 on hit. */
 int swat3_vfs_slurp_basename(struct swat3_vfs *v, const char *basename,
                              uint8_t **out_buf, size_t *out_len);
+/* Check for an indexed basename (with extension) without reading its payload. */
+int swat3_vfs_has_basename(struct swat3_vfs *v, const char *basename);
 /* Audio basenames honor loose/mod/core overrides but exclude other missions. */
 int swat3_vfs_slurp_audio(struct swat3_vfs *v, const char *map,
                            const char *basename, uint8_t **out_buf, size_t *out_len);

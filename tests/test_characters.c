@@ -281,7 +281,7 @@ static int test_poses(struct swat3_sim *s)
   else layered+=memcmp(pose[i].quat,walk[i].quat,sizeof pose[i].quat)!=0;
  }
  CHECK(layered>5&&digest(s)==before);
- const struct swat3_gsm *item=&s->gsm_wpns[SWAT3_WPN_M4A1];
+ const struct swat3_gsm *item=&s->gsm_wpns[s->weapons.primary];
  CHECK(item->ngrips==2&&item->ngrippers==0);
  struct swat3_vec3 *held=malloc(item->npos*sizeof *held);CHECK(held);
  CHECK(!swat3_gsm_attach(m,walk,item,"Grip1",held,item->npos));
@@ -380,7 +380,7 @@ static int test_shell_assets(void)
      e->img.px[y*72+x]=x<24?0xf01020ff:x<48?0x10f020ff:0x1020f0ff;
  }
  const enum swat3_ui_screen screens[]={SWAT3_UI_MISSION_SELECT,SWAT3_UI_ARMORY,SWAT3_UI_DEBRIEF};
- const int counts[]={5,4,2},selected[]={2,2,0},ids[]={2,2,0};
+ const int counts[]={5,5,2},selected[]={2,3,0},ids[]={2,2,0};
  const unsigned widths[]={320,800,1280};
  struct swat3_ui ui;
  for(unsigned r=0;r<3;r++) {
@@ -408,11 +408,13 @@ static int test_local_hud(void)
 {
  struct swat3_sim *s=calloc(1,sizeof *s);CHECK(s);
  CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
- s->player.health=100;s->player.active_wpn=SWAT3_WPN_M4A1;
- s->npcs[0].health=20;s->npcs[0].active_wpn=SWAT3_WPN_BENELLI;
- s->npcs[0].mag_ammo[SWAT3_WPN_BENELLI]=3;
- s->npcs[1].health=80;s->npcs[1].active_wpn=SWAT3_WPN_M1911;
- s->npcs[1].mag_ammo[SWAT3_WPN_M1911]=7;
+ swat3_weapon_id benelli=swat3_weapon_find(&s->weapons,"benelli"),
+                  sidearm=s->weapons.sidearm;
+ s->player.health=100;s->player.kit.active_wpn=s->weapons.primary;
+ s->npcs[0].health=20;s->npcs[0].kit.active_wpn=benelli;
+ s->npcs[0].kit.mag_ammo[0][benelli]=3;
+ s->npcs[1].health=80;s->npcs[1].kit.active_wpn=sidearm;
+ s->npcs[1].kit.mag_ammo[0][sidearm]=7;
  struct swat3_vfs *v=swat3_vfs_create();CHECK(v);
  struct swat3_tex_cache tc;swat3_tex_cache_init(&tc,v);
  const char *names[]={"ui_Hel_11pt_blue.bmp","ui_Mode_1.bmp","ui_EKG_100.BMP",
@@ -436,12 +438,12 @@ static int test_local_hud(void)
    for(int y=0;y<20;y++)memcpy(ammo+y*250,c.fb+(577+y)*800+550,250*sizeof *ammo);
    if(slot) {
      /* Lead inventory changes cannot change this officer's ammo pixels. */
-     s->player.mag_ammo[s->player.active_wpn]++;
+     s->player.kit.mag_ammo[0][s->player.kit.active_wpn]++;
      swat3_ui_render(&ui,s,NULL,&c,&tc);
      for(int y=0;y<20;y++)CHECK(!memcmp(ammo+y*250,c.fb+(577+y)*800+550,250*sizeof *ammo));
    }
-   int *mag=slot?&s->npcs[slot-1].mag_ammo[s->npcs[slot-1].active_wpn]:
-     &s->player.mag_ammo[s->player.active_wpn];
+   uint16_t *mag=slot?&s->npcs[slot-1].kit.mag_ammo[0][s->npcs[slot-1].kit.active_wpn]:
+     &s->player.kit.mag_ammo[0][s->player.kit.active_wpn];
    (*mag)++;swat3_ui_render(&ui,s,NULL,&c,&tc);int changed=0;
    for(int y=0;y<20;y++)for(int x=0;x<250;x++)changed+=ammo[y*250+x]!=c.fb[(577+y)*800+550+x];
    CHECK(changed>0);
@@ -452,25 +454,24 @@ static int test_local_hud(void)
    ui.local_slot=slot;swat3_ui_render(&ui,s,NULL,&c,NULL);
    for(int y=0;y<32;y++)memcpy(fallback+y*276,c.fb+(558+y)*800+514,276*sizeof *fallback);
    struct swat3_player saved=s->player;const struct swat3_npc *me=&s->npcs[slot-1];
-   s->player.health=me->health;s->player.active_wpn=me->active_wpn;
-   memcpy(s->player.mag_ammo,me->mag_ammo,sizeof me->mag_ammo);
-   memcpy(s->player.reserve_ammo,me->reserve_ammo,sizeof me->reserve_ammo);
+   s->player.health=me->health;s->player.kit.active_wpn=me->kit.active_wpn;
+   s->player.kit=me->kit;
    ui.local_slot=0;swat3_ui_render(&ui,s,NULL,&c,NULL);
    for(int y=0;y<32;y++)CHECK(!memcmp(fallback+y*276,c.fb+(558+y)*800+514,276*sizeof *fallback));
    s->player=saved;
  }
  /* Slot inventories survive state sync and consumption affects only the shooter. */
  struct swat3_sim_snapshot *snap=malloc(sizeof *snap);CHECK(snap);
- swat3_sim_export_snapshot(s,snap);s->npcs[0].mag_ammo[SWAT3_WPN_BENELLI]=0;
+ swat3_sim_export_snapshot(s,snap);s->npcs[0].kit.mag_ammo[0][benelli]=0;
  uint64_t empty_hash=digest(s);
  CHECK(!swat3_sim_import_snapshot(s,snap));
- CHECK(s->npcs[0].mag_ammo[SWAT3_WPN_BENELLI]==4);
+ CHECK(s->npcs[0].kit.mag_ammo[0][benelli]==4);
  CHECK(digest(s)!=empty_hash);
  struct swat3_input_state slots[3]={0};slots[1].actions=SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE);
- int lead=s->player.mag_ammo[s->player.active_wpn],other=s->npcs[1].mag_ammo[SWAT3_WPN_M1911];
+ int lead=s->player.kit.mag_ammo[0][s->player.kit.active_wpn],other=s->npcs[1].kit.mag_ammo[0][sidearm];
  swat3_sim_step_coop(s,7,slots,3);
- CHECK(s->npcs[0].mag_ammo[SWAT3_WPN_BENELLI]==3);
- CHECK(s->player.mag_ammo[s->player.active_wpn]==lead&&s->npcs[1].mag_ammo[SWAT3_WPN_M1911]==other);
+ CHECK(s->npcs[0].kit.mag_ammo[0][benelli]==3);
+ CHECK(s->player.kit.mag_ammo[0][s->player.kit.active_wpn]==lead&&s->npcs[1].kit.mag_ammo[0][sidearm]==other);
  free(snap);swat3_canvas_free(&c);swat3_tex_cache_free(&tc);swat3_vfs_destroy(v);
  swat3_sim_shutdown(s);free(s);return 0;
 }

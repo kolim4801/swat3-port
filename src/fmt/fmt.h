@@ -43,10 +43,58 @@ int swat3_fmt_load_image(const uint8_t *buf, size_t len, int colorkey_transparen
                          struct swat3_image *out);
 void swat3_fmt_free_image(struct swat3_image *img);
 
+#define SWAT3_WAL_MIP_LEVELS 4
+struct swat3_wal_mip {
+  uint32_t w, h;
+  const uint8_t *indices;
+};
+struct swat3_wal {
+  char name[33], next_name[33];
+  uint32_t flags, contents, value;
+  struct swat3_wal_mip mips[SWAT3_WAL_MIP_LEVELS];
+};
+
+/* WAL mip indices borrow buf. The palette is external. */
+int swat3_fmt_load_wal(const uint8_t *buf, size_t len, struct swat3_wal *out);
+
+struct swat3_jbf_entry {
+  const char *name; /* name_len bytes, no terminator */
+  uint32_t name_len, source_w, source_h, source_bits, source_bytes, timestamp, ordinal;
+  uint32_t w, h; /* thumbnail dimensions */
+  size_t stride, image_bytes; /* decoded, including row padding */
+  const uint8_t *packed;
+  size_t packed_bytes;
+};
+struct swat3_jbf {
+  const char *directory; /* first NUL-terminated header string */
+  struct swat3_jbf_entry *entries;
+  size_t nentries;
+};
+
+/* JBF owns its entry array. Directory, names and packet data borrow buf. */
+int swat3_fmt_load_jbf(const uint8_t *buf, size_t len, struct swat3_jbf *out);
+void swat3_fmt_free_jbf(struct swat3_jbf *cache);
+/* Decode the cached DIB indices in stored (bottom-up) order, with padding. */
+int swat3_fmt_unpack_jbf_thumbnail(const struct swat3_jbf_entry *entry,
+                                  uint8_t *indices, size_t cap);
+
 /* ---- FMT-4: .scn (NCSM v0x10d) 3D mission scenes ------------------------ */
 struct swat3_vec3 { float x, y, z; };
 struct swat3_vec2 { float u, v; };
 struct swat3_plane { float nx, ny, nz, dist; };
+
+#define SWAT3_BSP_NO_INDEX UINT16_MAX
+struct swat3_bsp_node {
+  uint16_t plane_idx; /* SWAT3_BSP_NO_INDEX identifies a leaf */
+  uint16_t word_02;
+  union {
+    struct { uint16_t first_child, second_child; } branch;
+    struct { uint16_t polygon_count, first_polygon; } leaf;
+  };
+  uint16_t parent; /* SWAT3_BSP_NO_INDEX at the root */
+  uint16_t cell_idx; /* leaf cell reference, or SWAT3_BSP_NO_INDEX */
+  uint16_t word_0c, word_0e;
+};
 
 struct swat3_scn_poly {
   char tex_name[32];
@@ -64,7 +112,8 @@ struct swat3_scn_poly {
 };
 
 struct swat3_scn_submodel {
-  uint32_t npolys, nplanes, nverts, ncorners;
+  uint32_t npolys, nplanes, nverts, ncorners, nnodes;
+  struct swat3_bsp_node *nodes;
   struct swat3_scn_poly *polys;
   struct swat3_plane *planes;
   struct swat3_vec3 *verts;
@@ -74,19 +123,20 @@ struct swat3_scn_submodel {
   struct swat3_vec3 bmin, bmax;
 };
 
-#define SWAT3_ENT_MAX_KV 24
 struct swat3_scn_kv {
-  char key[32];
-  char val[128];
+  const char *key; /* NULL if the encoded key has zero bytes */
+  const char *val;
+  uint16_t key_len, val_len; /* encoded byte counts */
 };
 struct swat3_scn_entity {
   int32_t model_idx;
   uint32_t nkv;
-  struct swat3_scn_kv kv[SWAT3_ENT_MAX_KV];
+  struct swat3_scn_kv *kv; /* view in file order */
 };
 
 struct swat3_scn {
-  uint32_t npolys, nplanes, nverts, ncorners, nsubmodels, nentities;
+  uint32_t npolys, nplanes, nverts, ncorners, nsubmodels, nentities, nnodes;
+  struct swat3_bsp_node *nodes;
   struct swat3_scn_poly *polys;
   struct swat3_plane *planes;
   struct swat3_vec3 *verts;
@@ -95,14 +145,39 @@ struct swat3_scn {
   uint32_t *corner_rgba; /* per-corner 0xRRGGBBAA baked lightstyle color */
   struct swat3_scn_submodel *submodels;
   struct swat3_scn_entity *entities;
+  struct swat3_scn_kv *entity_kv; /* owns the pairs and their string storage */
+  size_t entity_bytes; /* allocated bytes for entities, pairs and strings */
   uint8_t *lightmap_data; /* owned tail storage; polygon views remain stable */
   size_t lightmap_bytes;
   struct swat3_vec3 bmin, bmax;
 };
 
 int swat3_fmt_load_scn(const uint8_t *buf, size_t len, struct swat3_scn *out);
+/* Also decode and validate the world and brush BSP trees. The scene owns the
+ * arrays. The geometry-only loader reports counts and leaves nodes NULL. */
+int swat3_fmt_load_scn_bsp(const uint8_t *buf, size_t len, struct swat3_scn *out);
 void swat3_fmt_free_scn(struct swat3_scn *scn);
+/* ASCII case-insensitive first match in file order. Returned strings live
+ * with the scene. An empty value is a valid match. */
 const char *swat3_scn_ent_get(const struct swat3_scn_entity *e, const char *key);
+
+/* ---- FMT-4: .ccm Cube Cell Map for AI navigation ------------------------ */
+struct swat3_ccm {
+  const uint8_t *data; /* borrows the immutable input buffer */
+  size_t ncubes;
+};
+
+struct swat3_ccm_cube {
+  uint8_t groups[5][9]; /* +0x00 .. +0x2c */
+  uint8_t bytes_2d[7];
+  int16_t cell_idx; /* -1 when unassigned */
+  uint16_t words_36[3];
+  uint32_t words_3c[3];
+};
+
+int swat3_fmt_load_ccm(const uint8_t *buf, size_t len, struct swat3_ccm *out);
+int swat3_ccm_get_cube(const struct swat3_ccm *ccm, size_t index,
+                      struct swat3_ccm_cube *out);
 
 /* ---- FMT-5: .gsm (v0x405) 3D character & weapon meshes ------------------ */
 struct swat3_gsm_tri {

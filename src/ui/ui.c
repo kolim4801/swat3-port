@@ -21,7 +21,8 @@ void swat3_ui_init(struct swat3_ui *ui)
     return;
   memset(ui, 0, sizeof *ui);
   ui->screen = SWAT3_UI_MAIN_MENU;
-  ui->chosen_primary = SWAT3_WPN_M4A1;
+  ui->chosen_primary = SWAT3_NO_WEAPON;
+  ui->chosen_sidearm = SWAT3_NO_WEAPON;
   ui->chosen_roe = SWAT3_ROE_STEALTH;
   ui->cmd_menu_open = 0;
   snprintf(ui->mp_ip, sizeof ui->mp_ip, "127.0.0.1");
@@ -64,49 +65,62 @@ static void draw_btns(const struct swat3_ui *ui, struct swat3_canvas *c, int sc)
   }
 }
 
-static void draw_wrapped_text(struct swat3_canvas *c, int x, int y, int max_w,
-                              int scale, uint32_t col, const char *txt)
+static size_t text_break(const char *p)
 {
+  if (*p == '\r')
+    return p[1] == '\n' ? 2 : 1;
+  if (*p == '\n')
+    return 1;
+  if (*p == '\\' && p[1] == 'n')
+    return 2;
+  return 0;
+}
+
+static int draw_wrapped_text(struct swat3_canvas *c, int x, int y, int max_w,
+                              int scale, uint32_t col, const char *txt,
+                              int scroll, int visible)
+{
+  if (!txt || max_w < 8 * scale || visible <= 0)
+    return 0;
   char line[160];
-  int max_cols = max_w / (8 * scale);
-  if (max_cols < 12)
-    max_cols = 12;
-  if (max_cols > (int)sizeof(line) - 2)
-    max_cols = (int)sizeof(line) - 2;
-  int lp = 0, row = 0;
-  const char *p = txt;
-  while (*p && row < 11) {
-    if (*p == '\n' || lp >= max_cols) {
-      int split = lp;
-      if (*p != '\n' && lp >= max_cols) {
-        while (split > 10 && line[split - 1] != ' ')
-          split--;
-        if (split <= 10)
-          split = lp;
-      }
-      char save = line[split];
-      line[split] = '\0';
-      swat3_canvas_draw_text(c, x, y + row * (10 * scale), scale, col, line);
-      row++;
-      line[split] = save;
-      int rem = lp - split;
-      if (rem > 0) {
-        while (split < lp && line[split] == ' ') { split++; rem--; }
-        memmove(line, line + split, (size_t)rem);
-        lp = rem;
-      } else {
-        lp = 0;
-      }
-      if (*p == '\n')
-        p++;
-      continue;
+  size_t cols = (size_t)(max_w / (8 * scale));
+  if (cols >= sizeof line)
+    cols = sizeof line - 1;
+  int row = 0;
+  while (*txt) {
+    size_t n = 0, gap = 0;
+    while (n < cols && txt[n] && !text_break(txt + n)) {
+      if (txt[n] == ' ' || txt[n] == '\t')
+        gap = n;
+      n++;
     }
-    line[lp++] = *p++;
+    size_t brk = text_break(txt + n);
+    const char *next = txt + n + brk;
+    if (brk && txt[n] == '\\') {
+      /* A physical line break after a literal one just wraps the DAT source. */
+      const char *end = next + strspn(next, " \t");
+      if (*end == '\n' || *end == '\r')
+        next = end + text_break(end);
+    } else if (!brk && *next) {
+      if (*next != ' ' && *next != '\t' && gap)
+        next = txt + (n = gap);
+      next += strspn(next, " \t");
+    }
+    if (row >= scroll && row - scroll < visible) {
+      for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)txt[i];
+        if (ch == 0x91 || ch == 0x92) /* Windows-1252 quotes in the source */
+          ch = '\'';
+        line[i] = ch == '\t' ? ' ' : (char)ch;
+      }
+      line[n] = '\0';
+      swat3_canvas_draw_text(c, x, y + (row - scroll) * (10 * scale),
+                             scale, col, line);
+    }
+    row++;
+    txt = next;
   }
-  if (lp > 0 && row < 11) {
-    line[lp] = '\0';
-    swat3_canvas_draw_text(c, x, y + row * (10 * scale), scale, col, line);
-  }
+  return row;
 }
 
 void swat3_ui_movie_unavailable(struct swat3_ui *ui, const char *name,
@@ -138,15 +152,20 @@ static void activate_btn(struct swat3_ui *ui, struct swat3_sim *sim,
     break;
 
   case SWAT3_UI_MISSION_SELECT:
-    if (btn_id == 0 && sim && sim->nmissions > 0)
-      ui->mission_cursor = (ui->mission_cursor + sim->nmissions - 1u) % sim->nmissions;
-    else if (btn_id == 1 && sim && sim->nmissions > 0)
-      ui->mission_cursor = (ui->mission_cursor + 1u) % sim->nmissions;
+    if ((btn_id == 0 || btn_id == 1) && sim && sim->nmissions > 0) {
+      size_t step = btn_id == 0 ? sim->nmissions - 1 : 1;
+      ui->mission_cursor = (ui->mission_cursor + step) % sim->nmissions;
+      ui->briefing_scroll = 0;
+    } else if (btn_id == 5 && ui->briefing_scroll > 0)
+      ui->briefing_scroll--;
+    else if (btn_id == 6 && ui->briefing_scroll < ui->briefing_scroll_max)
+      ui->briefing_scroll++;
     else if (btn_id == 2)
       ui->screen = SWAT3_UI_ARMORY;
     else if (btn_id == 3) {
       if (sim) {
-        sim->player.primary_wpn = ui->chosen_primary;
+        sim->player.kit.primary_wpn = ui->chosen_primary;
+        sim->player.kit.sidearm = ui->chosen_sidearm;
         sim->roe_mode = ui->chosen_roe;
         const char *mn = (sim->nmissions > 0) ? sim->missions[ui->mission_cursor].map_name : "synthetic";
         swat3_sim_load_mission(sim, mn);
@@ -158,13 +177,21 @@ static void activate_btn(struct swat3_ui *ui, struct swat3_sim *sim,
     break;
 
   case SWAT3_UI_ARMORY:
-    if (btn_id == 0)
-      ui->chosen_primary = (enum swat3_weapon_id)(((int)ui->chosen_primary + 1) % 4);
+    if (btn_id == 0 && sim) {
+      swat3_weapon_id current = ui->chosen_primary == SWAT3_NO_WEAPON ?
+                               sim->weapons.primary : ui->chosen_primary;
+      ui->chosen_primary = swat3_weapon_next(&sim->weapons, current, 0);
+    } else if (btn_id == 4 && sim) {
+      swat3_weapon_id current = ui->chosen_sidearm == SWAT3_NO_WEAPON ?
+                               sim->weapons.sidearm : ui->chosen_sidearm;
+      ui->chosen_sidearm = swat3_weapon_next(&sim->weapons, current, 1);
+    }
     else if (btn_id == 1)
       ui->chosen_roe = (ui->chosen_roe == SWAT3_ROE_STEALTH) ? SWAT3_ROE_DYNAMIC : SWAT3_ROE_STEALTH;
     else if (btn_id == 2) {
       if (sim) {
-        sim->player.primary_wpn = ui->chosen_primary;
+        sim->player.kit.primary_wpn = ui->chosen_primary;
+        sim->player.kit.sidearm = ui->chosen_sidearm;
         sim->roe_mode = ui->chosen_roe;
         const char *mn = (sim->nmissions > 0) ? sim->missions[ui->mission_cursor].map_name : "synthetic";
         swat3_sim_load_mission(sim, mn);
@@ -252,6 +279,7 @@ static void activate_btn(struct swat3_ui *ui, struct swat3_sim *sim,
   if (ui->screen != before) {
     ui->selected_idx = 0;
     ui->nbtns = 0;
+    ui->briefing_scroll = 0;
   }
 }
 
@@ -426,10 +454,14 @@ static int render_asset_hud(struct swat3_ui *ui, const struct swat3_sim *sim,
   const struct swat3_image *ekg=swat3_tex_cache_get(tc,name,1);
   const struct swat3_image *mode=swat3_tex_cache_get(tc,sim->roe_mode==SWAT3_ROE_STEALTH?
       "SWATDATA/UI/ui_Mode_1.bmp":"SWATDATA/UI/ui_Mode_2.bmp",1);
-  static const char *const reticles[SWAT3_WPN_COUNT]={
-    "ui_Aimpoint_redical.bmp","ui_Aimpoint_redical.bmp","ui_Aimpoint_redical.bmp",
-    "ui_Benn_redical.bmp","ui_1911_redical.bmp","ui_Flashbang_redical.bmp"};
-  snprintf(name,sizeof name,"SWATDATA/UI/%s",reticles[local->active_wpn]);
+  const struct swat3_kit *kit = &local->kit;
+  const struct swat3_weapon *gun = swat3_weapon_get(&sim->weapons, kit->active_wpn);
+  if (!gun) return 0;
+  const char *reticle = gun->reticle;
+  if (kit->zoomed && gun->zoom_reticle[0] && strcmp(gun->zoom_reticle, "NONE"))
+    reticle = gun->zoom_reticle;
+  if (!*reticle || !strcmp(reticle, "NONE")) reticle = "ui_Aimpoint_redical";
+  snprintf(name,sizeof name,"SWATDATA/UI/%s.bmp",reticle);
   const struct swat3_image *ret=swat3_tex_cache_get(tc,name,1);
   if(!font||!ekg||!mode||!ret)return 0;
   /* UIOfficerLead.dat: HealthMeter = right center (two frames, 1 second),
@@ -438,10 +470,10 @@ static int render_asset_hud(struct swat3_ui *ui, const struct swat3_sim *sim,
   hud_region(c,ekg,(int)((sim->tick/30)%2)*ew,0,ew,eh,(int)c->w-ew,((int)c->h-eh)/2);
   swat3_canvas_blit_scaled(c,mode,(int)c->w-(int)mode->w,(int)c->h-(int)mode->h,(int)mode->w,(int)mode->h,1);
   swat3_canvas_blit_scaled(c,ret,((int)c->w-(int)ret->w)/2,((int)c->h-(int)ret->h)/2,(int)ret->w,(int)ret->h,1);
-  snprintf(text,sizeof text,"%s  %d / %d",swat3_weapon_name(local->active_wpn),
-      local->mag_ammo[local->active_wpn],local->reserve_ammo[local->active_wpn]);
+  snprintf(text,sizeof text,"%.96s  %d / %d",gun->name,
+      kit->mag_ammo[kit->ammo_slot][kit->active_wpn],kit->reserve_ammo[kit->ammo_slot][kit->active_wpn]);
   hud_text(c,font,(int)c->w-250,(int)c->h-23,text);
-  snprintf(text,sizeof text,"FLASHBANGS: %d",local->mag_ammo[SWAT3_WPN_FLASHBANG]);
+  snprintf(text,sizeof text,"FLASHBANGS: %d",kit->flashbangs);
   hud_text(c,font,(int)c->w-250,(int)c->h-42,text);
   if(ui->radio_caption[0]) {
     /* Measure the same atlas advances that hud_text draws. A narrow glyph
@@ -553,13 +585,14 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
   struct swat3_player local=sim->player;
   if(self_npc_idx>=0) {
     const struct swat3_npc *me=&sim->npcs[self_npc_idx];
-    local.health=me->health;local.active_wpn=me->active_wpn;
-    memcpy(local.mag_ammo,me->mag_ammo,sizeof local.mag_ammo);
-    memcpy(local.reserve_ammo,me->reserve_ammo,sizeof local.reserve_ammo);
-    local.reload_ticks=me->reload_ticks;local.walk_phase=0;local.recoil=0;
-    local.muzzle_flash_ticks=0;
+    local.health = me->health;
+    local.kit = me->kit;
+    local.walk_phase = 0.f;
   }
-  if((unsigned)local.active_wpn>=SWAT3_WPN_COUNT)local.active_wpn=SWAT3_WPN_M4A1;
+  if (!swat3_weapon_get(&sim->weapons, local.kit.active_wpn))
+    local.kit.active_wpn = sim->weapons.primary;
+  swat3_weapon_id w = local.kit.active_wpn;
+  const struct swat3_weapon *gun = &sim->weapons.defs[w];
   struct swat3_camera cam;
   memset(&cam, 0, sizeof cam);
   if (self_npc_idx >= 0) {
@@ -569,8 +602,7 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
     cam.pos.z = me->pos.z;
     cam.yaw_rad = me->yaw_rad;
     cam.pitch_rad = me->pitch_rad;
-    cam.fov_y_deg = 65.0f;
-    cam.flashlight_on = 1;
+    cam.flashlight_on = gun->flashlight;
     cam.flash_blind = sim->flash_blind;
   } else {
     float fx = cosf(sim->player.yaw_rad), fz = sinf(sim->player.yaw_rad);
@@ -580,12 +612,15 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
     cam.pos.y = sim->player.pos.y + eye_h;
     cam.pos.z = sim->player.pos.z + rz * sim->player.lean * 12.0f;
     cam.yaw_rad = sim->player.yaw_rad;
-    cam.pitch_rad = sim->player.pitch_rad + sim->player.recoil * 0.04f;
+    cam.pitch_rad = sim->player.pitch_rad;
     cam.roll_rad = sim->player.lean * 0.11f;
-    cam.fov_y_deg = 65.0f;
-    cam.flashlight_on = sim->player.flashlight_on;
+    cam.flashlight_on = sim->player.flashlight_on && gun->flashlight;
     cam.flash_blind = sim->flash_blind;
   }
+  cam.pitch_rad += local.kit.recoil * (3.14159265f / 180.f);
+  cam.fov_y_deg = local.kit.zoomed
+      ? atanf(tanf(65.f * (3.14159265f / 360.f)) / gun->zoom) * (360.f / 3.14159265f)
+      : 65.f;
 
   if (sim->loaded == 1) {
     swat3_canvas_draw_scn(
@@ -735,13 +770,17 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
       /* Match the weapon's authored grip to the evaluated hand gripper.
        * Keep the character's origin/bounds: recentering the item would undo
        * the attachment. No weapon or pose state is written to the sim. */
-      unsigned weapon = (unsigned)n->active_wpn;
+      swat3_weapon_id weapon = n->role == SWAT3_ROLE_OFFICER ? n->kit.active_wpn
+                                                            : sim->weapons.suspect;
+      const struct swat3_weapon *npc_gun = swat3_weapon_get(&sim->weapons, weapon);
       if ((n->role == SWAT3_ROLE_OFFICER || n->armed) &&
           (kind == SWAT3_CHAR_IDLE || kind == SWAT3_CHAR_WALK) &&
-          gm->bones && weapon < SWAT3_WPN_COUNT && sim->has_gsm_wpn[weapon]) {
+          gm->bones && npc_gun && sim->has_gsm_wpn[weapon]) {
         const struct swat3_gsm *item = &sim->gsm_wpns[weapon];
         if (!animated) swat3_gsm_bind_pose(gm,pose);
-        if (!swat3_gsm_attach(gm,pose,item,"Grip1",vertices,8192)) {
+        char grip[16];
+        snprintf(grip, sizeof grip, "Grip%d", npc_gun->grip);
+        if (!swat3_gsm_attach(gm,pose,item,grip,vertices,8192)) {
           struct swat3_gsm attached = *item;
           attached.pos = vertices; attached.bmin = gm->bmin; attached.bmax = gm->bmax;
           swat3_canvas_draw_gsm_world(c,&cam,&attached,n->pos,n->yaw_rad,sy,tint,tc);
@@ -754,22 +793,22 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
   for(size_t i=0;i<sim->nnpcs;i++)ui->anim[i].last_state=sim->npcs[i].state;
 
   for (size_t d = 0; d < sim->ndrops; d++) {
+    swat3_weapon_id weapon = sim->drops[d].wpn;
     if (sim->drops[d].active && !sim->drops[d].secured &&
-        sim->has_gsm_wpn[SWAT3_WPN_MP5]) {
-      swat3_canvas_draw_gsm_world(c, &cam, &sim->gsm_wpns[SWAT3_WPN_MP5],
+        swat3_weapon_get(&sim->weapons, weapon) && sim->has_gsm_wpn[weapon]) {
+      swat3_canvas_draw_gsm_world(c, &cam, &sim->gsm_wpns[weapon],
                                   sim->drops[d].pos, 0.5f, 0.6f, 0xd0d0d0ffu, tc);
     }
   }
 
-  enum swat3_weapon_id w = local.active_wpn;
   if (sim->has_gsm_wpn[w]) {
     float bx = sinf(local.walk_phase) * 0.35f;
     float by = -fabsf(cosf(local.walk_phase)) * 0.25f -
-               (local.reload_ticks > 0 ? 3.5f : 0.0f);
+               (local.kit.reload_ticks > 0 ? 3.5f : 0.0f);
     swat3_canvas_draw_gsm_viewmodel(
         c, &sim->gsm_wpns[w], bx, by,
-        self_npc_idx >= 0 ? 0.0f : sim->player.recoil,
-        self_npc_idx >= 0 ? 0 : (sim->player.muzzle_flash_ticks > 0), tc);
+        local.kit.recoil / 5.f, gun->length, gun->render_offset,
+        local.kit.muzzle_flash_ticks > 0 ? gun->flash_mul : 0.f, tc);
   }
 
   /* Both bottom panels plus margins must fit before doubling the glyphs. */
@@ -865,10 +904,10 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
     swat3_canvas_fill_rect(c, ax, by, aw, 32 * sc, 0x081322c8u);
     swat3_canvas_stroke_rect(c, ax, by, aw, 32 * sc, 0x3b6e9effu);
     swat3_canvas_draw_text(c, ax + 6 * sc, by + 6 * sc, sc, 0xf2c94cffu,
-                         swat3_weapon_name(w));
+                         gun->name);
     snprintf(hdr, sizeof hdr, "AMMO %02d/%03d | BANG:%d | HP:%d%%",
-           local.mag_ammo[w], local.reserve_ammo[w],
-           local.mag_ammo[SWAT3_WPN_FLASHBANG], local.health);
+           local.kit.mag_ammo[local.kit.ammo_slot][w],
+           local.kit.reserve_ammo[local.kit.ammo_slot][w], local.kit.flashbangs, local.health);
     swat3_canvas_draw_text(c, ax + 6 * sc, by + 18 * sc, sc, 0xe2eef8ffu, hdr);
   }
 }
@@ -881,6 +920,8 @@ void swat3_ui_render(struct swat3_ui *ui, const struct swat3_sim *sim,
   if (!ui || !c)
     return;
   ui->nbtns = 0;
+  if (ui->last_w != (int)c->w || ui->last_h != (int)c->h)
+    ui->briefing_scroll = 0;
   ui->last_w = (int)c->w;
   ui->last_h = (int)c->h;
 
@@ -900,9 +941,9 @@ void swat3_ui_render(struct swat3_ui *ui, const struct swat3_sim *sim,
     swat3_canvas_draw_text(c, bx, (int)c->h/4, sc, 0xf2c94cff,
                            "MOVIE UNAVAILABLE");
     draw_wrapped_text(c, bx, (int)c->h/4 + 30*sc, (int)c->w-2*bx,
-                  1, 0xdde8f5ff, ui->movie_name);
+                  1, 0xdde8f5ff, ui->movie_name, 0, 11);
     draw_wrapped_text(c, bx, (int)c->h/2, (int)c->w-2*bx,
-                  1, 0xdde8f5ff, "This movie cannot be played. You can continue without it.");
+                  1, 0xdde8f5ff, "This movie cannot be played. You can continue without it.", 0, 11);
     add_btn(ui, 0, bx, (int)c->h*3/4, bw, bh, "CONTINUE");
     draw_btns(ui,c,sc);
   } else if (ui->screen == SWAT3_UI_MAIN_MENU) {
@@ -935,28 +976,44 @@ void swat3_ui_render(struct swat3_ui *ui, const struct swat3_sim *sim,
     swat3_canvas_draw_text(c, pad + 14, pad + 12, sc, 0xf2c94cffu,
                            "LAPD TOC MISSION BRIEFING & DISPATCH");
 
-    if (me) {
-      char mhdr[128];
-      snprintf(mhdr, sizeof mhdr, "[%zu/%zu] %s",
-               ui->mission_cursor + 1u, sim->nmissions, me->title);
-      swat3_canvas_draw_text(c, pad + 14, pad + 38, 1, 0x6fcf97ffu, mhdr);
-      draw_wrapped_text(c, pad + 14, pad + 58, (int)c->w * 52 / 100, 1,
-                        0xdde8f5ffu, me->briefing);
-      if (tc && me->slide_bmp[0]) {
-        const struct swat3_image *sl = swat3_tex_cache_get(tc, me->slide_bmp, 0);
-        if (sl) {
-          int sw = (int)c->w * 34 / 100, sh = sw * 3 / 4;
-          int sx = (int)c->w - sw - pad - 16, sy = pad + 52;
-          swat3_canvas_blit_scaled(c, sl, sx, sy, sw, sh, 0);
-          swat3_canvas_stroke_rect(c, sx, sy, sw, sh, 0xf2c94cffu);
-        }
-      }
-    }
-
     int by0 = (int)c->h - pad - (bh + 6) * 3 - 6;
     int hw = ((int)c->w - pad * 2 - 36) / 2;
     add_btn(ui, 0, pad + 14, by0, hw, bh, "< PREV MISSION");
     add_btn(ui, 1, pad + 22 + hw, by0, hw, bh, "NEXT MISSION >");
+    ui->briefing_scroll_max = 0;
+    if (me) {
+      int left = pad + 14;
+      int title_rows = draw_wrapped_text(c, left, pad + 38, (int)c->w - 2 * left,
+                                        1, 0x6fcf97ffu, me->title, 0, 4);
+      int top = pad + 44 + title_rows * 10;
+      int sw = (int)c->w * 34 / 100;
+      int sx = (int)c->w - sw - pad - 16;
+      int visible = (by0 - top - 4) / 10;
+      if (visible > 0) {
+        int rows = draw_wrapped_text(c, left, top, sx - left - 8, 1, 0xdde8f5ffu,
+                                     me->briefing, ui->briefing_scroll, visible);
+        if (rows > visible) {
+          ui->briefing_scroll_max = rows - visible;
+          add_btn(ui, 5, sx, by0 - 24, sw / 2 - 2, 20, "UP");
+          add_btn(ui, 6, sx + sw / 2 + 2, by0 - 24, sw / 2 - 2, 20, "DOWN");
+        }
+      }
+      const char *bitmap = me->estab_bmp[0] ? me->estab_bmp : me->slide_bmp;
+      const struct swat3_image *sl = swat3_tex_cache_get(tc, bitmap, 0);
+      if (sl && sl->w && sl->h) {
+        int sh = sw * (int)sl->h / (int)sl->w;
+        int available = by0 - top - (ui->briefing_scroll_max ? 28 : 4);
+        if (sh > available) {
+          sh = available;
+          sw = sh * (int)sl->w / (int)sl->h;
+        }
+        if (sw > 0 && sh > 0) {
+          swat3_canvas_blit_scaled(c, sl, sx, top, sw, sh, 0);
+          swat3_canvas_stroke_rect(c, sx, top, sw, sh, 0xf2c94cffu);
+        }
+      }
+    }
+
     static const struct shell_button brief_buttons[]={
       {2,522,509,"SWATDATA/Shellart/PreAssault/PreBriefing/PreGear_button.bmp"},
       {3,630,509,"SWATDATA/Shellart/PreAssault/PreBriefing/PreAD_button.bmp"},
@@ -975,13 +1032,18 @@ void swat3_ui_render(struct swat3_ui *ui, const struct swat3_sim *sim,
     swat3_canvas_draw_text(c, pad + 14, pad + 14, sc, 0xf2c94cffu,
                            "D-PLATOON ARMORY & ELEMENT LOADOUT");
 
-    static const char * const beauty[4] = {
-      "SWATDATA/Shellart/Metro/Gear/gear_M4_Beauty.bmp",
-      "SWATDATA/Shellart/Metro/Gear/gear_MP5_Beauty.bmp",
-      "SWATDATA/Shellart/Metro/Gear/gear_MP5_Beauty.bmp",
-      "SWATDATA/Shellart/Metro/Gear/gear_Benn_Beauty.bmp"
-    };
-    const struct swat3_image *wb = tc ? swat3_tex_cache_get(tc, beauty[ui->chosen_primary % 4], 1) : NULL;
+    swat3_weapon_id primary = ui->chosen_primary;
+    swat3_weapon_id sidearm = ui->chosen_sidearm;
+    const struct swat3_weapon_catalog *weapons = sim ? &sim->weapons : NULL;
+    if (weapons && primary == SWAT3_NO_WEAPON) primary = weapons->primary;
+    if (weapons && sidearm == SWAT3_NO_WEAPON) sidearm = weapons->sidearm;
+    const char *preview = swat3_weapon_preview(swat3_weapon_get(weapons, primary));
+    const struct swat3_image *wb = NULL;
+    if (tc && preview) {
+      char path[96];
+      snprintf(path, sizeof path, "SWATDATA/Shellart/Metro/Gear/gear_%s_Beauty.bmp", preview);
+      wb = swat3_tex_cache_get(tc, path, 1);
+    }
     if (wb) {
       int iw = (int)c->w * 38 / 100, ih = iw * 5 / 8;
       int ix = (int)c->w - iw - pad - 18, iy = pad + 54;
@@ -1003,20 +1065,22 @@ void swat3_ui_render(struct swat3_ui *ui, const struct swat3_sim *sim,
       }
     }
 
-    char wlbl[96], rlbl[96];
-    snprintf(wlbl, sizeof wlbl, "PRIMARY: %s", swat3_weapon_name(ui->chosen_primary));
+    char wlbl[112], slbl[112], rlbl[96];
+    snprintf(wlbl, sizeof wlbl, "PRIMARY: %.102s", swat3_weapon_name(weapons, primary));
+    snprintf(slbl, sizeof slbl, "SIDEARM: %.102s", swat3_weapon_name(weapons, sidearm));
     snprintf(rlbl, sizeof rlbl, "ASSAULT POSTURE: %s",
              ui->chosen_roe == SWAT3_ROE_DYNAMIC ? "DYNAMIC" : "STEALTH");
     int y0 = (int)c->h / 2 + 10;
     add_btn(ui, 0, pad + 14, y0, bw + 60, bh, wlbl);
     add_btn(ui, 1, pad + 14, y0 + bh + 8, bw + 60, bh, rlbl);
+    add_btn(ui, 4, pad + 14, y0 + (bh + 8) * 2, bw + 60, bh, slbl);
     static const struct shell_button gear_buttons[]={
       {2,364,515,"SWATDATA/Shellart/Metro/AD.BMP"},
       {3,39,515,"SWATDATA/Shellart/Metro/MAP.BMP"}};
     draw_btns(ui,c,1);
     if (shell_buttons(ui,c,tc,gear_buttons,2)) return;
-    add_btn(ui, 2, pad + 14, y0 + (bh + 8) * 2, bw + 60, bh, "LAUNCH MISSION >>");
-    add_btn(ui, 3, pad + 14, y0 + (bh + 8) * 3, bw + 60, bh, "BACK TO BRIEFING");
+    add_btn(ui, 2, pad + 14, y0 + (bh + 8) * 3, bw + 60, bh, "LAUNCH MISSION >>");
+    add_btn(ui, 3, pad + 14, y0 + (bh + 8) * 4, bw + 60, bh, "BACK TO BRIEFING");
     draw_btns(ui, c, 1);
   } else if (ui->screen == SWAT3_UI_MULTIPLAYER) {
     draw_shell_bg(c, tc, "SWATDATA/Shellart/Multiplayer/LanUI/Call_Up/Callup_Lan_back.bmp");

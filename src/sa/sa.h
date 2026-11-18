@@ -98,6 +98,11 @@ void swat3_sa_propagate(const struct swat3_sa_world *sa,
                         struct swat3_vec3 listener_pos,
                         int same_squad_radio,
                         struct swat3_sa_hearing *out);
+void swat3_sa_propagate_adjusted(const struct swat3_sa_world *sa,
+                                 enum swat3_sa_event_kind kind,
+                                 struct swat3_vec3 source, struct swat3_vec3 listener,
+                                 int same_squad_radio, float source_db_offset,
+                                 struct swat3_sa_hearing *out);
 
 /* Evaluate AI sight with light-level, closed-door & flashlight awareness (SA-P08). */
 int swat3_sa_can_see(const struct swat3_sa_world *sa,

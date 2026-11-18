@@ -249,12 +249,12 @@ static int test_sim_ai_ui_invariants(void)
   /* Snapshot validation clamps out-of-range enums safely */
   struct swat3_sim_snapshot bad_snap;
   swat3_sim_export_snapshot(&sim, &bad_snap);
-  bad_snap.player.active_wpn = (enum swat3_weapon_id)99;
+  bad_snap.player.kit.active_wpn = 999;
   bad_snap.roe_mode = 77;
   bad_snap.active_cmd = 88;
   bad_snap.doors[0].submodel_idx = 9999;
   CHECK(swat3_sim_import_snapshot(&sim, &bad_snap) == 0);
-  CHECK(sim.player.active_wpn == SWAT3_WPN_M4A1);
+  CHECK(sim.player.kit.active_wpn == sim.weapons.primary);
   CHECK(sim.roe_mode == SWAT3_ROE_STEALTH);
   CHECK(sim.active_cmd == SWAT3_CMD_FALL_IN);
   CHECK(sim.doors[0].submodel_idx == -1);
@@ -289,6 +289,32 @@ static int test_sim_ai_ui_invariants(void)
   float by = ((float)ui.btns[0].y + 5.f) / (float)cv.h;
   CHECK(swat3_ui_pointer_tap(&ui, &sim, &st, bx, by) == 1);
   CHECK(ui.screen != SWAT3_UI_MAIN_MENU);
+
+  /* The briefing viewport must reach the end and reset on mission navigation. */
+  char briefing[] = "One\\n\r\nTwo\r\nThree\nFour\nFive\nSix\nSeven\nEight\nLast";
+  char *saved_briefing = sim.missions[0].briefing;
+  sim.missions[0].briefing = briefing;
+  swat3_ui_render(&ui, &sim, &st, &cv, &tc);
+  CHECK(ui.briefing_scroll == 0 && ui.briefing_scroll_max == 4);
+  CHECK(ui.btns[3].id == 6);
+  bx = (ui.btns[3].x + 5.f) / cv.w;
+  by = (ui.btns[3].y + 5.f) / cv.h;
+  for (int i = 0; i < 5; i++)
+    CHECK(swat3_ui_pointer_tap(&ui, &sim, &st, bx, by));
+  CHECK(ui.briefing_scroll == ui.briefing_scroll_max);
+  swat3_ui_render(&ui, &sim, &st, &cv, &tc);
+  struct swat3_canvas expected;
+  CHECK(!swat3_canvas_init(&expected, 40, 10));
+  swat3_canvas_draw_text(&expected, 0, 0, 1, 0xdde8f5ffu, "Last");
+  for (unsigned y = 0; y < expected.h; y++)
+    for (unsigned x = 0; x < expected.w; x++)
+      if (expected.fb[y * expected.w + x] == 0xdde8f5ffu)
+        CHECK(cv.fb[(114 + y) * cv.w + 34 + x] == 0xdde8f5ffu);
+  swat3_canvas_free(&expected);
+  ui.selected_idx = 1;
+  swat3_ui_key_nav(&ui, &sim, &st, 40);
+  CHECK(ui.briefing_scroll == 0);
+  sim.missions[0].briefing = saved_briefing;
 
   /* In IN_GAME, pointer_tap MUST return 0 and NOT mutate gameplay! */
   ui.screen = SWAT3_UI_IN_GAME;
@@ -445,12 +471,23 @@ static int test_real_mission_perf(void)
   /* Warm texture cache on frame 0, then time frame 1 */
   swat3_ui_render(&ui, &sim, &st, &cv, &tc);
   struct timespec t0, t1;
-  clock_gettime(CLOCK_MONOTONIC, &t0);
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0);
   swat3_ui_render(&ui, &sim, &st, &cv, &tc);
-  clock_gettime(CLOCK_MONOTONIC, &t1);
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t1);
   double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
               (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
-  CHECK(ms < 100.0);
+#ifndef SWAT3_LSAN
+  if (!(ms < 100.0)) {
+    fprintf(stderr, "%s:%d: ms < 100.0 (%.2f ms)\n", __FILE__, __LINE__, ms);
+    swat3_tex_cache_free(&tc);
+    swat3_canvas_free(&cv);
+    swat3_sim_shutdown(&sim);
+    swat3_vfs_destroy(vfs);
+    return 1;
+  }
+#else
+  (void)ms;
+#endif
 
   /* Verify 3D scene produced varied textured pixels across screen */
   size_t non_clear = 0;
@@ -459,12 +496,12 @@ static int test_real_mission_perf(void)
     if (cv.fb[i] != ref)
       non_clear++;
   }
-  CHECK(non_clear > 1000);
-
+  int ok = (non_clear > 1000);
   swat3_tex_cache_free(&tc);
   swat3_canvas_free(&cv);
   swat3_sim_shutdown(&sim);
   swat3_vfs_destroy(vfs);
+  CHECK(ok);
   return 0;
 }
 

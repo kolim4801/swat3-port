@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* sim: deterministic 30 Hz mission simulation, 28-mission catalog, physics,
+/* sim: deterministic 30 Hz mission simulation, mission catalog, physics,
  * doors, weapons/ballistics (pure pose, never reading aim assist), and RoE. */
 #include "sim/sim.h"
 
@@ -9,6 +9,9 @@
 #include <string.h>
 
 #include "ai/ai.h"
+#include "core/loop.h"
+#include "fmt/mission.h"
+#include "fmt/shell.h"
 
 const char *swat3_sim_component(void)
 {
@@ -74,19 +77,6 @@ static int parse_v3(const char *s, struct swat3_vec3 *out)
   return -1;
 }
 
-const char *swat3_weapon_name(enum swat3_weapon_id w)
-{
-  switch (w) {
-  case SWAT3_WPN_M4A1:      return "M4A1 Carbine .223";
-  case SWAT3_WPN_MP5:       return "HK MP5A4 9mm";
-  case SWAT3_WPN_MP5SD:     return "HK MP5SD5 Suppressed";
-  case SWAT3_WPN_BENELLI:   return "Benelli M1 Super 90";
-  case SWAT3_WPN_M1911:     return "Colt M1911 .45 ACP";
-  case SWAT3_WPN_FLASHBANG: return "NFDD Flashbang";
-  default:                  return "Unknown";
-  }
-}
-
 const char *swat3_cmd_name(enum swat3_elem_cmd c)
 {
   switch (c) {
@@ -115,82 +105,6 @@ void swat3_sim_push_radio(struct swat3_sim *sim, const char *msg)
     memcpy(sim->radio_log[i], sim->radio_log[i + 1], sizeof sim->radio_log[0]);
   snprintf(sim->radio_log[3], sizeof sim->radio_log[3], "%s", msg);
   swat3_sim_emit_sound(sim, SWAT3_SA_RADIO, sim->player.pos, -1, msg);
-}
-
-static const struct {
-  const char *map;
-  const char *title;
-  const char *brief;
-} k_mission_lore[] = {
-  { "MissionA", "Mission A - 3421isk Residence (High-Risk Warrant)",
-    "LAPD D-Platoon High-Risk Warrant service at Martin Brenner's two-story residence. "
-    "Make entry from the front porch, clear both floors and attic, and bring all suspects into custody." },
-  { "MissionB", "Mission B - Victoria Drive Residence",
-    "Nighttime barricaded suspect warrant service in suburban Los Angeles. Use tactical illumination and CS/Flashbangs." },
-  { "MissionC", "Mission C - Chester's Autobody Shop",
-    "Armed robbery and hostage situation inside a multi-bay commercial garage and office complex." },
-  { "MissionD", "Mission D - California Security Bank",
-    "Bank heist gone wrong at CSB Plaza. Rescue bank hostages, secure vault corridors, and arrest armed gunmen." },
-  { "MissionE", "Mission E - Detective Bureau / Civic Annex",
-    "GOTY Tactical Operations deployment inside municipal offices with tight sightlines and interconnecting doors." },
-  { "MissionF", "Mission F - St. Karl's Cathedral",
-    "Sovereign extremist group holding VIPs inside St. Karl's Cathedral during the Peace Summit week." },
-  { "MissionG", "Mission G -DBN Television Studios",
-    "Live broadcast hostage takeover at DBN Studios. Coordinate Red and Blue teams across soundstages." },
-  { "MissionH", "Mission H - Ground Zero Transit Hub",
-    "Elite Edition counter-terrorist response in underground service tunnels and concourse platforms." },
-  { "MissionI", "Mission I -LAX Cargo & Hangar Facility",
-    "Armed cell barricaded inside air-freight hangar; long sightlines require disciplined M4A1 cover." },
-  { "MissionJ", "Mission J - Hollywood Hills Compound",
-    "Elite Edition multi-structure hillside estate warrant operation." },
-  { "MissionK", "Mission K - Harbor Freight Warehouse",
-    "Elite Edition industrial warehouse sweep with elevated catwalks and dark storage bays." },
-  { "MissionL", "Mission L - Angeles Regency Hotel",
-    "VIP diplomatic protection & floor-by-floor room clearing at the Angeles Regency Hotel." },
-  { "MissionM", "Mission M - L.A. Convention Center",
-    "World Trade & Peace Treaty summit security sweep across exhibition halls and VIP suites." },
-  { "MissionN", "Mission N - City Hall Underground",
-    "Subterranean utility and garage interdiction beneath downtown civic complex." },
-  { "MissionO", "Mission O - Metro Rail Station",
-    "Rapid deployment into active transit platform with civilian bystanders present." },
-  { "MissionP", "Mission P - Sovereign Safe House",
-    "Pre-dawn raid on heavily fortified cell safe house." },
-  { "MissionQ", "Mission Q - GOTY Financial Tower",
-    "Tactical GOTY high-rise office suite hostage rescue." },
-  { "MissionR", "Mission R - LAX VIP Terminal",
-    "Diplomatic arrival terminal counter-assault mission." },
-  { "MissionS", "Mission S - Storm Drain Network",
-    "Los Angeles flood-control tunnel pursuit and containment." },
-  { "MissionT", "Mission T - Elite Nightclub & Lounge",
-    "Close-quarters dynamic clearing in low-light multi-room venue." },
-  { "MissionU", "Mission U - GOTY Hospital Wing",
-    "Tactical GOTY critical response inside medical corridor complex." },
-  { "MissionV", "Mission V - Elite Embassy Residence",
-    "Consulate perimeter and interior VIP extraction." },
-  { "MissionW", "Mission W - LAPD Shoot House (Training)",
-    "Elysian Park Academy CQB qualification course." },
-  { "MissionX", "Mission X - Power Substation",
-    "Critical infrastructure recapture under low visibility." },
-  { "MissionY", "Mission Y - Beverly Estates",
-    "High-threat residential hostage rescue." },
-  { "MissionZ", "Mission Z - GOTY Warehouse Showdown",
-    "Final Tactical GOTY multi-element assault operation." }
-};
-
-static void lookup_lore(const char *map_name, char *title, size_t tcap,
-                        char *brief, size_t bcap)
-{
-  for (size_t i = 0; i < sizeof(k_mission_lore) / sizeof(k_mission_lore[0]); i++) {
-    if (sm_ieq(map_name, k_mission_lore[i].map)) {
-      snprintf(title, tcap, "%s", k_mission_lore[i].title);
-      snprintf(brief, bcap, "%s", k_mission_lore[i].brief);
-      return;
-    }
-  }
-  snprintf(title, tcap, "%s - LAPD D-Platoon Operation", map_name);
-  snprintf(brief, bcap,
-           "Execute LAPD SWAT entry, rescue all civilians, shout compliance, "
-           "and bring armed suspects into custody within Rules of Engagement.");
 }
 
 static void try_load_gsm_asset(struct swat3_vfs *vfs, const char *name,
@@ -257,6 +171,285 @@ static void load_character_anims(struct swat3_sim *sim)
   }
 }
 
+static struct swat3_mission_entry *find_mission(struct swat3_sim *sim, const char *map)
+{
+  for (size_t i = 0; i < sim->nmissions; i++) {
+    if (sm_ieq(sim->missions[i].map_name, map))
+      return &sim->missions[i];
+  }
+  return NULL;
+}
+
+static struct swat3_mission_entry *catalog_map(struct swat3_sim *sim, const char *map)
+{
+  struct swat3_mission_entry *m = find_mission(sim, map);
+  if (m)
+    return m;
+  m = &sim->missions[sim->nmissions];
+  if (!*map || strlen(map) >= sizeof m->map_name || strpbrk(map, "/\\"))
+    return NULL;
+  char scn[sizeof m->scn_file];
+  snprintf(scn, sizeof scn, "%s.scn", map);
+  if (!swat3_vfs_has_basename(sim->vfs, scn))
+    return NULL;
+  sim->nmissions++;
+  snprintf(m->map_name, sizeof m->map_name, "%s", map);
+  snprintf(m->scn_file, sizeof m->scn_file, "%s", scn);
+  snprintf(m->slide_bmp, sizeof m->slide_bmp, "Loading_%s.bmp", map);
+  return m;
+}
+
+static int catalog_set_briefing(struct swat3_mission_entry *m, const char *text)
+{
+  if (!text || !*text)
+    return 0;
+  size_t size = strlen(text) + 1;
+  char *copy = malloc(size);
+  if (!copy)
+    return -1;
+  memcpy(copy, text, size);
+  free(m->briefing);
+  m->briefing = copy;
+  return 0;
+}
+
+static void catalog_set_bitmap(char *dest, size_t cap, const char *name)
+{
+  if (name[0] && strcmp(name, "0") && !sm_ieq(name, "default")) {
+    const char *ext = strrchr(name, '.');
+    snprintf(dest, cap, "%s%s", name, sm_ieq(ext, ".bmp") ? "" : ".bmp");
+  }
+}
+
+static void catalog_map_labels(struct swat3_mission_entry *m,
+                               const struct swat3_shell_strings *strings,
+                               const char *short_key, const char *bitmap)
+{
+  const struct swat3_shell_string *title = swat3_shell_find_string(strings, short_key);
+  if (title)
+    snprintf(m->title, sizeof m->title, "%s", title->value);
+  catalog_set_bitmap(m->estab_bmp, sizeof m->estab_bmp, bitmap);
+}
+
+static void catalog_read_strings(struct swat3_vfs *vfs, const char *path,
+                                  struct swat3_shell_strings *out)
+{
+  uint8_t *data;
+  size_t len;
+  if (swat3_vfs_slurp(vfs, path, &data, &len) == 0) {
+    swat3_fmt_parse_shell_strings((const char *)data, len, out, NULL);
+    free(data);
+  }
+}
+
+struct catalog_info {
+  const char *map, *title, *briefing, *bitmap;
+};
+
+static struct catalog_info catalog_read_info(const struct swat3_mission_text *doc)
+{
+  struct catalog_info info = {0};
+  for (size_t b = 0; b < doc->nblocks; b++) {
+    const struct swat3_mission_block *block = &doc->blocks[b];
+    if (block->section != SWAT3_SECTION_INFO)
+      continue;
+    for (size_t i = block->first_row; i < block->first_row + block->nrows; i++) {
+      const char *const *fields = &doc->fields[doc->rows[i].first_field];
+      if (sm_ieq(fields[0], "MapName"))
+        info.map = fields[1];
+      else if (sm_ieq(fields[0], "ShortName"))
+        info.title = fields[1];
+      else if (sm_ieq(fields[0], "[FullDesc]"))
+        info.briefing = fields[1];
+      else if (sm_ieq(fields[0], "Estab_Bmp"))
+        info.bitmap = fields[1];
+    }
+  }
+  return info;
+}
+
+static void catalog_info_title(struct swat3_mission_entry *m, const char *title)
+{
+  if (!title || !*title || sm_ieq(title, "n"))
+    return;
+  size_t len = strlen(title);
+  if (len >= 2 && title[0] == '"' && title[len - 1] == '"') {
+    title++;
+    len -= 2;
+  }
+  if (len >= sizeof m->title)
+    len = sizeof m->title - 1;
+  memcpy(m->title, title, len);
+  m->title[len] = '\0';
+}
+
+static int catalog_mission_info(struct swat3_vfs *vfs, struct swat3_mission_entry *m,
+                                const struct swat3_shell_strings *strings)
+{
+  uint8_t *data;
+  size_t len;
+  if (swat3_vfs_slurp_mission(vfs, m->map_name, "data/missioninfo.dat", &data, &len))
+    return 0;
+  struct swat3_mission_text doc;
+  int parsed = swat3_fmt_parse_mission_text((const char *)data, len,
+                                            SWAT3_MISSION_INFO, &doc, NULL);
+  free(data);
+  if (parsed)
+    return 0;
+
+  int rc = 0;
+  struct catalog_info info = catalog_read_info(&doc);
+  if (sm_ieq(info.map, m->map_name)) {
+    const char *const *load = NULL;
+    for (size_t b = 0; b < doc.nblocks; b++) {
+      const struct swat3_mission_block *block = &doc.blocks[b];
+      for (size_t i = block->first_row; i < block->first_row + block->nrows; i++) {
+        const char *const *fields = &doc.fields[doc.rows[i].first_field];
+        if (!sm_ieq(fields[0], m->map_name))
+          continue;
+        if (block->section == SWAT3_SECTION_MAPS)
+          catalog_map_labels(m, strings, fields[9], fields[10]);
+        else if (block->section == SWAT3_SECTION_MAP_LOAD_DATA &&
+                 (!load || !strcmp(fields[1], "0")))
+          load = fields;
+      }
+    }
+    if (load) {
+      m->training = !strcmp(load[2], "1");
+      catalog_set_bitmap(m->slide_bmp, sizeof m->slide_bmp, load[3]);
+    }
+    catalog_info_title(m, info.title);
+    if (info.bitmap)
+      catalog_set_bitmap(m->estab_bmp, sizeof m->estab_bmp, info.bitmap);
+    rc = catalog_set_briefing(m, info.briefing);
+  }
+  swat3_fmt_free_mission_text(&doc);
+  return rc;
+}
+
+static int catalog_scenario_fallbacks(struct swat3_sim *sim)
+{
+  for (size_t i = 0; i < sim->scenarios.count; i++) {
+    const char *path = sim->scenarios.paths[i];
+    uint8_t *data;
+    size_t len;
+    if (swat3_vfs_slurp(sim->vfs, path, &data, &len) != 0)
+      continue;
+    struct swat3_mission_text doc;
+    int parsed = swat3_fmt_parse_mission_text((const char *)data, len,
+                                              SWAT3_MISSION_SSE, &doc, NULL);
+    free(data);
+    if (parsed)
+      continue;
+    struct catalog_info info = catalog_read_info(&doc);
+    struct swat3_mission_entry *m = find_mission(sim, info.map);
+    int rc = 0;
+    if (m) {
+      if (!m->title[0])
+        catalog_info_title(m, info.title);
+      if (!m->briefing)
+        rc = catalog_set_briefing(m, info.briefing);
+    }
+    swat3_fmt_free_mission_text(&doc);
+    if (rc)
+      return rc;
+  }
+  return 0;
+}
+
+static int load_catalog(struct swat3_sim *sim)
+{
+  struct swat3_vfs *vfs = sim->vfs;
+  if (swat3_vfs_list(vfs, "scenarios", ".sse", &sim->scenarios) != 0 ||
+      swat3_vfs_list(vfs, "campaigns", ".dat", &sim->campaigns) != 0 ||
+      swat3_vfs_list(vfs, "mods", ".zip", &sim->mods) != 0)
+    return -1;
+
+  struct swat3_vfs_listing archives;
+  if (swat3_vfs_list(vfs, "missions", ".zip", &archives) != 0)
+    return -1;
+  struct swat3_dat_table maps = {0};
+  struct swat3_shell_strings strings = {0}, menu_strings = {0};
+  uint8_t *data;
+  size_t len;
+  int rc = -1;
+  if (swat3_vfs_slurp(vfs, "SWATDATA/Data/Global/maps.dat", &data, &len) == 0) {
+    int parsed = swat3_fmt_parse_dat((const char *)data, len, &maps);
+    free(data);
+    if (parsed != 0)
+      goto done;
+  }
+  if (archives.count > SIZE_MAX - maps.nrows)
+    goto done;
+  size_t capacity = maps.nrows + archives.count;
+  if (capacity) {
+    sim->missions = calloc(capacity, sizeof *sim->missions);
+    if (!sim->missions)
+      goto done;
+  }
+  for (size_t i = 0; i < maps.nrows; i++) {
+    const struct swat3_dat_row *row = &maps.rows[i];
+    if (!sm_ieq(row->block, "MapLoadData") || row->ncols < 4 || sm_ieq(row->cols[0], "default"))
+      continue;
+    size_t before = sim->nmissions;
+    struct swat3_mission_entry *m = catalog_map(sim, row->cols[0]);
+    /* Keep the initial row as a fallback. Entry 0 owns the map-level metadata. */
+    if (m && (sim->nmissions != before || strcmp(row->cols[1], "0") == 0)) {
+      m->training = strcmp(row->cols[2], "1") == 0;
+      catalog_set_bitmap(m->slide_bmp, sizeof m->slide_bmp, row->cols[3]);
+    }
+  }
+  for (size_t i = 0; i < archives.count; i++) {
+    const char *base = strrchr(archives.paths[i], '/') + 1;
+    size_t name_len = strlen(base) - (sizeof ".zip" - 1);
+    char map[sizeof sim->missions[0].map_name];
+    if (name_len >= sizeof map)
+      continue;
+    memcpy(map, base, name_len);
+    map[name_len] = '\0';
+    catalog_map(sim, map);
+  }
+  catalog_read_strings(vfs, "strings.dat", &strings);
+  catalog_read_strings(vfs, "SWATDATA/Data/Global/MenuStrings.dat", &menu_strings);
+  for (size_t i = 0; i < maps.nrows; i++) {
+    const struct swat3_dat_row *row = &maps.rows[i];
+    if (!sm_ieq(row->block, "Maps") || row->ncols < 11)
+      continue;
+    struct swat3_mission_entry *m = find_mission(sim, row->cols[0]);
+    if (m)
+      catalog_map_labels(m, &strings, row->cols[9], row->cols[10]);
+  }
+
+  for (size_t i = 0; i < sim->nmissions; i++) {
+    struct swat3_mission_entry *m = &sim->missions[i];
+    /* Retail map briefings use MissionInfo plus the suffix of the map ID. */
+    if (strlen(m->map_name) == sizeof "MissionA" - 1) {
+      char key[sizeof "MissionInfoA"];
+      snprintf(key, sizeof key, "%.7sInfo%c", m->map_name, m->map_name[7]);
+      const struct swat3_shell_string *entry = swat3_shell_find_string(&menu_strings, key);
+      if (entry && catalog_set_briefing(m, entry->value))
+        goto done;
+    }
+    if (catalog_mission_info(vfs, m, &strings))
+      goto done;
+  }
+  if (catalog_scenario_fallbacks(sim))
+    goto done;
+  for (size_t i = 0; i < sim->nmissions; i++) {
+    struct swat3_mission_entry *m = &sim->missions[i];
+    if (!m->title[0])
+      snprintf(m->title, sizeof m->title, "%s", m->map_name);
+  }
+  rc = 0;
+
+done:
+  swat3_fmt_free_shell_strings(&menu_strings);
+  swat3_fmt_free_shell_strings(&strings);
+  swat3_fmt_free_dat(&maps);
+  swat3_vfs_free_listing(&archives);
+  return rc;
+}
+
 int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs)
 {
   if (!sim)
@@ -264,115 +457,31 @@ int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs)
   memset(sim, 0, sizeof *sim);
   sim->vfs = vfs;
   sim->rng_state = 0x53574154u;
+  if (swat3_weapons_load(&sim->weapons, vfs) != 0)
+    return -1;
+  sim->player.kit.primary_wpn = sim->weapons.primary;
+  sim->player.kit.active_wpn = sim->weapons.primary;
+  sim->player.kit.sidearm = sim->weapons.sidearm;
 
   if (!vfs) {
     /* Synthetic mission entry for asset-free unit tests */
+    sim->missions = calloc(1, sizeof *sim->missions);
+    if (!sim->missions)
+      return -1;
     struct swat3_mission_entry *m = &sim->missions[sim->nmissions++];
     snprintf(m->map_name, sizeof m->map_name, "synthetic");
     snprintf(m->scn_file, sizeof m->scn_file, "synthetic");
     snprintf(m->title, sizeof m->title, "Synthetic CQB Test House");
-    snprintf(m->briefing, sizeof m->briefing, "Unit test CQB house.");
+    if (catalog_set_briefing(m, "Unit test CQB house.")) {
+      swat3_sim_shutdown(sim);
+      return -1;
+    }
     return 0;
   }
 
-  /* Discover missions from maps.dat + VFS .scn verification */
-  uint8_t *mbuf = NULL;
-  size_t mlen = 0;
-  if (swat3_vfs_slurp(vfs, "SWATDATA/Data/Global/maps.dat", &mbuf, &mlen) == 0) {
-    struct swat3_dat_table dt;
-    if (swat3_fmt_parse_dat((const char *)mbuf, mlen, &dt) == 0) {
-      for (size_t r = 0; r < dt.nrows && sim->nmissions < SWAT3_MAX_MISSIONS; r++) {
-        const struct swat3_dat_row *row = &dt.rows[r];
-        if (!sm_ieq(row->block, "MapLoadData") || row->ncols < 4)
-          continue;
-        const char *mname = row->cols[0];
-        if (sm_ieq(mname, "default"))
-          continue;
-        int dup = 0;
-        for (size_t k = 0; k < sim->nmissions; k++) {
-          if (sm_ieq(sim->missions[k].map_name, mname)) {
-            dup = 1;
-            break;
-          }
-        }
-        if (dup)
-          continue;
-
-        char scn_try[64];
-        snprintf(scn_try, sizeof scn_try, "%s.scn", mname);
-        uint8_t *sbuf = NULL;
-        size_t slen = 0;
-        if (swat3_vfs_slurp_basename(vfs, scn_try, &sbuf, &slen) != 0)
-          continue;
-        free(sbuf);
-
-        struct swat3_mission_entry *me = &sim->missions[sim->nmissions++];
-        snprintf(me->map_name, sizeof me->map_name, "%s", mname);
-        snprintf(me->scn_file, sizeof me->scn_file, "%s", scn_try);
-        snprintf(me->slide_bmp, sizeof me->slide_bmp, "%s.bmp", row->cols[3]);
-        lookup_lore(mname, me->title, sizeof me->title,
-                    me->briefing, sizeof me->briefing);
-      }
-      swat3_fmt_free_dat(&dt);
-    }
-    free(mbuf);
-  }
-
-  /* Also check extra GOTY standalone maps */
-  static const char * const extra_maps[] = {
-    "MissionE", "MissionH", "MissionJ", "MissionK", "MissionQGOTY", "MissionT", "MissionUGOTY", "MissionV", "MissionZGOTY", "AbandonedGOTY", "CivilUnrest"
-  };
-  for (size_t e = 0; e < sizeof(extra_maps) / sizeof(extra_maps[0]) &&
-       sim->nmissions < SWAT3_MAX_MISSIONS; e++) {
-    int dup = 0;
-    for (size_t k = 0; k < sim->nmissions; k++) {
-      if (sm_ieq(sim->missions[k].map_name, extra_maps[e]))
-        dup = 1;
-    }
-    if (dup)
-      continue;
-    char scn_try[64];
-    snprintf(scn_try, sizeof scn_try, "%s.scn", extra_maps[e]);
-    uint8_t *sbuf = NULL;
-    size_t slen = 0;
-    if (swat3_vfs_slurp_basename(vfs, scn_try, &sbuf, &slen) == 0) {
-      free(sbuf);
-      struct swat3_mission_entry *me = &sim->missions[sim->nmissions++];
-      snprintf(me->map_name, sizeof me->map_name, "%s", extra_maps[e]);
-      snprintf(me->scn_file, sizeof me->scn_file, "%s", scn_try);
-      snprintf(me->slide_bmp, sizeof me->slide_bmp, "Loading_%s.bmp", extra_maps[e]);
-      lookup_lore(extra_maps[e], me->title, sizeof me->title,
-                  me->briefing, sizeof me->briefing);
-    }
-  }
-
-  /* Enrich MissionA / others from Scenarios/ .sse files when present */
-  static const char * const sse_files[] = {
-    "Scenarios/HRW, Residence.sse",
-    "Scenarios/HRW, Autobody Shop.sse",
-    "Scenarios/Robbery in Progress, CSB.sse",
-    "Scenarios/Barricaded Suspects, St Karl's.sse",
-    "Scenarios/Hostage Rescue, DBN.sse",
-    "Scenarios/Barricaded Suspect, Angeles Regency Hotel.sse",
-    "Scenarios/Civil Unrest.sse",
-    "Scenarios/Rapid Deployment.sse"
-  };
-  for (size_t s = 0; s < sizeof(sse_files) / sizeof(sse_files[0]); s++) {
-    uint8_t *sb = NULL;
-    size_t sl = 0;
-    if (swat3_vfs_slurp(vfs, sse_files[s], &sb, &sl) == 0) {
-      struct swat3_sse_info inf;
-      if (swat3_fmt_parse_sse((const char *)sb, sl, sse_files[s], &inf) == 0 &&
-          inf.map_name[0] && inf.full_desc[0]) {
-        for (size_t k = 0; k < sim->nmissions; k++) {
-          if (sm_ieq(sim->missions[k].map_name, inf.map_name) && !sm_ieq(inf.map_name, "missiona")) {
-            snprintf(sim->missions[k].briefing, sizeof sim->missions[k].briefing,
-                     "%s", inf.full_desc);
-          }
-        }
-      }
-      free(sb);
-    }
+  if (load_catalog(sim) != 0) {
+    swat3_sim_shutdown(sim);
+    return -1;
   }
 
   /* Preload 3D character & weapon GSM meshes */
@@ -382,12 +491,17 @@ int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs)
     try_load_gsm_asset(vfs, "BF1_ALL_BAI_HIGH.GSM", &sim->gsm_suspect, &sim->has_gsm_suspect);
   try_load_gsm_asset(vfs, "BF1_ALL_BAI_HIGH.GSM", &sim->gsm_hostage, &sim->has_gsm_hostage);
 
-  try_load_gsm_asset(vfs, "M4.GSM",        &sim->gsm_wpns[SWAT3_WPN_M4A1],      &sim->has_gsm_wpn[SWAT3_WPN_M4A1]);
-  try_load_gsm_asset(vfs, "MP5.GSM",       &sim->gsm_wpns[SWAT3_WPN_MP5],       &sim->has_gsm_wpn[SWAT3_WPN_MP5]);
-  try_load_gsm_asset(vfs, "MP5S.GSM",      &sim->gsm_wpns[SWAT3_WPN_MP5SD],     &sim->has_gsm_wpn[SWAT3_WPN_MP5SD]);
-  try_load_gsm_asset(vfs, "BEN.GSM",       &sim->gsm_wpns[SWAT3_WPN_BENELLI],   &sim->has_gsm_wpn[SWAT3_WPN_BENELLI]);
-  try_load_gsm_asset(vfs, "1911.GSM",      &sim->gsm_wpns[SWAT3_WPN_M1911],     &sim->has_gsm_wpn[SWAT3_WPN_M1911]);
-  try_load_gsm_asset(vfs, "CLITE_GRN.GSM", &sim->gsm_wpns[SWAT3_WPN_FLASHBANG], &sim->has_gsm_wpn[SWAT3_WPN_FLASHBANG]);
+  for (size_t i = 0; i < sim->weapons.count; i++) {
+    const struct swat3_weapon *gun = &sim->weapons.defs[i];
+    char model[64];
+    snprintf(model, sizeof model, "%s.gsm", gun->key);
+    try_load_gsm_asset(vfs, model, &sim->gsm_wpns[i], &sim->has_gsm_wpn[i]);
+    const char *alias = swat3_weapon_model(gun);
+    if (!sim->has_gsm_wpn[i] && !sm_ieq(gun->key, alias)) {
+      snprintf(model, sizeof model, "%s.gsm", alias);
+      try_load_gsm_asset(vfs, model, &sim->gsm_wpns[i], &sim->has_gsm_wpn[i]);
+    }
+  }
 
   load_character_anims(sim);
 
@@ -403,12 +517,18 @@ void swat3_sim_shutdown(struct swat3_sim *sim)
   if (sim->has_gsm_officer) swat3_fmt_free_gsm(&sim->gsm_officer);
   if (sim->has_gsm_suspect) swat3_fmt_free_gsm(&sim->gsm_suspect);
   if (sim->has_gsm_hostage) swat3_fmt_free_gsm(&sim->gsm_hostage);
-  for (int i = 0; i < SWAT3_WPN_COUNT; i++) {
+  for (size_t i = 0; i < sim->weapons.count; i++) {
     if (sim->has_gsm_wpn[i])
       swat3_fmt_free_gsm(&sim->gsm_wpns[i]);
   }
   for(int role=0;role<3;role++)for(int j=0;j<SWAT3_CHAR_ANIM_COUNT;j++)
     swat3_fmt_free_gsa(&sim->character_anims[role][j]);
+  for (size_t i = 0; i < sim->nmissions; i++)
+    free(sim->missions[i].briefing);
+  free(sim->missions);
+  swat3_vfs_free_listing(&sim->scenarios);
+  swat3_vfs_free_listing(&sim->campaigns);
+  swat3_vfs_free_listing(&sim->mods);
   memset(sim, 0, sizeof *sim);
 }
 
@@ -442,22 +562,21 @@ static float find_floor_y(const struct swat3_scn *scn, float x, float y_ref, flo
   return (best_y > -1e8f) ? best_y : 0.0f;
 }
 
-static void reset_player_kit(struct swat3_player *p, enum swat3_weapon_id pri)
+static void reset_kit(struct swat3_kit *kit, const struct swat3_weapon_catalog *catalog,
+                      swat3_weapon_id primary, swat3_weapon_id sidearm)
 {
-  p->health = 100;
-  p->primary_wpn = pri;
-  p->active_wpn = pri;
-  p->mag_ammo[SWAT3_WPN_M4A1]      = 30; p->reserve_ammo[SWAT3_WPN_M4A1]      = 120;
-  p->mag_ammo[SWAT3_WPN_MP5]       = 30; p->reserve_ammo[SWAT3_WPN_MP5]       = 120;
-  p->mag_ammo[SWAT3_WPN_MP5SD]     = 30; p->reserve_ammo[SWAT3_WPN_MP5SD]     = 120;
-  p->mag_ammo[SWAT3_WPN_BENELLI]   = 8;  p->reserve_ammo[SWAT3_WPN_BENELLI]   = 32;
-  p->mag_ammo[SWAT3_WPN_M1911]     = 8;  p->reserve_ammo[SWAT3_WPN_M1911]     = 32;
-  p->mag_ammo[SWAT3_WPN_FLASHBANG] = 4;  p->reserve_ammo[SWAT3_WPN_FLASHBANG] = 0;
-  p->fire_cooldown = 0;
-  p->reload_ticks = 0;
-  p->muzzle_flash_ticks = 0;
-  p->recoil = 0.0f;
-  p->walk_phase = 0.0f;
+  memset(kit, 0, sizeof *kit);
+  kit->primary_wpn = swat3_weapon_get(catalog, primary) ? primary : catalog->primary;
+  const struct swat3_weapon *secondary = swat3_weapon_get(catalog, sidearm);
+  kit->sidearm = secondary && secondary->gun_class == SWAT3_GUN_PISTOL ? sidearm : catalog->sidearm;
+  kit->active_wpn = kit->primary_wpn;
+  kit->flashbangs = 4;
+  for (size_t w = 0; w < catalog->count; w++) {
+    for (int a = 0; a < 2; a++) {
+      kit->mag_ammo[a][w] = catalog->defs[w].ammo[a].capacity;
+      kit->reserve_ammo[a][w] = catalog->defs[w].ammo[a].reserve;
+    }
+  }
 }
 
 int swat3_sim_load_mission(struct swat3_sim *sim, const char *map_or_idx)
@@ -481,9 +600,11 @@ int swat3_sim_load_mission(struct swat3_sim *sim, const char *map_or_idx)
   sim->flash_blind = 0.0f;
   sim->active_cmd = SWAT3_CMD_FALL_IN;
 
-  enum swat3_weapon_id keep_pri = sim->player.primary_wpn;
+  swat3_weapon_id keep_pri = sim->player.kit.primary_wpn;
+  swat3_weapon_id keep_sidearm = sim->player.kit.sidearm;
   memset(&sim->player, 0, sizeof sim->player);
-  reset_player_kit(&sim->player, keep_pri);
+  sim->player.health = 100;
+  reset_kit(&sim->player.kit, &sim->weapons, keep_pri, keep_sidearm);
 
   if (!sim->vfs || (map_or_idx && sm_ieq(map_or_idx, "synthetic"))) {
     swat3_sa_init(&sim->sa);
@@ -497,16 +618,14 @@ int swat3_sim_load_mission(struct swat3_sim *sim, const char *map_or_idx)
     const char *onames[2] = { "Red 1 Ramirez", "Blue 1 Fisk" };
     for (int i = 0; i < 2; i++) {
       struct swat3_npc *o = &sim->npcs[sim->nnpcs++];
+      memset(o, 0, sizeof *o);
       o->active = 1;
       o->role = SWAT3_ROLE_OFFICER;
       o->state = SWAT3_NPC_IDLE;
       snprintf(o->name, sizeof o->name, "%s", onames[i]);
       o->pos = (struct swat3_vec3){ -40.f, 0.f, i == 0 ? -24.f : 24.f };
       o->health = 100;
-      o->active_wpn = sim->player.primary_wpn;
-      o->primary_wpn = sim->player.primary_wpn;
-      memcpy(o->mag_ammo, sim->player.mag_ammo, sizeof o->mag_ammo);
-      memcpy(o->reserve_ammo, sim->player.reserve_ammo, sizeof o->reserve_ammo);
+      o->kit = sim->player.kit;
     }
     struct swat3_npc *sus = &sim->npcs[sim->nnpcs++];
     sus->active = 1;
@@ -658,10 +777,7 @@ int swat3_sim_load_mission(struct swat3_sim *sim, const char *map_or_idx)
     }
     o->yaw_rad = sim->player.yaw_rad;
     o->health = 100;
-    o->active_wpn = sim->player.primary_wpn;
-    o->primary_wpn = sim->player.primary_wpn;
-    memcpy(o->mag_ammo, sim->player.mag_ammo, sizeof o->mag_ammo);
-    memcpy(o->reserve_ammo, sim->player.reserve_ammo, sizeof o->reserve_ammo);
+    o->kit = sim->player.kit;
   }
 
   /* Spawn char_start entities + populate interior cells for full CQB sweep */
@@ -885,9 +1001,9 @@ void swat3_sim_shout_compliance(struct swat3_sim *sim)
 
 void swat3_sim_deploy_flashbang(struct swat3_sim *sim)
 {
-  if (!sim || sim->player.mag_ammo[SWAT3_WPN_FLASHBANG] <= 0)
+  if (!sim || sim->player.kit.flashbangs <= 0)
     return;
-  sim->player.mag_ammo[SWAT3_WPN_FLASHBANG]--;
+  sim->player.kit.flashbangs--;
   struct swat3_vec3 bpos = {
     sim->player.pos.x + cosf(sim->player.yaw_rad) * 110.0f,
     sim->player.pos.y + 24.0f,
@@ -1044,15 +1160,80 @@ void swat3_sim_toggle_flashlight(struct swat3_sim *sim)
   sim->player.flashlight_on = !sim->player.flashlight_on;
 }
 
-void swat3_sim_select_weapon(struct swat3_sim *sim, enum swat3_weapon_id wpn)
+static void select_weapon(const struct swat3_weapon_catalog *weapons, struct swat3_kit *kit,
+                          swat3_weapon_id wpn)
 {
-  if (!sim || wpn < 0 || wpn >= SWAT3_WPN_COUNT)
+  if (wpn == kit->active_wpn || !swat3_weapon_get(weapons, wpn))
     return;
-  if (wpn == SWAT3_WPN_FLASHBANG) {
-    swat3_sim_deploy_flashbang(sim);
-    return;
+  kit->active_wpn = wpn;
+  kit->ammo_slot = 0;
+  kit->zoomed = 0;
+  kit->reload_ticks = 0;
+  kit->burst_left = 0;
+  kit->muzzle_flash_ticks = 0;
+  kit->recoil = 0.f;
+}
+
+void swat3_sim_select_weapon(struct swat3_sim *sim, swat3_weapon_id wpn)
+{
+  if (sim)
+    select_weapon(&sim->weapons, &sim->player.kit, wpn);
+}
+
+/* Returns the weapon only on ticks that discharged a round. */
+static const struct swat3_weapon *step_kit(const struct swat3_weapon_catalog *weapons,
+                                           struct swat3_kit *kit, uint32_t pressed,
+                                           float *pitch_kick)
+{
+  if (pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_SWAP_WEAPON)) {
+    swat3_weapon_id next = kit->active_wpn == kit->sidearm ? kit->primary_wpn : kit->sidearm;
+    select_weapon(weapons, kit, next);
   }
-  sim->player.active_wpn = wpn;
+  swat3_weapon_id w = kit->active_wpn;
+  const struct swat3_weapon *gun = swat3_weapon_get(weapons, w);
+  if (!gun)
+    return NULL;
+  if ((pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_ZOOM)) && gun->zoom > 1.f)
+    kit->zoomed = !kit->zoomed;
+  int ammo = kit->ammo_slot;
+  if (pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_AMMO1)) ammo = 0;
+  if ((pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_AMMO2)) && gun->ammo[1].capacity) ammo = 1;
+  if (ammo != kit->ammo_slot) {
+    kit->ammo_slot = ammo;
+    kit->reload_ticks = kit->burst_left = 0;
+  }
+  uint16_t *mag = &kit->mag_ammo[ammo][w];
+  uint16_t *reserve = &kit->reserve_ammo[ammo][w];
+  int missing = (int)gun->ammo[ammo].capacity - *mag;
+  if ((pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_RELOAD)) &&
+      !kit->reload_ticks && *reserve && missing > 0) {
+    kit->reload_ticks = 28;
+    kit->burst_left = 0;
+  }
+  if (kit->reload_ticks > 0 && --kit->reload_ticks == 0 && missing > 0) {
+    int rounds = missing < *reserve ? missing : *reserve;
+    *mag += (uint16_t)rounds;
+    *reserve -= (uint16_t)rounds;
+  }
+  if (kit->fire_cooldown > 0) kit->fire_cooldown--;
+  if (kit->muzzle_flash_ticks > 0) kit->muzzle_flash_ticks--;
+  kit->recoil *= 1.f - 0.28f / fmaxf(1.f, gun->inertia);
+  if (kit->reload_ticks || !*mag) {
+    kit->burst_left = 0;
+    return NULL;
+  }
+  if ((pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE)) && !kit->fire_cooldown && !kit->burst_left)
+    kit->burst_left = gun->burst;
+  if (!kit->burst_left || kit->fire_cooldown)
+    return NULL;
+  (*mag)--;
+  kit->burst_left--;
+  if (!*mag) kit->burst_left = 0;
+  kit->fire_cooldown = (int)fmaxf(1.f, ceilf(gun->fire_delay * SWAT3_TICK_RATE_HZ));
+  kit->muzzle_flash_ticks = gun->flash_mul > 0.f ? 1 : 0;
+  *pitch_kick = kit->recoil * (3.14159265f / 180.f);
+  kit->recoil = gun->recoil_deg;
+  return gun;
 }
 
 static int blocked_by_door_or_wall(const struct swat3_sim *sim,
@@ -1179,11 +1360,6 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
     swat3_sim_use_interact(sim);
   if (pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_ORDER_WHEEL))
     swat3_sim_shout_compliance(sim);
-  if (pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_SWAP_WEAPON)) {
-    enum swat3_weapon_id nxt = (sim->player.active_wpn == SWAT3_WPN_M1911)
-                               ? sim->player.primary_wpn : SWAT3_WPN_M1911;
-    swat3_sim_select_weapon(sim, nxt);
-  }
   if (pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_CMD_UP))
     swat3_sim_issue_command(sim, SWAT3_CMD_OPEN_CLEAR);
   if (pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_CMD_RIGHT))
@@ -1208,42 +1384,12 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
   if (pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_CMD_LEFT))
     swat3_sim_issue_command(sim, SWAT3_CMD_RESTRAIN_SECURE);
 
-  /* Reload & weapon firing */
-  enum swat3_weapon_id w = sim->player.active_wpn;
-  if ((pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_RELOAD)) &&
-      sim->player.reload_ticks == 0 && sim->player.reserve_ammo[w] > 0) {
-    sim->player.reload_ticks = 28;
-  }
-  if (sim->player.reload_ticks > 0) {
-    sim->player.reload_ticks--;
-    if (sim->player.reload_ticks == 0) {
-      int cap = (w == SWAT3_WPN_BENELLI || w == SWAT3_WPN_M1911) ? 8 : 30;
-      int need = cap - sim->player.mag_ammo[w];
-      if (need > sim->player.reserve_ammo[w])
-        need = sim->player.reserve_ammo[w];
-      sim->player.mag_ammo[w] += need;
-      sim->player.reserve_ammo[w] -= need;
-    }
-  }
-  if (sim->player.fire_cooldown > 0)
-    sim->player.fire_cooldown--;
-  if (sim->player.muzzle_flash_ticks > 0)
-    sim->player.muzzle_flash_ticks--;
-  sim->player.recoil *= 0.72f;
   sim->flash_blind *= 0.90f;
-
-  if ((in->actions & SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE)) &&
-      sim->player.fire_cooldown == 0 && sim->player.reload_ticks == 0 &&
-      sim->player.mag_ammo[w] > 0) {
-    sim->player.mag_ammo[w]--;
-    sim->player.fire_cooldown = (w == SWAT3_WPN_BENELLI) ? 14
-                              : (w == SWAT3_WPN_M1911)   ? 7 : 4;
-    sim->player.muzzle_flash_ticks = (w == SWAT3_WPN_MP5SD) ? 1 : 2;
-    sim->player.recoil = (w == SWAT3_WPN_BENELLI) ? 1.0f : 0.45f;
-
-    enum swat3_sa_event_kind sk = (w == SWAT3_WPN_MP5SD)
-        ? SWAT3_SA_GUNSHOT_SUPPRESSED : SWAT3_SA_GUNSHOT_UNSUPPRESSED;
-    swat3_ai_notify_event(sim, sk, sim->player.pos);
+  struct swat3_kit *kit = &sim->player.kit;
+  float pitch_kick;
+  const struct swat3_weapon *gun = step_kit(&sim->weapons, kit, pressed, &pitch_kick);
+  if (gun) {
+    swat3_ai_notify_gunshot(sim, kit, sim->player.pos);
 
     float eye_h = sim->player.crouched ? 38.0f : 60.0f;
     struct swat3_vec3 eye = {
@@ -1253,8 +1399,9 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
     };
     int hit_npc = -1;
     float hit_dist = 0.f;
+    float shot_pitch = sim->player.pitch_rad + pitch_kick;
     if (swat3_sim_raycast_pose(sim, eye, sim->player.yaw_rad,
-                               sim->player.pitch_rad, 2400.0f,
+                               shot_pitch, 2400.0f,
                                &hit_npc, &hit_dist) == 1 && hit_npc >= 0) {
       struct swat3_npc *t = &sim->npcs[hit_npc];
       if (t->role == SWAT3_ROLE_HOSTAGE || t->role == SWAT3_ROLE_OFFICER ||
@@ -1262,7 +1409,7 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
         sim->score.roe_penalties += 25;
         swat3_sim_push_radio(sim, "TOC: Cease fire! Unauthorized deadly force!");
       }
-      int dmg = (w == SWAT3_WPN_BENELLI) ? 70 : 42;
+      int dmg = gun->gun_class == SWAT3_GUN_LOOSE_ROUNDS ? 70 : 42;
       t->health -= dmg;
       t->morale -= 0.35f;
       if (t->health <= 0) {
@@ -1275,7 +1422,7 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
           sim->score.officers_down++;
       }
     }
-    notify_trigger_ray(sim,eye,sim->player.yaw_rad,sim->player.pitch_rad,hit_dist,8);
+    notify_trigger_ray(sim, eye, sim->player.yaw_rad, shot_pitch, hit_dist, 8);
   }
 
 step_world:
@@ -1362,6 +1509,27 @@ void swat3_sim_compute_score(struct swat3_sim *sim)
   sim->score.total_score = score;
   sim->score.mission_complete = (total_contacts > 0 && active_threats == 0) ? 1 : 0;
 }
+static void mix_kit(struct swat3_replay *r, const struct swat3_kit *kit, size_t count)
+{
+  swat3_replay_mix_i32(r, 0x2b, kit->active_wpn);
+  swat3_replay_mix_i32(r, 0x2c, kit->primary_wpn);
+  swat3_replay_mix_i32(r, 0x31, kit->sidearm);
+  swat3_replay_mix_i32(r, 0x32, kit->ammo_slot);
+  swat3_replay_mix_i32(r, 0x33, kit->flashbangs);
+  swat3_replay_mix_i32(r, 0x34, kit->burst_left);
+  swat3_replay_mix_i32(r, 0x35, kit->fire_cooldown);
+  swat3_replay_mix_i32(r, 0x2f, kit->reload_ticks);
+  swat3_replay_mix_i32(r, 0x36, kit->zoomed);
+  swat3_replay_mix_f32(r, 0x38, kit->recoil);
+  for (int a = 0; a < 2; a++) {
+    for (size_t w = 0; w < count; w++) {
+      uint32_t packed = (uint32_t)kit->mag_ammo[a][w] |
+                        (uint32_t)kit->reserve_ammo[a][w] << 16;
+      swat3_replay_mix_u32(r, 0x2d, packed);
+    }
+  }
+}
+
 void swat3_sim_mix_replay(const struct swat3_sim *sim, struct swat3_replay *r)
 {
   if (!sim || !r)
@@ -1373,18 +1541,15 @@ void swat3_sim_mix_replay(const struct swat3_sim *sim, struct swat3_replay *r)
   swat3_replay_mix_f32(r, 0x23, sim->player.yaw_rad);
   swat3_replay_mix_f32(r, 0x24, sim->player.pitch_rad);
   swat3_replay_mix_i32(r, 0x25, sim->score.total_score);
+  swat3_replay_mix_u64(r, 0x37, sim->weapons.signature);
+  mix_kit(r, &sim->player.kit, sim->weapons.count);
   for (size_t i = 0; i < sim->nnpcs; i++) {
     swat3_replay_mix_u8(r, 0x26, (uint8_t)sim->npcs[i].state);
     swat3_replay_mix_f32(r, 0x27, sim->npcs[i].pos.x);
     swat3_replay_mix_f32(r, 0x28, sim->npcs[i].pos.z);
     swat3_replay_mix_f32(r, 0x29, sim->npcs[i].yaw_rad);
-    swat3_replay_mix_i32(r, 0x2b, sim->npcs[i].active_wpn);
-    swat3_replay_mix_i32(r, 0x2c, sim->npcs[i].primary_wpn);
-    for(int w=0;w<SWAT3_WPN_COUNT;w++) {
-      swat3_replay_mix_i32(r, 0x2d, sim->npcs[i].mag_ammo[w]);
-      swat3_replay_mix_i32(r, 0x2e, sim->npcs[i].reserve_ammo[w]);
-    }
-    swat3_replay_mix_i32(r, 0x2f, sim->npcs[i].reload_ticks);
+    if (sim->npcs[i].role == SWAT3_ROLE_OFFICER)
+      mix_kit(r, &sim->npcs[i].kit, sim->weapons.count);
     swat3_replay_mix_i32(r, 0x30, sim->npcs[i].health);
   }
   for (size_t d = 0; d < sim->ndoors; d++)
@@ -1449,18 +1614,6 @@ void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
       const struct swat3_input_state *ci = &slots[slot_id];
       uint32_t pressed = ci->actions & ~sim->slot_prev_actions[slot_id];
       sim->slot_prev_actions[slot_id] = ci->actions;
-      if(pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_SWAP_WEAPON))
-        o->active_wpn=o->active_wpn==SWAT3_WPN_M1911?o->primary_wpn:SWAT3_WPN_M1911;
-      enum swat3_weapon_id w=o->active_wpn;
-      if((pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_RELOAD))&&
-         !o->reload_ticks&&o->reserve_ammo[w]>0)o->reload_ticks=28;
-      if(o->reload_ticks>0&&!--o->reload_ticks) {
-        int cap=(w==SWAT3_WPN_BENELLI||w==SWAT3_WPN_M1911)?8:30;
-        int need=cap-o->mag_ammo[w];
-        if(need>o->reserve_ammo[w])need=o->reserve_ammo[w];
-        if(need>0){o->mag_ammo[w]+=need;o->reserve_ammo[w]-=need;}
-      }
-
       o->yaw_rad   -= ci->look_dx * 0.0045f;
       o->pitch_rad -= ci->look_dy * 0.0040f;
       if (o->pitch_rad >  1.22f) o->pitch_rad =  1.22f;
@@ -1486,21 +1639,19 @@ void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
         npc_use_interact(sim, o);
       if (pressed & (SWAT3_ACTION_BIT(SWAT3_ACTION_ORDER_WHEEL) | SWAT3_ACT_EXT_SHOUT))
         swat3_ai_notify_event(sim, SWAT3_SA_SHOUT, o->pos);
-      if ((pressed & SWAT3_ACT_EXT_FLASHBANG)&&o->mag_ammo[SWAT3_WPN_FLASHBANG]>0) {
-        o->mag_ammo[SWAT3_WPN_FLASHBANG]--;
+      if ((pressed & SWAT3_ACT_EXT_FLASHBANG)&&o->kit.flashbangs>0) {
+        o->kit.flashbangs--;
         swat3_ai_notify_event(sim, SWAT3_SA_FLASHBANG, o->pos);
       }
 
-      if ((ci->actions & SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE)) && o->fire_cooldown == 0 &&
-          !o->reload_ticks&&o->mag_ammo[w]>0) {
-        o->mag_ammo[w]--;
-        o->fire_cooldown = 6;
-        swat3_sim_emit_sound(sim, SWAT3_SA_GUNSHOT_UNSUPPRESSED, o->pos,
-                              w, NULL);
+      float pitch_kick;
+      if (step_kit(&sim->weapons, &o->kit, pressed, &pitch_kick)) {
+        swat3_ai_notify_gunshot(sim, &o->kit, o->pos);
         struct swat3_vec3 o_eye = { o->pos.x, o->pos.y + 58.f, o->pos.z };
         int hit = -1;
         float hd = 0.f;
-        if (swat3_sim_raycast_pose(sim, o_eye, o->yaw_rad, o->pitch_rad,
+        float shot_pitch = o->pitch_rad + pitch_kick;
+        if (swat3_sim_raycast_pose(sim, o_eye, o->yaw_rad, shot_pitch,
                                    2200.f, &hit, &hd) == 1 && hit >= 0) {
           sim->npcs[hit].health -= 40;
           if (sim->npcs[hit].health <= 0) {
@@ -1508,10 +1659,8 @@ void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
             sim->npcs[hit].state = SWAT3_NPC_INCAPACITATED;
           }
         }
-        notify_trigger_ray(sim,o_eye,o->yaw_rad,o->pitch_rad,hd,8);
+        notify_trigger_ray(sim, o_eye, o->yaw_rad, shot_pitch, hd, 8);
       }
-      if (o->fire_cooldown > 0)
-        o->fire_cooldown--;
     } else {
       o->human_controlled = 0;
     }
@@ -1533,6 +1682,7 @@ void swat3_sim_export_snapshot(const struct swat3_sim *sim,
              sim->missions[sim->current_mission].map_name);
   }
   out->tick = sim->tick;
+  out->weapon_signature = sim->weapons.signature;
   out->rng_state = sim->rng_state;
   out->prev_actions = sim->prev_actions;
   memcpy(out->slot_prev_actions, sim->slot_prev_actions, sizeof out->slot_prev_actions);
@@ -1549,10 +1699,39 @@ void swat3_sim_export_snapshot(const struct swat3_sim *sim,
   out->score = sim->score;
 }
 
+static void sanitize_kit(struct swat3_kit *kit, const struct swat3_weapon_catalog *catalog)
+{
+  if (!swat3_weapon_get(catalog, kit->primary_wpn))
+    kit->primary_wpn = catalog->primary;
+  if (!swat3_weapon_get(catalog, kit->active_wpn))
+    kit->active_wpn = kit->primary_wpn;
+  const struct swat3_weapon *sidearm = swat3_weapon_get(catalog, kit->sidearm);
+  if (!sidearm || sidearm->gun_class != SWAT3_GUN_PISTOL)
+    kit->sidearm = catalog->sidearm;
+  const struct swat3_weapon *gun = &catalog->defs[kit->active_wpn];
+  kit->ammo_slot = kit->ammo_slot == 1 && gun->ammo[1].capacity > 0;
+  kit->zoomed = kit->zoomed && gun->zoom > 1.f;
+  if (kit->flashbangs < 0 || kit->flashbangs > 4) kit->flashbangs = 0;
+  if (kit->burst_left < 0 || kit->burst_left >= gun->burst) kit->burst_left = 0;
+  if (kit->fire_cooldown < 0 || kit->fire_cooldown > 60 * SWAT3_TICK_RATE_HZ)
+    kit->fire_cooldown = 0;
+  if (kit->reload_ticks < 0 || kit->reload_ticks >= 28) kit->reload_ticks = 0;
+  if (kit->muzzle_flash_ticks != 1) kit->muzzle_flash_ticks = 0;
+  if (!isfinite(kit->recoil) || kit->recoil < 0.f || kit->recoil > gun->recoil_deg)
+    kit->recoil = 0.f;
+  for (int a = 0; a < 2; a++) {
+    for (size_t w = 0; w < SWAT3_MAX_WEAPONS; w++) {
+      const struct swat3_gun_ammo *ammo = &catalog->defs[w].ammo[a];
+      if (kit->mag_ammo[a][w] > ammo->capacity) kit->mag_ammo[a][w] = ammo->capacity;
+      if (kit->reserve_ammo[a][w] > ammo->reserve) kit->reserve_ammo[a][w] = ammo->reserve;
+    }
+  }
+}
+
 int swat3_sim_import_snapshot(struct swat3_sim *sim,
                               const struct swat3_sim_snapshot *snap)
 {
-  if (!sim || !snap)
+  if (!sim || !snap || snap->weapon_signature != sim->weapons.signature)
     return -1;
   if (memchr(snap->map_name, 0, sizeof snap->map_name) == NULL)
     return -1;
@@ -1571,23 +1750,11 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
   memcpy(sim->slot_prev_actions, snap->slot_prev_actions, sizeof sim->slot_prev_actions);
 
   sim->player = snap->player;
-  if ((unsigned)sim->player.active_wpn >= SWAT3_WPN_COUNT)
-    sim->player.active_wpn = SWAT3_WPN_M4A1;
-  if ((unsigned)sim->player.primary_wpn >= SWAT3_WPN_M1911)
-    sim->player.primary_wpn = SWAT3_WPN_M4A1;
+  sanitize_kit(&sim->player.kit, &sim->weapons);
   if (sim->player.health < 0) sim->player.health = 0;
   else if (sim->player.health > 100) sim->player.health = 100;
   sim->player.crouched = sim->player.crouched ? 1 : 0;
   sim->player.flashlight_on = sim->player.flashlight_on ? 1 : 0;
-  if (sim->player.fire_cooldown < 0) sim->player.fire_cooldown = 0;
-  if (sim->player.reload_ticks < 0) sim->player.reload_ticks = 0;
-  if (sim->player.muzzle_flash_ticks < 0) sim->player.muzzle_flash_ticks = 0;
-  for (int w = 0; w < SWAT3_WPN_COUNT; w++) {
-    if (sim->player.mag_ammo[w] < 0) sim->player.mag_ammo[w] = 0;
-    else if (sim->player.mag_ammo[w] > 100) sim->player.mag_ammo[w] = 100;
-    if (sim->player.reserve_ammo[w] < 0) sim->player.reserve_ammo[w] = 0;
-    else if (sim->player.reserve_ammo[w] > 300) sim->player.reserve_ammo[w] = 300;
-  }
 
   sim->roe_mode = (snap->roe_mode == SWAT3_ROE_DYNAMIC)
                   ? SWAT3_ROE_DYNAMIC : SWAT3_ROE_STEALTH;
@@ -1630,13 +1797,8 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
     if (n->health < 0) n->health = 0;
     else if (n->health > 200) n->health = 200;
     if (n->fire_cooldown < 0) n->fire_cooldown = 0;
-    if ((unsigned)n->active_wpn >= SWAT3_WPN_COUNT)n->active_wpn=SWAT3_WPN_M4A1;
-    if ((unsigned)n->primary_wpn >= SWAT3_WPN_COUNT)n->primary_wpn=SWAT3_WPN_M4A1;
-    if (n->reload_ticks < 0)n->reload_ticks=0;
-    for(int w=0;w<SWAT3_WPN_COUNT;w++) {
-      if(n->mag_ammo[w]<0)n->mag_ammo[w]=0;
-      if(n->reserve_ammo[w]<0)n->reserve_ammo[w]=0;
-    }
+    if (n->role == SWAT3_ROLE_OFFICER)
+      sanitize_kit(&n->kit, &sim->weapons);
   }
 
   sim->ndrops = snap->ndrops <= SWAT3_MAX_DROPS ? snap->ndrops : SWAT3_MAX_DROPS;
@@ -1645,8 +1807,8 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
   for (size_t i = 0; i < sim->ndrops; i++) {
     sim->drops[i].active = sim->drops[i].active ? 1 : 0;
     sim->drops[i].secured = sim->drops[i].secured ? 1 : 0;
-    if ((unsigned)sim->drops[i].wpn >= SWAT3_WPN_COUNT)
-      sim->drops[i].wpn = SWAT3_WPN_MP5;
+    if (!swat3_weapon_get(&sim->weapons, sim->drops[i].wpn))
+      sim->drops[i].wpn = sim->weapons.suspect;
   }
 
   sim->score = snap->score;

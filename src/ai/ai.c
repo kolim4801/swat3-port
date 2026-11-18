@@ -29,18 +29,18 @@ static void drop_suspect_weapon(struct swat3_sim *sim, struct swat3_npc *npc)
     d->pos = npc->pos;
     d->pos.x += 14.0f * cosf(npc->yaw_rad);
     d->pos.z += 14.0f * sinf(npc->yaw_rad);
-    d->wpn = SWAT3_WPN_MP5;
+    d->wpn = sim->weapons.suspect;
     sim->score.evidence_total++;
   }
 }
 
-void swat3_ai_notify_event(struct swat3_sim *sim,
-                           enum swat3_sa_event_kind kind,
-                           struct swat3_vec3 pos)
+static void notify_event(struct swat3_sim *sim, enum swat3_sa_event_kind kind,
+                         struct swat3_vec3 pos, swat3_weapon_id weapon,
+                         const char *cue, float db_offset)
 {
   if (!sim)
     return;
-  swat3_sim_emit_sound(sim, kind, pos, (int)sim->player.active_wpn, NULL);
+  swat3_sim_emit_sound(sim, kind, pos, weapon, cue);
   for (size_t i = 0; i < sim->nnpcs; i++) {
     struct swat3_npc *n = &sim->npcs[i];
     if (!n->active || n->role == SWAT3_ROLE_OFFICER ||
@@ -48,7 +48,7 @@ void swat3_ai_notify_event(struct swat3_sim *sim,
       continue;
 
     struct swat3_sa_hearing h;
-    swat3_sa_propagate(&sim->sa, kind, pos, n->pos, 0, &h);
+    swat3_sa_propagate_adjusted(&sim->sa, kind, pos, n->pos, 0, db_offset, &h);
     if (!h.heard)
       continue;
 
@@ -93,6 +93,33 @@ void swat3_ai_notify_event(struct swat3_sim *sim,
       swat3_sim_push_radio(sim, "Element: Suspect dropping weapon - hands up!");
     }
   }
+}
+
+void swat3_ai_notify_event(struct swat3_sim *sim, enum swat3_sa_event_kind kind,
+                           struct swat3_vec3 pos)
+{
+  if (sim)
+    notify_event(sim, kind, pos, sim->player.kit.active_wpn, NULL, 0.f);
+}
+
+void swat3_ai_notify_gunshot(struct swat3_sim *sim, const struct swat3_kit *kit,
+                             struct swat3_vec3 pos)
+{
+  const struct swat3_weapon *gun = swat3_weapon_get(&sim->weapons, kit->active_wpn);
+  if (gun && gun->sound_mul > 0.f) {
+    enum swat3_sa_event_kind kind = gun->suppressed ? SWAT3_SA_GUNSHOT_SUPPRESSED
+                                                  : SWAT3_SA_GUNSHOT_UNSUPPRESSED;
+    notify_event(sim, kind, pos, kit->active_wpn, gun->shot[kit->ammo_slot],
+                 20.f * log10f(gun->sound_mul));
+  }
+}
+
+static void emit_ai_gunshot(struct swat3_sim *sim, swat3_weapon_id weapon, struct swat3_vec3 pos)
+{
+  const struct swat3_weapon *gun = swat3_weapon_get(&sim->weapons, weapon);
+  if (gun && gun->sound_mul > 0.f)
+    swat3_sim_emit_sound(sim, gun->suppressed ? SWAT3_SA_GUNSHOT_SUPPRESSED :
+                         SWAT3_SA_GUNSHOT_UNSUPPRESSED, pos, weapon, gun->shot[0]);
 }
 
 void swat3_ai_step(struct swat3_sim *sim)
@@ -212,8 +239,7 @@ void swat3_ai_step(struct swat3_sim *sim)
                            o_eye, off->yaw_rad, 120.0f, s_eye, 1)) {
         off->yaw_rad = atan2f(s->pos.z - off->pos.z, s->pos.x - off->pos.x);
         off->fire_cooldown = 18;
-        swat3_sim_emit_sound(sim, SWAT3_SA_GUNSHOT_UNSUPPRESSED, off->pos,
-                              SWAT3_WPN_M4A1, NULL);
+        emit_ai_gunshot(sim, off->kit.active_wpn, off->pos);
         s->health -= 38;
         s->morale -= 0.25f;
         if (s->health <= 0) {
@@ -273,8 +299,7 @@ void swat3_ai_step(struct swat3_sim *sim)
           n->state = SWAT3_NPC_ENGAGING;
           if (n->fire_cooldown == 0 && n->armed && sim->player.health > 0) {
             n->fire_cooldown = 35;
-            swat3_sim_emit_sound(sim, SWAT3_SA_GUNSHOT_UNSUPPRESSED, n->pos,
-                                  SWAT3_WPN_MP5, NULL);
+            emit_ai_gunshot(sim, sim->weapons.suspect, n->pos);
             sim->player.health -= 4;
             if (sim->player.health <= 0) {
               sim->player.health = 0;

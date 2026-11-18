@@ -41,6 +41,10 @@ enum swat3_action {
   /* analog (carried by swat3_input_state move/look fields, not the mask) */
   SWAT3_ACTION_MOVE,         /* left stick / WASD vector */
   SWAT3_ACTION_LOOK,         /* right stick / mouse deltas */
+  /* Bits 16 through 26 belong to SWAT3_ACT_EXT_* lockstep actions. */
+  SWAT3_ACTION_ZOOM = 27,
+  SWAT3_ACTION_AMMO1,
+  SWAT3_ACTION_AMMO2,
   SWAT3_ACTION_COUNT
 };
 

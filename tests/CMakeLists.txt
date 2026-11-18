@@ -103,6 +103,21 @@ add_executable(test_vfs_fmt test_vfs_fmt.c)
 target_include_directories(test_vfs_fmt PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_vfs_fmt PRIVATE swat3_vfs swat3_fmt swat3_core m)
 add_test(NAME vfs_fmt COMMAND test_vfs_fmt)
+add_executable(test_mission_fmt test_mission_fmt.c)
+target_link_libraries(test_mission_fmt PRIVATE swat3_fmt swat3_vfs)
+add_test(NAME mission_fmt COMMAND test_mission_fmt)
+add_test(NAME mission_fmt_owner COMMAND test_mission_fmt --owner)
+set_tests_properties(mission_fmt_owner PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(test_tactical_fmt test_tactical_fmt.c)
+target_link_libraries(test_tactical_fmt PRIVATE swat3_fmt swat3_vfs)
+add_test(NAME tactical_fmt COMMAND test_tactical_fmt)
+add_test(NAME tactical_fmt_owner COMMAND test_tactical_fmt --owner)
+set_tests_properties(tactical_fmt_owner PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(test_shell_fmt test_shell_fmt.c)
+target_link_libraries(test_shell_fmt PRIVATE swat3_fmt swat3_vfs)
+add_test(NAME shell_fmt COMMAND test_shell_fmt)
+add_test(NAME shell_fmt_owner COMMAND test_shell_fmt --owner "${CMAKE_SOURCE_DIR}/docs")
+set_tests_properties(shell_fmt_owner PROPERTIES SKIP_RETURN_CODE 77)
 
 add_executable(test_install test_install.c)
 target_compile_definitions(test_install PRIVATE SWAT3_ROOT_DIR="${CMAKE_SOURCE_DIR}")
@@ -142,6 +157,13 @@ add_test(NAME characters COMMAND test_characters)
 set_tests_properties(characters PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
   ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
 
+add_executable(test_weapons test_weapons.c)
+target_link_libraries(test_weapons PRIVATE swat3_sim)
+add_test(NAME weapons COMMAND test_weapons)
+set_tests_properties(weapons PROPERTIES ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+add_test(NAME weapons_owner COMMAND test_weapons --owner)
+set_tests_properties(weapons_owner PROPERTIES SKIP_RETURN_CODE 77)
+
 # Detect the developer's private install; CI without assets still reports skips.
 set(SWAT3_TEST_GAMEDATA "$ENV{SWAT3_TEST_GAMEDATA}" CACHE PATH "Private GOG install for integration tests")
 if(NOT SWAT3_TEST_GAMEDATA AND EXISTS "$ENV{HOME}/.local/share/swat3port/gamedata/Swatdata.res")
@@ -150,6 +172,6 @@ endif()
 if(SWAT3_TEST_GAMEDATA)
   set_tests_properties(audio PROPERTIES
     ENVIRONMENT "SDL_AUDIODRIVER=dummy;SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
-  set_tests_properties(raster_missions characters PROPERTIES
+  set_tests_properties(raster_missions characters mission_fmt_owner shell_fmt_owner tactical_fmt_owner weapons_owner PROPERTIES
     ENVIRONMENT "SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
 endif()

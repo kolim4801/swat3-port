@@ -37,7 +37,8 @@ struct swat3_ui {
   int local_slot; /* 0 = Element Lead / Host; 1..9 = Co-op Officer slot */
   struct swat3_net *net;
   size_t mission_cursor;
-  enum swat3_weapon_id chosen_primary;
+  int briefing_scroll, briefing_scroll_max;
+  swat3_weapon_id chosen_primary, chosen_sidearm;
   enum swat3_roe_mode chosen_roe;
   int cmd_menu_open;
   int cmd_selected;

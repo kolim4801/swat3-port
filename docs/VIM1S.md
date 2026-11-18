@@ -133,3 +133,51 @@ on-board `--replay 300` twice → `run1=8c35f757fdf08a60 run2=… MATCH`, digest
 identical qemu↔board↔historical L0-6. The audio/vsync candidate is
 board-verified; minimum-hardware budgets per §7 remain the standing
 `perf-check` regression gates.
+
+## 6. PAR-D1a weapon measurements (2026-11-18)
+
+The Release `weapon_bench` target uses MissionA with the private GOTY install.
+Each row uses 31 trials. Catalog wall time starts with the VFS already mounted
+and warmed. Tick timings are thread CPU time for the whole simulation step.
+Each burst sample averages the two ticks that discharge a round. The probe
+checks both weapon switches and verifies that those shots are three 30 Hz
+ticks apart. The mod order is Classic Gunshots, Commander Pack, M79, Tier One.
+
+| Runner and catalog | Warm catalog load ms (median / max) | Switch tick ms (median / max) | Shot tick ms (median / max) |
+|---|---:|---:|---:|
+| x86_64, base (46) | 3.683 / 6.741 | 0.016 / 0.062 | 0.818 / 0.991 |
+| x86_64, stacked (81) | 3.782 / 7.457 | 0.015 / 0.072 | 0.711 / 1.097 |
+| ARM64 QEMU, base (46) | 24.903 / 28.055 | 0.125 / 2.386 | 7.730 / 9.016 |
+| ARM64 QEMU, stacked (81) | 35.334 / 46.534 | 0.129 / 2.887 | 8.259 / 11.349 |
+
+On both architectures, two 36-tick engine replays matched for each catalog
+(`cdead1bc3a909bc2` base, `fb1ad1b6cc7228de` stacked with `rifl_win70_blk`).
+The 34,056-byte in-process Co-op snapshot preserved both players' input latches
+and weapon state across a mid-burst join, including the modded officer's loadout.
+Both peers agreed at each subsequent step through a weapon switch. The final
+digests also agreed across architectures (`5edf01d5a71fe879` base,
+`d7fc822732eab314` stacked). The stacked client rejected the base catalog signature.
+`weapons` and `weapons_owner` passed on both architectures.
+
+The QEMU samples ran in the inherited watchdog cgroup with unlimited CPU and
+memory. The required systemd scope failed with `Operation not permitted` and
+the cgroup mount was read-only. `ssh vim1s`, `board-ssh` and `board-cp` all hit
+`socket: operation not permitted` at the local bridge. `gameplay_net` failed
+to start its TCP listener. The cgroup and board measurements remain pending.
+
+On a runner with system-scope access, use the static ARM64 build from §5 and
+the private install path in `SWAT3_TEST_GAMEDATA`.
+
+```bash
+export TMPDIR=/srv/storage/tmp
+cmake --build build-arm64-static --target weapon_bench
+data=$SWAT3_TEST_GAMEDATA
+mods=("$data/Mods/Classic Gunshots.zip" "$data/Mods/Commander Pack.zip"
+      "$data/Mods/M79.zip" "$data/Mods/Tier_One_Pack.zip")
+proxy=(systemd-run --scope --quiet -p MemoryMax=1600M -p CPUQuota=400% qemu-aarch64)
+"${proxy[@]}" build-arm64-static/weapon_bench "$data"
+"${proxy[@]}" build-arm64-static/weapon_bench "$data" "${mods[@]}"
+```
+
+Transfer `build-arm64-static/weapon_bench` via `board-cp push` and repeat both
+invocations natively on the VIM1S with its private GOTY path.

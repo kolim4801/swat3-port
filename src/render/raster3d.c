@@ -213,7 +213,7 @@ static void build_cam_basis(const struct swat3_canvas *c,
     b->up = u0;
   }
 
-  float fov = (cam->fov_y_deg > 10.f && cam->fov_y_deg < 150.f)
+  float fov = (cam->fov_y_deg > 1.f && cam->fov_y_deg < 150.f)
               ? cam->fov_y_deg : 65.0f;
   float tan_half = tanf(fov * (3.14159265f / 360.0f));
   b->half_w = 0.5f * (float)c->w;
@@ -754,7 +754,8 @@ void swat3_canvas_draw_gsm_world(struct swat3_canvas *c,
 void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
                                      const struct swat3_gsm *gsm,
                                      float bob_x, float bob_y,
-                                     float recoil, int muzzle_flash,
+                                     float recoil, float length, struct swat3_vec3 render_offset,
+                                     float muzzle_flash,
                                      struct swat3_tex_cache *tc)
 {
   if (!c || !gsm || !gsm->pos || !gsm->tris)
@@ -770,14 +771,6 @@ void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
   vcam.fov_y_deg = 60.0f;
   struct cam_basis cb;
   build_cam_basis(c, &vcam, &cb);
-
-  if (muzzle_flash) {
-    int mx = (int)(c->w * 0.57f), my = (int)(c->h * 0.60f);
-    int r = (int)(c->h * 0.055f);
-    swat3_canvas_fill_rect(c, mx - r * 2, my - r / 3, r * 4, (r * 2) / 3, 0xffd860c0u);
-    swat3_canvas_fill_rect(c, mx - r / 3, my - r * 2, (r * 2) / 3, r * 4, 0xfff090c0u);
-    swat3_canvas_fill_rect(c, mx - r, my - r, r * 2, r * 2, 0xffffe0d8u);
-  }
 
   for (uint32_t t = 0; t < gsm->ntris; t++) {
     const struct swat3_gsm_tri *tri = &gsm->tris[t];
@@ -805,11 +798,24 @@ void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
       } else {
         cv[k].u = cv[k].v = 0.0f;
       }
-      float sh = muzzle_flash ? 255.0f : (195.0f + gp.z * 5.0f);
+      float sh = 195.f + gp.z * 5.f + 60.f * muzzle_flash;
       if (sh < 110.f) sh = 110.f; else if (sh > 255.f) sh = 255.f;
       cv[k].r = sh; cv[k].g = sh; cv[k].b = sh * 1.02f > 255.f ? 255.f : sh * 1.02f;
     }
     draw_cam_poly(c, &cb, cv, 3, tex, NULL);
+  }
+
+  if (muzzle_flash > 0.f) {
+    float barrel = fmaxf(-gsm->bmin.y, length - render_offset.z);
+    float x = 5.4f + bob_x - barrel * 0.14f + render_offset.x;
+    float y = -5.6f + bob_y + recoil * 1.4f + barrel * 0.06f + render_offset.y;
+    float z = fmaxf(3.f, 8.f + barrel * 0.82f - recoil * 2.5f);
+    int mx = (int)(cb.half_w + x * cb.focal_x / z);
+    int my = (int)(cb.half_h - y * cb.focal_y / z);
+    int r = (int)fmaxf(1.f, c->h * 0.055f * fminf(muzzle_flash, 2.f));
+    swat3_canvas_fill_rect(c, mx - r * 2, my - r / 3, r * 4, (r * 2) / 3, 0xffd860c0u);
+    swat3_canvas_fill_rect(c, mx - r / 3, my - r * 2, (r * 2) / 3, r * 4, 0xfff090c0u);
+    swat3_canvas_fill_rect(c, mx - r, my - r, r * 2, r * 2, 0xffffe0d8u);
   }
 }
 

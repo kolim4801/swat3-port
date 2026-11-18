@@ -743,12 +743,12 @@ static const struct swat3_pcm *event_clip(struct swat3_audio *a,
                                          const struct audio_event *e, int stealth)
 {
   switch (e->kind) {
-  case SWAT3_SA_GUNSHOT_UNSUPPRESSED: {
-    static const char *const shots[] = {"Gunshot_AR15", "Gunshot_MP5",
-      "Gunshot_MP5_SUP", "Gunshot_BenelliM1", "Gunshot_Colt45", "Gunshot_Flashbang"};
-    return clip(a, shots[e->weapon >= 0 && e->weapon < SWAT3_WPN_COUNT ? e->weapon : 0]);
+  case SWAT3_SA_GUNSHOT_UNSUPPRESSED:
+  case SWAT3_SA_GUNSHOT_SUPPRESSED: {
+    const struct swat3_pcm *shot = e->message[0] ? clip(a, e->message) : NULL;
+    return shot ? shot : clip(a, e->kind == SWAT3_SA_GUNSHOT_SUPPRESSED
+                              ? "Gunshot_MP5_SUP" : "Gunshot_AR15");
   }
-  case SWAT3_SA_GUNSHOT_SUPPRESSED: return clip(a, "Gunshot_MP5_SUP");
   case SWAT3_SA_BREACH_C2: return clip(a, "Gunshot_Semtex");
   case SWAT3_SA_FLASHBANG: return clip(a, "Gunshot_Flashbang");
   case SWAT3_SA_DOOR: return clip(a, "Structural_FrontDoorOpen_1");

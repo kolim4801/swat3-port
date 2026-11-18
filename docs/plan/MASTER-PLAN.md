@@ -73,6 +73,7 @@ with a source locator, phase, status, test and PAR owner.
 | [MENU.DAT](PAR-R4-MENU.md) | 24 groups, 714 screen/variant declarations and all nested blocks. 3,123 block occurrences, 723 distinct labels | L1 | Indexed | Tree | R4, R5c |
 | [CON files](PAR-R4-DATA.md#con-files) | 85 ConFiles members plus root `lmsdebrief.con` | L1 | Indexed | CON | R4, R5c |
 | [Text tables](PAR-R4-DATA.md#text-tables) | 607 MenuStrings multiline sections + 501 labels. 1,114 strings.dat records | L1 | Indexed | Text | R4, R5c |
+| [Credits](../formats/shell-text-dat.md#creditsdat) and [bitmap fonts](../formats/shell-bitmap-fonts.md) | 43 credits headings and 169 text lines. 50 Shellart and 5 chat atlases | L1 | Indexed | Shell formats | R5c, D16/H7 |
 | [Equipment and character tables](PAR-R4-DATA.md#equipment-characters-and-ui-tables) | 46 guns, 11 ammo types with 11 body and 11 material rows, 43 items, 360 characters, plus mission character and mod overlays | L1 | Indexed | Gun, Ammo, Item, Character, Mod | R4, R5d |
 | [Careers](PAR-R4-DATA.md#campaign-graph) | maps.dat 28 load rows and 19 catalog rows. One loose Campaigns DAT with eight graph nodes | L1 | Indexed | Map entry, Career graph | R4, R5b |
 | [MP and tactical UI tables](PAR-R4-DATA.md#uideathmatchdat) | Five UI DATs with 55 buttons, 64 indicators and 625 command rows. 20 mpmodels rows and 45 CustomChat slots | L1 | Indexed | HUD, Command, MP model, Chat | R4, R5d |

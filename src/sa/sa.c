@@ -336,6 +336,16 @@ void swat3_sa_propagate(const struct swat3_sa_world *sa,
                         int same_squad_radio,
                         struct swat3_sa_hearing *out)
 {
+  swat3_sa_propagate_adjusted(sa, kind, src_pos, listener_pos, same_squad_radio, 0.f, out);
+}
+
+void swat3_sa_propagate_adjusted(const struct swat3_sa_world *sa,
+                                 enum swat3_sa_event_kind kind,
+                                 struct swat3_vec3 src_pos,
+                                 struct swat3_vec3 listener_pos,
+                                 int same_squad_radio, float source_db_offset,
+                                 struct swat3_sa_hearing *out)
+{
   if (!out)
     return;
   memset(out, 0, sizeof *out);
@@ -350,7 +360,7 @@ void swat3_sa_propagate(const struct swat3_sa_world *sa,
     return;
   }
 
-  float base_db = event_base_db(kind);
+  float base_db = event_base_db(kind) + source_db_offset;
   int sc = swat3_sa_cell_at(sa, src_pos);
   int lc = swat3_sa_cell_at(sa, listener_pos);
   float noise_floor = (sa && lc >= 0) ? sa->cells[lc].noise_db : 24.0f;

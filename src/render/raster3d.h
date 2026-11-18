@@ -86,7 +86,8 @@ void swat3_canvas_draw_gsm_world(struct swat3_canvas *c,
 void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
                                      const struct swat3_gsm *gsm,
                                      float bob_x, float bob_y,
-                                     float recoil, int muzzle_flash,
+                                     float recoil, float length, struct swat3_vec3 render_offset,
+                                     float muzzle_flash,
                                      struct swat3_tex_cache *tc);
 
 /* 2D UI & HUD primitives */

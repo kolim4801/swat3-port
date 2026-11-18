@@ -23,6 +23,149 @@ static void put_u32(uint8_t *p, uint32_t v) {
 }
 static void put_f32(uint8_t *p, float f) { uint32_t u; memcpy(&u, &f, 4); put_u32(p, u); }
 
+static int test_ccm(void)
+{
+  uint8_t data[2 * 72 + 4] = {0};
+  uint8_t *second = data + 72;
+  data[0] = 0x80;
+  put_u16(data + 0x34, UINT16_MAX);
+  second[0x2c] = 0xaa;
+  second[0x33] = 0xcc;
+  put_u16(second + 0x34, 5);
+  put_u16(second + 0x3a, 0x1234);
+  put_u32(second + 0x44, 0x89abcdefu);
+  put_u32(second + 72, 0x3925348fu);
+
+  struct swat3_ccm map;
+  struct swat3_ccm_cube cube;
+  CHECK(swat3_fmt_load_ccm(data, sizeof data, &map) == 0 && map.ncubes == 2);
+  CHECK(swat3_ccm_get_cube(&map, 0, &cube) == 0);
+  CHECK(cube.groups[0][0] == 0x80 && cube.cell_idx == -1);
+  CHECK(swat3_ccm_get_cube(&map, 1, &cube) == 0);
+  CHECK(cube.groups[4][8] == 0xaa && cube.bytes_2d[6] == 0xcc);
+  CHECK(cube.cell_idx == 5 && cube.words_36[2] == 0x1234 &&
+        cube.words_3c[2] == 0x89abcdefu);
+  CHECK(swat3_ccm_get_cube(&map, 2, &cube) != 0);
+  CHECK(swat3_fmt_load_ccm(data, 3, &map) != 0);
+  CHECK(swat3_fmt_load_ccm(data, sizeof data - 1, &map) != 0);
+  CHECK(swat3_fmt_load_ccm(data + 1, sizeof data - 1, &map) != 0);
+  data[sizeof data - 1] ^= 1u;
+  CHECK(swat3_fmt_load_ccm(data, sizeof data, &map) != 0);
+  CHECK(swat3_ccm_get_cube(&map, 0, &cube) != 0);
+  data[sizeof data - 1] ^= 1u;
+  CHECK(swat3_fmt_load_ccm(second + 72, 4, &map) == 0 && map.ncubes == 0);
+  return 0;
+}
+
+static size_t put_entity_property(uint8_t *data, const char *key, const char *val)
+{
+  size_t key_size = strlen(key) + 1, val_size = strlen(val) + 1;
+  put_u16(data, (uint16_t)key_size);
+  put_u16(data + 2, (uint16_t)val_size);
+  memcpy(data + 4, key, key_size);
+  memcpy(data + 4 + key_size, val, val_size);
+  return 4 + key_size + val_size;
+}
+
+static int test_scn_entities(void)
+{
+  static const struct {
+    int32_t model_idx;
+    const char *classname, *key, *value;
+  } entities[] = {
+    { 0, "worldspawn", "flowrate", "2" },
+    { -1, "cell", "cell_index", "1" },
+    { -1, "func_portal", "solidref_index", "2" },
+    { 1, "Door", "PairedDoor", "next_door" },
+    { -1, "swt_start", "EntryPort", "1" },
+    { -1, "char_start", "StartingMode", "2" },
+    { -1, "waypointnode", "VisibleNodes", "one two" },
+    { -1, "threatnode", "TargetName", "threat" },
+    { -1, "soundent", "SoundName", "ambient" },
+    { -1, "light", "Cells", "entry hall" },
+    { -1, "light_spot", "HotSpot", "15" },
+    { -1, "light_ambient", "Color", "1 2 3" },
+    { 1, "Trigger", "Target", "light" },
+    { -1, "unknown", "custom", "" },
+  };
+  char long_value[UINT16_MAX];
+  memset(long_value, 'v', sizeof long_value - 1);
+  long_value[sizeof long_value - 2] = '!';
+  long_value[sizeof long_value - 1] = '\0';
+  const char *long_key = "LongerThanThirtyOneCharactersInTheKey";
+  enum { catalog_count = sizeof entities / sizeof entities[0], extra_pairs = 30 };
+  uint8_t data[sizeof long_value + 2048] = {0};
+  size_t at = 0xc0;
+  memcpy(data, "NCSM", 4);
+  put_u32(data + 4, 0x10du);
+  put_u32(data + 0x0c, catalog_count + 2);
+  put_u32(data + 0x14, 0x98);
+  put_u32(data + 0x18, 40);
+  put_u32(data + 0x1c, (uint32_t)at);
+  put_u32(data + 0x20, 40);
+  put_u32(data + at + 0x24, 40);
+  at += 40;
+  put_u32(data + 0x28, (uint32_t)at);
+  for (size_t i = 0; i < sizeof entities / sizeof entities[0]; i++) {
+    put_u32(data + at, 2);
+    put_u32(data + at + 4, (uint32_t)entities[i].model_idx);
+    at += 8;
+    at += put_entity_property(data + at, "classname", entities[i].classname);
+    at += put_entity_property(data + at, entities[i].key, entities[i].value);
+  }
+
+  put_u32(data + at, extra_pairs);
+  put_u32(data + at + 4, UINT32_MAX);
+  at += 8;
+  at += put_entity_property(data + at, "Repeated", "first");
+  at += put_entity_property(data + at, "rEPEATED", "second");
+  at += put_entity_property(data + at, "Empty", "");
+  at += put_entity_property(data + at, "EMPTY", "ignored by lookup");
+  put_u16(data + at, 6); /* zero-byte value, also exposed as an empty string */
+  memcpy(data + at + 4, "bytes", 6);
+  at += 10;
+  put_u16(data + at, 0); /* absent key still has a stored value */
+  put_u16(data + at + 2, 3);
+  memcpy(data + at + 4, "x\0y", 3); /* embedded and missing terminal NUL */
+  at += 7;
+  for (size_t i = 6; i < extra_pairs - 1; i++)
+    at += put_entity_property(data + at, "padding", "");
+  at += put_entity_property(data + at, long_key, long_value);
+  at += 8; /* an entity with zero pairs */
+  put_u32(data + 0x40, (uint32_t)at);
+
+  struct swat3_scn scene;
+  CHECK(swat3_fmt_load_scn(data, at, &scene) == 0);
+  memset(data, 0, at); /* scene keeps its own copy */
+  CHECK(scene.nentities == catalog_count + 2);
+  for (size_t i = 0; i < catalog_count; i++) {
+    const struct swat3_scn_entity *entity = &scene.entities[i];
+    CHECK(entity->model_idx == entities[i].model_idx);
+    const char *classname = swat3_scn_ent_get(entity, "CLASSNAME");
+    const char *value = swat3_scn_ent_get(entity, entities[i].key);
+    CHECK(classname && !strcmp(classname, entities[i].classname));
+    CHECK(value && !strcmp(value, entities[i].value));
+  }
+  const struct swat3_scn_entity *extra = &scene.entities[catalog_count];
+  CHECK(extra->model_idx == -1 && extra->nkv == extra_pairs);
+  CHECK(swat3_scn_ent_get(extra, "REPEATED") == extra->kv[0].val);
+  CHECK(!strcmp(extra->kv[0].val, "first") && !strcmp(extra->kv[1].val, "second"));
+  CHECK(swat3_scn_ent_get(extra, "empty") == extra->kv[2].val);
+  CHECK(extra->kv[2].val_len == 1 && !*extra->kv[2].val);
+  CHECK(swat3_scn_ent_get(extra, "bytes") == extra->kv[4].val);
+  CHECK(extra->kv[4].val_len == 0 && !*extra->kv[4].val);
+  CHECK(!extra->kv[5].key && extra->kv[5].val_len == 3);
+  CHECK(!memcmp(extra->kv[5].val, "x\0y", 4));
+  CHECK(!swat3_scn_ent_get(extra, "") && !swat3_scn_ent_get(extra, "missing"));
+  const struct swat3_scn_kv *last = &extra->kv[extra_pairs - 1];
+  CHECK(last->val_len == sizeof long_value);
+  CHECK(swat3_scn_ent_get(extra, long_key) == last->val);
+  CHECK(!memcmp(last->val, long_value, sizeof long_value));
+  CHECK(!extra[1].nkv && !extra[1].kv);
+  swat3_fmt_free_scn(&scene);
+  return 0;
+}
+
 /* Build a minimal valid in-memory PKZIP with one STORE entry and one DEFLATE entry. */
 static size_t build_test_zip(uint8_t *out)
 {
@@ -144,13 +287,30 @@ static int test_bmp_and_scn_and_cmp(void)
   put_u32(scn + 0xa0, 4); /* nuvs */
   put_u32(scn + 0xa4, 4); /* ncorners */
   put_u32(scn + 0xa8, 1); /* nplanes */
-  put_u32(scn + 0xac, 0); /* nnodes */
+  put_u32(scn + 0xac, 3); /* nnodes */
   put_u32(scn + 0xb0, 1); /* npolys */
   size_t o = 0xc0;
   strcpy((char *)(scn + o), "a_kitstucco");
   put_u16(scn + o + 48, 128); put_u16(scn + o + 50, 128);
   put_u32(scn + o + 52, 0); put_u16(scn + o + 56, 0); put_u16(scn + o + 58, 4);
   o += 72;
+  size_t nodes_off = o;
+  put_u16(scn + o + 4, 1); /* split on plane zero */
+  put_u16(scn + o + 6, 2);
+  put_u16(scn + o + 8, UINT16_MAX);
+  put_u16(scn + o + 10, UINT16_MAX);
+  o += 16;
+  put_u16(scn + o, UINT16_MAX);
+  put_u16(scn + o + 2, 0x8020);
+  put_u16(scn + o + 4, 1); /* one polygon starting at zero */
+  put_u16(scn + o + 10, 3);
+  put_u16(scn + o + 12, 2);
+  o += 16;
+  put_u16(scn + o, UINT16_MAX);
+  put_u16(scn + o + 6, UINT16_MAX); /* empty leaf */
+  put_u16(scn + o + 10, UINT16_MAX);
+  put_u16(scn + o + 12, UINT16_MAX);
+  o += 16;
   /* 1 plane (0, 1, 0, 0) */
   put_f32(scn + o + 4, 1.0f); o += 16;
   /* 4 verts */
@@ -176,8 +336,30 @@ static int test_bmp_and_scn_and_cmp(void)
   struct swat3_scn lv;
   CHECK(swat3_fmt_load_scn(scn, o, &lv) == 0);
   CHECK(lv.npolys == 1 && lv.nverts == 4 && lv.nentities == 1);
+  CHECK(lv.nnodes == 3 && !lv.nodes);
   CHECK(strcmp(swat3_scn_ent_get(&lv.entities[0], "classname"), "swt_start") == 0);
   swat3_fmt_free_scn(&lv);
+  CHECK(swat3_fmt_load_scn_bsp(scn, o, &lv) == 0);
+  CHECK(lv.nnodes == 3 && lv.nodes[0].plane_idx == 0);
+  CHECK(lv.nodes[0].parent == SWAT3_BSP_NO_INDEX);
+  CHECK(lv.nodes[0].branch.first_child == 1 && lv.nodes[0].branch.second_child == 2);
+  CHECK(lv.nodes[1].leaf.polygon_count == 1 && lv.nodes[1].leaf.first_polygon == 0);
+  CHECK(lv.nodes[1].cell_idx == 3 && lv.nodes[1].word_02 == 0x8020);
+  CHECK(lv.nodes[1].word_0c == 2 && lv.nodes[1].parent == 0);
+  CHECK(lv.nodes[2].leaf.polygon_count == 0 && lv.nodes[2].leaf.first_polygon == UINT16_MAX);
+  swat3_fmt_free_scn(&lv);
+  put_u16(scn + nodes_off, 1); /* bad plane */
+  CHECK(swat3_fmt_load_scn_bsp(scn, o, &lv) != 0);
+  put_u16(scn + nodes_off, 0);
+  put_u16(scn + nodes_off + 4, 0); /* cycle */
+  CHECK(swat3_fmt_load_scn_bsp(scn, o, &lv) != 0);
+  put_u16(scn + nodes_off + 4, 1);
+  put_u16(scn + nodes_off + 16 + 8, 1); /* bad backlink */
+  CHECK(swat3_fmt_load_scn_bsp(scn, o, &lv) != 0);
+  put_u16(scn + nodes_off + 16 + 8, 0);
+  put_u16(scn + nodes_off + 16 + 6, 1); /* bad polygon range */
+  CHECK(swat3_fmt_load_scn_bsp(scn, o, &lv) != 0);
+  put_u16(scn + nodes_off + 16 + 6, 0);
   put_u32(scn + 0x0c, 16385);
   CHECK(swat3_fmt_load_scn(scn, o, &lv) != 0);
   put_u32(scn + 0x0c, 2);
@@ -268,8 +450,9 @@ static int test_bmp_and_scn_and_cmp(void)
   o += 9;
   memset(scn + o, 77, 12);
   o += 12;
-  CHECK(swat3_fmt_load_scn(scn, o, &lv) == 0);
+  CHECK(swat3_fmt_load_scn_bsp(scn, o, &lv) == 0);
   CHECK(lv.nsubmodels == 1 && lv.submodels[0].npolys == 1);
+  CHECK(lv.submodels[0].nnodes == 3 && lv.submodels[0].nodes[1].cell_idx == 3);
   CHECK(lv.polys[0].lightmap_rgb && lv.polys[0].lightmap_rgb[11] == 210);
   const uint8_t *brush_light = lv.submodels[0].polys[0].lightmap_rgb;
   CHECK(brush_light && brush_light[0] == 77 && brush_light[11] == 77);
@@ -303,12 +486,18 @@ static int test_bmp_and_scn_and_cmp(void)
     uint8_t *mb = NULL; size_t ml = 0;
     CHECK(swat3_vfs_slurp(gv, "missiona.scn", &mb, &ml) == 0);
     struct swat3_scn ma;
-    CHECK(swat3_fmt_load_scn(mb, ml, &ma) == 0);
+    CHECK(swat3_fmt_load_scn_bsp(mb, ml, &ma) == 0);
     CHECK(ma.npolys == 6981 && ma.nverts == 9757 && ma.nsubmodels == 19);
     CHECK(ma.nentities == 304);
+    CHECK(ma.nnodes == 14279 && ma.submodels[0].nnodes == 13);
     CHECK(ma.polys[0].lightmap_rgb && ma.submodels[0].polys[0].lightmap_rgb);
     CHECK(ma.submodels[0].nverts == 8 && ma.submodels[0].npolys == 6);
     swat3_fmt_free_scn(&ma);
+    free(mb);
+
+    struct swat3_ccm map;
+    CHECK(swat3_vfs_slurp(gv, "missiona.ccm", &mb, &ml) == 0);
+    CHECK(swat3_fmt_load_ccm(mb, ml, &map) == 0 && map.ncubes == 866);
     free(mb);
 
     CHECK(swat3_vfs_slurp(gv, "SWATDATA/Items/M4/M4.GSM", &mb, &ml) == 0);
@@ -338,6 +527,8 @@ static int test_bmp_and_scn_and_cmp(void)
 
 int main(void)
 {
+  if (test_ccm() != 0 || test_scn_entities() != 0)
+    return 1;
   if (test_vfs_and_dat() != 0)
     return 1;
   if (test_bmp_and_scn_and_cmp() != 0)

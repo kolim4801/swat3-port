@@ -33,8 +33,7 @@ target_sources(swat3_core PRIVATE
   src/core/log.c src/core/settings.c src/core/loop.c src/core/replay.c)
 target_link_libraries(swat3_vfs PUBLIC swat3_core)
 target_link_libraries(swat3_fmt PUBLIC m)
-target_sources(swat3_fmt PRIVATE src/fmt/stream.c)
-target_sources(swat3_fmt PRIVATE src/fmt/stream.c)
+target_sources(swat3_fmt PRIVATE src/fmt/stream.c src/fmt/mission.c src/fmt/shell.c)
 target_link_libraries(swat3_platform PUBLIC PkgConfig::SDL2 swat3_core)
 
 target_sources(swat3_render PRIVATE
@@ -47,6 +46,7 @@ add_library(swat3_audio STATIC src/sa/audio.c src/sa/dialog.c src/sa/music.c)
 target_include_directories(swat3_audio PUBLIC src)
 target_link_libraries(swat3_audio PUBLIC swat3_sim swat3_sa swat3_vfs swat3_core PkgConfig::SDL2)
 target_link_libraries(swat3_sim PUBLIC swat3_sa swat3_ai swat3_fmt swat3_vfs swat3_input swat3_core m)
+target_sources(swat3_sim PRIVATE src/sim/weapons.c)
 target_link_libraries(swat3_ai PUBLIC swat3_sa swat3_fmt m)
 target_link_libraries(swat3_ui PUBLIC swat3_sim swat3_net swat3_render swat3_core m)
 target_link_libraries(swat3_ui PRIVATE PkgConfig::SDL2)
@@ -59,6 +59,9 @@ add_executable(swat3port src/main.c)
 target_link_libraries(swat3port PRIVATE
   swat3_ui swat3_sim swat3_ai swat3_sa swat3_audio swat3_net
   swat3_platform swat3_core swat3_render swat3_fmt swat3_vfs swat3_input m)
+
+add_executable(weapon_bench EXCLUDE_FROM_ALL tools/weapon_bench.c)
+target_link_libraries(weapon_bench PRIVATE swat3_sim)
 
 enable_testing()
 add_subdirectory(tests)

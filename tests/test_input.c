@@ -126,9 +126,8 @@ static int test_tables(void)
   CHECK(have_axis[SWAT3_AXIS_LOOK_X] && have_axis[SWAT3_AXIS_LOOK_Y]);
   CHECK(have_axis[SWAT3_AXIS_FIRE] && have_axis[SWAT3_AXIS_AIM_STEP]);
 
-  /* Digital rows cover exactly the digital actions; each has >= 1 binding
-   * overall and is reachable on the pad (button or trigger axis). */
-  const int digital = SWAT3_ACTION_COUNT - 3; /* none, move, look */
+  /* Baseline actions are pad-reachable; zoom and ammo use the CON keys. */
+  const int digital = SWAT3_ACTION_RUN - SWAT3_ACTION_FIRE + 1 + 3;
   CHECK(nb == (size_t)digital);
   for (enum swat3_action a = SWAT3_ACTION_FIRE; a <= SWAT3_ACTION_RUN; a++) {
     int found = 0, pad_ok = 0;
@@ -147,6 +146,9 @@ static int test_tables(void)
       pad_ok = pad_ok || have_axis[SWAT3_AXIS_AIM_STEP];
     CHECK(pad_ok); /* "all actions reachable" on the controller (§4.1) */
   }
+  CHECK(b[nb - 3].action == SWAT3_ACTION_ZOOM && b[nb - 3].key == SDL_SCANCODE_N);
+  CHECK(b[nb - 2].action == SWAT3_ACTION_AMMO1 && b[nb - 2].key == SDL_SCANCODE_F11);
+  CHECK(b[nb - 1].action == SWAT3_ACTION_AMMO2 && b[nb - 1].key == SDL_SCANCODE_F12);
   swat3_input_shutdown();
   return 0;
 }
@@ -419,15 +421,15 @@ static int test_taps_and_noise(void)
   /* one action bound to both a pad button and the trigger axis: the two
    * physical sources hold independently, neither release clears the other */
   CHECK(swat3_input_rebind(SWAT3_ACTION_FIRE, 0, 0,
-                           SDL_CONTROLLER_BUTTON_RIGHTSTICK) == 0);
-  pad_button(SDL_CONTROLLER_BUTTON_RIGHTSTICK, 1);
+                           SDL_CONTROLLER_BUTTON_BACK) == 0);
+  pad_button(SDL_CONTROLLER_BUTTON_BACK, 1);
   pad_axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 1000); /* trigger released */
   s = tick();
   CHECK(s.actions == SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE)); /* button held */
   pad_axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 20000);       /* trigger too */
   s = tick();
   CHECK(s.actions == SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE));
-  pad_button(SDL_CONTROLLER_BUTTON_RIGHTSTICK, 0); /* button released, trigger held */
+  pad_button(SDL_CONTROLLER_BUTTON_BACK, 0); /* button released, trigger held */
   s = tick();
   CHECK(s.actions == SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE));
   pad_axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 1000);

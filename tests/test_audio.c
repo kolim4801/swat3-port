@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <math.h>
@@ -12,6 +13,8 @@
 #include "sa/audio.h"
 #include "sa/dialog.h"
 #include "sa/music.h"
+#include "fmt/mission.h"
+#include "fmt/shell.h"
 #include "fmt/stream.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); return 1; } } while (0)
@@ -128,19 +131,73 @@ static uint64_t digest(const struct swat3_sim *sim)
   return swat3_replay_digest(&r);
 }
 
-/* One stored entry, used to test mission isolation without external ZIP tools. */
-static int mount_entry(struct swat3_vfs *v,const char *label,const char *name,
-                        const void *data,size_t len)
+/* One stored entry, used without external ZIP tools. */
+static uint8_t *make_entry(const char *name, const void *data, size_t len, size_t *size)
 {
   size_t nl=strlen(name),cd=30+nl+len,total=cd+46+nl+22;
-  uint8_t *b=calloc(1,total);CHECK(b&&nl<256&&len<UINT32_MAX);
+  if (nl >= 256 || len >= UINT32_MAX) return NULL;
+  uint8_t *b=calloc(1,total);
+  if (!b) return NULL;
   put32(b,0x04034b50);b[4]=20;put32(b+18,(uint32_t)len);put32(b+22,(uint32_t)len);
   b[26]=(uint8_t)nl;memcpy(b+30,name,nl);memcpy(b+30+nl,data,len);
   put32(b+cd,0x02014b50);put32(b+cd+20,(uint32_t)len);put32(b+cd+24,(uint32_t)len);
   b[cd+28]=(uint8_t)nl;memcpy(b+cd+46,name,nl);
   size_t end=cd+46+nl;put32(b+end,0x06054b50);b[end+8]=b[end+10]=1;
   put32(b+end+12,(uint32_t)(46+nl));put32(b+end+16,(uint32_t)cd);
+  *size = total;
+  return b;
+}
+
+static int mount_entry(struct swat3_vfs *v,const char *label,const char *name,
+                        const void *data,size_t len)
+{
+  size_t total;
+  uint8_t *b = make_entry(name, data, len, &total);
+  CHECK(b);
   int rc=swat3_vfs_mount_zip_mem(v,b,total,label);free(b);CHECK(!rc);return 0;
+}
+
+static int test_catalog(const char *dir)
+{
+  static const char maps[] = "MapLoadData\n{\n"
+    "default 0 0 LoadingDefault\nMissing 0 1 LoadingMissing\n"
+    "TrainingBay 2 0 LoadingOther\ntrainingbay 0 1 LoadingBay\n}\n";
+  static const char sse[] = "Mission_Info\r\n{\r\nMapName TrainingBay\r\n"
+    "ShortName \"Bay exercise\"\r\n[FullDesc]\r\nCatalog briefing.\r\n\r\n"
+    "Second paragraph.\r\n[End]\r\n}\r\n";
+  struct swat3_vfs *v = swat3_vfs_create();
+  struct swat3_sim *s = calloc(1, sizeof *s);
+  CHECK(v && s);
+  CHECK(!mount_entry(v, "core.res", "SWATDATA/Data/Global/Maps.dat", maps, sizeof maps - 1));
+  CHECK(!mount_entry(v, "core.res", "TrainingBay.scn", "shape", 5));
+  size_t len;
+  uint8_t *zip = make_entry("mission/Annex.scn", "shape", 5, &len);
+  CHECK(zip);
+  CHECK(!mount_entry(v, "core.res", "MiSSions/Annex.ZIP", zip, len));
+  free(zip);
+  CHECK(!mount_entry(v, "core.res", "missions/broken.zip", "invalid", 7));
+  CHECK(!mount_entry(v, "core.res", "Scenarios/NEW CASE.SSE", "old", 3));
+  CHECK(!mount_entry(v, "overlay.res", "Scenarios\\New Case.sse", sse, sizeof sse - 1));
+  CHECK(!mount_entry(v, "core.res", "Scenarios/subdir/Unlisted.sse", sse, sizeof sse - 1));
+  CHECK(!mount_entry(v, "core.res", "CAMPAIGNS/User Career.DAT", "career", 6));
+  CHECK(!mount_entry(v, "core.res", "Mods/Custom.ZIP", "inactive", 8));
+  CHECK(!swat3_vfs_mount_gamedata(v, dir));
+  CHECK(!swat3_sim_init(s, v));
+  CHECK(s->nmissions == 2 && !strcmp(s->missions[0].map_name, "TrainingBay") &&
+        !strcmp(s->missions[1].map_name, "annex"));
+  CHECK(s->missions[0].training && !s->missions[1].training);
+  CHECK(!strcmp(s->missions[0].title, "Bay exercise"));
+  CHECK(!strcmp(s->missions[1].title, "annex") && !s->missions[1].briefing);
+  CHECK(!strcmp(s->missions[0].slide_bmp, "LoadingBay.bmp"));
+  CHECK(s->missions[0].briefing &&
+        !strcmp(s->missions[0].briefing, "Catalog briefing.\r\n\r\nSecond paragraph."));
+  CHECK(s->scenarios.count == 1 && !strcmp(s->scenarios.paths[0], "scenarios/new case.sse"));
+  CHECK(s->campaigns.count == 1 && !strcmp(s->campaigns.paths[0], "campaigns/user career.dat"));
+  CHECK(s->mods.count == 1 && !strcmp(s->mods.paths[0], "mods/custom.zip"));
+  swat3_sim_shutdown(s);
+  free(s);
+  swat3_vfs_destroy(v);
+  return 0;
 }
 
 static int test_dialog_parser(void)
@@ -181,12 +238,27 @@ static int test_dialog_parser(void)
   return 0;
 }
 
+enum { FIXTURE_KEYS = 8 };
+
+static int make_entities(struct swat3_scn *scene,uint32_t count)
+{
+  scene->entities=calloc(count,sizeof *scene->entities);
+  scene->entity_kv=calloc(count*FIXTURE_KEYS,sizeof *scene->entity_kv);
+  CHECK(scene->entities&&scene->entity_kv);
+  for(uint32_t i=0;i<count;i++)scene->entities[i].kv=scene->entity_kv+i*FIXTURE_KEYS;
+  scene->nentities=count;
+  return 0;
+}
+
 static void kv(struct swat3_scn_entity *e,const char *key,const char *val)
 {
-  struct swat3_scn_kv *p=NULL;
-  for(uint32_t i=0;i<e->nkv;i++)if(!strcmp(e->kv[i].key,key)){p=&e->kv[i];break;}
-  if(!p)p=&e->kv[e->nkv++];
-  snprintf(p->key,sizeof p->key,"%s",key);snprintf(p->val,sizeof p->val,"%s",val);
+  for(uint32_t i=0;i<e->nkv;i++)if(!strcmp(e->kv[i].key,key)){
+    e->kv[i].val=val;
+    e->kv[i].val_len=(uint16_t)(strlen(val)+1);
+    return;
+  }
+  if(e->nkv==FIXTURE_KEYS)abort();
+  e->kv[e->nkv++]=(struct swat3_scn_kv){key,val,(uint16_t)(strlen(key)+1),(uint16_t)(strlen(val)+1)};
 }
 
 static int test_scene_music(const char *dir)
@@ -203,7 +275,7 @@ static int test_scene_music(const char *dir)
   struct swat3_sim *s=calloc(1,sizeof *s);CHECK(s);
   CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
   snprintf(s->missions[0].map_name,sizeof s->missions[0].map_name,"Music");
-  s->loaded=1;s->scn.nentities=3;s->scn.entities=calloc(3,sizeof *s->scn.entities);CHECK(s->scn.entities);
+  s->loaded=1;CHECK(!make_entities(&s->scn,3));
   kv(&s->scn.entities[0],"classname","worldspawn");
   kv(&s->scn.entities[0],"music","A");kv(&s->scn.entities[0],"dynamicmusic","B");
   for(int i=1;i<3;i++) {
@@ -269,7 +341,7 @@ static int test_trigger_ready(const char *dir)
     struct swat3_sim *s=calloc(1,sizeof *s);CHECK(s);
     CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
     snprintf(s->missions[0].map_name,sizeof s->missions[0].map_name,"Ready");
-    s->scn.nentities=1;s->scn.entities=calloc(1,sizeof *s->scn.entities);CHECK(s->scn.entities);
+    CHECK(!make_entities(&s->scn,1));
     s->scn.nsubmodels=1;s->scn.submodels=calloc(1,sizeof *s->scn.submodels);CHECK(s->scn.submodels);
     s->scn.submodels[0].bmin=(struct swat3_vec3){100,0,-5};
     s->scn.submodels[0].bmax=(struct swat3_vec3){110,80,5};
@@ -368,7 +440,7 @@ static int test_coop_touch(void)
 {
   struct swat3_vfs *v=swat3_vfs_create();struct swat3_sim *s=calloc(1,sizeof *s);CHECK(v&&s);
   CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
-  s->scn.nentities=2;s->scn.entities=calloc(2,sizeof *s->scn.entities);CHECK(s->scn.entities);
+  CHECK(!make_entities(&s->scn,2));
   s->scn.nsubmodels=1;s->scn.submodels=calloc(1,sizeof *s->scn.submodels);CHECK(s->scn.submodels);
   s->scn.submodels[0].bmin=(struct swat3_vec3){100,0,-5};
   s->scn.submodels[0].bmax=(struct swat3_vec3){110,80,5};
@@ -417,7 +489,7 @@ static int test_cache_pressure(const char *dir)
   CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
   snprintf(s->missions[0].map_name,sizeof s->missions[0].map_name,"Pressure");
   struct swat3_audio *a=swat3_audio_create(v);CHECK(a);swat3_audio_update(a,s,1,0);
-  swat3_audio_event(a,SWAT3_SA_GUNSHOT_UNSUPPRESSED,s->player.pos,SWAT3_WPN_M4A1,NULL);
+  swat3_audio_event(a,SWAT3_SA_GUNSHOT_UNSUPPRESSED,s->player.pos,swat3_weapon_find(&s->weapons,"m4"),NULL);
   swat3_audio_event(a,SWAT3_SA_GUNSHOT_SUPPRESSED,s->player.pos,0,NULL);
   swat3_audio_event(a,SWAT3_SA_BREACH_C2,s->player.pos,0,NULL);
   swat3_audio_update(a,s,1,0);CHECK(swat3_audio_dialog(a,"PRESSURE","LINE","ALL")==1);
@@ -437,7 +509,7 @@ static int test_cache_pressure(const char *dir)
   const char *sounds="Sounds\n{\none Gunshot_AR15 100 1 10 1\n"
     "two Gunshot_MP5_SUP 100 1 10 1\nthree Gunshot_Semtex 100 1 10 1\n}\n";
   CHECK(!mount_entry(v,"missions/Pressure.zip","data/missionsounds.dat",sounds,strlen(sounds)));
-  s->loaded=1;s->scn.nentities=3;s->scn.entities=calloc(3,sizeof *s->scn.entities);CHECK(s->scn.entities);
+  s->loaded=1;CHECK(!make_entities(&s->scn,3));
   const char *keys[]={"one","two","three"};
   for(int i=0;i<3;i++) {
     struct swat3_scn_entity *e=&s->scn.entities[i];
@@ -469,7 +541,7 @@ static int test_activation_graph(const char *dir)
   struct swat3_sim *s=calloc(1,sizeof *s);CHECK(s);
   CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
   snprintf(s->missions[0].map_name,sizeof s->missions[0].map_name,"Graph");
-  s->scn.nentities=5;s->scn.entities=calloc(5,sizeof *s->scn.entities);CHECK(s->scn.entities);
+  CHECK(!make_entities(&s->scn,5));
   for(int i=0;i<5;i++) {
     struct swat3_scn_entity *e=&s->scn.entities[i];e->model_idx=-1;
     kv(e,"classname",i==3?"Trigger_Device":"Info_Trigger");
@@ -513,9 +585,9 @@ static int test_trigger_ray(const char *dir)
   CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
   s->loaded=1;s->nnpcs=0;s->ndoors=0;s->player.pos=(struct swat3_vec3){0};
   s->player.yaw_rad=s->player.pitch_rad=0;
-  s->scn.nentities=s->scn.nsubmodels=2;
-  s->scn.entities=calloc(2,sizeof *s->scn.entities);s->scn.submodels=calloc(2,sizeof *s->scn.submodels);
-  CHECK(s->scn.entities&&s->scn.submodels);
+  CHECK(!make_entities(&s->scn,2));
+  s->scn.nsubmodels=2;
+  s->scn.submodels=calloc(2,sizeof *s->scn.submodels);CHECK(s->scn.submodels);
   for(int i=0;i<2;i++) {
     struct swat3_scn_entity *e=&s->scn.entities[i];e->model_idx=i+1;
     kv(e,"classname","Trigger");kv(e,"spawnflags","24");
@@ -552,8 +624,9 @@ static int test_trigger_ray(const char *dir)
   CHECK(!swat3_audio_scene_ready(a,1,16,s->tick));
   swat3_sim_use_interact(s);swat3_audio_update(a,s,1,0);
   CHECK(swat3_audio_dialog_stats(a).triggers==2); /* Ready volume behind spent front. */
-  for(int state=1;state<=3;state++) {
-    char value[2]={(char)('0'+state),0};kv(&s->scn.entities[1],"State",value);
+  const char *states[]={"1","2","3"};
+  for(size_t i=0;i<sizeof states/sizeof states[0];i++) {
+    kv(&s->scn.entities[1],"State",states[i]);
     kv(&s->scn.entities[1],"TriggerDelay","10");kv(&s->scn.entities[1],"ResetDelay","10");
     swat3_audio_update(a,s,0,0);swat3_audio_update(a,s,1,0);
     CHECK(!swat3_audio_scene_ready(a,1,16,s->tick));
@@ -568,7 +641,7 @@ static int test_trigger_work_budget(void)
 {
   struct swat3_vfs *v=swat3_vfs_create();struct swat3_sim *s=calloc(1,sizeof *s);CHECK(v&&s);
   CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
-  s->scn.nentities=65;s->scn.entities=calloc(65,sizeof *s->scn.entities);CHECK(s->scn.entities);
+  CHECK(!make_entities(&s->scn,65));
   for(unsigned i=0;i<65;i++) {
     struct swat3_scn_entity *e=&s->scn.entities[i];e->model_idx=-1;
     kv(e,"classname","Info_Trigger");kv(e,"State","1");kv(e,"ResetDelay","-1");
@@ -599,9 +672,9 @@ static int test_ray_work_budget(void)
   CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
   s->loaded=1;s->nnpcs=s->ndoors=0;s->player.pos=(struct swat3_vec3){0};
   s->player.yaw_rad=s->player.pitch_rad=0;
-  s->scn.nentities=s->scn.nsubmodels=2048;
-  s->scn.entities=calloc(2048,sizeof *s->scn.entities);
-  s->scn.submodels=calloc(2048,sizeof *s->scn.submodels);CHECK(s->scn.entities&&s->scn.submodels);
+  CHECK(!make_entities(&s->scn,2048));
+  s->scn.nsubmodels=2048;
+  s->scn.submodels=calloc(2048,sizeof *s->scn.submodels);CHECK(s->scn.submodels);
   for(uint32_t i=0;i<2048;i++) {
     struct swat3_scn_entity *e=&s->scn.entities[i];e->model_idx=(int)i+1;
     kv(e,"classname",i<1024?"Trigger":"soundent");kv(e,"spawnflags","24");
@@ -702,10 +775,13 @@ static int test_scripted_dialog(const char *dir)
   CHECK(!swat3_vfs_slurp_audio(v,"Other","shared.cmp",&bytes,&len)&&bytes[0]=='C');free(bytes);
   struct swat3_sim *s=calloc(1,sizeof *s);CHECK(s);
   CHECK(!swat3_sim_init(s,NULL)&&!swat3_sim_load_mission(s,"synthetic"));
+  free(s->missions[0].briefing);
+  free(s->missions);
+  s->missions=calloc(2,sizeof *s->missions);CHECK(s->missions);
   s->loaded=1;s->nmissions=2;
   snprintf(s->missions[0].map_name,sizeof s->missions[0].map_name,"ProbeOne");
   snprintf(s->missions[1].map_name,sizeof s->missions[1].map_name,"ProbeTwo");
-  s->scn.nentities=2;s->scn.entities=calloc(2,sizeof *s->scn.entities);CHECK(s->scn.entities);
+  CHECK(!make_entities(&s->scn,2));
   struct swat3_scn_entity *e=&s->scn.entities[0];e->model_idx=-1;
   kv(e,"classname","Info_Trigger");kv(e,"State","1");kv(e,"TriggerDelay",".1");kv(e,"ResetDelay","-1");
   kv(e,"Dialog","HIGHGROUND ALL START_MISSION");kv(e,"DynamicDialog","HIGHGROUND ALL START_MISSION");
@@ -825,11 +901,11 @@ static int test_ambient(const char *dir, struct swat3_vfs *vfs)
   struct swat3_sim *sim=calloc(1,sizeof *sim);CHECK(sim);
   CHECK(!swat3_sim_init(sim,NULL)&&!swat3_sim_load_mission(sim,"synthetic"));
   snprintf(sim->missions[0].map_name,sizeof sim->missions[0].map_name,"MissionA");
-  sim->loaded=1;sim->scn.nentities=1;sim->scn.entities=calloc(1,sizeof *sim->scn.entities);CHECK(sim->scn.entities);
-  struct swat3_scn_entity *e=sim->scn.entities;e->nkv=4;
-  const char *keys[]={"classname","spawnflags","SoundName","origin"};
-  const char *vals[]={"soundent","1","probe","0 0 0"};
-  for(int i=0;i<4;i++){snprintf(e->kv[i].key,sizeof e->kv[i].key,"%s",keys[i]);snprintf(e->kv[i].val,sizeof e->kv[i].val,"%s",vals[i]);}
+  sim->loaded=1;CHECK(!make_entities(&sim->scn,2));
+  sim->scn.nentities=1;
+  struct swat3_scn_entity *e=sim->scn.entities;
+  kv(e,"classname","soundent");kv(e,"spawnflags","1");
+  kv(e,"SoundName","probe");kv(e,"origin","0 0 0");
   sim->sa.cells[0].reverb=0;
   struct swat3_audio *a=swat3_audio_create(vfs);CHECK(a);
   uint64_t before=digest(sim);swat3_audio_update(a,sim,1,0);
@@ -845,21 +921,20 @@ static int test_ambient(const char *dir, struct swat3_vfs *vfs)
   const char *flag_tests[]={"9999999999999999999999999999999","-9999999999999999999999999999999","1junk","garbage","1","1","1"};
   const char *cue_tests[]={"probe","probe","probe","probe","huge","negative","garbage"};
   for(size_t k=0;k<7;k++) {
-    snprintf(e->kv[1].val,sizeof e->kv[1].val,"%s",flag_tests[k]);
-    snprintf(e->kv[2].val,sizeof e->kv[2].val,"%s",cue_tests[k]);
+    kv(e,"spawnflags",flag_tests[k]);
+    kv(e,"SoundName",cue_tests[k]);
     a=swat3_audio_create(vfs);CHECK(a);before=digest(sim);
     swat3_audio_update(a,sim,1,0);swat3_audio_mix(a,lr,65);
     CHECK((lr[0]!=0)==(k==0||k>=4));
     CHECK((lr[128]!=0)==(k==0||k==4));
     CHECK(digest(sim)==before);swat3_audio_destroy(a);
   }
-  snprintf(e->kv[1].val,sizeof e->kv[1].val,"1");
+  kv(e,"spawnflags","1");kv(e,"SoundName","once");
   /* A finishes, then B reuses its slot with the very same PCM and loop flag.
    * A's stale handle must neither stop B out of range nor adopt it on return. */
-  sim->scn.entities=realloc(sim->scn.entities,2*sizeof *e);CHECK(sim->scn.entities);
-  e=sim->scn.entities;sim->scn.nentities=2;e[1]=e[0];
-  for(int i=0;i<2;i++)snprintf(e[i].kv[2].val,sizeof e[i].kv[2].val,"once");
-  snprintf(e[1].kv[3].val,sizeof e[1].kv[3].val,"150 0 0");
+  sim->scn.nentities=2;
+  kv(&e[1],"classname","soundent");kv(&e[1],"spawnflags","1");
+  kv(&e[1],"SoundName","once");kv(&e[1],"origin","150 0 0");
   a=swat3_audio_create(vfs);CHECK(a);
   sim->player.pos.x=0;swat3_audio_update(a,sim,1,0);swat3_audio_mix(a,lr,65);
   CHECK(lr[0]!=0&&lr[128]==0);
@@ -923,7 +998,7 @@ static int test_gamedata(void)
     CHECK(a);
     if (k == 3) swat3_audio_menu(a, 1);
     else {
-      swat3_audio_event(a, kinds[k], sim.player.pos, SWAT3_WPN_M4A1,
+      swat3_audio_event(a, kinds[k], sim.player.pos, sim.weapons.primary,
                          k == 2 ? "Element: fall in" : NULL);
       swat3_audio_update(a, &sim, 1, 0);
     }
@@ -939,6 +1014,74 @@ static int test_gamedata(void)
   }
   swat3_sim_shutdown(&sim);
   swat3_vfs_destroy(v);
+  return 0;
+}
+
+static int check_catalog_text(struct swat3_vfs *v, const struct swat3_sim *s)
+{
+  uint8_t *data;
+  size_t len;
+  struct swat3_dat_table maps;
+  struct swat3_shell_strings strings, menus;
+  CHECK(!swat3_vfs_slurp(v, "SWATDATA/Data/Global/maps.dat", &data, &len));
+  CHECK(!swat3_fmt_parse_dat((const char *)data, len, &maps));
+  free(data);
+  CHECK(!swat3_vfs_slurp(v, "strings.dat", &data, &len));
+  CHECK(!swat3_fmt_parse_shell_strings((const char *)data, len, &strings, NULL));
+  free(data);
+  CHECK(!swat3_vfs_slurp(v, "SWATDATA/Data/Global/MenuStrings.dat", &data, &len));
+  CHECK(!swat3_fmt_parse_shell_strings((const char *)data, len, &menus, NULL));
+  free(data);
+
+  size_t core = 0, archived = 0;
+  for (size_t i = 0; i < s->nmissions; i++) {
+    const struct swat3_mission_entry *m = &s->missions[i];
+    const char *title = NULL, *brief = NULL, *bitmap = NULL;
+    struct swat3_mission_text local = {0};
+    for (size_t r = 0; r < maps.nrows; r++) {
+      const struct swat3_dat_row *row = &maps.rows[r];
+      if (strcasecmp(row->block, "Maps") || row->ncols < 11 ||
+          strcasecmp(row->cols[0], m->map_name))
+        continue;
+      const struct swat3_shell_string *entry = swat3_shell_find_string(&strings, row->cols[9]);
+      CHECK(entry && strlen(m->map_name) == 8);
+      title = entry->value;
+      bitmap = row->cols[10];
+      char key[] = "MissionInfoA";
+      key[sizeof key - 2] = m->map_name[7];
+      entry = swat3_shell_find_string(&menus, key);
+      CHECK(entry);
+      brief = entry->value;
+      core++;
+      break;
+    }
+    if (!brief) {
+      CHECK(!swat3_vfs_slurp_mission(v, m->map_name, "data/missioninfo.dat", &data, &len));
+      CHECK(!swat3_fmt_parse_mission_text((const char *)data, len, SWAT3_MISSION_INFO, &local, NULL));
+      free(data);
+      for (size_t r = 0; r < local.nrows; r++) {
+        const char *const *fields = &local.fields[local.rows[r].first_field];
+        if (!strcasecmp(fields[0], "ShortName")) title = fields[1];
+        if (!strcasecmp(fields[0], "[FullDesc]")) brief = fields[1];
+        if (!strcasecmp(fields[0], "Estab_Bmp")) bitmap = fields[1];
+      }
+      archived++;
+    }
+    if (!title || strcmp(m->title, title) || !brief ||
+        !m->briefing || strcmp(m->briefing, brief))
+      fprintf(stderr, "%s: title or briefing differs from the installed data\n", m->map_name);
+    CHECK(title && *title && !strcmp(m->title, title));
+    CHECK(brief && *brief && m->briefing && !strcmp(m->briefing, brief));
+    CHECK(bitmap && *bitmap);
+    char name[sizeof m->estab_bmp];
+    CHECK(snprintf(name, sizeof name, "%s.bmp", bitmap) < (int)sizeof name);
+    CHECK(!strcasecmp(m->estab_bmp, name) && swat3_vfs_has_basename(v, name));
+    swat3_fmt_free_mission_text(&local);
+  }
+  swat3_fmt_free_shell_strings(&menus);
+  swat3_fmt_free_shell_strings(&strings);
+  swat3_fmt_free_dat(&maps);
+  CHECK(core == 17 && archived == 11);
   return 0;
 }
 
@@ -960,8 +1103,14 @@ static int test_mission_cue_coverage(void)
   CHECK(!swat3_vfs_mount_gamedata(v,root)&&!swat3_sim_init(s,v)&&!swat3_sim_load_mission(s,"synthetic"));
   struct swat3_audio *a=swat3_audio_create(v);CHECK(a);
   CHECK(s->nmissions==sizeof expected/sizeof expected[0]);
-  for(size_t i=0;i<s->nmissions;i++) {
-    CHECK(!strcmp(s->missions[i].map_name,expected[i].map));s->current_mission=i;
+  CHECK(s->scenarios.count == 8 && s->campaigns.count == 1 && s->mods.count == 4);
+  CHECK(!check_catalog_text(v, s));
+  for(size_t i=0;i<sizeof expected/sizeof expected[0];i++) {
+    size_t m = 0;
+    while (m < s->nmissions && strcasecmp(s->missions[m].map_name, expected[i].map)) m++;
+    CHECK(m < s->nmissions);
+    CHECK(s->missions[m].training == !strcmp(expected[i].map, "MissionW"));
+    s->current_mission=m;
     uint64_t before=digest(s);swat3_audio_update(a,s,1,0);CHECK(digest(s)==before);
     struct swat3_audio_dialog_stats stats=swat3_audio_dialog_stats(a);
     if(stats.mission_cues!=expected[i].cues)fprintf(stderr,"%s: got %zu cues, expected %zu\n",expected[i].map,stats.mission_cues,expected[i].cues);
@@ -978,6 +1127,7 @@ int main(void)
   char dir[256];
   snprintf(dir, sizeof dir, "%s/swat3_audio_XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : ".");
   CHECK(mkdtemp(dir));
+  CHECK(!test_catalog(dir));
   CHECK(write_wave(dir, "Click", 11025) == 0);
   CHECK(write_wave(dir, "Gunshot_AR15", 22050) == 0);
   CHECK(write_wave(dir, "Gunshot_MP5_SUP", 44100) == 0);
@@ -1016,7 +1166,7 @@ int main(void)
   sim.sa.cells[0].reverb = 0.0f;
   swat3_audio_update(a, &sim, 1, 0);
   uint64_t before = digest(&sim);
-  swat3_audio_event(a, SWAT3_SA_GUNSHOT_SUPPRESSED, sim.player.pos, SWAT3_WPN_MP5SD, NULL);
+  swat3_audio_event(a, SWAT3_SA_GUNSHOT_SUPPRESSED, sim.player.pos, swat3_weapon_find(&sim.weapons,"mp5s"), NULL);
   swat3_audio_update(a, &sim, 1, 0);
   swat3_audio_mix(a, lr, 64);
   CHECK(lr[0] != 0 && lr[31 * 2] != 0 && lr[32 * 2] == 0); /* Downsampling. */
