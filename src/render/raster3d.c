@@ -686,13 +686,15 @@ void swat3_canvas_draw_scn(struct swat3_canvas *c,
   }
 }
 
-void swat3_canvas_draw_gsm_world(struct swat3_canvas *c,
-                                 const struct swat3_camera *cam,
-                                 const struct swat3_gsm *gsm,
-                                 struct swat3_vec3 foot_pos,
-                                 float yaw_rad, float scale_y,
-                                 uint32_t tint_rgba,
-                                 struct swat3_tex_cache *tc)
+void swat3_canvas_draw_gsm_world_skinned(struct swat3_canvas *c,
+                                         const struct swat3_camera *cam,
+                                         const struct swat3_gsm *gsm,
+                                         struct swat3_vec3 foot_pos,
+                                         float yaw_rad, float scale_y,
+                                         uint32_t tint_rgba,
+                                         struct swat3_tex_cache *tc,
+                                         swat3_gsm_tex_resolve_fn resolve_tex,
+                                         void *resolve_user)
 {
   if (!c || !cam || !gsm || !gsm->pos || !gsm->tris)
     return;
@@ -705,20 +707,19 @@ void swat3_canvas_draw_gsm_world(struct swat3_canvas *c,
   float tg = (float)((tint_rgba >> 16) & 0xffu) / 255.0f;
   float tb = (float)((tint_rgba >> 8)  & 0xffu) / 255.0f;
 
+  float cx_m = 0.5f * (gsm->bmin.x + gsm->bmax.x);
+  float cz_m = 0.5f * (gsm->bmin.z + gsm->bmax.z);
+  uint8_t mat_ready[64] = { 0 };
+  const struct swat3_image *mat_tex[64] = { 0 };
+
   for (uint32_t t = 0; t < gsm->ntris; t++) {
     const struct swat3_gsm_tri *tri = &gsm->tris[t];
-    const struct swat3_image *tex = NULL;
-    if (tc && tri->mat_id < gsm->ntex && gsm->tex_names[tri->mat_id][0])
-      tex = swat3_tex_cache_get(tc, gsm->tex_names[tri->mat_id], 0);
-
     uint16_t cs[3] = { tri->c0, tri->c1, tri->c2 };
     struct cvtx cv[3];
     int front = 0;
     for (int k = 0; k < 3; k++) {
       const struct swat3_gsm_corner *cor = &gsm->corners[cs[k]];
       struct swat3_vec3 gp = gsm->pos[cor->pos_idx];
-      float cx_m = 0.5f * (gsm->bmin.x + gsm->bmax.x);
-      float cz_m = 0.5f * (gsm->bmin.z + gsm->bmax.z);
       float lat = gp.x - cx_m;
       float fwd = -(gp.z - cz_m);
       float up  = (gp.y - gsm->bmin.y) * scale_y;
@@ -746,9 +747,39 @@ void swat3_canvas_draw_gsm_world(struct swat3_canvas *c,
       cv[k].g = shade * tg;
       cv[k].b = shade * tb;
     }
-    if (front)
-      draw_cam_poly(c, &cb, cv, 3, tex, NULL);
+    if (!front)
+      continue;
+
+    const struct swat3_image *tex = NULL;
+    uint32_t mid = (uint32_t)tri->mat_id;
+    if (tc && mid < 64u && mid < gsm->ntex && gsm->tex_names[mid][0]) {
+      if (!mat_ready[mid]) {
+        const char *tname = gsm->tex_names[mid];
+        char resolved_buf[128];
+        if (resolve_tex) {
+          const char *r = resolve_tex(tname, resolved_buf, sizeof resolved_buf, resolve_user);
+          if (r && *r)
+            tname = r;
+        }
+        mat_tex[mid] = swat3_tex_cache_get(tc, tname, 0);
+        mat_ready[mid] = 1;
+      }
+      tex = mat_tex[mid];
+    }
+    draw_cam_poly(c, &cb, cv, 3, tex, NULL);
   }
+}
+
+void swat3_canvas_draw_gsm_world(struct swat3_canvas *c,
+                                 const struct swat3_camera *cam,
+                                 const struct swat3_gsm *gsm,
+                                 struct swat3_vec3 foot_pos,
+                                 float yaw_rad, float scale_y,
+                                 uint32_t tint_rgba,
+                                 struct swat3_tex_cache *tc)
+{
+  swat3_canvas_draw_gsm_world_skinned(c, cam, gsm, foot_pos, yaw_rad, scale_y,
+                                      tint_rgba, tc, NULL, NULL);
 }
 
 void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
@@ -991,13 +1022,164 @@ static const uint8_t font8x8[95][8] = {
   {0x76,0xdc,0x00,0x00,0x00,0x00,0x00,0x00}  /* '~' */
 };
 
+enum glyph_accent {
+  ACC_NONE = 0,
+  ACC_GRAVE,
+  ACC_ACUTE,
+  ACC_CIRC,
+  ACC_TILDE,
+  ACC_UML,
+  ACC_RING,
+  ACC_CARON,
+  ACC_CEDILLA,
+  ACC_SLASH
+};
+
+static const uint8_t *cp1252_base_rows(unsigned char uc, uint8_t out[8],
+                                       enum glyph_accent *acc, int *upper)
+{
+  *acc = ACC_NONE;
+  *upper = 0;
+  char base = '\0';
+  switch (uc) {
+  case 0x8A: base = 'S'; *acc = ACC_CARON; *upper = 1; break;
+  case 0x8C: { static const uint8_t g[8]={0x7e,0xc8,0xc8,0xfc,0xc8,0xc8,0x7e,0x00}; return g; }
+  case 0x8E: base = 'Z'; *acc = ACC_CARON; *upper = 1; break;
+  case 0x91: case 0x92: return font8x8['\'' - 32];
+  case 0x93: case 0x94: return font8x8['"' - 32];
+  case 0x96: case 0x97: return font8x8['-' - 32];
+  case 0x9A: base = 's'; *acc = ACC_CARON; break;
+  case 0x9C: { static const uint8_t g[8]={0x00,0x00,0xec,0xaa,0xbe,0xa8,0xee,0x00}; return g; }
+  case 0x9E: base = 'z'; *acc = ACC_CARON; break;
+  case 0x9F: base = 'Y'; *acc = ACC_UML; *upper = 1; break;
+  case 0xA0: return font8x8[0];
+  case 0xA1: { static const uint8_t g[8]={0x18,0x00,0x18,0x18,0x3c,0x3c,0x18,0x00}; return g; }
+  case 0xAB: { static const uint8_t g[8]={0x00,0x33,0x66,0xcc,0x66,0x33,0x00,0x00}; return g; }
+  case 0xB0: { static const uint8_t g[8]={0x38,0x44,0x44,0x38,0x00,0x00,0x00,0x00}; return g; }
+  case 0xB1: { static const uint8_t g[8]={0x18,0x18,0x7e,0x18,0x18,0x00,0x7e,0x00}; return g; }
+  case 0xB7: { static const uint8_t g[8]={0x00,0x00,0x00,0x18,0x18,0x00,0x00,0x00}; return g; }
+  case 0xBB: { static const uint8_t g[8]={0x00,0xcc,0x66,0x33,0x66,0xcc,0x00,0x00}; return g; }
+  case 0xBF: { static const uint8_t g[8]={0x18,0x00,0x18,0x18,0x30,0xc6,0x7c,0x00}; return g; }
+  case 0xC0: base = 'A'; *acc = ACC_GRAVE; *upper = 1; break;
+  case 0xC1: base = 'A'; *acc = ACC_ACUTE; *upper = 1; break;
+  case 0xC2: base = 'A'; *acc = ACC_CIRC;  *upper = 1; break;
+  case 0xC3: base = 'A'; *acc = ACC_TILDE; *upper = 1; break;
+  case 0xC4: base = 'A'; *acc = ACC_UML;   *upper = 1; break;
+  case 0xC5: base = 'A'; *acc = ACC_RING;  *upper = 1; break;
+  case 0xC6: { static const uint8_t g[8]={0x3e,0x68,0xc8,0xfe,0xc8,0xc8,0xce,0x00}; return g; }
+  case 0xC7: base = 'C'; *acc = ACC_CEDILLA; *upper = 1; break;
+  case 0xC8: base = 'E'; *acc = ACC_GRAVE; *upper = 1; break;
+  case 0xC9: base = 'E'; *acc = ACC_ACUTE; *upper = 1; break;
+  case 0xCA: base = 'E'; *acc = ACC_CIRC;  *upper = 1; break;
+  case 0xCB: base = 'E'; *acc = ACC_UML;   *upper = 1; break;
+  case 0xCC: base = 'I'; *acc = ACC_GRAVE; *upper = 1; break;
+  case 0xCD: base = 'I'; *acc = ACC_ACUTE; *upper = 1; break;
+  case 0xCE: base = 'I'; *acc = ACC_CIRC;  *upper = 1; break;
+  case 0xCF: base = 'I'; *acc = ACC_UML;   *upper = 1; break;
+  case 0xD0: { static const uint8_t g[8]={0xf8,0x6c,0x66,0xf6,0x66,0x6c,0xf8,0x00}; return g; }
+  case 0xD1: base = 'N'; *acc = ACC_TILDE; *upper = 1; break;
+  case 0xD2: base = 'O'; *acc = ACC_GRAVE; *upper = 1; break;
+  case 0xD3: base = 'O'; *acc = ACC_ACUTE; *upper = 1; break;
+  case 0xD4: base = 'O'; *acc = ACC_CIRC;  *upper = 1; break;
+  case 0xD5: base = 'O'; *acc = ACC_TILDE; *upper = 1; break;
+  case 0xD6: base = 'O'; *acc = ACC_UML;   *upper = 1; break;
+  case 0xD7: { static const uint8_t g[8]={0x00,0x42,0x24,0x18,0x18,0x24,0x42,0x00}; return g; }
+  case 0xD8: base = 'O'; *acc = ACC_SLASH; *upper = 1; break;
+  case 0xD9: base = 'U'; *acc = ACC_GRAVE; *upper = 1; break;
+  case 0xDA: base = 'U'; *acc = ACC_ACUTE; *upper = 1; break;
+  case 0xDB: base = 'U'; *acc = ACC_CIRC;  *upper = 1; break;
+  case 0xDC: base = 'U'; *acc = ACC_UML;   *upper = 1; break;
+  case 0xDD: base = 'Y'; *acc = ACC_ACUTE; *upper = 1; break;
+  case 0xDE: { static const uint8_t g[8]={0xc0,0xf8,0xcc,0xcc,0xf8,0xc0,0xc0,0x00}; return g; }
+  case 0xDF: { static const uint8_t g[8]={0x3c,0x66,0x66,0x7c,0x66,0x66,0xdc,0x00}; return g; }
+  case 0xE0: base = 'a'; *acc = ACC_GRAVE; break;
+  case 0xE1: base = 'a'; *acc = ACC_ACUTE; break;
+  case 0xE2: base = 'a'; *acc = ACC_CIRC;  break;
+  case 0xE3: base = 'a'; *acc = ACC_TILDE; break;
+  case 0xE4: base = 'a'; *acc = ACC_UML;   break;
+  case 0xE5: base = 'a'; *acc = ACC_RING;  break;
+  case 0xE6: { static const uint8_t g[8]={0x00,0x00,0x7c,0x16,0x7e,0xd8,0x7e,0x00}; return g; }
+  case 0xE7: base = 'c'; *acc = ACC_CEDILLA; break;
+  case 0xE8: base = 'e'; *acc = ACC_GRAVE; break;
+  case 0xE9: base = 'e'; *acc = ACC_ACUTE; break;
+  case 0xEA: base = 'e'; *acc = ACC_CIRC;  break;
+  case 0xEB: base = 'e'; *acc = ACC_UML;   break;
+  case 0xEC: base = 'i'; *acc = ACC_GRAVE; break;
+  case 0xED: base = 'i'; *acc = ACC_ACUTE; break;
+  case 0xEE: base = 'i'; *acc = ACC_CIRC;  break;
+  case 0xEF: base = 'i'; *acc = ACC_UML;   break;
+  case 0xF0: { static const uint8_t g[8]={0x70,0x2c,0x18,0x7c,0xc6,0xc6,0x7c,0x00}; return g; }
+  case 0xF1: base = 'n'; *acc = ACC_TILDE; break;
+  case 0xF2: base = 'o'; *acc = ACC_GRAVE; break;
+  case 0xF3: base = 'o'; *acc = ACC_ACUTE; break;
+  case 0xF4: base = 'o'; *acc = ACC_CIRC;  break;
+  case 0xF5: base = 'o'; *acc = ACC_TILDE; break;
+  case 0xF6: base = 'o'; *acc = ACC_UML;   break;
+  case 0xF7: { static const uint8_t g[8]={0x00,0x18,0x00,0x7e,0x00,0x18,0x00,0x00}; return g; }
+  case 0xF8: base = 'o'; *acc = ACC_SLASH; break;
+  case 0xF9: base = 'u'; *acc = ACC_GRAVE; break;
+  case 0xFA: base = 'u'; *acc = ACC_ACUTE; break;
+  case 0xFB: base = 'u'; *acc = ACC_CIRC;  break;
+  case 0xFC: base = 'u'; *acc = ACC_UML;   break;
+  case 0xFD: base = 'y'; *acc = ACC_ACUTE; break;
+  case 0xFE: { static const uint8_t g[8]={0xe0,0x60,0x7c,0x66,0x66,0x7c,0x60,0xf0}; return g; }
+  case 0xFF: base = 'y'; *acc = ACC_UML;   break;
+  default: { static const uint8_t notdef[8]={0x7e,0x42,0x42,0x42,0x42,0x42,0x7e,0x00}; return notdef; }
+  }
+  const uint8_t *b = font8x8[(unsigned char)base - 32];
+  if (*upper && *acc != ACC_CEDILLA && *acc != ACC_SLASH) {
+    out[0] = 0; out[1] = 0;
+    out[2] = b[0]; out[3] = b[1]; out[4] = b[3]; out[5] = b[5]; out[6] = b[6];
+    out[7] = 0;
+  } else {
+    memcpy(out, b, 8);
+    if (base == 'i')
+      out[0] = 0;
+  }
+  return out;
+}
+
+static const uint8_t *resolve_glyph_rows(unsigned char uc, uint8_t scratch[8])
+{
+  if (uc >= 32u && uc <= 126u)
+    return font8x8[uc - 32u];
+  enum glyph_accent acc = ACC_NONE;
+  int upper = 0;
+  const uint8_t *r = cp1252_base_rows(uc, scratch, &acc, &upper);
+  if (r != scratch)
+    return r;
+  switch (acc) {
+  case ACC_GRAVE:   scratch[0] = 0x30; scratch[1] = 0x18; break;
+  case ACC_ACUTE:   scratch[0] = 0x0c; scratch[1] = 0x18; break;
+  case ACC_CIRC:    scratch[0] = 0x18; scratch[1] = 0x3c; break;
+  case ACC_TILDE:   scratch[0] = 0x76; scratch[1] = 0xdc; break;
+  case ACC_UML:     scratch[0] = 0x66; scratch[1] = 0x00; break;
+  case ACC_RING:    scratch[0] = 0x18; scratch[1] = 0x24; break;
+  case ACC_CARON:   scratch[0] = 0x6c; scratch[1] = 0x38; break;
+  case ACC_CEDILLA: scratch[6] |= 0x18; scratch[7] = 0x30; break;
+  case ACC_SLASH:
+    if (upper) {
+      scratch[0] |= 0x06; scratch[1] |= 0x0c; scratch[2] |= 0x18;
+      scratch[3] |= 0x30; scratch[4] |= 0x60; scratch[5] |= 0xc0;
+      scratch[6] |= 0x80;
+    } else {
+      scratch[1] |= 0x06; scratch[2] |= 0x0c; scratch[3] |= 0x18;
+      scratch[4] |= 0x30; scratch[5] |= 0x60; scratch[6] |= 0xc0;
+    }
+    break;
+  default: break;
+  }
+  return scratch;
+}
+
 static void draw_glyph(struct swat3_canvas *c, int x, int y, int s,
                        uint32_t col, char ch)
 {
-  int idx = (unsigned char)ch - 32;
-  if (idx < 0 || idx >= 95)
-    idx = 0;
-  const uint8_t *rows = font8x8[idx];
+  unsigned char uc = (unsigned char)ch;
+  if (uc < 32u || uc == 127u)
+    return;
+  uint8_t scratch[8];
+  const uint8_t *rows = resolve_glyph_rows(uc, scratch);
   for (int ry = 0; ry < 8; ry++) {
     uint8_t bits = rows[ry];
     if (!bits)

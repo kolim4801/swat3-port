@@ -130,6 +130,18 @@ static void replay_script(uint64_t t)
   swat3_input_set_assist_target(tgt);
 }
 
+static void sync_text_input(const struct app *a)
+{
+  SDL_bool want = (a->has_game && a->ui.screen == SWAT3_UI_EDIT_OFFICER)
+                ? SDL_TRUE : SDL_FALSE;
+  if (SDL_IsTextInputActive() != want) {
+    if (want)
+      SDL_StartTextInput();
+    else
+      SDL_StopTextInput();
+  }
+}
+
 static void on_sdl_event(void *ctx, const void *sdl_ev)
 {
   struct app *a = ctx;
@@ -145,11 +157,20 @@ static void on_sdl_event(void *ctx, const void *sdl_ev)
   int consumed = shell;
   int activate = 0;
 
-  if (e->type == SDL_KEYDOWN && !e->key.repeat) {
+  if (e->type == SDL_KEYDOWN &&
+      (!e->key.repeat ||
+       (a->ui.screen == SWAT3_UI_EDIT_OFFICER &&
+        (e->key.keysym.scancode == SDL_SCANCODE_BACKSPACE ||
+         e->key.keysym.scancode == SDL_SCANCODE_DELETE)))) {
     a->pending_ext_actions |=
         swat3_ui_key_nav(&a->ui, &a->sim, &a->st, (int)e->key.keysym.scancode);
     activate = e->key.keysym.scancode == SDL_SCANCODE_RETURN;
     a->dirty = 1;
+  } else if (e->type == SDL_TEXTINPUT) {
+    if (swat3_ui_text_input(&a->ui, e->text.text)) {
+      consumed = 1;
+      a->dirty = 1;
+    }
   } else if (e->type == SDL_CONTROLLERBUTTONDOWN) {
     uint32_t actions = 0;
     consumed = swat3_ui_pad_nav(&a->ui, &a->sim, &a->st, e->cbutton.button, &actions);
@@ -184,6 +205,7 @@ static void on_sdl_event(void *ctx, const void *sdl_ev)
     a->pending_ext_actions = 0;
   }
   swat3_input_set_settings(&a->st);
+  sync_text_input(a);
   if (a->ui.screen == SWAT3_UI_QUIT_REQUESTED) {
     SDL_Event qe;
     SDL_zero(qe);
@@ -658,6 +680,7 @@ int main(int argc, char **argv)
     swat3_platform_shutdown();
     return 1;
   }
+  sync_text_input(&a);
 
   a.ren = swat3_renderer_create(path, swat3_platform_window(),
                                 (unsigned)a.st.window_w, (unsigned)a.st.window_h);

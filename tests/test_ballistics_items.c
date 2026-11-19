@@ -1734,11 +1734,13 @@ static int test_items_review_regressions(void)
 
   /* 39. Late-join import_snapshot replays disarmed_devices onto scene_sink */
   {
+    struct swat3_vfs *v_trig = swat3_vfs_create();
     struct swat3_sim *sb4 = calloc(1, sizeof *sb4);
-    CHECK(sb4 && swat3_sim_init(sb4, NULL) == 0);
+    CHECK(v_trig && sb4 && swat3_sim_init(sb4, v_trig) == 0);
     struct swat3_sim_snapshot snap;
     swat3_sim_export_snapshot(sim, &snap);
-    snap.map_name[0] = '\0';
+    snprintf(snap.map_name, sizeof snap.map_name, "trig_test.scn");
+    snap.mission_signature = 0ULL;
     snap.disarmed_devices = 1ULL;
 
     struct trig_ready_rec sr = { 1, 0u, 0u };
@@ -1754,6 +1756,7 @@ static int test_items_review_regressions(void)
     sub.bmin = (struct swat3_vec3){ 25.f, 30.f, -5.f };
     sub.bmax = (struct swat3_vec3){ 35.f, 45.f,  5.f };
     sb4->loaded = 1;
+    snprintf(sb4->loaded_map, sizeof sb4->loaded_map, "trig_test.scn");
     sb4->scn.nentities = 1; sb4->scn.entities = &ent;
     sb4->scn.nsubmodels = 1; sb4->scn.submodels = &sub;
     sb4->scene_sink = test_scene_ready_sink;
@@ -1763,9 +1766,11 @@ static int test_items_review_regressions(void)
     CHECK((sr.mask & 32u) != 0u && (sb4->disarmed_devices & 1ULL) != 0ULL);
     memset(&sb4->scn, 0, sizeof sb4->scn);
     sb4->loaded = 2;
+    sb4->loaded_map[0] = '\0';
     sb4->scene_sink = NULL; sb4->scene_ready = NULL; sb4->scene_ctx = NULL;
     swat3_sim_shutdown(sb4);
     free(sb4);
+    swat3_vfs_destroy(v_trig);
   }
 
   /* 40. Legacy flashbang < 8" from wall does not detonate on far side */

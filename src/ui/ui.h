@@ -21,6 +21,9 @@ enum swat3_ui_screen {
   SWAT3_UI_DEBRIEF,
   SWAT3_UI_MULTIPLAYER,
   SWAT3_UI_OPTIONS,
+  SWAT3_UI_ROSTER,
+  SWAT3_UI_EDIT_OFFICER,
+  SWAT3_UI_CONFIRM_DEL_OFFICER,
   SWAT3_UI_MOVIE_UNAVAILABLE,
   SWAT3_UI_QUIT_REQUESTED
 };
@@ -52,7 +55,18 @@ struct swat3_ui {
   char radio_caption[512]; /* Spoken asset text; presentation-only lifetime. */
   int last_w, last_h;
   int nbtns;
+  enum swat3_ui_screen btns_screen;
   struct swat3_ui_btn btns[16];
+  enum swat3_ui_screen roster_return;
+  int roster_slot; /* 0..4: Lead, Red 1, Red 2, Blue 1, Blue 2 */
+  int edit_officer_id;
+  int edit_field;  /* 0 = last, 1 = first, 2 = nick */
+  int edit_years;
+  int edit_race_idx;
+  uint8_t edit_can_combine;
+  char edit_first[21];
+  char edit_last[21];
+  char edit_nick[33];
   /* Render history only; never enters sim state or lockstep inputs. */
   uint64_t anim_tick;
   uint64_t anim_command_generation;
@@ -88,6 +102,11 @@ int swat3_ui_pointer_tap(struct swat3_ui *ui, struct swat3_sim *sim,
  * into the deterministic lockstep input stream (never mutates sim directly!). */
 uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
                           struct swat3_settings *settings, int scancode);
+
+/* Appends layout-resolved UTF-8 text (e.g. from SDL_TEXTINPUT) into the active
+ * SWAT3_UI_EDIT_OFFICER field as single-byte Windows-1252, preserving user case.
+ * Returns 1 when SWAT3_UI_EDIT_OFFICER consumes the input, 0 otherwise. */
+int swat3_ui_text_input(struct swat3_ui *ui, const char *utf8_text);
 
 void swat3_ui_render(struct swat3_ui *ui, const struct swat3_sim *sim,
                      const struct swat3_settings *settings,

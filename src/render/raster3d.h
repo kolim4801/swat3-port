@@ -75,6 +75,20 @@ void swat3_canvas_draw_scn(struct swat3_canvas *c,
                            const struct swat3_submodel_xfm *sub_xfms,
                            struct swat3_tex_cache *tc);
 
+typedef const char *(*swat3_gsm_tex_resolve_fn)(const char *base_tex,
+                                                char *scratch, size_t scratch_sz,
+                                                void *user);
+
+void swat3_canvas_draw_gsm_world_skinned(struct swat3_canvas *c,
+                                         const struct swat3_camera *cam,
+                                         const struct swat3_gsm *gsm,
+                                         struct swat3_vec3 foot_pos,
+                                         float yaw_rad, float scale_y,
+                                         uint32_t tint_rgba,
+                                         struct swat3_tex_cache *tc,
+                                         swat3_gsm_tex_resolve_fn resolve_tex,
+                                         void *resolve_user);
+
 void swat3_canvas_draw_gsm_world(struct swat3_canvas *c,
                                  const struct swat3_camera *cam,
                                  const struct swat3_gsm *gsm,

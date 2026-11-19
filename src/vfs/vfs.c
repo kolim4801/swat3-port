@@ -882,6 +882,40 @@ int swat3_vfs_slurp_mission(struct swat3_vfs *v, const char *map,
   return -1;
 }
 
+int swat3_vfs_slurp_mission_loose(struct swat3_vfs *v, const char *map,
+                                  const char *vpath, uint8_t **out_buf,
+                                  size_t *out_len)
+{
+  if (!v || !map || !*map || !vpath || !out_buf || !out_len)
+    return -1;
+  if (swat3_vfs_slurp_mission(v, map, vpath, out_buf, out_len) == 0)
+    return 0;
+  char archive[160], want[160], root[1024], name[160];
+  snprintf(name, sizeof name, "%s.zip", map);
+  norm_path(archive, sizeof archive, name, strlen(name));
+  norm_path(want, sizeof want, vpath, strlen(vpath));
+  if (!want[0])
+    return -1;
+  for (size_t mi = v->nmounts; mi > 0; mi--) {
+    struct vfs_mount *m = &v->mounts[mi - 1];
+    if (m->kind == MOUNT_DIR) {
+      if (slurp_loose_ci(m->root, want, out_buf, out_len) == 0)
+        return 0;
+    } else {
+      norm_path(root, sizeof root, m->root, strlen(m->root));
+      const char *bp = base_part(root);
+      size_t bl = strlen(bp);
+      int is_zip = (bl >= 4 && strcmp(bp + bl - 4, ".zip") == 0);
+      if (is_zip && strcmp(bp, archive) != 0)
+        continue;
+      for (size_t ei = m->nentries; ei > 0; ei--)
+        if (strcmp(m->entries[ei - 1].path, want) == 0)
+          return extract_zip_entry(m, &m->entries[ei - 1], out_buf, out_len);
+    }
+  }
+  return -1;
+}
+
 static int try_basename_once(struct swat3_vfs *v, const char *wbase,
                              uint8_t **out_buf, size_t *out_len)
 {

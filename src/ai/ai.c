@@ -483,7 +483,12 @@ void swat3_ai_step(struct swat3_sim *sim)
         float aim_d = dist_xz(off->pos, s->pos);
         float aim_pitch = (aim_d > 1.0f) ? atan2f((s->pos.y + 44.0f) - o_eye.y, aim_d) : 0.0f;
         off->pitch_rad = aim_pitch;
-        off->fire_cooldown = 18 + (18 * (int)off->inj.arm_injury * 60) / 10000;
+        int marks = (sim->roster.officers && off->officer_id >= 1 &&
+                     off->officer_id < SWAT3_ROSTER_COUNT)
+                    ? (int)sim->roster.officers[off->officer_id].marksmanship : 10;
+        if (marks < 0) marks = 0; else if (marks > 10) marks = 10;
+        int base_cd = 75 - (57 * marks) / 10;
+        off->fire_cooldown = base_cd + (base_cd * (int)off->inj.arm_injury * 60) / 10000;
         emit_ai_gunshot(sim, off->kit.active_wpn, off->pos);
         const struct swat3_weapon *og = swat3_weapon_get(&sim->weapons, off->kit.active_wpn);
         enum swat3_npc_state prev_st = s->state;

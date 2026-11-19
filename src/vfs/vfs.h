@@ -51,6 +51,12 @@ int swat3_vfs_slurp(struct swat3_vfs *v, const char *vpath,
 /* Resolve repeated data/mission*.dat names only inside <map>.zip. */
 int swat3_vfs_slurp_mission(struct swat3_vfs *v, const char *map,
                             const char *vpath, uint8_t **out_buf, size_t *out_len);
+/* Like swat3_vfs_slurp_mission, but if <map>.zip has no match, also checks
+ * loose directory mounts and non-.zip (.res) archives while still skipping
+ * other <other>.zip mission archives. */
+int swat3_vfs_slurp_mission_loose(struct swat3_vfs *v, const char *map,
+                                  const char *vpath, uint8_t **out_buf,
+                                  size_t *out_len);
 
 /* Look up by basename (e.g. "a_kitstucco.bmp" or "missiona.scn"), optionally
  * matching extension-insensitively when vbase has no extension (tries .bmp,

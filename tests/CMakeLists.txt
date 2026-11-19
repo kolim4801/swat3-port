@@ -173,6 +173,15 @@ set_tests_properties(ballistics_items PROPERTIES ENVIRONMENT "TMPDIR=${CMAKE_BIN
 add_test(NAME ballistics_items_owner COMMAND test_ballistics_items --owner)
 set_tests_properties(ballistics_items_owner PROPERTIES SKIP_RETURN_CODE 77)
 
+add_executable(test_roster_camo test_roster_camo.c)
+target_include_directories(test_roster_camo PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_roster_camo PRIVATE
+  swat3_ui swat3_sim swat3_ai swat3_sa swat3_render swat3_fmt swat3_vfs swat3_input swat3_core PkgConfig::SDL2 m)
+add_test(NAME roster_camo COMMAND test_roster_camo)
+set_tests_properties(roster_camo PROPERTIES ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+add_test(NAME roster_camo_owner COMMAND test_roster_camo --owner)
+set_tests_properties(roster_camo_owner PROPERTIES SKIP_RETURN_CODE 77)
+
 # Detect the developer's private install; CI without assets still reports skips.
 set(SWAT3_TEST_GAMEDATA "$ENV{SWAT3_TEST_GAMEDATA}" CACHE PATH "Private GOG install for integration tests")
 if(NOT SWAT3_TEST_GAMEDATA AND EXISTS "$ENV{HOME}/.local/share/swat3port/gamedata/Swatdata.res")
@@ -181,6 +190,6 @@ endif()
 if(SWAT3_TEST_GAMEDATA)
   set_tests_properties(audio PROPERTIES
     ENVIRONMENT "SDL_AUDIODRIVER=dummy;SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
-  set_tests_properties(raster_missions characters mission_fmt_owner shell_fmt_owner tactical_fmt_owner weapons_owner ballistics_items_owner PROPERTIES
+  set_tests_properties(raster_missions characters mission_fmt_owner shell_fmt_owner tactical_fmt_owner weapons_owner ballistics_items_owner roster_camo_owner PROPERTIES
     ENVIRONMENT "SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
 endif()

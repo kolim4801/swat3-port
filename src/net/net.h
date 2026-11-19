@@ -14,7 +14,7 @@ const char *swat3_net_component(void);
 #define SWAT3_NET_DEFAULT_PORT 27960
 #define SWAT3_NET_LAN_PORT     27963
 #define SWAT3_NET_MAX_PLAYERS  10
-#define SWAT3_NET_MAX_SNAP     (36u * 1024u)
+#define SWAT3_NET_MAX_SNAP     (48u * 1024u)
 
 enum swat3_net_mode {
   SWAT3_NET_OFF = 0,

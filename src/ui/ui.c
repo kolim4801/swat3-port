@@ -21,6 +21,7 @@ void swat3_ui_init(struct swat3_ui *ui)
     return;
   memset(ui, 0, sizeof *ui);
   ui->screen = SWAT3_UI_MAIN_MENU;
+  ui->roster_return = SWAT3_UI_ARMORY;
   ui->chosen_primary = SWAT3_NO_WEAPON;
   ui->chosen_sidearm = SWAT3_NO_WEAPON;
   ui->chosen_roe = SWAT3_ROE_STEALTH;
@@ -29,6 +30,262 @@ void swat3_ui_init(struct swat3_ui *ui)
   ui->mp_port = 27960;
   snprintf(ui->mp_status, sizeof ui->mp_status,
            "Self-hosted listen/join ready (TCP :27960 / LAN UDP :27963)");
+}
+
+static char ui_lo(char ch)
+{
+  return (ch >= 'A' && ch <= 'Z') ? (char)(ch + ('a' - 'A')) : ch;
+}
+
+static int ui_ieq(const char *a, const char *b)
+{
+  if (!a || !b)
+    return 0;
+  while (*a && *b) {
+    if (ui_lo(*a) != ui_lo(*b))
+      return 0;
+    a++;
+    b++;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
+static void format_face_bmp(const char *mugshot, char *out, size_t cap)
+{
+  if (!out || cap == 0)
+    return;
+  if (!mugshot || !*mugshot || ui_ieq(mugshot, "default")) {
+    snprintf(out, cap, "FACE01.BMP");
+    return;
+  }
+  if (strchr(mugshot, '.')) {
+    snprintf(out, cap, "%s", mugshot);
+    return;
+  }
+  size_t n = strlen(mugshot);
+  if (n + 5 > cap) n = (cap > 5) ? (cap - 5) : 0;
+  memcpy(out, mugshot, n);
+  memcpy(out + n, ".bmp", 5);
+}
+
+static void armory_face_rect(int c_w, int c_h, int f,
+                             int *fx, int *fy, int *fw, int *fh)
+{
+  int pad = 24;
+  int y0 = c_h / 2 + 10;
+  int fy0 = pad + 48;
+  int max_fh = y0 - fy0 - 6;
+  int h = (max_fh > 64) ? 64 : max_fh;
+  if (h < 16) h = 16;
+  int w = h * 50 / 64;
+  int gap = (c_w >= 640) ? 8 : 4;
+  int max_strip = c_w * 48 / 100 - pad - 14;
+  if (max_strip > 0 && 4 * w + 3 * gap > max_strip) {
+    w = (max_strip - 3 * gap) / 4;
+    if (w < 12) w = 12;
+  }
+  *fx = pad + 14 + f * (w + gap);
+  *fy = fy0;
+  *fw = w;
+  *fh = h;
+}
+
+static int officer_edit_max_years(const struct swat3_sim *sim, int officer_id)
+{
+  int mx = 40;
+  if (sim && officer_id >= 1 && officer_id < SWAT3_ROSTER_COUNT) {
+    int by = sim->roster.base_officers
+           ? (int)sim->roster.base_officers[officer_id].years
+           : (sim->roster.officers ? (int)sim->roster.officers[officer_id].years : 0);
+    if (by > mx)
+      mx = by;
+  }
+  return mx;
+}
+
+static void begin_edit_officer(struct swat3_ui *ui, const struct swat3_sim *sim,
+                               int officer_id)
+{
+  ui->edit_officer_id = officer_id;
+  ui->edit_field = 0;
+  ui->edit_can_combine = 0;
+  ui->edit_first[0] = '\0';
+  ui->edit_last[0] = '\0';
+  ui->edit_nick[0] = '\0';
+  ui->edit_years = 0;
+  ui->edit_race_idx = 0;
+  if (!sim || !sim->roster.officers || officer_id < 1 || officer_id >= SWAT3_ROSTER_COUNT)
+    return;
+  const struct swat3_officer_def *o = &sim->roster.officers[officer_id];
+  snprintf(ui->edit_first, sizeof ui->edit_first, "%s", o->first);
+  snprintf(ui->edit_last, sizeof ui->edit_last, "%s", o->last);
+  snprintf(ui->edit_nick, sizeof ui->edit_nick, "%s", o->nick);
+  ui->edit_years = (int)o->years;
+  size_t rcnt = 0;
+  const char *const *races = swat3_roster_races(&rcnt);
+  for (size_t i = 0; i < rcnt; i++) {
+    if (ui_ieq(o->race, races[i])) {
+      ui->edit_race_idx = (int)i;
+      break;
+    }
+  }
+}
+
+static void edit_backspace(struct swat3_ui *ui)
+{
+  ui->edit_can_combine = 0;
+  char *buf = (ui->edit_field == 1) ? ui->edit_first
+            : (ui->edit_field == 2) ? ui->edit_nick : ui->edit_last;
+  size_t len = strlen(buf);
+  if (len > 0)
+    buf[len - 1] = '\0';
+}
+
+static size_t decode_utf8_cp(const char *s, uint32_t *out_cp)
+{
+  const unsigned char *p = (const unsigned char *)s;
+  if (p[0] < 0x80u) {
+    *out_cp = p[0];
+    return 1u;
+  }
+  if ((p[0] & 0xe0u) == 0xc0u && (p[1] & 0xc0u) == 0x80u) {
+    uint32_t cp = ((uint32_t)(p[0] & 0x1fu) << 6) | (uint32_t)(p[1] & 0x3fu);
+    if (cp >= 0x80u) {
+      *out_cp = cp;
+      return 2u;
+    }
+  } else if ((p[0] & 0xf0u) == 0xe0u &&
+             (p[1] & 0xc0u) == 0x80u && (p[2] & 0xc0u) == 0x80u) {
+    uint32_t cp = ((uint32_t)(p[0] & 0x0fu) << 12) |
+                  ((uint32_t)(p[1] & 0x3fu) << 6) |
+                  (uint32_t)(p[2] & 0x3fu);
+    if (cp >= 0x800u && (cp < 0xd800u || cp > 0xdfffu)) {
+      *out_cp = cp;
+      return 3u;
+    }
+  } else if ((p[0] & 0xf8u) == 0xf0u && (p[1] & 0xc0u) == 0x80u &&
+             (p[2] & 0xc0u) == 0x80u && (p[3] & 0xc0u) == 0x80u) {
+    uint32_t cp = ((uint32_t)(p[0] & 0x07u) << 18) |
+                  ((uint32_t)(p[1] & 0x3fu) << 12) |
+                  ((uint32_t)(p[2] & 0x3fu) << 6) |
+                  (uint32_t)(p[3] & 0x3fu);
+    if (cp >= 0x10000u && cp <= 0x10ffffu) {
+      *out_cp = cp;
+      return 4u;
+    }
+  }
+  *out_cp = 0xfffdu;
+  return 1u;
+}
+
+static unsigned char compose_combining_cp1252(unsigned char prev, uint32_t mark)
+{
+  static const struct {
+    uint16_t mark;
+    unsigned char base;
+    unsigned char composed;
+  } rules[] = {
+    { 0x0300u, 'A', 0xc0u }, { 0x0300u, 'E', 0xc8u }, { 0x0300u, 'I', 0xccu },
+    { 0x0300u, 'O', 0xd2u }, { 0x0300u, 'U', 0xd9u },
+    { 0x0300u, 'a', 0xe0u }, { 0x0300u, 'e', 0xe8u }, { 0x0300u, 'i', 0xecu },
+    { 0x0300u, 'o', 0xf2u }, { 0x0300u, 'u', 0xf9u },
+    { 0x0301u, 'A', 0xc1u }, { 0x0301u, 'E', 0xc9u }, { 0x0301u, 'I', 0xcdu },
+    { 0x0301u, 'O', 0xd3u }, { 0x0301u, 'U', 0xdau }, { 0x0301u, 'Y', 0xddu },
+    { 0x0301u, 'a', 0xe1u }, { 0x0301u, 'e', 0xe9u }, { 0x0301u, 'i', 0xedu },
+    { 0x0301u, 'o', 0xf3u }, { 0x0301u, 'u', 0xfau }, { 0x0301u, 'y', 0xfdu },
+    { 0x0302u, 'A', 0xc2u }, { 0x0302u, 'E', 0xcau }, { 0x0302u, 'I', 0xceu },
+    { 0x0302u, 'O', 0xd4u }, { 0x0302u, 'U', 0xdbu },
+    { 0x0302u, 'a', 0xe2u }, { 0x0302u, 'e', 0xeau }, { 0x0302u, 'i', 0xeeu },
+    { 0x0302u, 'o', 0xf4u }, { 0x0302u, 'u', 0xfbu },
+    { 0x0303u, 'A', 0xc3u }, { 0x0303u, 'N', 0xd1u }, { 0x0303u, 'O', 0xd5u },
+    { 0x0303u, 'a', 0xe3u }, { 0x0303u, 'n', 0xf1u }, { 0x0303u, 'o', 0xf5u },
+    { 0x0308u, 'A', 0xc4u }, { 0x0308u, 'E', 0xcbu }, { 0x0308u, 'I', 0xcfu },
+    { 0x0308u, 'O', 0xd6u }, { 0x0308u, 'U', 0xdcu }, { 0x0308u, 'Y', 0x9fu },
+    { 0x0308u, 'a', 0xe4u }, { 0x0308u, 'e', 0xebu }, { 0x0308u, 'i', 0xefu },
+    { 0x0308u, 'o', 0xf6u }, { 0x0308u, 'u', 0xfcu }, { 0x0308u, 'y', 0xffu },
+    { 0x030au, 'A', 0xc5u }, { 0x030au, 'a', 0xe5u },
+    { 0x030cu, 'S', 0x8au }, { 0x030cu, 'Z', 0x8eu },
+    { 0x030cu, 's', 0x9au }, { 0x030cu, 'z', 0x9eu },
+    { 0x0327u, 'C', 0xc7u }, { 0x0327u, 'c', 0xe7u }
+  };
+  for (size_t i = 0; i < sizeof rules / sizeof rules[0]; i++) {
+    if ((uint32_t)rules[i].mark == mark && rules[i].base == prev)
+      return rules[i].composed;
+  }
+  return 0u;
+}
+
+static unsigned char codepoint_to_cp1252(uint32_t cp)
+{
+  if (cp >= 0x20u && cp <= 0x7eu)
+    return (unsigned char)cp;
+  if (cp == 0x00a0u)
+    return ' ';
+  if (cp == 0x00a1u || cp == 0x00bfu ||
+      (cp >= 0x00c0u && cp <= 0x00d6u) ||
+      (cp >= 0x00d8u && cp <= 0x00f6u) ||
+      (cp >= 0x00f8u && cp <= 0x00ffu))
+    return (unsigned char)cp;
+  static const struct {
+    uint32_t cp;
+    unsigned char ch;
+  } map[] = {
+    { 0x0152u, 0x8cu }, { 0x0153u, 0x9cu }, { 0x0160u, 0x8au },
+    { 0x0161u, 0x9au }, { 0x0178u, 0x9fu }, { 0x017du, 0x8eu },
+    { 0x017eu, 0x9eu }, { 0x2018u, '\'' },  { 0x2019u, '\'' },
+    { 0x201cu, '"' },   { 0x201du, '"' },   { 0x2013u, '-' },
+    { 0x2014u, '-' },
+    { 0x0106u, 'C' },   { 0x0107u, 'c' },   { 0x010cu, 'C' },
+    { 0x010du, 'c' },   { 0x0110u, 'D' },   { 0x0111u, 'd' },
+    { 0x011au, 'E' },   { 0x011bu, 'e' },   { 0x011eu, 'G' },
+    { 0x011fu, 'g' },   { 0x0130u, 'I' },   { 0x0131u, 'i' },
+    { 0x0141u, 'L' },   { 0x0142u, 'l' },   { 0x0143u, 'N' },
+    { 0x0144u, 'n' },   { 0x0158u, 'R' },   { 0x0159u, 'r' },
+    { 0x015au, 'S' },   { 0x015bu, 's' },   { 0x015eu, 'S' },
+    { 0x015fu, 's' },   { 0x016eu, 'U' },   { 0x016fu, 'u' },
+    { 0x0179u, 'Z' },   { 0x017au, 'z' },   { 0x017bu, 'Z' },
+    { 0x017cu, 'z' }
+  };
+  for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) {
+    if (map[i].cp == cp)
+      return map[i].ch;
+  }
+  return 0u;
+}
+
+int swat3_ui_text_input(struct swat3_ui *ui, const char *utf8_text)
+{
+  if (!ui || ui->screen != SWAT3_UI_EDIT_OFFICER)
+    return 0;
+  if (!utf8_text || !*utf8_text)
+    return 1;
+  char *buf = (ui->edit_field == 1) ? ui->edit_first
+            : (ui->edit_field == 2) ? ui->edit_nick : ui->edit_last;
+  size_t max_len = (ui->edit_field == 2) ? 32u : 20u;
+  size_t len = strlen(buf);
+  const char *p = utf8_text;
+  while (*p) {
+    uint32_t cp = 0;
+    p += decode_utf8_cp(p, &cp);
+    if (cp >= 0x0300u && cp <= 0x036fu) {
+      if (ui->edit_can_combine && len > 0) {
+        unsigned char comp = compose_combining_cp1252((unsigned char)buf[len - 1], cp);
+        if (comp)
+          buf[len - 1] = (char)comp;
+      }
+      ui->edit_can_combine = 0;
+      continue;
+    }
+    unsigned char ch = codepoint_to_cp1252(cp);
+    if (ch && len < max_len) {
+      buf[len++] = (char)ch;
+      buf[len] = '\0';
+      ui->edit_can_combine = 1;
+    } else {
+      ui->edit_can_combine = 0;
+    }
+  }
+  return 1;
 }
 
 void swat3_ui_set_net(struct swat3_ui *ui, struct swat3_net *net) { if (ui) ui->net = net; }
@@ -50,6 +307,27 @@ static void add_btn(struct swat3_ui *ui, int id, int x, int y, int w, int h,
   snprintf(b->label, sizeof b->label, "%s", label);
 }
 
+static void draw_text_clipped(struct swat3_canvas *c, int x, int y, int sc,
+                              uint32_t col, int max_px, const char *text)
+{
+  if (!c || !text || !*text || sc <= 0 || max_px < 9 * sc)
+    return;
+  size_t max_chars = (size_t)((max_px - sc) / (8 * sc));
+  if (max_chars == 0)
+    return;
+  size_t len = strlen(text);
+  if (len <= max_chars) {
+    swat3_canvas_draw_text(c, x, y, sc, col, text);
+    return;
+  }
+  char buf[160];
+  if (max_chars >= sizeof buf)
+    max_chars = sizeof buf - 1;
+  memcpy(buf, text, max_chars);
+  buf[max_chars] = '\0';
+  swat3_canvas_draw_text(c, x, y, sc, col, buf);
+}
+
 static void draw_btns(const struct swat3_ui *ui, struct swat3_canvas *c, int sc)
 {
   for (int i = 0; i < ui->nbtns; i++) {
@@ -61,7 +339,8 @@ static void draw_btns(const struct swat3_ui *ui, struct swat3_canvas *c, int sc)
     swat3_canvas_fill_rect(c, b->x, b->y, b->w, b->h, bg);
     swat3_canvas_stroke_rect(c, b->x, b->y, b->w, b->h, br);
     int ty = b->y + (b->h - 8 * sc) / 2;
-    swat3_canvas_draw_text(c, b->x + 12, ty, sc, fg, b->label);
+    int tx_pad = b->w < 170 ? 4 : 8;
+    draw_text_clipped(c, b->x + tx_pad, ty, sc, fg, b->w - tx_pad - 2, b->label);
   }
 }
 
@@ -80,10 +359,12 @@ static int draw_wrapped_text(struct swat3_canvas *c, int x, int y, int max_w,
                               int scale, uint32_t col, const char *txt,
                               int scroll, int visible)
 {
-  if (!txt || max_w < 8 * scale || visible <= 0)
+  if (!txt || max_w < 9 * scale || visible <= 0)
     return 0;
   char line[160];
-  size_t cols = (size_t)(max_w / (8 * scale));
+  size_t cols = (size_t)((max_w - scale) / (8 * scale));
+  if (cols == 0)
+    return 0;
   if (cols >= sizeof line)
     cols = sizeof line - 1;
   int row = 0;
@@ -132,6 +413,24 @@ void swat3_ui_movie_unavailable(struct swat3_ui *ui, const char *name,
   ui->movie_return = return_to;
   ui->screen = SWAT3_UI_MOVIE_UNAVAILABLE;
   ui->selected_idx = ui->nbtns = 0;
+  ui->btns_screen = ui->screen;
+}
+
+static int active_swat_camo_idx(const struct swat3_sim *sim)
+{
+  if (!sim || !sim->roster.camos ||
+      sim->active_camo >= sim->roster.ncamos ||
+      sim->active_camo >= SWAT3_CAMO_NONE ||
+      sim->roster.camos[sim->active_camo].goodguy == 0)
+    return -1;
+  return (int)sim->active_camo;
+}
+
+static const char *active_swat_camo_name(const struct swat3_sim *sim,
+                                         const char *fallback)
+{
+  int idx = active_swat_camo_idx(sim);
+  return idx >= 0 ? sim->roster.camos[idx].name : fallback;
 }
 
 static void activate_btn(struct swat3_ui *ui, struct swat3_sim *sim,
@@ -273,12 +572,90 @@ static void activate_btn(struct swat3_ui *ui, struct swat3_sim *sim,
     }
     break;
 
+  case SWAT3_UI_ROSTER:
+    if (btn_id == 0 && sim && sim->roster.officers) {
+      sim->squad_id = (uint8_t)((sim->squad_id % 6u) + 1u);
+      swat3_roster_select_squad(&sim->roster, sim->squad_id, sim->squad_slots);
+      swat3_sim_sync_roster_selection(sim);
+    } else if (btn_id >= 1 && btn_id <= 5 && sim && sim->roster.officers) {
+      int sl = btn_id - 1;
+      ui->roster_slot = sl;
+      swat3_roster_cycle_slot(&sim->roster, sim->squad_id, sim->squad_slots, sl, 1);
+      swat3_sim_sync_roster_selection(sim);
+    } else if (btn_id == 6 && sim) {
+      int next = swat3_roster_next_good_camo(&sim->roster, (int)sim->active_camo);
+      sim->active_camo = (next >= 0 && next < (int)SWAT3_CAMO_NONE)
+                         ? (uint8_t)next : (uint8_t)SWAT3_CAMO_NONE;
+      swat3_sim_sync_roster_selection(sim);
+    } else if (btn_id == 7) {
+      ui->roster_slot = (ui->roster_slot + 1) % 5;
+    } else if (btn_id == 8 && sim && sim->roster.officers) {
+      int sl = (ui->roster_slot >= 0 && ui->roster_slot < 5) ? ui->roster_slot : 0;
+      begin_edit_officer(ui, sim, sim->squad_slots[sl]);
+      ui->screen = SWAT3_UI_EDIT_OFFICER;
+    } else if (btn_id == 9 && sim && sim->roster.officers) {
+      int sl = (ui->roster_slot >= 0 && ui->roster_slot < 5) ? ui->roster_slot : 0;
+      ui->edit_officer_id = sim->squad_slots[sl];
+      ui->screen = SWAT3_UI_CONFIRM_DEL_OFFICER;
+    } else if (btn_id == 10) {
+      ui->screen = (ui->roster_return == SWAT3_UI_ARMORY ||
+                    ui->roster_return == SWAT3_UI_MISSION_SELECT)
+                   ? ui->roster_return : SWAT3_UI_ARMORY;
+    }
+    break;
+
+  case SWAT3_UI_EDIT_OFFICER:
+    if (btn_id >= 0 && btn_id <= 2) {
+      if (ui->edit_field != btn_id)
+        ui->edit_can_combine = 0;
+      ui->edit_field = btn_id;
+    } else if (btn_id == 3) {
+      if (ui->edit_years > 0) ui->edit_years--;
+    } else if (btn_id == 4) {
+      int mx = officer_edit_max_years(sim, ui->edit_officer_id);
+      if (ui->edit_years < mx) ui->edit_years++;
+    } else if (btn_id == 5 || btn_id == 6) {
+      size_t rcnt = 0;
+      (void)swat3_roster_races(&rcnt);
+      if (rcnt > 0) {
+        int step = (btn_id == 5) ? ((int)rcnt - 1) : 1;
+        ui->edit_race_idx = (ui->edit_race_idx + step) % (int)rcnt;
+      }
+    } else if (btn_id == 7) {
+      if (sim) {
+        size_t rcnt = 0;
+        const char *const *races = swat3_roster_races(&rcnt);
+        const char *race = (races && ui->edit_race_idx >= 0 && (size_t)ui->edit_race_idx < rcnt)
+                           ? races[ui->edit_race_idx] : "W";
+        if (swat3_roster_edit_apply(&sim->roster, ui->edit_officer_id,
+                                    ui->edit_first, ui->edit_last,
+                                    ui->edit_nick, ui->edit_years, race) == 0) {
+          swat3_sim_sync_roster_selection(sim);
+          ui->screen = SWAT3_UI_ROSTER;
+        }
+      }
+    } else if (btn_id == 8) {
+      ui->screen = SWAT3_UI_ROSTER;
+    } else if (btn_id == 9) {
+      ui->screen = SWAT3_UI_CONFIRM_DEL_OFFICER;
+    }
+    break;
+
+  case SWAT3_UI_CONFIRM_DEL_OFFICER:
+    if (btn_id == 0 && sim &&
+        swat3_roster_edit_reset(&sim->roster, ui->edit_officer_id) == 0)
+      swat3_sim_sync_roster_selection(sim);
+    if (btn_id == 0 || btn_id == 1)
+      ui->screen = SWAT3_UI_ROSTER;
+    break;
+
   default:
     break;
   }
   if (ui->screen != before) {
     ui->selected_idx = 0;
     ui->nbtns = 0;
+    ui->btns_screen = ui->screen;
     ui->briefing_scroll = 0;
   }
 }
@@ -293,14 +670,34 @@ int swat3_ui_pointer_tap(struct swat3_ui *ui, struct swat3_sim *sim,
                          : ((settings && settings->window_w > 0) ? settings->window_w : 800);
   int h = ui->last_h > 0 ? ui->last_h
                          : ((settings && settings->window_h > 0) ? settings->window_h : 600);
-  for (int i = 0; i < ui->nbtns; i++) {
-    const struct swat3_ui_btn *b = &ui->btns[i];
+  if (ui->btns_screen == ui->screen) {
+    for (int i = 0; i < ui->nbtns; i++) {
+      const struct swat3_ui_btn *b = &ui->btns[i];
+      int px = (int)(norm_x * (float)w);
+      int py = (int)(norm_y * (float)h);
+      if (px >= b->x && px <= b->x + b->w && py >= b->y && py <= b->y + b->h) {
+        int bid = b->id;
+        ui->selected_idx = i;
+        activate_btn(ui, sim, settings, bid);
+        return 1;
+      }
+    }
+  }
+  if (ui->screen == SWAT3_UI_ARMORY) {
     int px = (int)(norm_x * (float)w);
     int py = (int)(norm_y * (float)h);
-    if (px >= b->x && px <= b->x + b->w && py >= b->y && py <= b->y + b->h) {
-      ui->selected_idx = i;
-      activate_btn(ui, sim, settings, b->id);
-      return 1;
+    for (int f = 0; f < 4; f++) {
+      int fx, fy, fw, fh;
+      armory_face_rect(w, h, f, &fx, &fy, &fw, &fh);
+      if (px >= fx && px <= fx + fw && py >= fy && py <= fy + fh) {
+        ui->roster_return = SWAT3_UI_ARMORY;
+        ui->roster_slot = f + 1;
+        ui->screen = SWAT3_UI_ROSTER;
+        ui->selected_idx = 0;
+        ui->nbtns = 0;
+        ui->btns_screen = ui->screen;
+        return 1;
+      }
     }
   }
   return 0;
@@ -316,6 +713,9 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
   if (ui->screen == SWAT3_UI_IN_GAME) {
     if (scancode == 41) {
       ui->screen = SWAT3_UI_DEBRIEF;
+      ui->selected_idx = 0;
+      ui->nbtns = 0;
+      ui->btns_screen = ui->screen;
       return 0;
     }
     if (scancode == 43) {
@@ -343,22 +743,72 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
     return 0;
   }
 
-  int count = ui->nbtns>0 ? ui->nbtns :
+  if (ui->screen == SWAT3_UI_EDIT_OFFICER) {
+    if (scancode == 42 || scancode == 76) {
+      edit_backspace(ui);
+      return 0;
+    }
+    if (scancode == 43) {
+      ui->edit_field = (ui->edit_field + 1) % 3;
+      ui->edit_can_combine = 0;
+      ui->selected_idx = ui->edit_field;
+      return 0;
+    }
+  }
+  if ((ui->screen == SWAT3_UI_ARMORY || ui->screen == SWAT3_UI_MISSION_SELECT) &&
+      scancode == 21) {
+    ui->roster_return = ui->screen;
+    ui->screen = SWAT3_UI_ROSTER;
+    ui->selected_idx = 0;
+    ui->nbtns = 0;
+    ui->btns_screen = ui->screen;
+    return 0;
+  }
+
+  int active_btns = (ui->nbtns > 0 && ui->btns_screen == ui->screen) ? ui->nbtns : 0;
+  int count = active_btns > 0 ? active_btns :
               ui->screen == SWAT3_UI_MOVIE_UNAVAILABLE ? 1 :
+              ui->screen == SWAT3_UI_ROSTER ? 11 :
+              ui->screen == SWAT3_UI_EDIT_OFFICER ? 10 :
+              ui->screen == SWAT3_UI_CONFIRM_DEL_OFFICER ? 2 :
               ui->screen == SWAT3_UI_MAIN_MENU || ui->screen == SWAT3_UI_MISSION_SELECT ? 5
             : ui->screen == SWAT3_UI_ARMORY ? 4
             : 3;
   if (ui->selected_idx < 0 || ui->selected_idx >= count) ui->selected_idx = 0;
-  if (scancode == 82)
+  if (scancode == 82) {
     ui->selected_idx = (ui->selected_idx + count - 1) % count;
-  else if (scancode == 81)
+    if (ui->screen == SWAT3_UI_EDIT_OFFICER) {
+      int sel_id = active_btns > 0 ? ui->btns[ui->selected_idx].id : ui->selected_idx;
+      if (sel_id >= 0 && sel_id <= 2 && ui->edit_field != sel_id) {
+        ui->edit_field = sel_id;
+        ui->edit_can_combine = 0;
+      }
+    }
+  } else if (scancode == 81) {
     ui->selected_idx = (ui->selected_idx + 1) % count;
-  else if (scancode == 40)
-    activate_btn(ui, sim, settings, ui->nbtns>0?ui->btns[ui->selected_idx].id:ui->selected_idx);
+    if (ui->screen == SWAT3_UI_EDIT_OFFICER) {
+      int sel_id = active_btns > 0 ? ui->btns[ui->selected_idx].id : ui->selected_idx;
+      if (sel_id >= 0 && sel_id <= 2 && ui->edit_field != sel_id) {
+        ui->edit_field = sel_id;
+        ui->edit_can_combine = 0;
+      }
+    }
+  } else if (scancode == 40)
+    activate_btn(ui, sim, settings, active_btns > 0 ? ui->btns[ui->selected_idx].id : ui->selected_idx);
   else if (scancode == 41) {
-    ui->screen = ui->screen == SWAT3_UI_MOVIE_UNAVAILABLE ? ui->movie_return : SWAT3_UI_MAIN_MENU;
+    if (ui->screen == SWAT3_UI_EDIT_OFFICER || ui->screen == SWAT3_UI_CONFIRM_DEL_OFFICER)
+      ui->screen = SWAT3_UI_ROSTER;
+    else if (ui->screen == SWAT3_UI_ROSTER)
+      ui->screen = (ui->roster_return == SWAT3_UI_ARMORY ||
+                    ui->roster_return == SWAT3_UI_MISSION_SELECT)
+                   ? ui->roster_return : SWAT3_UI_MAIN_MENU;
+    else if (ui->screen == SWAT3_UI_MOVIE_UNAVAILABLE)
+      ui->screen = ui->movie_return;
+    else
+      ui->screen = SWAT3_UI_MAIN_MENU;
     ui->selected_idx = 0;
     ui->nbtns = 0;
+    ui->btns_screen = ui->screen;
   }
   return 0;
 }
@@ -391,6 +841,15 @@ int swat3_ui_pad_nav(struct swat3_ui *ui, struct swat3_sim *sim,
     } else if (ui->cmd_menu_open && button == SDL_CONTROLLER_BUTTON_B) {
       ui->cmd_menu_open = 0;
     } else return 0;
+    return 1;
+  }
+  if ((ui->screen == SWAT3_UI_ARMORY || ui->screen == SWAT3_UI_MISSION_SELECT) &&
+      button == SDL_CONTROLLER_BUTTON_X) {
+    ui->roster_return = ui->screen;
+    ui->screen = SWAT3_UI_ROSTER;
+    ui->selected_idx = 0;
+    ui->nbtns = 0;
+    ui->btns_screen = ui->screen;
     return 1;
   }
   int key = button == SDL_CONTROLLER_BUTTON_DPAD_UP ? 82
@@ -667,6 +1126,118 @@ static void draw_world_utility_fx(const struct swat3_sim *sim,
   }
 }
 
+struct npc_tex_ctx {
+  const struct swat3_roster_catalog *roster;
+  struct swat3_vfs *vfs;
+  int skin_idx;
+  int camo_idx;
+  const char *race;
+  int elem_slot;
+};
+
+static const char *resolve_npc_tex_cb(const char *base_tex,
+                                      char *scratch, size_t scratch_sz,
+                                      void *user)
+{
+  const struct npc_tex_ctx *ctx = user;
+  if (!ctx)
+    return base_tex;
+  return swat3_roster_resolve_tex(ctx->roster, ctx->vfs, ctx->skin_idx,
+                                  ctx->camo_idx, ctx->race, ctx->elem_slot,
+                                  base_tex, scratch, scratch_sz);
+}
+
+static int npc_elem_slot(const struct swat3_sim *sim,
+                         const struct swat3_npc *n, int fallback_ord)
+{
+  if (sim && n && n->officer_id >= 1 && n->officer_id < SWAT3_ROSTER_COUNT) {
+    for (int s = 0; s < 5; s++) {
+      if (sim->squad_slots[s] == n->officer_id)
+        return s;
+    }
+  }
+  if (n) {
+    if (strncmp(n->name, "Red 1", 5) == 0)  return 1;
+    if (strncmp(n->name, "Red 2", 5) == 0)  return 2;
+    if (strncmp(n->name, "Blue 1", 6) == 0) return 3;
+    if (strncmp(n->name, "Blue 2", 6) == 0) return 4;
+  }
+  return (fallback_ord >= 1 && fallback_ord <= 4) ? fallback_ord : 1;
+}
+
+static void init_npc_tex_ctx(const struct swat3_sim *sim,
+                             struct swat3_tex_cache *tc,
+                             const struct swat3_npc *n,
+                             int fallback_ord, struct npc_tex_ctx *out)
+{
+  memset(out, 0, sizeof *out);
+  out->roster = &sim->roster;
+  out->vfs = tc ? tc->vfs : sim->vfs;
+  out->skin_idx = (int)n->skin_idx;
+  out->camo_idx = -1;
+  out->elem_slot = -1;
+  if (n->role == SWAT3_ROLE_OFFICER) {
+    int slot = npc_elem_slot(sim, n, fallback_ord);
+    uint8_t oid = n->officer_id ? n->officer_id
+                : ((slot >= 0 && slot < 5) ? sim->squad_slots[slot] : 0);
+    out->camo_idx = active_swat_camo_idx(sim);
+    out->elem_slot = slot;
+    if (sim->roster.officers && oid < SWAT3_ROSTER_COUNT)
+      out->race = sim->roster.officers[oid].race;
+  }
+}
+
+static const char *npc_slot_status(const struct swat3_sim *sim, uint8_t oid)
+{
+  if (!sim || !oid)
+    return "--";
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    const struct swat3_npc *n = &sim->npcs[i];
+    if (n->active && n->role == SWAT3_ROLE_OFFICER && n->officer_id == oid) {
+      if (n->health <= 0 || n->state == SWAT3_NPC_INCAPACITATED)
+        return "DWN";
+      return (n->health < 100) ? "INJ" : "OK";
+    }
+  }
+  return "--";
+}
+
+static void upper_clip(const char *src, char *dst, size_t cap)
+{
+  if (!dst || cap == 0)
+    return;
+  size_t i = 0;
+  if (src) {
+    while (i + 1 < cap && src[i]) {
+      char ch = src[i];
+      if (ch >= 'a' && ch <= 'z') ch = (char)(ch - ('a' - 'A'));
+      dst[i++] = ch;
+    }
+  }
+  dst[i] = '\0';
+}
+
+static void format_hud_elem_pair(const struct swat3_sim *sim,
+                                 int slot_a, const char *tag_a,
+                                 int slot_b, const char *tag_b,
+                                 char *out, size_t cap)
+{
+  char na[12] = "OFF", nb[12] = "OFF";
+  const char *sa = "--", *sb = "--";
+  if (sim && sim->roster.officers) {
+    uint8_t oa = (slot_a >= 0 && slot_a < 5) ? sim->squad_slots[slot_a] : 0;
+    uint8_t ob = (slot_b >= 0 && slot_b < 5) ? sim->squad_slots[slot_b] : 0;
+    if (oa < SWAT3_ROSTER_COUNT && sim->roster.officers[oa].last[0])
+      upper_clip(sim->roster.officers[oa].last, na, 8);
+    if (ob < SWAT3_ROSTER_COUNT && sim->roster.officers[ob].last[0])
+      upper_clip(sim->roster.officers[ob].last, nb, 8);
+    sa = npc_slot_status(sim, oa);
+    sb = npc_slot_status(sim, ob);
+  }
+  snprintf(out, cap, "%s %-7s [%-3s] %s %-7s [%-3s]",
+           tag_a, na, sa, tag_b, nb, sb);
+}
+
 static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
                            struct swat3_canvas *c, struct swat3_tex_cache *tc)
 {
@@ -739,32 +1310,46 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
   }
 
   /* When rendering as a Co-op Officer (local_slot > 0), draw Host Lead in world */
-  if (self_npc_idx >= 0 && sim->has_gsm_officer) {
+  const struct swat3_gsm *lead_gm = swat3_sim_player_mesh(sim);
+  if (self_npc_idx >= 0 && lead_gm) {
     float sy_lead = sim->player.crouched ? 0.65f : 1.0f;
-    swat3_canvas_draw_gsm_world(c, &cam, &sim->gsm_officer, sim->player.pos,
-                                sim->player.yaw_rad, sy_lead, 0xffffffffu, tc);
+    uint8_t lid = sim->player.officer_id;
+    const char *lrace = (sim->roster.officers && lid < SWAT3_ROSTER_COUNT)
+                        ? sim->roster.officers[lid].race : "W";
+    struct npc_tex_ctx pctx = {
+      &sim->roster, tc ? tc->vfs : sim->vfs, sim->player.skin_idx,
+      active_swat_camo_idx(sim), lrace, 0
+    };
+    swat3_canvas_draw_gsm_world_skinned(c, &cam, lead_gm, sim->player.pos,
+                                        sim->player.yaw_rad, sy_lead, 0xffffffffu,
+                                        tc, resolve_npc_tex_cb, &pctx);
   }
 
   int reset_anim=!ui->anim_valid||ui->anim_mission!=sim->current_mission||sim->tick<ui->anim_tick;
+  int off_ord = 0;
   for (size_t i = 0; i < sim->nnpcs; i++) {
-    if ((int)i == self_npc_idx)
-      continue;
     const struct swat3_npc *n = &sim->npcs[i];
     if (!n->active)
       continue;
-    const struct swat3_gsm *gm = NULL;
+    int cur_off_slot = -1;
+    if (n->role == SWAT3_ROLE_OFFICER) {
+      off_ord++;
+      cur_off_slot = off_ord;
+    }
+    if ((int)i == self_npc_idx)
+      continue;
+    const struct swat3_gsm *gm = swat3_sim_npc_mesh(sim, n);
     uint32_t tint = 0xffffffffu;
-    if (n->role == SWAT3_ROLE_OFFICER && sim->has_gsm_officer) {
-      gm = &sim->gsm_officer;
+    if (n->role == SWAT3_ROLE_OFFICER) {
       tint = 0xffffffffu;
-    } else if (n->role == SWAT3_ROLE_HOSTAGE && sim->has_gsm_hostage) {
-      gm = &sim->gsm_hostage;
+    } else if (n->role == SWAT3_ROLE_HOSTAGE) {
       tint = 0xf0e4d8ffu;
-    } else if (sim->has_gsm_suspect) {
-      gm = &sim->gsm_suspect;
+    } else {
       tint = (n->state == SWAT3_NPC_CUFFED) ? 0x90d898ffu : 0xe8d0c0ffu;
     }
     if (gm) {
+      struct npc_tex_ctx ntx;
+      init_npc_tex_ctx(sim, tc, n, cur_off_slot, &ntx);
       if(reset_anim) {
         ui->anim[i].pos=n->pos;ui->anim[i].moving=0;
         ui->anim[i].kind=-1;ui->anim[i].started=sim->tick;
@@ -874,7 +1459,8 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
         posed.pos=vertices;
       }
       float sy=!animated&&(n->state==SWAT3_NPC_SURRENDERING||n->state==SWAT3_NPC_CUFFED)?.62f:1;
-      swat3_canvas_draw_gsm_world(c,&cam,&posed,n->pos,n->yaw_rad,sy,tint,tc);
+      swat3_canvas_draw_gsm_world_skinned(c,&cam,&posed,n->pos,n->yaw_rad,sy,tint,tc,
+                                          resolve_npc_tex_cb,&ntx);
       /* Match the weapon's authored grip to the evaluated hand gripper.
        * Keep the character's origin/bounds: recentering the item would undo
        * the attachment. No weapon or pose state is written to the sim. */
@@ -948,24 +1534,39 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
         } else {
           swat3_canvas_clear(&pip, 0x10221cffu);
         }
-        if (self_npc_idx >= 0 && sim->has_gsm_officer) {
+        const struct swat3_gsm *pip_lead_gm = swat3_sim_player_mesh(sim);
+        if (self_npc_idx >= 0 && pip_lead_gm) {
           float sy_lead = sim->player.crouched ? 0.65f : 1.0f;
-          swat3_canvas_draw_gsm_world(&pip, &ow_cam, &sim->gsm_officer, sim->player.pos,
-                                      sim->player.yaw_rad, sy_lead, 0xffffffffu, tc);
+          uint8_t lid = sim->player.officer_id;
+          const char *lrace = (sim->roster.officers && lid < SWAT3_ROSTER_COUNT)
+                              ? sim->roster.officers[lid].race : "W";
+          struct npc_tex_ctx pctx = {
+            &sim->roster, tc ? tc->vfs : sim->vfs, sim->player.skin_idx,
+            active_swat_camo_idx(sim), lrace, 0
+          };
+          swat3_canvas_draw_gsm_world_skinned(&pip, &ow_cam, pip_lead_gm, sim->player.pos,
+                                              sim->player.yaw_rad, sy_lead, 0xffffffffu, tc,
+                                              resolve_npc_tex_cb, &pctx);
         }
+        int pip_off = 0;
         for (size_t i = 0; i < sim->nnpcs; i++) {
-          if ((int)i == self_npc_idx || !sim->npcs[i].active) continue;
           const struct swat3_npc *n = &sim->npcs[i];
-          const struct swat3_gsm *gm = (n->role == SWAT3_ROLE_OFFICER && sim->has_gsm_officer)
-                                       ? &sim->gsm_officer
-                                       : ((n->role == SWAT3_ROLE_HOSTAGE && sim->has_gsm_hostage)
-                                          ? &sim->gsm_hostage
-                                          : (sim->has_gsm_suspect ? &sim->gsm_suspect : NULL));
+          if (!n->active) continue;
+          int cur_slot = -1;
+          if (n->role == SWAT3_ROLE_OFFICER) {
+            pip_off++;
+            cur_slot = pip_off;
+          }
+          if ((int)i == self_npc_idx) continue;
+          const struct swat3_gsm *gm = swat3_sim_npc_mesh(sim, n);
           if (gm) {
+            struct npc_tex_ctx ntx;
+            init_npc_tex_ctx(sim, tc, n, cur_slot, &ntx);
             float sy_n = (n->state == SWAT3_NPC_SURRENDERING || n->state == SWAT3_NPC_CUFFED)
                          ? 0.62f : 1.0f;
-            swat3_canvas_draw_gsm_world(&pip, &ow_cam, gm, n->pos, n->yaw_rad,
-                                        sy_n, 0xd8f0d8ffu, tc);
+            swat3_canvas_draw_gsm_world_skinned(&pip, &ow_cam, gm, n->pos, n->yaw_rad,
+                                                sy_n, 0xd8f0d8ffu, tc,
+                                                resolve_npc_tex_cb, &ntx);
           }
         }
         struct swat3_image pimg = { pip.w, pip.h, pip.fb };
@@ -992,11 +1593,11 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
   }
   swat3_canvas_draw_text(c, pad + 6 * sc, pad + 6 * sc, sc,
                          sim->roe_mode == SWAT3_ROE_DYNAMIC ? 0xff9f43ffu : 0x56ccf2ffu, hdr);
-  swat3_canvas_draw_text(c, pad + 6 * sc, pad + 20 * sc, sc, 0x6fcf97ffu,
-                         "RED 1 RAMIREZ [OK]  RED 2 JACKSON [OK]");
-
-  swat3_canvas_draw_text(c, pad + 6 * sc, pad + 32 * sc, sc, 0x56ccf2ffu,
-                         "BLU 1 FISK    [OK]  BLU 2 GIRARD  [OK]");
+  char red_ln[96], blu_ln[96];
+  format_hud_elem_pair(sim, 1, "RED 1", 2, "RED 2", red_ln, sizeof red_ln);
+  format_hud_elem_pair(sim, 3, "BLU 1", 4, "BLU 2", blu_ln, sizeof blu_ln);
+  swat3_canvas_draw_text(c, pad + 6 * sc, pad + 20 * sc, sc, 0x6fcf97ffu, red_ln);
+  swat3_canvas_draw_text(c, pad + 6 * sc, pad + 32 * sc, sc, 0x56ccf2ffu, blu_ln);
   snprintf(hdr, sizeof hdr, "ORDER: %s", swat3_cmd_name(sim->active_cmd));
   swat3_canvas_draw_text(c, pad + 6 * sc, pad + 46 * sc, sc, 0xf2c94cffu, hdr);
 
@@ -1108,6 +1709,53 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
   }
 }
 
+static void append_str_bounded(char *out, size_t out_sz, size_t *pos, const char *s)
+{
+  if (!out || !out_sz || !pos || !s)
+    return;
+  while (*s && *pos + 1 < out_sz)
+    out[(*pos)++] = *s++;
+  out[*pos] = '\0';
+}
+
+static void format_edit_field_label(char *out, size_t out_sz,
+                                    int btn_w, int focused,
+                                    const char *full_prefix,
+                                    const char *compact_prefix,
+                                    const char *val, size_t field_max)
+{
+  if (!out || out_sz == 0)
+    return;
+  out[0] = '\0';
+  if (!val)
+    val = "";
+  int tx_pad = btn_w < 170 ? 4 : 8;
+  int max_px = btn_w - tx_pad - 2;
+  size_t max_chars = (max_px > 1) ? (size_t)((max_px - 1) / 8) : 0u;
+  const char *mark = focused ? "* " : "  ";
+  const char *pfx = full_prefix;
+  if (2u + strlen(full_prefix) + field_max > max_chars)
+    pfx = compact_prefix;
+  size_t hlen = strlen(mark) + strlen(pfx);
+  size_t vlen = strlen(val);
+  size_t pos = 0;
+  if (max_chars > 0u && max_chars <= hlen + 1u) {
+    size_t skip = (vlen > max_chars) ? (vlen - max_chars) : 0u;
+    append_str_bounded(out, out_sz, &pos, val + skip);
+    return;
+  }
+  append_str_bounded(out, out_sz, &pos, mark);
+  append_str_bounded(out, out_sz, &pos, pfx);
+  if (max_chars == 0u || hlen + vlen <= max_chars) {
+    append_str_bounded(out, out_sz, &pos, val);
+    return;
+  }
+  size_t vis_val = max_chars - hlen - 1u;
+  size_t skip = (vlen > vis_val) ? (vlen - vis_val) : 0u;
+  append_str_bounded(out, out_sz, &pos, "<");
+  append_str_bounded(out, out_sz, &pos, val + skip);
+}
+
 void swat3_ui_render(struct swat3_ui *ui, const struct swat3_sim *sim,
                      const struct swat3_settings *settings,
                      struct swat3_canvas *c,
@@ -1116,6 +1764,7 @@ void swat3_ui_render(struct swat3_ui *ui, const struct swat3_sim *sim,
   if (!ui || !c)
     return;
   ui->nbtns = 0;
+  ui->btns_screen = ui->screen;
   if (ui->last_w != (int)c->w || ui->last_h != (int)c->h)
     ui->briefing_scroll = 0;
   ui->last_w = (int)c->w;
@@ -1252,16 +1901,31 @@ void swat3_ui_render(struct swat3_ui *ui, const struct swat3_sim *sim,
       swat3_canvas_stroke_rect(c, ix, iy, iw, ih, 0xf2c94cffu);
     }
 
-    /* Element officer face portraits */
-    static const char * const faces[4] = {
-      "FACE01.BMP", "FACE02.BMP", "FACE03.BMP", "FACE04.BMP"
-    };
+    /* Element officer face portraits (stay strictly above y0 so Armory buttons stay clear) */
     for (int f = 0; f < 4; f++) {
-      const struct swat3_image *fi = tc ? swat3_tex_cache_get(tc, faces[f], 0) : NULL;
+      int fx0, fy0, fw, fh;
+      armory_face_rect((int)c->w, (int)c->h, f, &fx0, &fy0, &fw, &fh);
+      uint8_t oid = sim ? sim->squad_slots[f + 1] : 0;
+      const char *mug = (sim && sim->roster.officers && oid < SWAT3_ROSTER_COUNT)
+                        ? sim->roster.officers[oid].mugshot : NULL;
+      char mpath[32];
+      format_face_bmp(mug, mpath, sizeof mpath);
+      const struct swat3_image *fi = tc ? swat3_tex_cache_get(tc, mpath, 0) : NULL;
       if (fi) {
-        int fx0 = pad + 14 + f * 66, fy0 = pad + 54;
-        swat3_canvas_blit_scaled(c, fi, fx0, fy0, 56, 68, 0);
-        swat3_canvas_stroke_rect(c, fx0, fy0, 56, 68, 0x56ccf2ffu);
+        swat3_canvas_blit_scaled(c, fi, fx0, fy0, fw, fh, 0);
+        swat3_canvas_stroke_rect(c, fx0, fy0, fw, fh, 0x56ccf2ffu);
+      }
+    }
+    if (sim && (int)c->h >= 300) {
+      int rfx, rfy, rfw, rfh;
+      armory_face_rect((int)c->w, (int)c->h, 0, &rfx, &rfy, &rfw, &rfh);
+      if (rfy + rfh + 14 < (int)c->h / 2 + 10) {
+        const char *cname = active_swat_camo_name(sim, "Navy");
+        char rinfo[96];
+        snprintf(rinfo, sizeof rinfo, "SQUAD %u | CAMO: %.24s | [R/TAP FACE: ROSTER]",
+                 (unsigned)sim->squad_id, cname);
+        draw_text_clipped(c, pad + 14, rfy + rfh + 4, 1, 0x9ec5e8ffu,
+                          (int)c->w - pad * 2 - 28, rinfo);
       }
     }
 
@@ -1354,6 +2018,222 @@ void swat3_ui_render(struct swat3_ui *ui, const struct swat3_sim *sim,
     add_btn(ui, 0, pad + 16, y0, bw + 40, bh, "NEXT ASSIGNMENT >>");
     add_btn(ui, 1, pad + 16, y0 + bh + 10, bw + 40, bh, "RETURN TO HEADQUARTERS");
     add_btn(ui, 2, pad + 16, y0 + (bh + 10)*2, bw + 40, bh, "RESTART MISSION");
+    draw_btns(ui, c, 1);
+  } else if (ui->screen == SWAT3_UI_ROSTER) {
+    draw_shell_bg(c, tc, "SWATDATA/Shellart/Metro/Element/Element_background.bmp");
+    int compact = ((int)c->w < 520);
+    int pad = (int)c->h >= 400 ? 20 : 6;
+    int in_x = pad + ((int)c->w >= 480 ? 12 : 4);
+    swat3_canvas_fill_rect(c, pad, pad, (int)c->w - pad * 2, (int)c->h - pad * 2, 0x081322e0u);
+    swat3_canvas_stroke_rect(c, pad, pad, (int)c->w - pad * 2, (int)c->h - pad * 2, 0x4b79a6ffu);
+    {
+      int hdr_max = (int)c->w - pad - in_x - 4;
+      const char *hdr = (int)c->w < 480 ? "D-PLATOON ROSTER & CAMO"
+                                        : "D-PLATOON ELEMENT ROSTER & UNIFORM CAMO";
+      int hsc = (sc > 1 && hdr_max >= 39 * 16 + 2) ? sc : 1;
+      draw_text_clipped(c, in_x, pad + ((int)c->h >= 400 ? 10 : 4),
+                        hsc, 0xf2c94cffu, hdr_max, hdr);
+    }
+
+    int inner_w = (int)c->w - in_x - pad - 4;
+    int lw = compact ? (inner_w * 52 / 100) : (((int)c->w - pad * 2) * 48 / 100);
+    if (!compact && lw < 180)
+      lw = 180;
+    int rbh = (int)c->h >= 480 ? 22 : ((int)c->h >= 360 ? 18 : 15);
+    int gap = (int)c->h >= 400 ? 3 : 2;
+    int ry0 = pad + ((int)c->h >= 400 ? (26 + (sc > 1 ? 8 : 0)) : 14);
+
+    static const char *const slot_labels[5] = {
+      "LEAD", "RED1", "RED2", "BLU1", "BLU2"
+    };
+    char blbl[112];
+    unsigned sq_id = sim ? (unsigned)sim->squad_id : 1u;
+    if (compact)
+      snprintf(blbl, sizeof blbl, "SQUAD: %u (1-6)", sq_id);
+    else
+      snprintf(blbl, sizeof blbl, "SQUAD: %u (TAP CYCLE 1-6)", sq_id);
+    add_btn(ui, 0, in_x, ry0, lw, rbh, blbl);
+
+    for (int s = 0; s < 5; s++) {
+      uint8_t oid = (sim && sim->squad_slots[s] < SWAT3_ROSTER_COUNT)
+                    ? sim->squad_slots[s] : 0;
+      const struct swat3_officer_def *o = (sim && sim->roster.officers)
+                                        ? &sim->roster.officers[oid] : NULL;
+      if (o && compact)
+        snprintf(blbl, sizeof blbl, "%s:%c %.20s", slot_labels[s], o->rank, o->last);
+      else if (o && o->nick[0])
+        snprintf(blbl, sizeof blbl, "%s:%c %.20s \"%.32s\"",
+                 slot_labels[s], o->rank, o->last, o->nick);
+      else if (o)
+        snprintf(blbl, sizeof blbl, "%s:%c %.20s", slot_labels[s], o->rank, o->last);
+      else
+        snprintf(blbl, sizeof blbl, "%s: #%u", slot_labels[s], (unsigned)oid);
+      add_btn(ui, 1 + s, in_x, ry0 + (s + 1) * (rbh + gap), lw, rbh, blbl);
+    }
+
+    const char *cname = active_swat_camo_name(sim, "Default");
+    snprintf(blbl, sizeof blbl, "CAMO: %.96s", cname);
+    add_btn(ui, 6, in_x, ry0 + 6 * (rbh + gap), lw, rbh, blbl);
+
+    int insp_slot = (ui->roster_slot >= 0 && ui->roster_slot < 5) ? ui->roster_slot : 0;
+    if (compact)
+      snprintf(blbl, sizeof blbl, "INSPECT: %s", slot_labels[insp_slot]);
+    else
+      snprintf(blbl, sizeof blbl, "INSPECT SLOT: %s", slot_labels[insp_slot]);
+    add_btn(ui, 7, in_x, ry0 + 7 * (rbh + gap), lw, rbh, blbl);
+    add_btn(ui, 8, in_x, ry0 + 8 * (rbh + gap), lw, rbh,
+            compact ? "EDIT PROFILE" : "EDIT OFFICER PROFILE");
+    add_btn(ui, 9, in_x, ry0 + 9 * (rbh + gap), lw, rbh,
+            compact ? "RESET DEFAULT" : "RESET OFFICER DEFAULT");
+    add_btn(ui, 10, in_x, ry0 + 10 * (rbh + gap), lw, rbh,
+            compact ? "BACK" : "BACK TO LOADOUT");
+    draw_btns(ui, c, 1);
+
+    int rx = in_x + (compact ? 6 : 12) + lw;
+    int rw = (int)c->w - pad - rx - (compact ? 4 : 10);
+    if (rw >= 96 && sim && sim->roster.officers) {
+      int r_right = rx + rw;
+      uint8_t oid = sim->squad_slots[insp_slot];
+      const struct swat3_officer_def *o = (oid < SWAT3_ROSTER_COUNT)
+                                        ? &sim->roster.officers[oid] : &sim->roster.officers[0];
+      char mpath[32];
+      format_face_bmp(o->mugshot, mpath, sizeof mpath);
+      const struct swat3_image *fi = tc ? swat3_tex_cache_get(tc, mpath, 0) : NULL;
+      int iy = ry0;
+      char info[128];
+      if (compact) {
+        int fw = 28, fh = 34;
+        if (fi) {
+          swat3_canvas_blit_scaled(c, fi, rx, iy, fw, fh, 0);
+          swat3_canvas_stroke_rect(c, rx, iy, fw, fh, 0xf2c94cffu);
+        }
+        int tx = fi ? (rx + fw + 4) : rx;
+        int beside_w = r_right - tx;
+        snprintf(info, sizeof info, "%.20s", o->last);
+        draw_text_clipped(c, tx, iy + 2, 1, 0xf2c94cffu, beside_w, info);
+        snprintf(info, sizeof info, "%.20s", o->first);
+        draw_text_clipped(c, tx, iy + 12, 1, 0xdde8f5ffu, beside_w, info);
+        snprintf(info, sizeof info, "CS:%.8s RK:%c",
+                 o->callsign[0] ? o->callsign : "-", o->rank);
+        draw_text_clipped(c, tx, iy + 22, 1, 0x56ccf2ffu, beside_w, info);
+
+        int dy = fi ? (iy + fh + 4) : (iy + 34);
+        snprintf(info, sizeof info, "NICK:\"%.32s\"", o->nick);
+        draw_text_clipped(c, rx, dy, 1, 0x6fcf97ffu, rw, info);
+        snprintf(info, sizeof info, "SQ:%u YR:%u RC:%.3s",
+                 (unsigned)o->squad, (unsigned)o->years, o->race);
+        draw_text_clipped(c, rx, dy + 10, 1, 0xdde8f5ffu, rw, info);
+        snprintf(info, sizeof info, "MK:%u ST:%u AG:%u",
+                 (unsigned)o->marksmanship, (unsigned)o->stress, (unsigned)o->aggression);
+        draw_text_clipped(c, rx, dy + 20, 1, 0x56ccf2ffu, rw, info);
+        snprintf(info, sizeof info, "MED:%u/%u/%u/%u",
+                 (unsigned)o->medals[0], (unsigned)o->medals[1],
+                 (unsigned)o->medals[2], (unsigned)o->medals[3]);
+        draw_text_clipped(c, rx, dy + 30, 1, 0xff9f43ffu, rw, info);
+
+        int bio_y = dy + 42;
+        int bio_rows = ((int)c->h - pad - bio_y - 4) / 10;
+        if (bio_rows > 0)
+          (void)draw_wrapped_text(c, rx, bio_y, rw, 1, 0xdde8f5ffu, o->bio, 0, bio_rows);
+      } else {
+        if (fi) {
+          swat3_canvas_blit_scaled(c, fi, rx, iy, 64, 76, 0);
+          swat3_canvas_stroke_rect(c, rx, iy, 64, 76, 0xf2c94cffu);
+        }
+        int tx = fi ? (rx + 72) : rx;
+        int beside_w = r_right - tx;
+        snprintf(info, sizeof info, "%.20s %.20s", o->first, o->last);
+        draw_text_clipped(c, tx, iy + 2, 1, 0xf2c94cffu, beside_w, info);
+        snprintf(info, sizeof info, "CS:%.8s  RK:%c  SQ:%u",
+                 o->callsign[0] ? o->callsign : "-", o->rank, (unsigned)o->squad);
+        draw_text_clipped(c, tx, iy + 16, 1, 0xdde8f5ffu, beside_w, info);
+        snprintf(info, sizeof info, "SER:%06u YRS:%u",
+                 (unsigned)o->serial, (unsigned)o->years);
+        draw_text_clipped(c, tx, iy + 30, 1, 0xdde8f5ffu, beside_w, info);
+        snprintf(info, sizeof info, "RC:%.3s MK:%u ST:%u AG:%u",
+                 o->race, (unsigned)o->marksmanship,
+                 (unsigned)o->stress, (unsigned)o->aggression);
+        draw_text_clipped(c, tx, iy + 44, 1, 0x56ccf2ffu, beside_w, info);
+        snprintf(info, sizeof info, "MED V:%u PM:%u PS:%u UC:%u",
+                 (unsigned)o->medals[0], (unsigned)o->medals[1],
+                 (unsigned)o->medals[2], (unsigned)o->medals[3]);
+        draw_text_clipped(c, tx, iy + 58, 1, 0xff9f43ffu, beside_w, info);
+
+        int nick_y = fi ? (iy + 80) : (iy + 72);
+        snprintf(info, sizeof info, "NICK: \"%.32s\"", o->nick);
+        draw_text_clipped(c, rx, nick_y, 1, 0x6fcf97ffu, rw, info);
+
+        int bio_y = nick_y + 14;
+        int bio_rows = ((int)c->h - pad - bio_y - 6) / 10;
+        if (bio_rows > 0)
+          (void)draw_wrapped_text(c, rx, bio_y, rw, 1, 0xdde8f5ffu, o->bio, 0, bio_rows);
+      }
+    }
+  } else if (ui->screen == SWAT3_UI_EDIT_OFFICER) {
+    draw_shell_bg(c, tc, "SWATDATA/Shellart/Metro/Element/Element_background.bmp");
+    int pad = (int)c->h >= 400 ? 28 : 6;
+    int in_x = pad + ((int)c->w >= 480 ? 14 : 4);
+    swat3_canvas_fill_rect(c, pad, pad, (int)c->w - pad * 2, (int)c->h - pad * 2, 0x081322e4u);
+    swat3_canvas_stroke_rect(c, pad, pad, (int)c->w - pad * 2, (int)c->h - pad * 2, 0xf2c94cffu);
+    {
+      int hdr_max = (int)c->w - pad - in_x - 4;
+      const char *hdr = (int)c->w < 480 ? "EDIT OFFICER PROFILE"
+                                        : "EDIT OFFICER PROFILE (TYPE TEXT FOR SELECTED FIELD)";
+      int hsc = (sc > 1 && hdr_max >= 50 * 16 + 2) ? sc : 1;
+      draw_text_clipped(c, in_x, pad + ((int)c->h >= 400 ? 14 : 5),
+                        hsc, 0xf2c94cffu, hdr_max, hdr);
+    }
+    size_t rcnt = 0;
+    const char *const *races = swat3_roster_races(&rcnt);
+    const char *rc_str = (races && ui->edit_race_idx >= 0 && (size_t)ui->edit_race_idx < rcnt)
+                         ? races[ui->edit_race_idx] : "W";
+    int ew = (int)c->w - in_x * 2;
+    int ebh = (int)c->h >= 480 ? 24 : 18;
+    int ey0 = pad + ((int)c->h >= 400 ? 42 : 16);
+    int eg = (int)c->h >= 400 ? 4 : 3;
+    char blbl[112];
+    format_edit_field_label(blbl, sizeof blbl, ew, ui->edit_field == 0,
+                            "LAST NAME (<=20) : ", "L:", ui->edit_last, 20u);
+    add_btn(ui, 0, in_x, ey0, ew, ebh, blbl);
+    format_edit_field_label(blbl, sizeof blbl, ew, ui->edit_field == 1,
+                            "FIRST NAME (<=20): ", "F:", ui->edit_first, 20u);
+    add_btn(ui, 1, in_x, ey0 + (ebh + eg), ew, ebh, blbl);
+    format_edit_field_label(blbl, sizeof blbl, ew, ui->edit_field == 2,
+                            "NICKNAME (<=32)  : ", "N:", ui->edit_nick, 32u);
+    add_btn(ui, 2, in_x, ey0 + 2 * (ebh + eg), ew, ebh, blbl);
+
+    int hgap = (int)c->w >= 480 ? 10 : 8;
+    int hw = (ew - hgap) / 2;
+    snprintf(blbl, sizeof blbl, "YEARS - (NOW: %d)", ui->edit_years);
+    add_btn(ui, 3, in_x, ey0 + 3 * (ebh + eg), hw, ebh, blbl);
+    snprintf(blbl, sizeof blbl, "YEARS + (0..%d)",
+             officer_edit_max_years(sim, ui->edit_officer_id));
+    add_btn(ui, 4, in_x + hgap + hw, ey0 + 3 * (ebh + eg), hw, ebh, blbl);
+
+    snprintf(blbl, sizeof blbl, "RACE < (NOW: %s)", rc_str);
+    add_btn(ui, 5, in_x, ey0 + 4 * (ebh + eg), hw, ebh, blbl);
+    snprintf(blbl, sizeof blbl, "RACE >");
+    add_btn(ui, 6, in_x + hgap + hw, ey0 + 4 * (ebh + eg), hw, ebh, blbl);
+
+    add_btn(ui, 7, in_x, ey0 + 5 * (ebh + eg), hw, ebh, "ACCEPT CHANGES");
+    add_btn(ui, 8, in_x + hgap + hw, ey0 + 5 * (ebh + eg), hw, ebh, "CANCEL");
+    add_btn(ui, 9, in_x, ey0 + 6 * (ebh + eg), ew, ebh, "RESET TO DEFAULT");
+    draw_btns(ui, c, 1);
+  } else if (ui->screen == SWAT3_UI_CONFIRM_DEL_OFFICER) {
+    draw_shell_bg(c, tc, "SWATDATA/Shellart/Metro/Element/Element_background.bmp");
+    int pad = (int)c->w >= 480 ? 36 : 12;
+    swat3_canvas_fill_rect(c, pad, (int)c->h / 4, (int)c->w - pad * 2, (int)c->h / 2, 0x081322eeu);
+    swat3_canvas_stroke_rect(c, pad, (int)c->h / 4, (int)c->w - pad * 2, (int)c->h / 2, 0xff5252ffu);
+    swat3_canvas_draw_text(c, pad + ((int)c->w >= 480 ? 16 : 8), (int)c->h / 4 + 18, sc, 0xf2c94cffu,
+                           (int)c->w < 480 ? "RESTORE OFFICER TO DEFAULT?"
+                                           : "RESTORE OFFICER TO DEFAULT RECORD?");
+    int cw = ((int)c->w - pad * 2 - ((int)c->w >= 480 ? 44 : 28)) / 2;
+    int cb_h = (int)c->h >= 400 ? bh : 20;
+    int cy0 = (int)c->h / 2 + ((int)c->h >= 400 ? 12 : 8);
+    int bx0 = pad + ((int)c->w >= 480 ? 16 : 8);
+    int bx1 = pad + ((int)c->w >= 480 ? 28 : 20) + cw;
+    add_btn(ui, 0, bx0, cy0, cw, cb_h, (int)c->w < 480 ? "YES - RESET" : "YES - RESET TO DEFAULT");
+    add_btn(ui, 1, bx1, cy0, cw, cb_h, "NO - CANCEL");
     draw_btns(ui, c, 1);
   }
 }

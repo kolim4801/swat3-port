@@ -13,6 +13,7 @@
 #include "sa/sa.h"
 #include "sim/ballistics.h"
 #include "sim/items.h"
+#include "sim/roster.h"
 #include "sim/weapons.h"
 #include "vfs/vfs.h"
 
@@ -121,7 +122,6 @@ struct swat3_npc {
   enum swat3_npc_role role;
   enum swat3_npc_state state;
   char name[32];
-  char skin_gsm[64];
   struct swat3_vec3 pos;
   float yaw_rad;
   float pitch_rad;
@@ -135,6 +135,9 @@ struct swat3_npc {
   /* Each co-op officer owns its kit; lead inventory is never used for HUD. */
   struct swat3_kit kit;
   struct swat3_injury_state inj;
+  uint8_t officer_id;
+  uint8_t off_pad;
+  int16_t skin_idx;
 };
 
 struct swat3_dropped_evidence {
@@ -155,6 +158,9 @@ struct swat3_player {
   struct swat3_kit kit;
   float walk_phase;
   struct swat3_injury_state inj;
+  uint8_t officer_id;
+  uint8_t off_pad;
+  int16_t skin_idx;
 };
 
 struct swat3_score_report {
@@ -171,7 +177,7 @@ struct swat3_score_report {
 
 /* POD state snapshot for late-join lockstep synchronization */
 struct swat3_sim_snapshot {
-  char map_name[32];
+  char map_name[64];
   uint64_t tick;
   uint64_t weapon_signature;
   uint64_t disarmed_devices;
@@ -191,11 +197,21 @@ struct swat3_sim_snapshot {
   uint32_t nthrown;
   uint32_t ngas_clouds;
   uint32_t nchemlites;
-  uint32_t snap_pad;
+  uint8_t squad_id;
+  uint8_t squad_slots[5];
+  uint8_t active_camo;
+  uint8_t roster_pad;
+  uint64_t mission_signature;
+  struct swat3_slot_profile officer_profiles[SWAT3_ROSTER_COUNT];
   struct swat3_thrown_item thrown[SWAT3_MAX_THROWN];
   struct swat3_gas_cloud gas_clouds[SWAT3_MAX_GAS_CLOUDS];
   struct swat3_chemlite chemlites[SWAT3_MAX_CHEMLITES];
   struct swat3_score_report score;
+};
+
+struct swat3_skin_gsm_entry {
+  char name[64];
+  struct swat3_gsm gsm;
 };
 
 struct swat3_sim {
@@ -215,10 +231,12 @@ struct swat3_sim {
   struct swat3_weapon_catalog weapons;
   struct swat3_ballistics_catalog ballistics;
   struct swat3_item_catalog items;
+  struct swat3_roster_catalog roster;
   size_t nmissions;
   struct swat3_mission_entry *missions;
   struct swat3_vfs_listing scenarios, campaigns, mods;
   size_t current_mission;
+  char loaded_map[64];
 
   int loaded;
   struct swat3_scn scn;
@@ -235,6 +253,10 @@ struct swat3_sim {
   enum swat3_roe_mode roe_mode;
   enum swat3_elem_cmd active_cmd;
   struct swat3_vec3 cmd_target;
+  uint8_t squad_id;
+  uint8_t squad_slots[5];
+  uint8_t active_camo;
+  uint8_t roster_pad;
 
   size_t nnpcs;
   struct swat3_npc npcs[SWAT3_MAX_NPCS];
@@ -263,6 +285,8 @@ struct swat3_sim {
   struct swat3_gsm gsm_suspect;
   struct swat3_gsm gsm_hostage;
   struct swat3_gsm gsm_wpns[SWAT3_MAX_WEAPONS];
+  struct swat3_skin_gsm_entry *skin_gsms;
+  uint32_t nskin_gsms, cap_skin_gsms, skin_gsm_cursor;
   int has_gsm_officer, has_gsm_suspect, has_gsm_hostage;
   int has_gsm_wpn[SWAT3_MAX_WEAPONS];
   /* Read-only presentation assets, excluded from canonical replay state. */
@@ -277,6 +301,7 @@ int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs);
 void swat3_sim_shutdown(struct swat3_sim *sim);
 
 int swat3_sim_load_mission(struct swat3_sim *sim, const char *map_or_idx);
+void swat3_sim_sync_roster_selection(struct swat3_sim *sim);
 void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in);
 void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
                          const struct swat3_input_state *slots, size_t nslots);
@@ -301,5 +326,9 @@ void swat3_sim_compute_score(struct swat3_sim *sim);
 void swat3_sim_mix_replay(const struct swat3_sim *sim, struct swat3_replay *r);
 
 const char *swat3_cmd_name(enum swat3_elem_cmd c);
+
+const struct swat3_gsm *swat3_sim_player_mesh(const struct swat3_sim *sim);
+const struct swat3_gsm *swat3_sim_npc_mesh(const struct swat3_sim *sim,
+                                           const struct swat3_npc *n);
 
 #endif
