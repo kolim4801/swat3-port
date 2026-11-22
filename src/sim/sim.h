@@ -584,6 +584,14 @@ int swat3_door_sliding_segment_hit(const struct swat3_sim *sim,
                                    struct swat3_vec3 a, struct swat3_vec3 b,
                                    float *out_t, struct swat3_vec3 *out_nrm);
 void swat3_sim_trigger_door_close_target(struct swat3_sim *sim, size_t door_idx);
+/* Resolve and apply one parsed movescript Cmd directive against sim state.
+ * Returns 1 when target resolved in the active scene/actors, 0 otherwise. */
+int swat3_sim_exec_movescript_step(struct swat3_sim *sim, const char *target,
+                                   const char *verb, const char *arg1,
+                                   const char *arg2, float wait_sec,
+                                   int16_t *out_move_actor,
+                                   struct swat3_vec3 *out_move_goal,
+                                   uint32_t *out_move_ticks, uint32_t tick_hz);
 
 const char *swat3_cmd_name(enum swat3_elem_cmd c);
 

@@ -237,7 +237,12 @@ static void push_radio_text_only(struct swat3_sim *sim, const char *msg)
     return;
   for (int i = 0; i < 3; i++)
     memcpy(sim->radio_log[i], sim->radio_log[i + 1], sizeof sim->radio_log[0]);
-  snprintf(sim->radio_log[3], sizeof sim->radio_log[3], "%s", msg);
+  size_t ml = strlen(msg);
+  if (ml >= sizeof sim->radio_log[3])
+    ml = sizeof sim->radio_log[3] - 1u;
+  if (ml > 0u)
+    memcpy(sim->radio_log[3], msg, ml);
+  sim->radio_log[3][ml] = '\0';
 }
 
 void swat3_sim_push_radio(struct swat3_sim *sim, const char *msg)
@@ -4896,6 +4901,217 @@ void swat3_sim_issue_command(struct swat3_sim *sim, enum swat3_elem_cmd cmd)
   default:
     break;
   }
+}
+
+static int sim_has_named_target(const struct swat3_sim *sim, const char *name)
+{
+  if (!sim || !name || !*name)
+    return 0;
+  for (size_t di = 0; di < sim->ndoors; di++) {
+    int ent_i = sim->door_ent_idx[di];
+    if (ent_i < 0 || (uint32_t)ent_i >= sim->scn.nentities)
+      continue;
+    const char *tn = swat3_scn_ent_get(&sim->scn.entities[ent_i], "TargetName");
+    if (tn && sm_ieq(tn, name))
+      return 1;
+  }
+  for (size_t ti = 0; ti < sim->nsim_triggers && ti < SWAT3_MAX_SIM_TRIGGERS; ti++) {
+    const struct swat3_scn_entity *ent = &sim->scn.entities[sim->sim_triggers[ti].entity];
+    const char *tn = swat3_scn_ent_get(ent, "TargetName");
+    if (tn && sm_ieq(tn, name))
+      return 1;
+  }
+  if (sim->loaded == 1) {
+    for (uint32_t e = 0; e < sim->scn.nentities; e++) {
+      const struct swat3_scn_entity *ent = &sim->scn.entities[e];
+      if (!sm_ieq(swat3_scn_ent_get(ent, "classname"), "info_commandgroup"))
+        continue;
+      const char *tn = swat3_scn_ent_get(ent, "TargetName");
+      if (tn && sm_ieq(tn, name))
+        return 1;
+    }
+  }
+  return 0;
+}
+
+static int find_door_by_target_name(const struct swat3_sim *sim, const char *name)
+{
+  if (!sim || !name || !*name)
+    return -1;
+  for (size_t di = 0; di < sim->ndoors; di++) {
+    int ent_i = sim->door_ent_idx[di];
+    if (ent_i < 0 || (uint32_t)ent_i >= sim->scn.nentities)
+      continue;
+    const char *tn = swat3_scn_ent_get(&sim->scn.entities[ent_i], "TargetName");
+    if (tn && sm_ieq(tn, name))
+      return (int)di;
+  }
+  return -1;
+}
+
+static int find_entity_point_by_target(const struct swat3_sim *sim, const char *name,
+                                       struct swat3_vec3 *out)
+{
+  if (!sim || sim->loaded != 1 || !name || !*name || !out)
+    return 0;
+  for (uint32_t e = 0; e < sim->scn.nentities; e++) {
+    const struct swat3_scn_entity *ent = &sim->scn.entities[e];
+    const char *tn = swat3_scn_ent_get(ent, "TargetName");
+    if (!tn || !sm_ieq(tn, name))
+      continue;
+    struct swat3_vec3 org = {0};
+    if (parse_v3(swat3_scn_ent_get(ent, "Origin"), &org) == 0) {
+      org.y = find_floor_y(sim, org.x, org.y - 24.f, org.z);
+      *out = org;
+      return 1;
+    }
+    if (ent->model_idx >= 1 && (uint32_t)ent->model_idx <= sim->scn.nsubmodels) {
+      const struct swat3_scn_submodel *sm = &sim->scn.submodels[ent->model_idx - 1];
+      *out = (struct swat3_vec3){
+        0.5f * (sm->bmin.x + sm->bmax.x),
+        sm->bmin.y,
+        0.5f * (sm->bmin.z + sm->bmax.z)
+      };
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int find_movescript_actor(struct swat3_sim *sim, const char *target,
+                                 struct swat3_kit **out_kit)
+{
+  if (!sim || !target || !*target)
+    return -2;
+  if (sm_ieq(target, "player") || sm_ieq(target, "lead")) {
+    *out_kit = &sim->player.kit;
+    return -1;
+  }
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    struct swat3_npc *n = &sim->npcs[i];
+    if (!n->active)
+      continue;
+    if (sm_ieq(n->char_id, target) || sm_ieq(n->name, target)) {
+      *out_kit = &n->kit;
+      return (int)i;
+    }
+  }
+  return -2;
+}
+
+static int parse_util_name(const char *s, enum swat3_util_id *out)
+{
+  if (!s || !*s)
+    return 0;
+  if (sm_ieq(s, "semtex") || sm_ieq(s, "c2")) { *out = SWAT3_UTIL_SEMTEX; return 1; }
+  if (sm_ieq(s, "flashbang")) { *out = SWAT3_UTIL_FLASHBANG; return 1; }
+  if (sm_ieq(s, "csgas")) { *out = SWAT3_UTIL_CSGAS; return 1; }
+  if (sm_ieq(s, "chemlite")) { *out = SWAT3_UTIL_CHEMLITE; return 1; }
+  if (sm_ieq(s, "toolkit")) { *out = SWAT3_UTIL_TOOLKIT; return 1; }
+  if (sm_ieq(s, "cuffs") || sm_ieq(s, "handcuffs")) { *out = SWAT3_UTIL_HANDCUFFS; return 1; }
+  if (sm_ieq(s, "optiwand")) { *out = SWAT3_UTIL_OPTIWAND; return 1; }
+  return 0;
+}
+
+static void select_weapon(const struct swat3_weapon_catalog *weapons, struct swat3_kit *kit,
+                          swat3_weapon_id wpn);
+
+int swat3_sim_exec_movescript_step(struct swat3_sim *sim, const char *target,
+                                   const char *verb, const char *arg1,
+                                   const char *arg2, float wait_sec,
+                                   int16_t *out_move_actor,
+                                   struct swat3_vec3 *out_move_goal,
+                                   uint32_t *out_move_ticks, uint32_t tick_hz)
+{
+  if (out_move_actor) *out_move_actor = -2;
+  if (out_move_ticks) *out_move_ticks = 0u;
+  if (!sim || !target || !*target || !verb || !*verb)
+    return 0;
+  if (tick_hz == 0u)
+    tick_hz = 30u;
+
+  struct swat3_kit *kit = NULL;
+  int actor_idx = find_movescript_actor(sim, target, &kit);
+  if (actor_idx >= -1 && kit) {
+    if (sm_ieq(verb, "setitem") || sm_ieq(verb, "transitem")) {
+      enum swat3_util_id uid;
+      if (arg1 && sm_ieq(arg1, "none")) {
+        kit->optiwand_active = 0u;
+      } else if (parse_util_name(arg1, &uid)) {
+        kit->active_util = (uint8_t)uid;
+        kit->optiwand_active = 0u;
+        if (kit->util_counts[uid] == 0u)
+          kit->util_counts[uid] = 1u;
+      } else if (arg1 && *arg1) {
+        swat3_weapon_id wid = swat3_weapon_find(&sim->weapons, arg1);
+        if (wid != SWAT3_NO_WEAPON)
+          select_weapon(&sim->weapons, kit, wid);
+      }
+      return 1;
+    }
+    if (sm_ieq(verb, "MoveTo")) {
+      struct swat3_vec3 goal = {0};
+      if (!find_entity_point_by_target(sim, arg1, &goal))
+        return 0;
+      if (out_move_actor) *out_move_actor = (int16_t)actor_idx;
+      if (out_move_goal) *out_move_goal = goal;
+      if (out_move_ticks) {
+        uint32_t t = (wait_sec > 0.f) ? (uint32_t)ceilf(wait_sec * (float)tick_hz) : 1u;
+        *out_move_ticks = t ? t : 1u;
+      }
+      return 1;
+    }
+    if (sm_ieq(verb, "useitem")) {
+      const char *tname = (arg2 && *arg2) ? arg2 : arg1;
+      int di = find_door_by_target_name(sim, tname);
+      if (di >= 0) {
+        struct swat3_door *d = &sim->doors[di];
+        if (kit->active_util == SWAT3_UTIL_SEMTEX &&
+            !swat3_door_is_trigger_only(d) && !(d->door_flags & SWAT3_DOOR_SLIDING)) {
+          if (!d->c2_planted) {
+            if (kit->util_counts[SWAT3_UTIL_SEMTEX] > 0u)
+              kit->util_counts[SWAT3_UTIL_SEMTEX]--;
+            d->c2_planted = 1u;
+          } else {
+            d->c2_planted = 0u;
+            d->locked = 0u;
+            d->breached = 1u;
+            d->target_deg = d->max_deg;
+            sync_door_visual_and_sa(sim, (size_t)di);
+            swat3_ai_notify_event(sim, SWAT3_SA_BREACH_C2, swat3_door_midpoint(sim, d));
+          }
+          return 1;
+        }
+        if (kit->active_util == SWAT3_UTIL_TOOLKIT) {
+          d->locked = 0u;
+          return 1;
+        }
+        if (kit->active_util == SWAT3_UTIL_OPTIWAND) {
+          kit->optiwand_active = 1u;
+          return 1;
+        }
+      }
+      if (sim_has_named_target(sim, tname)) {
+        sim_apply_named_verb(sim, tname, strlen(tname), NULL, 0u, 16u, 0);
+        return 1;
+      }
+      return 0;
+    }
+    if (sm_ieq(verb, "usegeneric")) {
+      const char *tname = (arg1 && *arg1) ? arg1 : target;
+      if (!sim_has_named_target(sim, tname))
+        return 0;
+      sim_apply_named_verb(sim, tname, strlen(tname), "toggle", 6u, 16u, 0);
+      return 1;
+    }
+    return 0;
+  }
+
+  if (sim_has_named_target(sim, target)) {
+    sim_apply_named_verb(sim, target, strlen(target), verb, strlen(verb), 0u, 0);
+    return 1;
+  }
+  return 0;
 }
 
 void swat3_sim_toggle_flashlight(struct swat3_sim *sim)

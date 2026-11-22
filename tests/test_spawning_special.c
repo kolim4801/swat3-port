@@ -21,6 +21,7 @@
 #include "render/render.h"
 #include "sim/ballistics.h"
 #include "sim/items.h"
+#include "sim/movescript.h"
 #include "sim/objectives.h"
 #include "sim/roster.h"
 #include "sim/sim.h"
@@ -2029,6 +2030,124 @@ static int test_objectives_timers_events_synthetic(void)
   return 0;
 }
 
+static int test_movescript_synthetic(void)
+{
+  /* Parse & malformed validation */
+  struct swat3_movescript ms;
+  const char bad1[] = "Script {\nMove unit_a MoveTo(wp1)\n}\n";
+  CHECK(swat3_movescript_parse(bad1, sizeof bad1 - 1u, &ms) != 0);
+  const char bad2[] = "Script {\nSleep not_a_num\n}\n";
+  CHECK(swat3_movescript_parse(bad2, sizeof bad2 - 1u, &ms) != 0);
+
+  char root[256], d_swat[300], d_dat[320], d_glob[340];
+  snprintf(root, sizeof root, "%s/swat3-d15-XXXXXX", get_tmp_root());
+  CHECK(mkdtemp(root) != NULL);
+  snprintf(d_swat, sizeof d_swat, "%s/swatdata", root);
+  snprintf(d_dat, sizeof d_dat, "%s/data", d_swat);
+  snprintf(d_glob, sizeof d_glob, "%s/global", d_dat);
+  CHECK(mkdir(d_swat, 0700) == 0 && mkdir(d_dat, 0700) == 0 && mkdir(d_glob, 0700) == 0);
+
+  char p_maps[384], p_ms[384], p_scn[384];
+  snprintf(p_maps, sizeof p_maps, "%s/maps.dat", d_glob);
+  snprintf(p_ms, sizeof p_ms, "%s/movescript.dat", d_glob);
+  snprintf(p_scn, sizeof p_scn, "%s/missionms.scn", root);
+
+  const char *maps_txt =
+      "Maps\n{\n"
+      "MissionMS 0 1 0 missionms.scn 0 0 0 0 SynthOps SynthOps\n"
+      "}\n"
+      "MapLoadData\n{\n"
+      "MissionMS 0 0 0 0 0 0 0\n"
+      "}\n";
+  const char *ms_txt =
+      "Script\r\n{\r\n"
+      "\tCmd\tunit_a\tsetitem(none)\r\n"
+      "\tCmd\tunit_a\ttransitem(semtex)\twait\t5\r\n"
+      "\tCmd\tunit_a\tMoveTo(wp_door)\twait\t5\r\n"
+      "\tCmd\tunit_a\tuseitem(0, door1)\twait\t5\r\n"
+      "\tCmd\tunit_a\tMoveTo(wp_cover)\twait\t5\r\n"
+      "\tCmd\tunit_a\tuseitem(0, door1)\twait\t5\r\n"
+      "\tCmd\tunit_a\tusegeneric(door2)\twait\t5\r\n"
+      "\tSleep\t0.5\r\n"
+      "\t// reset\r\n"
+      "\tCmd\tdoor2\tclose\r\n"
+      "\tStop\r\n"
+      "}\r\n";
+  CHECK(write_str_excl(p_maps, maps_txt) == 0);
+  CHECK(write_str_excl(p_ms, ms_txt) == 0);
+
+  struct scn_submodel_spec subs[2];
+  for (int i = 0; i < 2; i++) {
+    float x = 140.f + (float)i * 60.f;
+    subs[i] = (struct scn_submodel_spec){
+      { {x, 0.f, -20.f}, {x, 90.f, -20.f}, {x, 90.f, 20.f}, {x, 0.f, 20.f} },
+      1.f, 0.f, 0.f, x, "wall_test"
+    };
+  }
+  struct scn_ent_spec ents[] = {
+    { 0, 1, { {"classname", "worldspawn"} } },
+    { -1, 4, { {"classname", "swt_start"}, {"Origin", "-100 0 0"}, {"EntryPort", "0"}, {"Position", "0"} } },
+    { -1, 4, { {"classname", "char_start"}, {"Origin", "0 0 0"}, {"Type", "3"}, {"TargetName", "unit_a"} } },
+    { -1, 3, { {"classname", "info_null"}, {"TargetName", "wp_door"}, {"Origin", "76 0 0"} } },
+    { -1, 3, { {"classname", "info_null"}, {"TargetName", "wp_cover"}, {"Origin", "20 0 0"} } },
+    { 1, 6, { {"classname", "Door"}, {"TargetName", "door1"}, {"Origin", "140 0 -20"},
+              {"Origin2", "140 0 20"}, {"MaxAngle", "90"}, {"spawnflags", "2"} } },
+    { 2, 5, { {"classname", "Door"}, {"TargetName", "door2"}, {"Origin", "200 0 -20"},
+              {"Origin2", "200 0 20"}, {"MaxAngle", "90"} } }
+  };
+
+  uint8_t *scn_buf = calloc(1, 65536u);
+  CHECK(scn_buf != NULL);
+  size_t scn_len = build_test_scn_submodels(scn_buf, 65536u, 0xffffu, subs, 2u,
+                                            ents, (uint32_t)(sizeof ents / sizeof ents[0]));
+  CHECK(scn_len > 0 && write_bytes_excl(p_scn, scn_buf, scn_len) == 0);
+  free(scn_buf);
+
+  struct swat3_vfs *v = swat3_vfs_create();
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(v && sim && swat3_vfs_mount_dir(v, root) == 0);
+  CHECK(swat3_sim_init(sim, v) == 0);
+  CHECK(swat3_sim_load_mission_ex(sim, "MissionMS", 0, 1u) == 0);
+  CHECK(swat3_movescript_load_vfs(v, "MissionMS", &ms) == 0 && ms.nsteps == 10u);
+
+  int d1 = -1, d2 = -1;
+  for (size_t di = 0; di < sim->ndoors; di++) {
+    const char *tn = swat3_scn_ent_get(&sim->scn.entities[sim->door_ent_idx[di]], "TargetName");
+    if (tn && sp_ieq(tn, "door1")) d1 = (int)di;
+    if (tn && sp_ieq(tn, "door2")) d2 = (int)di;
+  }
+  CHECK(d1 >= 0 && d2 >= 0 && sim->doors[d1].locked == 1u);
+
+  struct swat3_movescript_runner runner;
+  swat3_movescript_start(&runner);
+
+  int saw_planted = 0, saw_open_before_sleep_end = 0;
+  for (int t = 0; t < 160; t++) {
+    int cont = swat3_movescript_tick(&runner, &ms, sim, 30u);
+    swat3_sim_step(sim, &(struct swat3_input_state){0});
+    if (sim->doors[d1].c2_planted)
+      saw_planted = 1;
+    if (runner.wait_ticks > 0u && sim->doors[d2].target_deg > 50.f)
+      saw_open_before_sleep_end = 1;
+    if (!cont)
+      break;
+  }
+  CHECK(saw_planted && saw_open_before_sleep_end);
+  CHECK(runner.stopped == 1u && runner.executed_cmds == 8u &&
+        runner.resolved_targets == 8u && runner.unresolved_targets == 0u);
+  CHECK(sim->doors[d1].breached == 1 && !sim->doors[d1].locked &&
+        sim->doors[d1].target_deg > 50.f);
+  CHECK(sim->doors[d2].target_deg == 0.0f);
+
+  swat3_movescript_free(&ms);
+  swat3_sim_shutdown(sim);
+  free(sim);
+  swat3_vfs_destroy(v);
+  unlink(p_maps); unlink(p_ms); unlink(p_scn);
+  rmdir(d_glob); rmdir(d_dat); rmdir(d_swat); rmdir(root);
+  return 0;
+}
+
 /* 2. Full 28-map / 8-scenario GOTY corpus tests (--owner) */
 static int test_owner_corpus(const char *gd)
 {
@@ -2405,6 +2524,33 @@ static int test_owner_corpus(const char *gd)
     CHECK(swat3_sim_restart_mission(sim, 0) == 0 && sim->mission_aborted == 0u);
   }
 
+  /* 10. PAR-D15 corpus check: load SWATDATA/Data/Global/movescript.dat (26 directives)
+   *     and verify clean deterministic execution across Sleep/Stop without stalls. */
+  {
+    struct swat3_movescript gms;
+    CHECK(swat3_movescript_load_vfs(v, "MissionA", &gms) == 0);
+    CHECK(gms.nsteps == 26u);
+    size_t n_cmd = 0, n_sleep = 0, n_stop = 0;
+    for (size_t k = 0; k < gms.nsteps; k++) {
+      if (gms.steps[k].op == SWAT3_MS_CMD) n_cmd++;
+      else if (gms.steps[k].op == SWAT3_MS_SLEEP) n_sleep++;
+      else if (gms.steps[k].op == SWAT3_MS_STOP) n_stop++;
+    }
+    CHECK(n_cmd == 21u && n_sleep == 4u && n_stop == 1u);
+
+    CHECK(swat3_sim_load_mission_ex(sim, "MissionA", 0, 101u) == 0);
+    struct swat3_movescript_runner gr;
+    swat3_movescript_start(&gr);
+    for (int t = 0; t < 120; t++) {
+      int cont = swat3_movescript_tick(&gr, &gms, sim, 30u);
+      swat3_sim_step(sim, &(struct swat3_input_state){0});
+      if (!cont)
+        break;
+    }
+    CHECK(gr.stopped == 1u && gr.executed_cmds == 21u);
+    swat3_movescript_free(&gms);
+  }
+
   free(snap);
   swat3_sim_shutdown(sim);
   free(sim);
@@ -2425,5 +2571,6 @@ int main(int argc, char **argv)
   CHECK(test_shoothouse_synthetic() == 0);
   CHECK(test_trigger_cause_and_sched_synthetic() == 0);
   CHECK(test_objectives_timers_events_synthetic() == 0);
+  CHECK(test_movescript_synthetic() == 0);
   return 0;
 }

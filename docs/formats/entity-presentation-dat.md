@@ -35,4 +35,4 @@ Movement script directives have the forms `Cmd target action [wait timeout]`,
 `Sleep duration` and `Stop`. The brackets here indicate optional syntax.
 An action can be a bare command or a call with grouped parameters such as
 `Action(0, target)`. The timeout and duration keep their source spelling.
-PAR-D15 owns dispatch and timing.
+See [movescript.dat runner and corpus audit](movescript-dat.md) (`PAR-D15`).
