@@ -275,3 +275,12 @@ set_tests_properties(swat4_fmt PROPERTIES ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR
 add_test(NAME swat4_fmt_owner COMMAND test_swat4_fmt --owner)
 set_tests_properties(swat4_fmt_owner PROPERTIES SKIP_RETURN_CODE 77
   ENVIRONMENT "SWAT4_TEST_GAMEDATA=${SWAT4_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+
+add_executable(test_swat4_s4m test_swat4_s4m.c)
+target_include_directories(test_swat4_s4m PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_swat4_s4m PRIVATE swat3_render swat3_sa swat3_fmt swat3_vfs swat3_core PkgConfig::SDL2 m)
+add_test(NAME swat4_s4m COMMAND test_swat4_s4m)
+set_tests_properties(swat4_s4m PROPERTIES ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+add_test(NAME swat4_s4m_owner COMMAND test_swat4_s4m --owner)
+set_tests_properties(swat4_s4m_owner PROPERTIES SKIP_RETURN_CODE 77
+  ENVIRONMENT "SWAT4_TEST_GAMEDATA=${SWAT4_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")

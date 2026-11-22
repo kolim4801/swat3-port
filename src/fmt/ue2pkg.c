@@ -300,6 +300,33 @@ const char *swat4_ue2_obj_name(const struct swat4_ue2_pkg *pkg, int32_t obj_ref)
   return swat4_ue2_name(pkg, pkg->exports[ei].object_name);
 }
 
+const char *swat4_ue2_obj_package(const struct swat4_ue2_pkg *pkg, int32_t obj_ref)
+{
+  if (!pkg || obj_ref == 0)
+    return NULL;
+  int32_t cur = obj_ref;
+  for (int depth = 0; depth < 16 && cur != 0; depth++) {
+    int32_t outer = 0;
+    if (cur < 0) {
+      size_t ii = (size_t)(-cur - 1);
+      if (ii >= pkg->nimports)
+        return NULL;
+      outer = pkg->imports[ii].outer_idx;
+      if (outer == 0)
+        return swat4_ue2_name(pkg, pkg->imports[ii].object_name);
+    } else {
+      size_t ei = (size_t)(cur - 1);
+      if (ei >= pkg->nexports)
+        return NULL;
+      outer = pkg->exports[ei].outer_idx;
+      if (outer == 0)
+        return NULL; /* in-package export without external root import */
+    }
+    cur = outer;
+  }
+  return NULL;
+}
+
 const char *swat4_ue2_export_class(const struct swat4_ue2_pkg *pkg, size_t exp_idx)
 {
   if (!pkg || exp_idx >= pkg->nexports)
@@ -361,11 +388,32 @@ int swat4_ue2_export_body(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
     return -1;
   size_t end = soff + ssz;
   size_t pos = soff;
-  if (pkg->licensee >= 25u && ex->class_idx != 0 &&
-      (ex->object_flags & SWAT4_UE2_RF_HAS_STACK) == 0u) {
-    if (end - pos < 12u)
-      return -1;
-    pos += 12u;
+  if (pkg->licensee >= 25u && ex->class_idx != 0) {
+    if ((ex->object_flags & SWAT4_UE2_RF_HAS_STACK) != 0u) {
+      if (end - pos < 58u)
+        return -1;
+      pos += 48u;
+      for (int k = 0; k < 4; k++) {
+        int32_t tmp = 0;
+        if (swat4_ue2_read_compact_index(pkg->buf, end, &pos, &tmp) != 0)
+          return -1;
+      }
+      if (pos + 5u > end)
+        return -1;
+      pos += 5u;
+      {
+        int32_t tmp = 0;
+        if (swat4_ue2_read_compact_index(pkg->buf, end, &pos, &tmp) != 0)
+          return -1;
+      }
+      if (pos + 4u > end)
+        return -1;
+      pos += 4u;
+    } else {
+      if (end - pos < 12u)
+        return -1;
+      pos += 12u;
+    }
   }
   *out_pos = pos;
   *out_end = end;
@@ -489,6 +537,58 @@ int swat4_ue2_prop_u8(const struct swat4_ue2_prop *prop, uint8_t *out)
   if (!prop || !out || !prop->data || prop->size != 1u)
     return -1;
   *out = prop->data[0];
+  return 0;
+}
+
+int swat4_ue2_prop_f32(const struct swat4_ue2_prop *prop, float *out)
+{
+  if (!prop || !out || !prop->data || prop->size != 4u)
+    return -1;
+  memcpy(out, prop->data, 4u);
+  return 0;
+}
+
+int swat4_ue2_prop_vec3(const struct swat4_ue2_prop *prop, float out[3])
+{
+  if (!prop || !out || !prop->data || prop->size != 12u)
+    return -1;
+  memcpy(out, prop->data, 12u);
+  return 0;
+}
+
+int swat4_ue2_prop_rotator(const struct swat4_ue2_prop *prop, int32_t out_pyr[3])
+{
+  if (!prop || !out_pyr || !prop->data || prop->size != 12u)
+    return -1;
+  out_pyr[0] = rds32(prop->data + 0u);
+  out_pyr[1] = rds32(prop->data + 4u);
+  out_pyr[2] = rds32(prop->data + 8u);
+  return 0;
+}
+
+int swat4_ue2_prop_str(const struct swat4_ue2_prop *prop, char *out, size_t cap)
+{
+  if (!out || cap == 0)
+    return -1;
+  out[0] = '\0';
+  if (!prop || !prop->data || prop->size == 0)
+    return -1;
+  size_t p = 0;
+  int32_t sl = 0;
+  if (swat4_ue2_read_compact_index(prop->data, prop->size, &p, &sl) != 0)
+    return -1;
+  if (sl == 0)
+    return 0;
+  if (sl < 0 || p + (size_t)sl > prop->size)
+    return -1;
+  size_t n = (size_t)sl;
+  while (n > 0 && prop->data[p + n - 1u] == '\0')
+    n--;
+  if (n >= cap)
+    n = cap - 1u;
+  if (n > 0)
+    memcpy(out, prop->data + p, n);
+  out[n] = '\0';
   return 0;
 }
 

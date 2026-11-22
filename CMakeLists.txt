@@ -43,7 +43,7 @@ target_link_libraries(swat3_vfs PUBLIC swat3_core)
 target_link_libraries(swat3_fmt PUBLIC m)
 target_sources(swat3_fmt PRIVATE
   src/fmt/jpeg.c src/fmt/stream.c src/fmt/mission.c src/fmt/shell.c
-  src/fmt/swat4_ini.c src/fmt/ue2pkg.c)
+  src/fmt/swat4_ini.c src/fmt/ue2pkg.c src/fmt/swat4_s4m.c)
 target_link_libraries(swat3_platform PUBLIC PkgConfig::SDL2 swat3_core)
 
 target_sources(swat3_render PRIVATE

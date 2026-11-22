@@ -107,12 +107,54 @@ In packages with `licensee >= 25`, serialized non-Class exports without
   - `3` (`DXT1`): 8-byte S3TC blocks (opaque 4-stop or 1-bit punch-through alpha).
   - `4` (`RGB8`), `5` (`RGBA8` stored little-endian `B,G,R,A`), `9` (`L8`).
   - `7` (`DXT3`), `8` (`DXT5`): 16-byte alpha + color S3TC blocks.
-  - `12` (`V8U8`), `13` (`BC5`/`3Dc`): 2-channel signed/block normal maps expanded to RGBA.
+- `12` (`V8U8`), `13` (`BC5`/`3Dc`): 2-channel signed/block normal maps expanded to RGBA.
+
+## Vengeance `.s4m` Level & `.usx` StaticMesh Geometry (`SWAT4-3`, `src/fmt/swat4_s4m.{h,c}`)
+
+### `AActor` `RF_HasStack` (`0x02000000`) Header
+
+Serialized level actors (`ZoneInfo`, `SwatPlayerStart`, `SwatOfficerStart`,
+`StaticMeshActor`, `EnemySpawner`, `HostageSpawner`, `SwatDoor` subclasses) set
+`object_flags & 0x02000000`. Before UE2 Tagged Properties, their export payload
+begins with:
+
+- `48` bytes: Vengeance object prefix `(3, 0, 1)` + `FStateFrame` prefix `(3, 0, 1)` + frame state/probe mask/latent action
+- `4` × `FCompactIndex` (`Offset`, state node/object refs)
+- `5` zero bytes, `1` × `FCompactIndex` (`-1`), and `4` zero bytes
+
+### Coordinate Conversion (`SwatPawn.ini` -> `swat3port`)
+
+- UE2 uses `Z`-up with standing `2 * CollisionHeight = 128.0` UU and eye height `112.0` UU; `swat3port` uses `Y`-up with `70.0"` standing height (`SWAT4_UU_TO_INCHES = 70.0 / 128.0`).
+- `(x_s3, y_s3, z_s3) = (x_ue * S, z_ue * S, y_ue * S)`. Swapping `Y` and `Z` flips winding, so polygon vertex corners are emitted in reverse order.
+- UE2 `Rotator (Pitch, Yaw, Roll)` scales `65536` units per full turn (`yaw_rad = Yaw * 2*pi / 65536`, matching `swat3_camera` `+X -> +Z`).
+
+### World `UModel` BSP Binary Layout
+
+After properties (`"None"`), the largest `Model` export in each `.s4m` holds:
+
+1. `UPrimitive`: `FBox` (`25`B) + `FSphere` (`16`B).
+2. `12`-byte header `(3, 0, 5)`.
+3. `Vectors`: `FCompactIndex nvec`, `nvec * FVector` (`12`B).
+4. `Points`: `FCompactIndex npts`, `npts * FVector` (`12`B).
+5. `Nodes`: `FCompactIndex nnodes`, each `FBspNode` = `12`B `(3,2,2)` + `FPlane` (`16`B) + `u64 ZoneMask` + `u8 NodeFlags` + `7` × `FCompactIndex` (`iVertPool`, `iSurf`, `iBack`, `iFront`, `iPlane`, `iCollisionBound`, `iRenderBound`) + `56`B tail (`iZone[0]` at `+32`, `iZone[1]` at `+33`, `NumVertices` at `+34`).
+6. `Surfs`: `FCompactIndex nsurfs`, each `FBspSurf` = `12`B `(3,1,1)` + `FCompactIndex Material` + `u32 PolyFlags` + `6` × `FCompactIndex` (`pBase`, `vNormal`, `vTextureU`, `vTextureV`, `iBrushPoly`, `Actor`) + `FPlane` (`16`B) + `f32 LightMapScale`. `PolyFlags & 0x04000000` (`PF_Portal`) marks zone portal planes when `iZone[0] != iZone[1]`.
+7. `Verts`: `FCompactIndex nverts`, each `FVert` = `2` × `FCompactIndex` (`pVertex`, `iSide`).
+
+### `.usx` `StaticMesh` Binary Layout
+
+After properties (`Materials` array -> section material names):
+
+1. `UPrimitive` (`41`B) + `12`B `(3, 2, 1)` + `FCompactIndex nsec` + `nsec * 14`B section descriptors (`u32 flags, u16 first_index, u16 min_v, u16 max_v, u16 unk, u16 num_faces`) + `25`B internal `FBox`.
+2. `VertexStream`: `12`B `(3, 0, 1)` + `FCompactIndex nverts` + `nverts * 24`B (`FVector pos, FVector normal`) + `u32 revision`.
+3. `TangentStream`: `FCompactIndex ntangents` (`0` or `nverts`) + `ntangents * 24`B.
+4. `ColorStream` & `AlphaStream`: `FCompactIndex n` + `n * 4`B + `u32 revision` each.
+5. `UVStreams`: `FCompactIndex nsets` + per set `(FCompactIndex nuvs + nuvs * 8B + u32 coord_idx + u32 revision)`.
+6. `FRawIndexBuffer`: `FCompactIndex nindices` + `nindices * u16`.
 
 ## Verification
 
 ```sh
 export TMPDIR=/srv/storage/tmp
 export SWAT4_TEST_GAMEDATA=/srv/storage/games/swat4-gold
-ctest --test-dir build -R '^swat4_fmt' --output-on-failure
+ctest --test-dir build -R '^swat4_(fmt|s4m)' --output-on-failure
 ```

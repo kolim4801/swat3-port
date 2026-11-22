@@ -97,12 +97,14 @@ void swat4_ue2_close(struct swat4_ue2_pkg *pkg);
 
 const char *swat4_ue2_name(const struct swat4_ue2_pkg *pkg, int32_t idx);
 const char *swat4_ue2_obj_name(const struct swat4_ue2_pkg *pkg, int32_t obj_ref);
+const char *swat4_ue2_obj_package(const struct swat4_ue2_pkg *pkg, int32_t obj_ref);
 const char *swat4_ue2_export_class(const struct swat4_ue2_pkg *pkg, size_t exp_idx);
 int swat4_ue2_find_export(const struct swat4_ue2_pkg *pkg, const char *obj_name,
                           const char *class_filter, size_t *out_idx);
 
 /* Resolve start/end offsets of an export's serialized payload (skipping the
- * 12-byte Vengeance prefix when licensee >= 25 and !RF_HasStack). */
+ * 12-byte Vengeance prefix when licensee >= 25 and !RF_HasStack, or the
+ * Vengeance RF_HasStack FStateFrame header when RF_HasStack is set). */
 int swat4_ue2_export_body(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
                           size_t *out_pos, size_t *out_end);
 
@@ -114,6 +116,10 @@ int swat4_ue2_walk_props(const struct swat4_ue2_pkg *pkg, size_t *pos, size_t en
 int swat4_ue2_prop_compact_ref(const struct swat4_ue2_prop *prop, int32_t *out);
 int swat4_ue2_prop_i32(const struct swat4_ue2_prop *prop, int32_t *out);
 int swat4_ue2_prop_u8(const struct swat4_ue2_prop *prop, uint8_t *out);
+int swat4_ue2_prop_f32(const struct swat4_ue2_prop *prop, float *out);
+int swat4_ue2_prop_vec3(const struct swat4_ue2_prop *prop, float out[3]);
+int swat4_ue2_prop_rotator(const struct swat4_ue2_prop *prop, int32_t out_pyr[3]);
+int swat4_ue2_prop_str(const struct swat4_ue2_prop *prop, char *out, size_t cap);
 
 int swat4_ue2_load_sound(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
                          struct swat3_pcm *out);
