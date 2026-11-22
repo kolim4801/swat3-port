@@ -2398,25 +2398,66 @@ static void hud_region(struct swat3_canvas *c, const struct swat3_image *im,
   }
 }
 
-static int hud_font_edges(const struct swat3_image *font, unsigned ends[223])
+static int hud_font_marks(const struct swat3_image *font, unsigned marks[228], size_t *out_n)
 {
-  if(!font || !font->px || font->h<2)return 0;
-  unsigned count=0;
-  for(unsigned i=0;i<font->w&&count<223;i++)
-    if((font->px[i]&0xffffff00u)==0x37370000u)ends[count++]=i;
-  return count==223;
+  if (!font || !font->px || font->h < 2)
+    return 0;
+  size_t count = 0;
+  for (unsigned i = 0; i < font->w && count < 228u; i++) {
+    if ((font->px[i] & 0xffu) && (font->px[i] >> 8))
+      marks[count++] = i;
+  }
+  if (count < 220u || count > 227u)
+    return 0;
+  if (out_n)
+    *out_n = count;
+  return 1;
+}
+
+static unsigned hud_font_glyph_span(const unsigned marks[228], size_t nmarks,
+                                    uint8_t ch, unsigned *out_start)
+{
+  if (ch == 0x20u) {
+    if (out_start)
+      *out_start = marks[0];
+    unsigned spw = marks[1] - marks[0];
+    if (spw >= 4u)
+      return spw;
+    if (nmarks > 34u) {
+      unsigned half = (marks[34] - marks[33] + 1u) / 2u;
+      return half >= 4u ? half : 4u;
+    }
+    return 4u;
+  }
+  if (ch < 0x21u || ch > 0x7Eu)
+    return 0u;
+  size_t k = (size_t)(ch - 32u);
+  if (k + 1u >= nmarks)
+    return 0u;
+  if (out_start)
+    *out_start = marks[k];
+  return marks[k + 1u] - marks[k];
 }
 
 static void hud_text(struct swat3_canvas *c, const struct swat3_image *font,
                       int x, int y, const char *text)
 {
-  unsigned ends[223];
-  if(!hud_font_edges(font,ends)){swat3_canvas_draw_text(c,x,y,1,0xd6e8f8ffu,text);return;}
-  for(const unsigned char *p=(const unsigned char*)text;*p;p++) {
-    if(*p<32||*p>253){x+=4;continue;}
-    unsigned g=*p-31, start=ends[g-1]+1, w=ends[g]-start+1;
-    hud_region(c,font,(int)start,1,(int)w,(int)font->h-1,x,y);
-    x+=(int)w;
+  unsigned marks[228];
+  size_t nmarks = 0;
+  if (!hud_font_marks(font, marks, &nmarks)) {
+    swat3_canvas_draw_text(c, x, y, 1, 0xd6e8f8ffu, text);
+    return;
+  }
+  for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+    unsigned start = 0;
+    unsigned w = hud_font_glyph_span(marks, nmarks, *p, &start);
+    if (!w) {
+      x += 4;
+      continue;
+    }
+    if (*p != 0x20u)
+      hud_region(c, font, (int)start, 1, (int)w, (int)font->h - 1, x, y);
+    x += (int)w;
   }
 }
 
@@ -2523,14 +2564,19 @@ static int render_asset_hud(struct swat3_ui *ui, const struct swat3_sim *sim,
     /* Measure the same atlas advances that hud_text draws. A narrow glyph
      * must not wrap at the old fixed nine-pixel character estimate. */
     const char *p=ui->radio_caption;
-    unsigned edges[223];int metrics=hud_font_edges(font,edges);
+    unsigned marks[228];
+    size_t nmarks = 0;
+    int metrics = hud_font_marks(font, marks, &nmarks);
     unsigned width=c->w>16?c->w-16:1;
     for(int row=0;*p&&row<4;row++) {
       while(*p==' ')p++;
       size_t n=0,space=0;unsigned used=0;
       while(p[n]&&p[n]!='\n'&&n<sizeof ui->radio_caption-1) {
         unsigned ch=(unsigned char)p[n],advance=8;
-        if(metrics)advance=ch>=32&&ch<=253?edges[ch-31]-edges[ch-32]:4;
+        if(metrics) {
+          unsigned sp = hud_font_glyph_span(marks, nmarks, (uint8_t)ch, NULL);
+          advance = sp ? sp : 4u;
+        }
         if(n&&used+advance>width)break;
         used+=advance;if(p[n]==' ')space=n;n++;
       }

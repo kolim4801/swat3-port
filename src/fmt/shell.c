@@ -431,6 +431,31 @@ static int font_mark(uint32_t pixel)
   return (pixel & 0xffu) && (pixel >> 8);
 }
 
+static int font_cell_has_ink(const struct swat3_bitmap_font *font, size_t cell)
+{
+  if (!font || cell >= font->nmarks)
+    return 0;
+  const unsigned x0 = font->marks[cell];
+  const unsigned x1 = (cell + 1u < font->nmarks) ? font->marks[cell + 1u] : font->image.w;
+  for (unsigned y = 1; y < font->image.h; y++) {
+    const uint32_t *row = font->image.px + (size_t)y * font->image.w;
+    for (unsigned x = x0; x < x1 && x < font->image.w; x++) {
+      if (row[x] & 0xffu)
+        return 1;
+    }
+  }
+  return 0;
+}
+
+static unsigned font_cell_width(const struct swat3_bitmap_font *font, size_t cell)
+{
+  if (!font || cell >= font->nmarks)
+    return 0;
+  if (cell + 1u < font->nmarks)
+    return font->marks[cell + 1u] - font->marks[cell];
+  return font->last_cell_w;
+}
+
 int swat3_fmt_load_bitmap_font(const uint8_t *buf, size_t len, struct swat3_bitmap_font *out)
 {
   if (!out) return -1;
@@ -448,9 +473,162 @@ int swat3_fmt_load_bitmap_font(const uint8_t *buf, size_t len, struct swat3_bitm
     if (font_mark(image->px[x])) out->marks[out->nmarks++] = x;
     image->px[x] &= 0xffffff00u;
   }
+
+  /* Trim trailing BMP buffer padding on the final glyph cell by ink extent. */
+  const unsigned last_start = out->marks[out->nmarks - 1u];
+  unsigned max_ink_x = last_start;
+  int found_tail_ink = 0;
+  for (unsigned y = 1; y < image->h; y++) {
+    const uint32_t *row = image->px + (size_t)y * image->w;
+    for (unsigned x = last_start; x < image->w; x++) {
+      if ((row[x] & 0xffu) && (!found_tail_ink || x > max_ink_x)) {
+        max_ink_x = x;
+        found_tail_ink = 1;
+      }
+    }
+  }
+  if (found_tail_ink) {
+    unsigned trimmed = (max_ink_x - last_start) + 2u;
+    if (last_start + trimmed > image->w)
+      trimmed = image->w - last_start;
+    out->last_cell_w = trimmed;
+  } else {
+    out->last_cell_w = image->w > last_start ? image->w - last_start : 0u;
+  }
+
+  /* Compute Space advance: narrow separator faces derive half-'A' width. */
+  if (out->nmarks > 1u) {
+    unsigned spw = out->marks[1] - out->marks[0];
+    if (spw < 4u && out->nmarks > 34u) {
+      unsigned aw = out->marks[34] - out->marks[33];
+      unsigned half = (aw + 1u) / 2u;
+      out->space_advance = half >= 4u ? half : 4u;
+    } else {
+      out->space_advance = spw;
+    }
+  } else {
+    out->space_advance = 4u;
+  }
+
+  /* Align 0xA0..0xFF across 220..227-mark color variants. */
+  if (out->nmarks >= 200u) {
+    if (out->nmarks == 227u) {
+      out->base_a0 = 128u;
+      out->max_glyph_cell = 223u;
+    } else {
+      size_t anchor = 0;
+      for (size_t k = 126u; k <= 131u && k < out->nmarks; k++) {
+        if (!font_cell_has_ink(out, k)) {
+          anchor = k;
+          break;
+        }
+      }
+      if (!anchor)
+        anchor = out->nmarks > 94u ? out->nmarks - 94u : 127u;
+      out->base_a0 = (uint16_t)anchor;
+      out->max_glyph_cell = (uint16_t)(out->nmarks - 1u);
+    }
+  } else {
+    out->max_glyph_cell = (uint16_t)(out->nmarks - 1u);
+  }
   return 0;
 
 fail:
   swat3_fmt_free_bitmap_font(out);
   return -1;
+}
+
+int swat3_bitmap_font_glyph(const struct swat3_bitmap_font *font,
+                            uint8_t ch, struct swat3_glyph_metric *out)
+{
+  if (!out)
+    return -1;
+  *out = (struct swat3_glyph_metric){0};
+  if (!font || !font->marks || font->nmarks == 0u)
+    return -1;
+
+  if (font->nmarks < 200u) {
+    if (ch < 32u || (size_t)(ch - 32u) >= font->nmarks)
+      return -1;
+    size_t k = (size_t)(ch - 32u);
+    out->x = font->marks[k];
+    out->w = font_cell_width(font, k);
+    out->advance = (k == 0u) ? font->space_advance : out->w;
+    out->valid = 1u;
+    return 0;
+  }
+
+  if (ch < 0x20u)
+    return -1;
+  if (ch == 0x20u) {
+    out->x = font->marks[0];
+    out->w = 0u;
+    out->advance = font->space_advance;
+    out->valid = 1u;
+    return 0;
+  }
+  if (ch <= 0x7Eu) {
+    size_t k = (size_t)(ch - 32u);
+    if (k >= font->nmarks)
+      return -1;
+    out->x = font->marks[k];
+    out->w = font_cell_width(font, k);
+    out->advance = out->w;
+    out->valid = 1u;
+    return 0;
+  }
+  if (ch == 0x7Fu || ch == 0x81u || ch == 0x8Du || ch == 0x8Fu ||
+      ch == 0x90u || ch == 0x9Du)
+    return -1;
+  if (ch < 0xA0u) {
+    /* Map defined CP1252 slots sequentially into [95 .. base_a0 - 1]. */
+    static const uint8_t cp_idx[32] = {
+      0, 255, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 255, 12, 255,
+      255, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 255, 25, 26
+    };
+    uint8_t slot = cp_idx[ch - 0x80u];
+    if (slot == 255u)
+      return -1;
+    size_t k = 95u + (size_t)slot;
+    if (k >= font->base_a0 || k >= font->nmarks)
+      return -1;
+    out->x = font->marks[k];
+    out->w = font_cell_width(font, k);
+    out->advance = out->w;
+    out->valid = 1u;
+    return 0;
+  }
+  if (ch == 0xA0u) {
+    size_t k = font->base_a0 < font->nmarks ? (size_t)font->base_a0 : 0u;
+    out->x = font->marks[k];
+    out->w = 0u;
+    out->advance = font->space_advance;
+    out->valid = 1u;
+    return 0;
+  }
+
+  size_t k = (size_t)font->base_a0 + (size_t)(ch - 0xA0u);
+  if (k > (size_t)font->max_glyph_cell || k >= font->nmarks)
+    return -1;
+  out->x = font->marks[k];
+  out->w = font_cell_width(font, k);
+  out->advance = out->w;
+  out->valid = 1u;
+  return 0;
+}
+
+unsigned swat3_bitmap_font_measure(const struct swat3_bitmap_font *font,
+                                   const char *text)
+{
+  if (!font || !text)
+    return 0u;
+  unsigned total = 0u;
+  for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
+    struct swat3_glyph_metric m;
+    if (swat3_bitmap_font_glyph(font, *p, &m) == 0 && m.valid)
+      total += m.advance;
+    else
+      total += font->space_advance ? font->space_advance : 4u;
+  }
+  return total;
 }

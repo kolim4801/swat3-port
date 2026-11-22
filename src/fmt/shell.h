@@ -101,9 +101,24 @@ struct swat3_bitmap_font {
   struct swat3_image image; /* top-down RGBA, transparent magenta and metric row */
   unsigned *marks; /* ordered x positions of the top-row metrics */
   size_t nmarks;
+  unsigned space_advance;
+  unsigned last_cell_w;
+  uint16_t base_a0;
+  uint16_t max_glyph_cell;
+};
+
+struct swat3_glyph_metric {
+  unsigned x;       /* Atlas start column (y = 1, h = image.h - 1) */
+  unsigned w;       /* Glyph slice width in pixels (0 for space/unmapped) */
+  unsigned advance; /* Horizontal pen advance in pixels */
+  uint8_t valid;    /* 1 if mapped in this font, 0 if unmapped control/missing */
 };
 
 int swat3_fmt_load_bitmap_font(const uint8_t *buf, size_t len, struct swat3_bitmap_font *out);
 void swat3_fmt_free_bitmap_font(struct swat3_bitmap_font *font);
+int swat3_bitmap_font_glyph(const struct swat3_bitmap_font *font,
+                            uint8_t ch, struct swat3_glyph_metric *out);
+unsigned swat3_bitmap_font_measure(const struct swat3_bitmap_font *font,
+                                   const char *text);
 
 #endif

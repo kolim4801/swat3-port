@@ -79,3 +79,26 @@ metric count and first and last marker columns for each member.
 | `Multiplayer/SWAT3_MPV2.0_SHELLUI/Fonts/chat fonts/ui_Hel_11pt_ltGray.bmp` | 1675 | 19 | 223 | 2 | 1662 |
 | `Multiplayer/SWAT3_MPV2.0_SHELLUI/Fonts/chat fonts/ui_Hel_11pt_ltRed.bmp` | 1675 | 19 | 223 | 2 | 1662 |
 | `Multiplayer/SWAT3_MPV2.0_SHELLUI/Fonts/chat fonts/ui_Hel_11pt_PstlGreen.bmp` | 1675 | 19 | 223 | 2 | 1662 |
+
+## Glyph cell geometry and character mapping (`PAR-D16a`)
+
+- **Start-edge cells `[marks[k], marks[k + 1])`:** Each row-0 non-magenta
+  marker `marks[k]` is the first column of glyph cell `k` (column range
+  `[0 .. marks[0] - 1]` contains a single baseline registration dot). For the
+  final marker `k = nmarks - 1`, `swat3_fmt_load_bitmap_font` scans rows
+  `1 .. h - 1` up to `max_ink_x` and sets `last_cell_w = max_ink_x + 2 -
+  marks[k]` so trailing blank buffer padding (e.g. `default_font.bmp` `w =
+  4000` past `x = 2305`) is excluded.
+- **ASCII `0x20..0x7E`:** Across all 55 Shellart/chat atlases (`220..227`
+  markers), cell `0` is `' '` (`0x20`, zero ink) and cells `1..94` are `'!'`
+  (`0x21`) through `'~'` (`0x7E`). Narrow-separator faces (`marks[1] -
+  marks[0] < 4`, such as `Baz_15pt_*`, `Arial_15pt_*_Vest`, `Hel_11pt_*_GearSlot`,
+  `Hel_12pt_*`, and `default_font`) derive space advance as `(marks[34] -
+  marks[33] + 1) / 2` (half `'A'` width).
+- **Variant alignment (`220..227` marks):** Between `0x7F` and `0xA0`, font
+  variants omit different undefined CP1252 slots (`127..131`), and `227`-mark
+  `general_text` / `Hel_12pt_blue` atlases append 1-row baseline registration
+  ticks (`224..226`) after `'ÿ'` (`223`). `swat3_bitmap_font_glyph` locates the
+  `0xA0` NBSP anchor (`128` for `nmarks == 227`, otherwise first empty cell in
+  `126..131` with `nmarks - 94` fallback) so `0x20..0x7E` and `0xA0..0xFF`
+  align cleanly across every color variant and the 5 MP chat fonts.

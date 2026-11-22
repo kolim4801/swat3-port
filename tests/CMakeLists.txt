@@ -345,3 +345,13 @@ set_tests_properties(con_trace PROPERTIES
 add_test(NAME con_trace_owner COMMAND test_con_trace --owner)
 set_tests_properties(con_trace_owner PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
   ENVIRONMENT "SDL_AUDIODRIVER=dummy;SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp;HOME=${CMAKE_BINARY_DIR}/test-tmp")
+
+add_executable(test_bitmap_fonts test_bitmap_fonts.c)
+target_include_directories(test_bitmap_fonts PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_bitmap_fonts PRIVATE swat3_fmt swat3_vfs swat3_core m)
+add_test(NAME bitmap_fonts COMMAND test_bitmap_fonts)
+set_tests_properties(bitmap_fonts PROPERTIES
+  ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+add_test(NAME bitmap_fonts_owner COMMAND test_bitmap_fonts --owner)
+set_tests_properties(bitmap_fonts_owner PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+  ENVIRONMENT "SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
