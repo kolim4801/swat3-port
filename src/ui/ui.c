@@ -1264,6 +1264,7 @@ static void activate_btn(struct swat3_ui *ui, struct swat3_sim *sim,
       size_t step = btn_id == 0 ? sim->nmissions - 1 : 1;
       ui->mission_cursor = (ui->mission_cursor + step) % sim->nmissions;
       ui->briefing_scroll = 0;
+      ui->briefing_tab = 0;
       ui->entry_cursor = 0;
       ui->scenario_cursor = 0;
     } else if (btn_id == 5 && ui->briefing_scroll > 0)
@@ -1284,6 +1285,10 @@ static void activate_btn(struct swat3_ui *ui, struct swat3_sim *sim,
     } else if (btn_id == 8 && sim && sim->vfs && sim->nscenario_defs > 0) {
       ui->scenario_cursor = (ui->scenario_cursor + 1) % (int)(sim->nscenario_defs + 1);
       ui->entry_cursor = 0;
+      ui->briefing_tab = 0;
+    } else if (btn_id == 9) {
+      ui->briefing_tab = (ui->briefing_tab + 1) & 3;
+      ui->briefing_scroll = 0;
     } else if (btn_id == 2)
       ui->screen = SWAT3_UI_ARMORY;
     else if (btn_id == 3) {
@@ -1435,6 +1440,8 @@ static void activate_btn(struct swat3_ui *ui, struct swat3_sim *sim,
         const int hosting = swat3_net_mode(ui->net) == SWAT3_NET_HOST;
         swat3_ui_return_to_lobby(ui, hosting ? "Session ended" : "Left session");
       } else {
+        if (sim && !sim->score.mission_complete && !swat3_sim_empty_training_complete(sim))
+          swat3_sim_abort_mission(sim);
         swat3_ui_show_debrief(ui, sim);
       }
     }
@@ -1739,6 +1746,11 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
       ui->selected_idx = ui->edit_field;
       return 0;
     }
+  }
+  if (ui->screen == SWAT3_UI_MISSION_SELECT && scancode == SDL_SCANCODE_TAB) {
+    ui->briefing_tab = (ui->briefing_tab + 1) & 3;
+    ui->briefing_scroll = 0;
+    return 0;
   }
   if ((ui->screen == SWAT3_UI_ARMORY ||
        (ui->screen == SWAT3_UI_MISSION_SELECT && !ui->career_active)) &&
@@ -2878,10 +2890,14 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
       }
     }
   }
+  const int event_failed = (sim->scene_event_mask &
+                            ((uint16_t)(1u << SWAT3_EVT_BOMB_EXPLODED) | sim->prevent_event_mask)) != 0;
   const int objective_rows = (sim->device_objective_required > 0) +
                              (sim->narrest_objectives > 0) +
                              (sim->nrescue_objectives > 0) +
+                             (sim->nneutralize_objectives > 0) +
                              ((sim->targets_hit > 0 || sim->noshoots_hit > 0) ? 1 : 0) +
+                             ((sim->mission_aborted || event_failed) ? 1 : 0) +
                              (downed_npc != NULL);
   const int status_height = (64 + 12 * objective_rows) * sc;
   swat3_canvas_fill_rect(c, pad, pad, 316 * sc, status_height, 0x081322c8u);
@@ -2928,11 +2944,25 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
     swat3_canvas_draw_text(c, pad + 6 * sc, objective_y, sc, color, hdr);
     objective_y += 12 * sc;
   }
+  if (sim->nneutralize_objectives) {
+    const struct swat3_arrest_progress neuts = swat3_objectives_neutralize_progress(sim);
+    snprintf(hdr, sizeof hdr, "NEUTRALIZE %u/%u", neuts.fulfilled, sim->nneutralize_objectives);
+    const uint32_t color = neuts.fulfilled == sim->nneutralize_objectives ? 0x6fcf97ffu : 0xf2c94cffu;
+    swat3_canvas_draw_text(c, pad + 6 * sc, objective_y, sc, color, hdr);
+    objective_y += 12 * sc;
+  }
   if (sim->targets_hit || sim->noshoots_hit) {
     snprintf(hdr, sizeof hdr, "TARGETS HIT %u   NO-SHOOT %u",
              (unsigned)sim->targets_hit, (unsigned)sim->noshoots_hit);
     const uint32_t color = sim->noshoots_hit ? 0xff6b6bffu : 0x6fcf97ffu;
     swat3_canvas_draw_text(c, pad + 6 * sc, objective_y, sc, color, hdr);
+    objective_y += 12 * sc;
+  }
+  if (sim->mission_aborted || event_failed) {
+    const char *fmsg = sim->mission_aborted ? "MISSION ABORTED"
+                     : (sim->scene_event_mask & (1u << SWAT3_EVT_BOMB_EXPLODED)) ? "BOMB DETONATED - FAILED"
+                     : "CRITICAL EVENT - FAILED";
+    swat3_canvas_draw_text(c, pad + 6 * sc, objective_y, sc, 0xff6b6bffu, fmsg);
     objective_y += 12 * sc;
   }
   if (downed_npc) {
@@ -3348,8 +3378,10 @@ void swat3_ui_render_world(struct swat3_ui *ui, const struct swat3_sim *sim,
       draw_btns(ui, c, 1);
       return;
     }
-    swat3_canvas_draw_text(c, pad + 14, pad + 12, sc, 0xf2c94cffu,
-                           "LAPD TOC MISSION BRIEFING & DISPATCH");
+    int tab_w = (int)c->w >= 480 ? 172 : 128;
+    draw_text_clipped(c, pad + 14, pad + 12, sc, 0xf2c94cffu,
+                      (int)c->w - pad * 2 - tab_w - 28,
+                      "LAPD TOC MISSION BRIEFING & DISPATCH");
     if (ui->launch_failed)
       draw_text_clipped(c, pad + 14, pad + 27, 1, 0xff9f43ffu, (int)c->w - pad * 2 - 28,
                         "MISSION COULD NOT LOAD");
@@ -3392,9 +3424,13 @@ void swat3_ui_render_world(struct swat3_ui *ui, const struct swat3_sim *sim,
           ? swat3_tex_cache_get(tc, bitmap, 0) : NULL;
       int sx = sl ? (int)c->w - sw - pad - 16 : (int)c->w - left;
       int visible = (by0 - top - 4) / 10;
+      const char *brief_txt = (ui->scenario_cursor == 0 && ui->briefing_tab >= 1 &&
+                               ui->briefing_tab <= 3 && me->intel_tabs[ui->briefing_tab - 1])
+                            ? me->intel_tabs[ui->briefing_tab - 1]
+                            : me->briefing;
       if (visible > 0) {
         int rows = draw_wrapped_text(c, left, top, sx - left - 8, 1, 0xdde8f5ffu,
-                                     me->briefing, ui->briefing_scroll, visible);
+                                     brief_txt, ui->briefing_scroll, visible);
         if (rows > visible) {
           ui->briefing_scroll_max = rows - visible;
           add_btn(ui, 5, sx, by0 - 24, sw / 2 - 2, 20, "UP");
@@ -3466,6 +3502,15 @@ void swat3_ui_render_world(struct swat3_ui *ui, const struct swat3_sim *sim,
         add_btn(ui, 8, ex_x + ew + 4, ex_y, hw - ew - 4, bh, slbl);
       }
       draw_btn_range(ui, c, 1, first_extra);
+    }
+    if (sim && sim->vfs && me && !career_complete(ui, sim) && ui->scenario_cursor == 0) {
+      static const char *const k_tab_lbls[4] = {
+        "INTEL: BRIEF [TAB]", "INTEL: 911/EV [TAB]", "INTEL: WHO [TAB]", "INTEL: LOC [TAB]"
+      };
+      int ti = (ui->briefing_tab >= 0 && ui->briefing_tab <= 3) ? ui->briefing_tab : 0;
+      int first_tab = ui->nbtns;
+      add_btn(ui, 9, (int)c->w - pad - tab_w - 10, pad + 6, tab_w, 20, k_tab_lbls[ti]);
+      draw_btn_range(ui, c, 1, first_tab);
     }
     if (used_shell) return;
   } else if (ui->screen == SWAT3_UI_ARMORY) {
@@ -3903,8 +3948,29 @@ void swat3_ui_render_world(struct swat3_ui *ui, const struct swat3_sim *sim,
                sim->score.total_score,
                sim->score.total_score >= 85 ? "DISTINGUISHED" : "QUALIFIED");
       swat3_canvas_draw_text(c, pad + 16, ly, sc, 0xf2c94cffu, ln);
+      int status_y = ly + 20;
+      if (sim->mission_aborted) {
+        swat3_canvas_draw_text(c, pad + 16, status_y, 1, 0xff6b6bffu, "MISSION ABORTED");
+        status_y += 14;
+      } else if (sim->scene_event_mask & (1u << SWAT3_EVT_BOMB_EXPLODED)) {
+        draw_text_clipped(c, pad + 16, status_y, 1, 0xff6b6bffu, (int)c->w - pad * 2 - 32,
+                          sim->objective_strings.bomb_detonation[0]
+                              ? sim->objective_strings.bomb_detonation
+                              : "BOMB DETONATION");
+        status_y += 14;
+      } else if (sim->scene_event_mask & sim->prevent_event_mask) {
+        draw_text_clipped(c, pad + 16, status_y, 1, 0xff6b6bffu, (int)c->w - pad * 2 - 32,
+                          sim->objective_strings.prevent_failed[0]
+                              ? sim->objective_strings.prevent_failed
+                              : "CRITICAL PREVENTED EVENT OCCURRED");
+        status_y += 14;
+      }
+      if (sim->valor_earned) {
+        swat3_canvas_draw_text(c, pad + 16, status_y, 1, 0x6fcf97ffu, "VALOR EVENT AWARDED");
+        status_y += 14;
+      }
       if (swat3_objectives_arrest_progress(sim).impossible)
-        swat3_canvas_draw_text(c, pad + 16, ly + 20, 1, 0xff9f43ffu,
+        swat3_canvas_draw_text(c, pad + 16, status_y, 1, 0xff9f43ffu,
                                "REQUIRED ARREST NO LONGER POSSIBLE");
     }
     static const struct shell_button debrief_buttons[]={

@@ -21,6 +21,7 @@
 #include "render/render.h"
 #include "sim/ballistics.h"
 #include "sim/items.h"
+#include "sim/objectives.h"
 #include "sim/roster.h"
 #include "sim/sim.h"
 #include "ui/ui.h"
@@ -1789,6 +1790,245 @@ static int test_trigger_cause_and_sched_synthetic(void)
   return 0;
 }
 
+static void record_dlg_sink(void *ctx, enum swat3_sa_event_kind kind,
+                            struct swat3_vec3 pos, int weapon, const char *radio)
+{
+  (void)pos; (void)weapon;
+  char *out = ctx;
+  if (kind == SWAT3_SA_RADIO && radio && strncmp(radio, "@DLG:", 5) == 0 && !out[0])
+    snprintf(out, 128, "%s", radio);
+}
+
+static int test_objectives_timers_events_synthetic(void)
+{
+  char root[256], d_swat[300], d_dat[320], d_glob[340];
+  snprintf(root, sizeof root, "%s/swat3-d9-XXXXXX", get_tmp_root());
+  CHECK(mkdtemp(root) != NULL);
+  snprintf(d_swat, sizeof d_swat, "%s/swatdata", root);
+  snprintf(d_dat, sizeof d_dat, "%s/data", d_swat);
+  snprintf(d_glob, sizeof d_glob, "%s/global", d_dat);
+  CHECK(mkdir(d_swat, 0700) == 0 && mkdir(d_dat, 0700) == 0 && mkdir(d_glob, 0700) == 0);
+
+  char p_maps[384], p_menu[384], p_obj[384], p_scn[384];
+  snprintf(p_maps, sizeof p_maps, "%s/maps.dat", d_glob);
+  snprintf(p_menu, sizeof p_menu, "%s/MenuStrings.dat", d_glob);
+  snprintf(p_obj, sizeof p_obj, "%s/objectives.dat", d_glob);
+  snprintf(p_scn, sizeof p_scn, "%s/missionx.scn", root);
+
+  const char *maps_txt =
+      "Maps\n{\n"
+      "MissionX 0 1 0 missionx.scn 0 0 0 0 SynthOps SynthOps\n"
+      "}\n"
+      "MapLoadData\n{\n"
+      "MissionX 0 0 0 0 0 0 0\n"
+      "}\n";
+  const char *menu_txt =
+      "Strings\n{\n"
+      "[MissionInfoX]\nSynthetic mission summary\n[End]\n"
+      "[Career_CrimeInfoX]\nSynthetic crime brief\n[End]\n"
+      "[EventTime_1X]\n12:00\n[End]\n"
+      "[Event_desc_1X]\nPerimeter established\n[End]\n"
+      "[EventAction_1X]\nElement staged\n[End]\n"
+      "[DemandTime_1X]\n12:05\n[End]\n"
+      "[Demand_1X]\nClear area\n[End]\n"
+      "[DemandAction_1X]\nHold line\n[End]\n"
+      "[Witness_Name_1X]\nReporter A\n[End]\n"
+      "[Witness_relation_1X]\nGuard\n[End]\n"
+      "[Witness_info_1X]\nSaw two armed subjects\n[End]\n"
+      "[Career_Suspects_1X]\nUnknown subject\n[End]\n"
+      "[Career_Hostages_1X]\nCivilian worker\n[End]\n"
+      "[Career_LocationTarget_1X]\nAnnex interior\n[End]\n"
+      "[Career_Weapons_1X]\nStandard carbines\n[End]\n"
+      "}\n";
+  const char *obj_txt =
+      "Objectives_MissionX\n{\n"
+      "SUS_ONE Neutralize 1\n"
+      "CIV_ONE Save 1\n"
+      "Officer SecureEvidence 99\n"
+      "HitPlane PreventEvents 1\n"
+      "CustomEv RequireEvents 1\n"
+      "}\n"
+      "Strings\n{\n"
+      "Defused Synth bomb safe\n"
+      "BombDetonation Synth blast\n"
+      "PreventEventsOccurred Synth fail event\n"
+      "}\n"
+      "ExcludeMission\n{\n"
+      "MissionG HitPlane 0 MissionX\n"
+      "}\n"
+      "ValorEvents\n{\n"
+      "MissionX Evacuated 0 1\n"
+      "}\n";
+  CHECK(write_str_excl(p_maps, maps_txt) == 0);
+  CHECK(write_str_excl(p_menu, menu_txt) == 0);
+  CHECK(write_str_excl(p_obj, obj_txt) == 0);
+
+  struct scn_submodel_spec subs[3];
+  for (int i = 0; i < 3; i++) {
+    float x = 140.f + (float)i * 40.f;
+    subs[i] = (struct scn_submodel_spec){
+      { {x, 0.f, -20.f}, {x, 90.f, -20.f}, {x, 90.f, 20.f}, {x, 0.f, 20.f} },
+      1.f, 0.f, 0.f, x, "wall_test"
+    };
+  }
+  struct scn_ent_spec ents[] = {
+    { 0, 1, { {"classname", "worldspawn"} } },
+    { -1, 4, { {"classname", "swt_start"}, {"Origin", "0 0 0"}, {"EntryPort", "0"}, {"Position", "0"} } },
+    { -1, 5, { {"classname", "char_start"}, {"Origin", "100 0 0"}, {"Type", "3"},
+               {"Character", "SUS_ONE"}, {"Weapon", "m4"} } },
+    { -1, 4, { {"classname", "char_start"}, {"Origin", "80 0 60"}, {"Type", "2"},
+               {"Character", "CIV_ONE"} } },
+    { 1, 5, { {"classname", "Door"}, {"TargetName", "d_tm"}, {"Origin", "140 0 -20"},
+              {"Origin2", "140 0 20"}, {"MaxAngle", "90"} } },
+    { 2, 5, { {"classname", "Door"}, {"TargetName", "d_cg1"}, {"Origin", "180 0 -20"},
+              {"Origin2", "180 0 20"}, {"MaxAngle", "90"} } },
+    { 3, 5, { {"classname", "Door"}, {"TargetName", "d_cg2"}, {"Origin", "220 0 -20"},
+              {"Origin2", "220 0 20"}, {"MaxAngle", "90"} } },
+    { -1, 5, { {"classname", "timer"}, {"TargetName", "t_loop"}, {"Frequency", "0.1"},
+               {"RandomAddTime", "0.05"}, {"Target", "d_tm=open,cg_1"} } },
+    { -1, 3, { {"classname", "info_commandgroup"}, {"TargetName", "cg_1"},
+               {"Target", "d_cg1=open,d_cg2=open"} } },
+    { -1, 5, { {"classname", "Info_Trigger"}, {"TargetName", "trig_req"},
+               {"Dialog", "red_team sus_complied all"},
+               {"ResetDelay", "-1"},
+               {"Target", "gameeventsender=(event CustomEv),gameeventsender=(event Evacuated)"} } },
+    { -1, 4, { {"classname", "Info_Trigger"}, {"TargetName", "trig_fail"},
+               {"ResetDelay", "-1"}, {"Target", "gameeventsender=(event HitPlane)"} } },
+    { -1, 5, { {"classname", "Info_Trigger"}, {"TargetName", "trig_long"},
+               {"State", "1"}, {"TriggerDelay", "2500"}, {"Target", "d_tm=close"} } }
+  };
+  uint8_t *scn_buf = calloc(1, 65536u);
+  CHECK(scn_buf != NULL);
+  size_t scn_len = build_test_scn_submodels(scn_buf, 65536u, 0xffffu, subs, 3u,
+                                            ents, (uint32_t)(sizeof ents / sizeof ents[0]));
+  CHECK(scn_len > 0 && write_bytes_excl(p_scn, scn_buf, scn_len) == 0);
+  free(scn_buf);
+
+  struct swat3_vfs *v = swat3_vfs_create();
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  struct swat3_sim *sim2 = calloc(1, sizeof *sim2);
+  struct swat3_sim_snapshot *snap = calloc(1, sizeof *snap);
+  CHECK(v && sim && sim2 && snap && swat3_vfs_mount_dir(v, root) == 0);
+  CHECK(swat3_sim_init(sim, v) == 0 && swat3_sim_init(sim2, v) == 0);
+  CHECK(sim->nmissions == 1 && sim->missions[0].intel_tabs[0] != NULL &&
+        sim->missions[0].intel_tabs[1] != NULL && sim->missions[0].intel_tabs[2] != NULL);
+  CHECK(strstr(sim->missions[0].intel_tabs[0], "Perimeter established") != NULL);
+  CHECK(strstr(sim->missions[0].intel_tabs[0], "Reporter A") != NULL);
+  CHECK(swat3_objectives_is_mission_excluded(v, "MissionG", "HitPlane", "0", "MissionX") == 1);
+  CHECK(swat3_objectives_is_mission_excluded(v, "MissionG", "HitPlane", "0", "MissionA") == 0);
+
+  /* UI Briefing Intel Tab button id=9 & TAB key cycle 0..3 -> 0 */
+  struct swat3_ui ui;
+  struct swat3_canvas cv;
+  struct swat3_tex_cache tc;
+  CHECK(swat3_canvas_init(&cv, 640, 480) == 0);
+  swat3_tex_cache_init(&tc, v);
+  swat3_ui_init(&ui);
+  ui.screen = SWAT3_UI_MISSION_SELECT;
+  CHECK(ui.briefing_tab == 0);
+  swat3_ui_render(&ui, sim, NULL, &cv, &tc);
+  int tab_btn = -1;
+  for (int i = 0; i < ui.nbtns; i++) {
+    if (ui.btns[i].id == 9) { tab_btn = i; break; }
+  }
+  CHECK(tab_btn >= 0);
+  CHECK(swat3_ui_pointer_tap(&ui, sim, NULL,
+                             (ui.btns[tab_btn].x + 4.f) / (float)cv.w,
+                             (ui.btns[tab_btn].y + 4.f) / (float)cv.h) == 1);
+  CHECK(ui.briefing_tab == 1);
+  swat3_ui_render(&ui, sim, NULL, &cv, &tc);
+  (void)swat3_ui_key_nav(&ui, sim, NULL, SDL_SCANCODE_TAB);
+  CHECK(ui.briefing_tab == 2);
+  (void)swat3_ui_key_nav(&ui, sim, NULL, SDL_SCANCODE_TAB);
+  CHECK(ui.briefing_tab == 3);
+  (void)swat3_ui_key_nav(&ui, sim, NULL, SDL_SCANCODE_TAB);
+  CHECK(ui.briefing_tab == 0);
+
+  CHECK(swat3_sim_load_mission_ex(sim, "MissionX", 0, 77u) == 0);
+  CHECK(sim->nneutralize_objectives == 1 && sim->nrescue_objectives == 1);
+  CHECK(sim->evidence_required > 0 && sim->evidence_required < 99);
+  CHECK(sim->prevent_event_mask != 0 && sim->require_event_mask != 0);
+
+  /* Long 22-bit trigger delay (2500s = 75,000 ticks > 65535) scheduled cleanly without overflow */
+  int saw_long = 0;
+  for (size_t k = 0; k < SWAT3_MAX_TRIG_SCHED; k++) {
+    uint32_t rem = ((uint32_t)(sim->trig_sched[k].state_hi >> 2) << 16) |
+                   (uint32_t)sim->trig_sched[k].rem_lo;
+    if (rem > 70000u)
+      saw_long = 1;
+  }
+  CHECK(saw_long);
+
+  /* timer fires and fans out via info_commandgroup */
+  for (int t = 0; t < 10; t++)
+    swat3_sim_step(sim, &(struct swat3_input_state){0});
+  int dt = find_door_by_target(sim, "d_tm");
+  int dc1 = find_door_by_target(sim, "d_cg1");
+  int dc2 = find_door_by_target(sim, "d_cg2");
+  CHECK(dt >= 0 && dc1 >= 0 && dc2 >= 0);
+  CHECK(sim->doors[dt].target_deg > 50.0f &&
+        sim->doors[dc1].target_deg > 50.0f && sim->doors[dc2].target_deg > 50.0f);
+
+  /* Incapacitating SUS_ONE satisfies Neutralize, restraining CIV_ONE satisfies Save */
+  char dlg_cap[128] = "";
+  sim->sound_ctx = dlg_cap;
+  sim->sound_sink = record_dlg_sink;
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    if (sim->npcs[i].role == SWAT3_ROLE_SUSPECT) {
+      sim->npcs[i].health = 0;
+      sim->npcs[i].state = SWAT3_NPC_INCAPACITATED;
+      swat3_sim_drop_npc_weapons(sim, &sim->npcs[i]);
+    } else if (sim->npcs[i].role == SWAT3_ROLE_CIVILIAN) {
+      sim->npcs[i].state = SWAT3_NPC_CUFFED;
+    }
+  }
+  for (size_t di = 0; di < sim->ndrops; di++)
+    swat3_sim_secure_drop(sim, &sim->drops[di], &sim->player.report);
+  swat3_sim_compute_score(sim);
+  /* CustomEv still required before mission_complete == 1 */
+  CHECK(!sim->score.mission_complete && !sim->score.mission_failed);
+
+  /* Fire trig_req -> emits @DLG:, sets CustomEv & Valor Evacuated -> completes mission */
+  swat3_sim_notify_trigger_entity(sim, 9u, 0u);
+  swat3_sim_compute_score(sim);
+  CHECK(strstr(dlg_cap, "@DLG:RED_TEAM:SUS_COMPLIED:ALL") != NULL);
+  CHECK(sim->valor_earned != 0 && sim->score.mission_complete == 1 && !sim->score.mission_failed);
+
+  /* Snapshot & replay preserve neutralize/event/valor/22-bit sched */
+  swat3_sim_export_snapshot(sim, snap);
+  CHECK(swat3_sim_import_snapshot(sim2, snap) == 0);
+  CHECK(digest_sim_state(sim) == digest_sim_state(sim2));
+
+  /* Fire PreventEvents HitPlane -> mission_failed */
+  swat3_sim_notify_trigger_entity(sim, 10u, 0u);
+  swat3_sim_compute_score(sim);
+  CHECK(sim->score.mission_failed == 1 && sim->score.mission_complete == 0);
+
+  /* Reload fresh, test Pause Menu Abort -> Restart clears mission_aborted */
+  CHECK(swat3_sim_load_mission_ex(sim, "MissionX", 0, 77u) == 0);
+  ui.screen = SWAT3_UI_IN_GAME;
+  (void)swat3_ui_key_nav(&ui, sim, NULL, SDL_SCANCODE_ESCAPE);
+  CHECK(ui.screen == SWAT3_UI_MISSION_MENU);
+  ui.selected_idx = 3; /* End Mission */
+  (void)swat3_ui_key_nav(&ui, sim, NULL, SDL_SCANCODE_RETURN);
+  CHECK(ui.screen == SWAT3_UI_DEBRIEF && sim->mission_aborted == 1u &&
+        sim->score.mission_failed == 1 && sim->score.mission_complete == 0);
+  swat3_ui_render(&ui, sim, NULL, &cv, &tc);
+  CHECK(swat3_sim_restart_mission(sim, 0) == 0 && sim->mission_aborted == 0u);
+
+  swat3_tex_cache_free(&tc);
+  swat3_canvas_free(&cv);
+  free(snap);
+  swat3_sim_shutdown(sim);
+  swat3_sim_shutdown(sim2);
+  free(sim);
+  free(sim2);
+  swat3_vfs_destroy(v);
+  unlink(p_maps); unlink(p_menu); unlink(p_obj); unlink(p_scn);
+  rmdir(d_glob); rmdir(d_dat); rmdir(d_swat); rmdir(root);
+  return 0;
+}
+
 /* 2. Full 28-map / 8-scenario GOTY corpus tests (--owner) */
 static int test_owner_corpus(const char *gd)
 {
@@ -2044,6 +2284,127 @@ static int test_owner_corpus(const char *gd)
     free(sim2);
   }
 
+  /* 9. PAR-D9 corpus checks: Neutralize, SecureEvidence, 22-bit timers, MissionQ shot bomb,
+   *    MissionG PreventEvents, ExcludeMission, Intel Tabs, and Pause Abort/Restart */
+  {
+    /* MissionL: lowercase neutralize -> nneutralize_objectives >= 1, fulfilled by death or cuffing */
+    CHECK(swat3_sim_load_mission_ex(sim, "MissionL", 0, 101u) == 0);
+    CHECK(sim->nneutralize_objectives >= 1u);
+    uint64_t l_t = sim->neutralize_objectives[0].targets;
+    for (size_t i = 0; i < sim->nnpcs && i < 64; i++) {
+      if (l_t & (UINT64_C(1) << i)) {
+        sim->npcs[i].health = 0;
+        sim->npcs[i].state = SWAT3_NPC_INCAPACITATED;
+      }
+    }
+    struct swat3_arrest_progress lnp = swat3_objectives_neutralize_progress(sim);
+    CHECK(!lnp.impossible && lnp.fulfilled >= 1u);
+
+    /* MissionA: SecureEvidence 99 clamps to available drops/weapons (< 99) */
+    CHECK(swat3_sim_load_mission_ex(sim, "MissionA", 0, 101u) == 0);
+    CHECK(sim->evidence_required > 0 && sim->evidence_required < 99);
+
+    /* MissionR, MissionS, MissionY: >50,000-tick bomb timer schedules without 16-bit truncation */
+    const char *timed_maps[] = { "MissionR", "MissionS", "MissionY" };
+    for (size_t mi = 0; mi < 3; mi++) {
+      CHECK(swat3_sim_load_mission_ex(sim, timed_maps[mi], 0, 101u) == 0);
+      int has_long_timer = 0;
+      for (size_t k = 0; k < SWAT3_MAX_TRIG_SCHED; k++) {
+        uint32_t rem = ((uint32_t)(sim->trig_sched[k].state_hi >> 2) << 16) |
+                       (uint32_t)sim->trig_sched[k].rem_lo;
+        if (rem > 50000u)
+          has_long_timer = 1;
+      }
+      CHECK(has_long_timer);
+    }
+
+    /* MissionQ: shot-defused stop_plane (required_devices bit 63, device_objective_required == 0) */
+    CHECK(swat3_sim_load_mission_ex(sim, "missionqgoty", 0, 101u) == 0);
+    CHECK(sim->device_objective_required == 0u &&
+          (sim->required_devices & (UINT64_C(1) << 63)) != 0ULL);
+    uint32_t q_stop = UINT32_MAX;
+    for (size_t ti = 0; ti < sim->nsim_triggers; ti++) {
+      uint32_t ei = sim->sim_triggers[ti].entity;
+      const char *tn = swat3_scn_ent_get(&sim->scn.entities[ei], "TargetName");
+      if (tn && sp_ieq(tn, "stop_plane")) { q_stop = ei; break; }
+    }
+    CHECK(q_stop != UINT32_MAX);
+    swat3_sim_notify_trigger_entity(sim, q_stop, 8u);
+    CHECK((sim->scene_event_mask & (1u << SWAT3_EVT_DEFUSED_BOMB)) != 0u &&
+          (sim->disarmed_devices & (UINT64_C(1) << 63)) != 0ULL);
+    swat3_sim_export_snapshot(sim, snap);
+    {
+      struct swat3_sim *qpeer = calloc(1, sizeof *qpeer);
+      CHECK(qpeer && swat3_sim_init(qpeer, v) == 0);
+      CHECK(swat3_sim_import_snapshot(qpeer, snap) == 0);
+      CHECK((qpeer->disarmed_devices & (UINT64_C(1) << 63)) != 0ULL);
+      swat3_sim_shutdown(qpeer);
+      free(qpeer);
+    }
+
+    /* MissionG: PreventEvents HitPlane fails mission when hitplane fires */
+    CHECK(swat3_sim_load_mission_ex(sim, "MissionG", 0, 101u) == 0);
+    CHECK((sim->prevent_event_mask & (1u << SWAT3_EVT_HIT_PLANE)) != 0u);
+    uint32_t g_hp = UINT32_MAX;
+    for (size_t ti = 0; ti < sim->nsim_triggers; ti++) {
+      uint32_t ei = sim->sim_triggers[ti].entity;
+      const char *tn = swat3_scn_ent_get(&sim->scn.entities[ei], "TargetName");
+      if (tn && sp_ieq(tn, "hitplane")) { g_hp = ei; break; }
+    }
+    CHECK(g_hp != UINT32_MAX);
+    swat3_sim_notify_trigger_entity(sim, g_hp, 0u);
+    for (int w = 0; w < 220; w++)
+      swat3_sim_step(sim, &(struct swat3_input_state){0});
+    CHECK(sim->score.mission_failed == 1 && !sim->score.mission_complete);
+
+    /* ExcludeMission checks */
+    CHECK(swat3_objectives_is_mission_excluded(v, "MissionG", "HitPlane", "0", "MissionX") == 1);
+    CHECK(swat3_objectives_is_mission_excluded(v, "MissionX", "KilledNonThreat", "PRES_IGOR", "Victory") == 1);
+    CHECK(swat3_objectives_is_mission_excluded(v, "MissionG", "HitPlane", "0", "MissionA") == 0);
+
+    /* All 28 missions have intel_tabs[0..2] populated & UI TAB / button 9 cycles cleanly */
+    size_t g_idx = 0;
+    for (size_t mi = 0; mi < sim->nmissions; mi++) {
+      for (int t = 0; t < 3; t++)
+        CHECK(sim->missions[mi].intel_tabs[t] != NULL && sim->missions[mi].intel_tabs[t][0] != '\0');
+      if (sp_ieq(sim->missions[mi].map_name, "MissionG"))
+        g_idx = mi;
+    }
+    struct swat3_ui oui;
+    struct swat3_canvas ocv;
+    struct swat3_tex_cache otc;
+    CHECK(swat3_canvas_init(&ocv, 640, 480) == 0);
+    swat3_tex_cache_init(&otc, v);
+    swat3_ui_init(&oui);
+    oui.screen = SWAT3_UI_MISSION_SELECT;
+    oui.mission_cursor = g_idx;
+    swat3_ui_render(&oui, sim, NULL, &ocv, &otc);
+    int otab = -1;
+    for (int i = 0; i < oui.nbtns; i++)
+      if (oui.btns[i].id == 9) { otab = i; break; }
+    CHECK(otab >= 0);
+    CHECK(swat3_ui_pointer_tap(&oui, sim, NULL,
+                               (oui.btns[otab].x + 4.f) / (float)ocv.w,
+                               (oui.btns[otab].y + 4.f) / (float)ocv.h) == 1);
+    CHECK(oui.briefing_tab == 1);
+    swat3_ui_render(&oui, sim, NULL, &ocv, &otc);
+    (void)swat3_ui_key_nav(&oui, sim, NULL, SDL_SCANCODE_TAB);
+    CHECK(oui.briefing_tab == 2);
+    swat3_tex_cache_free(&otc);
+    swat3_canvas_free(&ocv);
+
+    /* Pause Menu End Mission aborts incomplete MissionA; Restart clears mission_aborted */
+    CHECK(swat3_sim_load_mission_ex(sim, "MissionA", 0, 101u) == 0);
+    oui.screen = SWAT3_UI_IN_GAME;
+    (void)swat3_ui_key_nav(&oui, sim, NULL, SDL_SCANCODE_ESCAPE);
+    CHECK(oui.screen == SWAT3_UI_MISSION_MENU);
+    oui.selected_idx = 3;
+    (void)swat3_ui_key_nav(&oui, sim, NULL, SDL_SCANCODE_RETURN);
+    CHECK(oui.screen == SWAT3_UI_DEBRIEF && sim->mission_aborted == 1u &&
+          sim->score.mission_failed == 1);
+    CHECK(swat3_sim_restart_mission(sim, 0) == 0 && sim->mission_aborted == 0u);
+  }
+
   free(snap);
   swat3_sim_shutdown(sim);
   free(sim);
@@ -2063,5 +2424,6 @@ int main(int argc, char **argv)
   CHECK(test_asset_free_spawning_and_specials() == 0);
   CHECK(test_shoothouse_synthetic() == 0);
   CHECK(test_trigger_cause_and_sched_synthetic() == 0);
+  CHECK(test_objectives_timers_events_synthetic() == 0);
   return 0;
 }

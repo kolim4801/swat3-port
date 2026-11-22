@@ -902,6 +902,185 @@ static int catalog_scenario_fallbacks(struct swat3_sim *sim)
   return 0;
 }
 
+static void append_intel_str(char **dst, size_t *len, size_t *cap,
+                             const char *heading, const char *txt)
+{
+  if (!txt || !*txt)
+    return;
+  const char *sep = (*len > 0u) ? "\n\n" : "";
+  size_t hlen = (heading && *heading) ? strlen(heading) : 0u;
+  size_t need = *len + strlen(sep) + (hlen ? hlen + 1u : 0u) + strlen(txt) + 1u;
+  if (need > *cap) {
+    size_t ncap = *cap ? *cap : 512u;
+    while (ncap < need)
+      ncap *= 2u;
+    char *grown = realloc(*dst, ncap);
+    if (!grown)
+      return;
+    *dst = grown;
+    *cap = ncap;
+  }
+  if (*sep) {
+    memcpy(*dst + *len, sep, strlen(sep));
+    *len += strlen(sep);
+  }
+  if (hlen) {
+    memcpy(*dst + *len, heading, hlen);
+    *len += hlen;
+    (*dst)[(*len)++] = '\n';
+  }
+  size_t tlen = strlen(txt);
+  memcpy(*dst + *len, txt, tlen);
+  *len += tlen;
+  (*dst)[*len] = '\0';
+}
+
+static void append_intel_series(char **buf, size_t *len, size_t *cap,
+                                const struct swat3_shell_strings *ms,
+                                const char *heading, const char *prefix,
+                                int max_idx, char suffix)
+{
+  int first = 1;
+  char key[64];
+  for (int n = 1; n <= max_idx; n++) {
+    snprintf(key, sizeof key, "%s%d%c", prefix, n, suffix);
+    const struct swat3_shell_string *e = swat3_shell_find_string(ms, key);
+    if (e && e->value && *e->value) {
+      append_intel_str(buf, len, cap, first ? heading : NULL, e->value);
+      first = 0;
+    }
+  }
+}
+
+static void catalog_build_intel_tabs(struct swat3_vfs *vfs, struct swat3_mission_entry *m,
+                                     const struct swat3_shell_strings *ms)
+{
+  if (!m)
+    return;
+  char *tabs[3] = {NULL, NULL, NULL};
+  size_t len[3] = {0u, 0u, 0u};
+  size_t cap[3] = {0u, 0u, 0u};
+  char pref[8] = "";
+  if (strlen(m->map_name) == sizeof "MissionA" - 1) {
+    memcpy(pref, m->map_name, 7u);
+    pref[7] = '\0';
+  }
+  if (ms && sm_ieq(pref, "Mission")) {
+    char suf = m->map_name[7];
+    if (suf >= 'a' && suf <= 'z') suf = (char)(suf - 32);
+    char key[64];
+    snprintf(key, sizeof key, "Career_CrimeInfo%c", suf);
+    const struct swat3_shell_string *ci = swat3_shell_find_string(ms, key);
+    if (ci && ci->value && *ci->value)
+      append_intel_str(&tabs[0], &len[0], &cap[0], "CRIME INFO:", ci->value);
+    append_intel_series(&tabs[0], &len[0], &cap[0], ms, "OBJECTIVES:", "Objective_", 16, suf);
+
+    int first_ev = 1;
+    for (int n = 1; n <= 12; n++) {
+      snprintf(key, sizeof key, "EventTime_%d%c", n, suf);
+      const struct swat3_shell_string *t = swat3_shell_find_string(ms, key);
+      snprintf(key, sizeof key, "Event_desc_%d%c", n, suf);
+      const struct swat3_shell_string *d = swat3_shell_find_string(ms, key);
+      snprintf(key, sizeof key, "EventAction_%d%c", n, suf);
+      const struct swat3_shell_string *a = swat3_shell_find_string(ms, key);
+      char line[768] = "";
+      size_t loff = 0u;
+      if (t && t->value && *t->value)
+        loff += (size_t)snprintf(line + loff, sizeof line - loff, "%s ", t->value);
+      if (d && d->value && *d->value && loff < sizeof line)
+        loff += (size_t)snprintf(line + loff, sizeof line - loff, "%s ", d->value);
+      if (a && a->value && *a->value && loff < sizeof line)
+        (void)snprintf(line + loff, sizeof line - loff, "- %s", a->value);
+      if (line[0]) {
+        append_intel_str(&tabs[0], &len[0], &cap[0], first_ev ? "TIMELINE / 911:" : NULL, line);
+        first_ev = 0;
+      }
+    }
+    int first_dm = 1;
+    for (int n = 1; n <= 6; n++) {
+      snprintf(key, sizeof key, "DemandTime_%d%c", n, suf);
+      const struct swat3_shell_string *t = swat3_shell_find_string(ms, key);
+      snprintf(key, sizeof key, "Demand_%d%c", n, suf);
+      const struct swat3_shell_string *d = swat3_shell_find_string(ms, key);
+      snprintf(key, sizeof key, "DemandDeadline_%d%c", n, suf);
+      const struct swat3_shell_string *dl = swat3_shell_find_string(ms, key);
+      snprintf(key, sizeof key, "DemandAction_%d%c", n, suf);
+      const struct swat3_shell_string *a = swat3_shell_find_string(ms, key);
+      char line[768] = "";
+      size_t loff = 0u;
+      if (t && t->value && *t->value)
+        loff += (size_t)snprintf(line + loff, sizeof line - loff, "%s ", t->value);
+      if (d && d->value && *d->value && loff < sizeof line)
+        loff += (size_t)snprintf(line + loff, sizeof line - loff, "%s ", d->value);
+      if (dl && dl->value && *dl->value && loff < sizeof line)
+        loff += (size_t)snprintf(line + loff, sizeof line - loff, "[%s] ", dl->value);
+      if (a && a->value && *a->value && loff < sizeof line)
+        (void)snprintf(line + loff, sizeof line - loff, "- %s", a->value);
+      if (line[0]) {
+        append_intel_str(&tabs[0], &len[0], &cap[0], first_dm ? "DEMANDS:" : NULL, line);
+        first_dm = 0;
+      }
+    }
+    int first_wt = 1;
+    for (int n = 1; n <= 6; n++) {
+      snprintf(key, sizeof key, "Witness_Name_%d%c", n, suf);
+      const struct swat3_shell_string *wn = swat3_shell_find_string(ms, key);
+      snprintf(key, sizeof key, "Witness_relation_%d%c", n, suf);
+      const struct swat3_shell_string *wr = swat3_shell_find_string(ms, key);
+      snprintf(key, sizeof key, "Witness_info_%d%c", n, suf);
+      const struct swat3_shell_string *wi = swat3_shell_find_string(ms, key);
+      char line[768] = "";
+      size_t loff = 0u;
+      if (wn && wn->value && *wn->value)
+        loff += (size_t)snprintf(line + loff, sizeof line - loff, "%s ", wn->value);
+      if (wr && wr->value && *wr->value && loff < sizeof line)
+        loff += (size_t)snprintf(line + loff, sizeof line - loff, "(%s) ", wr->value);
+      if (wi && wi->value && *wi->value && loff < sizeof line)
+        (void)snprintf(line + loff, sizeof line - loff, "%s", wi->value);
+      if (line[0]) {
+        append_intel_str(&tabs[0], &len[0], &cap[0], first_wt ? "WITNESSES:" : NULL, line);
+        first_wt = 0;
+      }
+    }
+
+    append_intel_series(&tabs[1], &len[1], &cap[1], ms, "SUSPECTS:", "Career_Suspects_", 12, suf);
+    append_intel_series(&tabs[1], &len[1], &cap[1], ms, "HOSTAGES:", "Career_Hostages_", 16, suf);
+    append_intel_series(&tabs[2], &len[2], &cap[2], ms, "LOCATION:", "Career_LocationTarget_", 4, suf);
+    append_intel_series(&tabs[2], &len[2], &cap[2], ms, "WEAPONS:", "Career_Weapons_", 6, suf);
+  }
+
+  if (!tabs[0] && vfs) {
+    struct swat3_objective_spec *spec = calloc(1, sizeof *spec);
+    if (spec && swat3_objectives_load(vfs, NULL, m->map_name, 0, NULL, spec) == 0) {
+      char osum[384];
+      snprintf(osum, sizeof osum,
+               "Rules: Arrest=%u Neutralize=%u Rescue=%u Devices=%u Evidence=%u",
+               spec->narrests, spec->nneutralizes, spec->nrescues,
+               spec->device_required, spec->evidence_objective_required);
+      append_intel_str(&tabs[0], &len[0], &cap[0], "OBJECTIVES:", osum);
+    }
+    free(spec);
+    if (m->briefing && *m->briefing)
+      append_intel_str(&tabs[0], &len[0], &cap[0], "SITUATION:", m->briefing);
+  }
+  if (!tabs[1]) {
+    append_intel_str(&tabs[1], &len[1], &cap[1], "PROFILES:",
+                     (m->briefing && *m->briefing) ? m->briefing : "No separate profile records.");
+  }
+  if (!tabs[2]) {
+    char loc[512];
+    size_t loff = (size_t)snprintf(loc, sizeof loc, "Area: %s (%s)", m->title, m->map_name);
+    for (uint8_t e = 0; e < m->nentrypoints && loff + 8 < sizeof loc; e++) {
+      loff += (size_t)snprintf(loc + loff, sizeof loc - loff, "\nEntry %u: %s",
+                               (unsigned)m->entrypoints[e].port,
+                               m->entrypoints[e].label);
+    }
+    append_intel_str(&tabs[2], &len[2], &cap[2], "DEPLOYMENT / LOCATION:", loc);
+  }
+  for (int t = 0; t < 3; t++)
+    m->intel_tabs[t] = tabs[t];
+}
+
 static int load_catalog(struct swat3_sim *sim)
 {
   struct swat3_vfs *vfs = sim->vfs;
@@ -1013,6 +1192,7 @@ static int load_catalog(struct swat3_sim *sim)
         }
       }
     }
+    catalog_build_intel_tabs(vfs, m, &menu_strings);
   }
   rc = 0;
 
@@ -1438,6 +1618,32 @@ static void sim_apply_fired_post_state(struct swat3_sim *sim, size_t ti, uint8_t
   }
 }
 
+static void sim_emit_trigger_dialog(struct swat3_sim *sim, const struct swat3_scn_entity *e)
+{
+  const char *d_stealth = swat3_scn_ent_get(e, "Dialog");
+  const char *d_dyn = swat3_scn_ent_get(e, "DynamicDialog");
+  const char *dlg = (sim->roe_mode == SWAT3_ROE_DYNAMIC)
+                  ? (d_dyn && *d_dyn ? d_dyn : d_stealth)
+                  : (d_stealth && *d_stealth ? d_stealth : d_dyn);
+  if (!dlg || !*dlg)
+    return;
+  char noun[32] = "", verb[32] = "", var[32] = "";
+  if (sscanf(dlg, "%31s %31s %31s", noun, verb, var) != 3)
+    return;
+  for (size_t i = 0; noun[i]; i++)
+    if (noun[i] >= 'a' && noun[i] <= 'z') noun[i] = (char)(noun[i] - 32);
+  for (size_t i = 0; verb[i]; i++)
+    if (verb[i] >= 'a' && verb[i] <= 'z') verb[i] = (char)(verb[i] - 32);
+  for (size_t i = 0; var[i]; i++)
+    if (var[i] >= 'a' && var[i] <= 'z') var[i] = (char)(var[i] - 32);
+  char cue[112];
+  snprintf(cue, sizeof cue, "@DLG:%s:%s:%s", noun, verb, var);
+  swat3_sim_emit_sound(sim, SWAT3_SA_RADIO, sim->player.pos, -1, cue);
+  char logline[96];
+  snprintf(logline, sizeof logline, "%s: %s (%s)", noun, verb, var);
+  push_radio_text_only(sim, logline);
+}
+
 static void sim_fire_trigger(struct swat3_sim *sim, size_t ti, unsigned cause, int depth)
 {
   if (!sim || ti >= sim->nsim_triggers || ti >= SWAT3_MAX_SIM_TRIGGERS || depth > 16)
@@ -1456,6 +1662,7 @@ static void sim_fire_trigger(struct swat3_sim *sim, size_t ti, unsigned cause, i
     snprintf(sim->tutorial_key, sizeof sim->tutorial_key, "%s", chosen);
     resolve_tutorial_text(sim);
   }
+  sim_emit_trigger_dialog(sim, e);
 
   if (t->kind == 4u) {
     const char *grp = swat3_scn_ent_get(e, "Group");
@@ -1504,7 +1711,16 @@ static void sim_fire_trigger(struct swat3_sim *sim, size_t ti, unsigned cause, i
     target = swat3_scn_ent_get(e, "Target");
   }
 
-  sim_apply_fired_post_state(sim, ti, flags);
+  if (t->kind == 5u) {
+    uint32_t wait = t->freq_ticks +
+                    (t->rand_add_ticks ? (next_sim_rng(sim) % (t->rand_add_ticks + 1u)) : 0u);
+    if (sim_sched_push(sim, (uint8_t)ti, 1u, wait, 0u) == 0)
+      sim->trig_state[ti] = (uint8_t)(flags | 1u);
+    else
+      sim->trig_state[ti] = (uint8_t)(flags | 0u);
+  } else {
+    sim_apply_fired_post_state(sim, ti, flags);
+  }
 
   if (target && *target)
     sim_exec_target_list(sim, target, cause, depth + 1);
@@ -1526,11 +1742,62 @@ static void sim_activate_trigger(struct swat3_sim *sim, size_t ti, unsigned caus
   }
 }
 
+static void sim_handle_game_event(struct swat3_sim *sim, const char *verb, size_t verb_len)
+{
+  if (!sim || !verb || verb_len <= 6u)
+    return;
+  if (!(sim_span_ieq(verb, 5u, "event") && (verb[5] == ' ' || verb[5] == '\t')))
+    return;
+  const char *es = verb + 6u;
+  const char *ee = verb + verb_len;
+  sim_trim_span(&es, &ee);
+  if (es >= ee || (size_t)(ee - es) >= 32u)
+    return;
+  char evname[32];
+  size_t elen = (size_t)(ee - es);
+  memcpy(evname, es, elen);
+  evname[elen] = '\0';
+  int bit = swat3_objectives_event_bit(sim, evname);
+  if (bit < 0 || bit >= SWAT3_MAX_SCENE_EVENTS)
+    return;
+  const uint16_t bmask = (uint16_t)(1u << bit);
+  const int first = !(sim->scene_event_mask & bmask);
+  sim->scene_event_mask |= bmask;
+  if (sim->scene_event_counts[bit] < 255u)
+    sim->scene_event_counts[bit]++;
+  if ((sim->valor_event_mask & bmask) != 0u &&
+      sim->scene_event_counts[bit] >= sim->valor_event_req[bit])
+    sim->valor_earned |= bmask;
+
+  if (bit == SWAT3_EVT_DEFUSED_BOMB) {
+    if (sim->shot_device_mask)
+      sim->disarmed_devices |= sim->shot_device_mask;
+    if (first && sim->objective_strings.defused[0])
+      push_radio_text_only(sim, sim->objective_strings.defused);
+    if (first)
+      swat3_sim_emit_sound(sim, SWAT3_SA_RADIO, sim->player.pos, -1, "@DLG:RED_TEAM:BMB_DISARMED:ALL");
+  } else if (bit == SWAT3_EVT_BOMB_EXPLODED && first) {
+    push_radio_text_only(sim, sim->objective_strings.bomb_detonation[0]
+                              ? sim->objective_strings.bomb_detonation
+                              : "TOC: Explosive device detonated!");
+    swat3_sim_emit_sound(sim, SWAT3_SA_RADIO, sim->player.pos, -1, "@DLG:ELEMENT:BOMB_DETONATED:ALL");
+  } else if ((bmask & sim->prevent_event_mask) != 0u && first) {
+    push_radio_text_only(sim, "TOC: Critical mission event occurred - mission failed!");
+  }
+}
+
+static void sim_exec_target_list(struct swat3_sim *sim, const char *targets,
+                                 unsigned cause, int depth);
+
 static void sim_apply_named_verb(struct swat3_sim *sim, const char *name, size_t name_len,
                                  const char *verb, size_t verb_len, unsigned cause, int depth)
 {
-  if (sim_span_ieq(name, name_len, "null"))
+  if (sim_span_ieq(name, name_len, "null") || depth > 16)
     return;
+  if (sim_span_ieq(name, name_len, "gameeventsender")) {
+    sim_handle_game_event(sim, verb, verb_len);
+    return;
+  }
 
   const int is_open = sim_span_ieq(verb, verb_len, "open");
   const int is_close = sim_span_ieq(verb, verb_len, "close");
@@ -1538,6 +1805,8 @@ static void sim_apply_named_verb(struct swat3_sim *sim, const char *name, size_t
   const int is_delete = sim_span_ieq(verb, verb_len, "delete");
   const int is_enable = sim_span_ieq(verb, verb_len, "enable");
   const int is_disable = sim_span_ieq(verb, verb_len, "disable");
+  const int is_on = sim_span_ieq(verb, verb_len, "on");
+  const int is_off = sim_span_ieq(verb, verb_len, "off");
   const int is_trigger = (verb == NULL) || sim_span_ieq(verb, verb_len, "trigger");
 
   if (is_open || is_close || is_toggle || is_delete) {
@@ -1576,22 +1845,66 @@ static void sim_apply_named_verb(struct swat3_sim *sim, const char *name, size_t
     }
   }
 
-  if (is_enable || is_disable || is_delete || is_trigger) {
+  if (is_enable || is_disable || is_delete || is_trigger || is_on || is_off) {
     for (size_t ti = 0; ti < sim->nsim_triggers && ti < SWAT3_MAX_SIM_TRIGGERS; ti++) {
-      const struct swat3_scn_entity *ent = &sim->scn.entities[sim->sim_triggers[ti].entity];
+      const struct swat3_sim_trigger_def *t = &sim->sim_triggers[ti];
+      const struct swat3_scn_entity *ent = &sim->scn.entities[t->entity];
       const char *tn = swat3_scn_ent_get(ent, "TargetName");
       if (!tn || !sim_span_ieq(name, name_len, tn))
         continue;
       uint8_t flags = sim->trig_state[ti] & (uint8_t)~SWAT3_TRIG_STATE_MASK;
       uint8_t st = sim->trig_state[ti] & SWAT3_TRIG_STATE_MASK;
-      if (is_disable || is_delete) {
-        sim->trig_state[ti] = (uint8_t)(flags | 3u);
-        sim_sched_clear(sim, (uint8_t)ti);
-      } else if (is_enable) {
-        if (st == 3u)
-          sim->trig_state[ti] = flags;
-      } else if (is_trigger) {
-        sim_activate_trigger(sim, ti, cause, depth);
+      if (t->kind == 5u) {
+        if (is_off || is_disable || is_delete) {
+          sim->trig_state[ti] = (uint8_t)(flags | 3u);
+          sim_sched_clear(sim, (uint8_t)ti);
+        } else if (is_on || is_enable) {
+          if (st == 3u) {
+            uint32_t wait = t->freq_ticks +
+                            (t->rand_add_ticks ? (next_sim_rng(sim) % (t->rand_add_ticks + 1u)) : 0u);
+            if (sim_sched_push(sim, (uint8_t)ti, 1u, wait, 0u) == 0)
+              sim->trig_state[ti] = (uint8_t)(flags | 1u);
+            else
+              sim->trig_state[ti] = flags;
+          }
+        } else if (is_trigger && st != 3u) {
+          sim_fire_trigger(sim, ti, cause, depth);
+        }
+      } else {
+        if (is_disable || is_delete) {
+          sim->trig_state[ti] = (uint8_t)(flags | 3u);
+          sim_sched_clear(sim, (uint8_t)ti);
+        } else if (is_enable) {
+          if (st == 3u)
+            sim->trig_state[ti] = flags;
+        } else if (is_trigger) {
+          sim_activate_trigger(sim, ti, cause, depth);
+        }
+      }
+    }
+  }
+  if (sim->loaded == 1 && depth < 16) {
+    for (uint32_t e = 0; e < sim->scn.nentities; e++) {
+      const struct swat3_scn_entity *ent = &sim->scn.entities[e];
+      if (!sm_ieq(swat3_scn_ent_get(ent, "classname"), "info_commandgroup"))
+        continue;
+      const char *tn = swat3_scn_ent_get(ent, "TargetName");
+      const char *tgt = swat3_scn_ent_get(ent, "Target");
+      if (!tn || !tgt || !*tgt || !sim_span_ieq(name, name_len, tn))
+        continue;
+      if (!verb || !verb_len || strchr(tgt, '=')) {
+        sim_exec_target_list(sim, tgt, cause, depth + 1);
+      } else {
+        const char *p = tgt;
+        while (*p) {
+          const char *comma = strchr(p, ',');
+          const char *ts = p;
+          const char *te = comma ? comma : (p + strlen(p));
+          sim_trim_span(&ts, &te);
+          if (ts < te)
+            sim_apply_named_verb(sim, ts, (size_t)(te - ts), verb, verb_len, cause, depth + 1);
+          p = comma ? comma + 1 : te;
+        }
       }
     }
   }
@@ -1682,6 +1995,8 @@ static void collect_sim_triggers(struct swat3_sim *sim)
       if (entity_in_startup_random(ent))
         continue;
       kind = 4u;
+    } else if (sm_ieq(cls, "timer")) {
+      kind = 5u;
     }
     if (kind == 255u)
       continue;
@@ -1690,11 +2005,12 @@ static void collect_sim_triggers(struct swat3_sim *sim)
     unsigned long sf = sf_s ? strtoul(sf_s, NULL, 10) : 0ul;
     const char *tut = swat3_scn_ent_get(ent, "TutorialMsg");
     const char *tut_d = swat3_scn_ent_get(ent, "TutorialMsgDynamic");
+    const char *dlg = swat3_scn_ent_get(ent, "Dialog");
+    const char *dlg_d = swat3_scn_ent_get(ent, "DynamicDialog");
     const char *tgt = swat3_scn_ent_get(ent, "Target");
     const char *tgt2 = swat3_scn_ent_get(ent, "Target2");
-    const char *tn = swat3_scn_ent_get(ent, "TargetName");
-    if (!tut && !tut_d && !(sf & 2048ul) && (!tgt || !*tgt) &&
-        (!tgt2 || !*tgt2) && (!tn || !*tn))
+    if (kind != 5u && !tut && !tut_d && (!dlg || !*dlg) && (!dlg_d || !*dlg_d) &&
+        !(sf & (2048ul | 32ul)) && (!tgt || !*tgt) && (!tgt2 || !*tgt2))
       continue;
 
     size_t ti = sim->nsim_triggers++;
@@ -1706,18 +2022,39 @@ static void collect_sim_triggers(struct swat3_sim *sim)
     double rd = rd_s ? atof(rd_s) : 0.0;
     t->once = rd < 0.0 ? 1 : 0;
     t->reset_ticks = rd > 0.0 ? sim_parse_ticks(rd_s, 0u) : 0u;
-    int st = atoi(swat3_scn_ent_get(ent, "State") ? swat3_scn_ent_get(ent, "State") : "0");
-    if (st < 0 || st > 3) st = 0;
-    t->init_state = (uint8_t)st;
-    t->init_switch = (kind == 1u &&
-                      atoi(swat3_scn_ent_get(ent, "Switch") ? swat3_scn_ent_get(ent, "Switch") : "0") != 0)
-                     ? 1u : 0u;
     t->kind = kind;
     int ch = swat3_scn_ent_get(ent, "Chance") ? atoi(swat3_scn_ent_get(ent, "Chance")) : 50;
     t->chance = (uint8_t)(ch < 0 ? 0 : (ch > 100 ? 100 : ch));
+    if (kind == 5u) {
+      t->freq_ticks = sim_parse_ticks(swat3_scn_ent_get(ent, "Frequency"), 30u);
+      if (t->freq_ticks == 0u) t->freq_ticks = 1u;
+      t->rand_add_ticks = sim_parse_ticks(swat3_scn_ent_get(ent, "RandomAddTime"), 0u);
+      t->init_state = (sf & 1ul) ? 3u : 1u;
+      t->init_switch = 0u;
+    } else {
+      int st = atoi(swat3_scn_ent_get(ent, "State") ? swat3_scn_ent_get(ent, "State") : "0");
+      if (st < 0 || st > 3) st = 0;
+      t->init_state = (uint8_t)st;
+      t->init_switch = (kind == 1u &&
+                        atoi(swat3_scn_ent_get(ent, "Switch") ? swat3_scn_ent_get(ent, "Switch") : "0") != 0)
+                       ? 1u : 0u;
+    }
     sim->trig_state[ti] = (uint8_t)(t->init_state | (t->init_switch ? SWAT3_TRIG_FLAG_SWITCH : 0u));
-    if (t->init_state == 2u &&
-        (t->reset_ticks == 0u || sim_sched_push(sim, (uint8_t)ti, 0u, t->reset_ticks, 0u) != 0)) {
+    if (t->init_state == 1u) {
+      if (kind == 5u) {
+        uint32_t wait = t->freq_ticks +
+                        (t->rand_add_ticks ? (next_sim_rng(sim) % (t->rand_add_ticks + 1u)) : 0u);
+        if (sim_sched_push(sim, (uint8_t)ti, 1u, wait, 0u) != 0)
+          sim->trig_state[ti] &= (uint8_t)~SWAT3_TRIG_STATE_MASK;
+      } else if (t->spawnflags & 2048ul) {
+        sim->trig_state[ti] &= (uint8_t)~SWAT3_TRIG_STATE_MASK;
+      } else {
+        uint32_t wait = t->delay_ticks > 0u ? t->delay_ticks : 1u;
+        if (sim_sched_push(sim, (uint8_t)ti, 1u, wait, 0u) != 0)
+          sim->trig_state[ti] &= (uint8_t)~SWAT3_TRIG_STATE_MASK;
+      }
+    } else if (t->init_state == 2u &&
+               (t->reset_ticks == 0u || sim_sched_push(sim, (uint8_t)ti, 0u, t->reset_ticks, 0u) != 0)) {
       sim->trig_state[ti] &= (uint8_t)~SWAT3_TRIG_STATE_MASK;
     }
   }
@@ -1916,8 +2253,11 @@ void swat3_sim_shutdown(struct swat3_sim *sim)
   }
   for(int role=0;role<3;role++)for(int j=0;j<SWAT3_CHAR_ANIM_COUNT;j++)
     swat3_fmt_free_gsa(&sim->character_anims[role][j]);
-  for (size_t i = 0; i < sim->nmissions; i++)
+  for (size_t i = 0; i < sim->nmissions; i++) {
     free(sim->missions[i].briefing);
+    for (int t = 0; t < 3; t++)
+      free(sim->missions[i].intel_tabs[t]);
+  }
   free(sim->missions);
   free(sim->chapters);
   for (size_t i = 0; i < sim->nscenario_defs; i++)
@@ -3564,6 +3904,14 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
   sim->device_objective_required = staged_objectives.device_required;
   sim->narrest_objectives = 0;
   sim->nrescue_objectives = 0;
+  sim->nneutralize_objectives = 0;
+  sim->shot_device_mask = staged_objectives.shot_device_mask;
+  sim->prevent_event_mask = staged_objectives.prevent_event_mask;
+  sim->require_event_mask = staged_objectives.require_event_mask;
+  sim->valor_event_mask = staged_objectives.valor_event_mask;
+  memcpy(sim->valor_event_req, staged_objectives.valor_event_req, sizeof sim->valor_event_req);
+  memset(sim->scene_event_counts, 0, sizeof sim->scene_event_counts);
+  memcpy(sim->custom_scene_events, staged_objectives.custom_events, sizeof sim->custom_scene_events);
   sim->objective_strings = staged_objectives.strings;
   sim->has_arrest_selectors = 0;
   sim->mission_exit_cell = 0;
@@ -3581,7 +3929,9 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
   sim->exit_triggered = 0u;
   sim->targets_hit = 0u;
   sim->noshoots_hit = 0u;
-  sim->sim_trig_pad = 0u;
+  sim->mission_aborted = 0u;
+  sim->scene_event_mask = 0u;
+  sim->valor_earned = 0u;
   memset(sim->radio_log, 0, sizeof sim->radio_log);
   sim->loaded_map[0] = '\0';
   sim->scenario_path[0] = '\0';
@@ -3692,7 +4042,7 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
 
   sim->sa = *staged_sa;
   sim->sa.scene = &sim->scn;
-  sim->required_devices = staged_required_devices;
+  sim->required_devices = staged_required_devices | sim->shot_device_mask;
   sim->mission_exit_cell = staged_exit_cell;
   free(staged_sa);
 
@@ -3850,6 +4200,28 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
                                         pos.y - prev->pos.y);
     }
     sim->squad_waypoints[i] = (struct swat3_squad_waypoint){pos, distance};
+  }
+  if (!sim->evidence_required && staged_objectives.evidence_objective_required > 0u) {
+    unsigned avail = 0u;
+    for (size_t di = 0; di < sim->ndrops; di++) {
+      if (sim->drops[di].active)
+        avail++;
+    }
+    for (size_t ni = 0; ni < sim->nnpcs; ni++) {
+      const struct swat3_npc *n = &sim->npcs[ni];
+      if (!n->active || n->role == SWAT3_ROLE_OFFICER ||
+          swat3_role_is_noncombatant(n->role) || n->friendly)
+        continue;
+      int had = 0;
+      if (swat3_weapon_get(&sim->weapons, n->primary_wpn)) { avail++; had = 1; }
+      if (swat3_weapon_get(&sim->weapons, n->secondary_wpn)) { avail++; had = 1; }
+      if (!had && n->armed && swat3_weapon_get(&sim->weapons, sim->weapons.suspect))
+        avail++;
+    }
+    if (avail > SWAT3_MAX_DROPS)
+      avail = SWAT3_MAX_DROPS;
+    sim->evidence_required = (int)(staged_objectives.evidence_objective_required < avail
+                                   ? staged_objectives.evidence_objective_required : avail);
   }
   swat3_sim_push_radio(sim, entry_radio && *entry_radio ? entry_radio :
                        "TOC to 10-David: High-Risk Warrant active. Proceed.");
@@ -4609,6 +4981,16 @@ int swat3_sim_restart_mission(struct swat3_sim *sim, uint32_t spawn_seed)
   return 0;
 }
 
+void swat3_sim_abort_mission(struct swat3_sim *sim)
+{
+  if (!sim || !sim->loaded)
+    return;
+  sim->mission_aborted = 1u;
+  push_radio_text_only(sim, "10-David to TOC: Aborting mission.");
+  swat3_sim_emit_sound(sim, SWAT3_SA_RADIO, sim->player.pos, -1, "@DLG:RED_TEAM:ABORT:ALL");
+  swat3_sim_compute_score(sim);
+}
+
 /* Returns the weapon only on ticks that discharged a round. */
 static const struct swat3_weapon *step_kit(const struct swat3_weapon_catalog *weapons,
                                            struct swat3_kit *kit, uint32_t pressed,
@@ -4939,6 +5321,7 @@ static int mission_objectives_met(const struct swat3_sim *sim)
   return sim->score.evidence_secured >= sim->evidence_required &&
          (sim->disarmed_devices & sim->required_devices) == sim->required_devices &&
          swat3_objectives_device_progress(sim) >= sim->device_objective_required &&
+         (sim->scene_event_mask & sim->require_event_mask) == sim->require_event_mask &&
          (!sim->mission_exit_cell ||
           swat3_sa_perception_cell_at(&sim->sa, sim->player.pos) + 1 == sim->mission_exit_cell);
 }
@@ -4952,6 +5335,7 @@ int swat3_sim_empty_training_complete(const struct swat3_sim *sim)
                        (sim->selected_entry < m->nentrypoints &&
                         m->entrypoints[sim->selected_entry].training);
   return training && !sim->narrest_objectives && !sim->nrescue_objectives &&
+         !sim->nneutralize_objectives && !sim->require_event_mask &&
          sim->score.suspects_total == 0 && sim->score.hostages_total == 0 &&
          sim->score.civilians_total == 0 && mission_objectives_met(sim);
 }
@@ -5000,7 +5384,15 @@ void swat3_sim_compute_score(struct swat3_sim *sim)
                     (int64_t)clamp_score_cnt(sim->score.officers_injured, 1024) * 5;
   const struct swat3_arrest_progress arrests = swat3_objectives_arrest_progress(sim);
   const struct swat3_arrest_progress rescues = swat3_objectives_rescue_progress(sim);
-  sim->score.mission_failed = sim->player.health <= 0 || sim->score.hostages_killed > 0 ||
+  const struct swat3_arrest_progress neutralizes = swat3_objectives_neutralize_progress(sim);
+  for (int vb = 0; vb < SWAT3_MAX_SCENE_EVENTS; vb++) {
+    if (sim->valor_earned & (1u << vb))
+      score64 += 5;
+  }
+  const int event_failed = (sim->scene_event_mask &
+                            ((uint16_t)(1u << SWAT3_EVT_BOMB_EXPLODED) | sim->prevent_event_mask)) != 0;
+  sim->score.mission_failed = sim->mission_aborted || event_failed ||
+                             sim->player.health <= 0 || sim->score.hostages_killed > 0 ||
                              arrests.impossible || rescues.impossible;
   if (score64 < 0 || sim->score.mission_failed) score64 = 0;
   if (score64 > 100) score64 = 100;
@@ -5008,11 +5400,14 @@ void swat3_sim_compute_score(struct swat3_sim *sim)
   const int has_objective = total_contacts > 0 || sim->device_objective_required > 0 ||
                             sim->required_devices != 0 || sim->evidence_required > 0 ||
                             sim->mission_exit_cell != 0 || sim->narrest_objectives > 0 ||
-                            sim->nrescue_objectives > 0 || sim->exit_triggered != 0;
+                            sim->nrescue_objectives > 0 || sim->nneutralize_objectives > 0 ||
+                            sim->require_event_mask != 0 || sim->prevent_event_mask != 0 ||
+                            sim->exit_triggered != 0;
   sim->score.mission_complete = !sim->score.mission_failed && has_objective &&
                                 active_threats == 0 &&
                                 arrests.fulfilled == sim->narrest_objectives &&
                                 rescues.fulfilled == sim->nrescue_objectives &&
+                                neutralizes.fulfilled == sim->nneutralize_objectives &&
                                 mission_objectives_met(sim);
 }
 static uint64_t sim_catalog_signature(const struct swat3_sim *sim)
@@ -5101,6 +5496,17 @@ void swat3_sim_mix_replay(const struct swat3_sim *sim, struct swat3_replay *r)
       swat3_replay_mix_u32(r, 0x84, sim->rescue_objectives[i].required);
     }
   }
+  if (sim->nneutralize_objectives) {
+    swat3_replay_mix_u32(r, 0x87, sim->nneutralize_objectives);
+    for (unsigned i = 0; i < sim->nneutralize_objectives; i++) {
+      swat3_replay_mix_u64(r, 0x88, sim->neutralize_objectives[i].targets);
+      swat3_replay_mix_u32(r, 0x89, sim->neutralize_objectives[i].required);
+    }
+  }
+  if (sim->shot_device_mask)
+    swat3_replay_mix_u64(r, 0x8a, sim->shot_device_mask);
+  if (sim->prevent_event_mask || sim->require_event_mask)
+    swat3_replay_mix_u32(r, 0x8b, ((uint32_t)sim->prevent_event_mask << 16) | sim->require_event_mask);
   swat3_replay_mix_u32(r, 0x53, sim->rng_state);
   swat3_replay_mix_u8(r, 0x6c, sim->selected_entry);
   swat3_replay_mix_u32(r, 0x6d, sim->spawn_seed);
@@ -5109,8 +5515,10 @@ void swat3_sim_mix_replay(const struct swat3_sim *sim, struct swat3_replay *r)
   swat3_replay_mix_u32(r, 0x81,
                        ((uint32_t)sim->officer_evac_mask << 16) | sim->officer_ff_mask);
   swat3_replay_mix_u32(r, 0x85,
+                       ((uint32_t)sim->mission_aborted << 24) |
                        ((uint32_t)sim->exit_triggered << 16) |
                        ((uint32_t)sim->targets_hit << 8) | sim->noshoots_hit);
+  swat3_replay_mix_u32(r, 0x8c, ((uint32_t)sim->valor_earned << 16) | sim->scene_event_mask);
   swat3_replay_mix_mem(r, sim->tutorial_key, strlen(sim->tutorial_key) + 1);
   if (sim->nsim_triggers) {
     size_t ntrig = sim->nsim_triggers <= SWAT3_MAX_SIM_TRIGGERS ? sim->nsim_triggers : SWAT3_MAX_SIM_TRIGGERS;
@@ -5531,7 +5939,9 @@ void swat3_sim_export_snapshot(const struct swat3_sim *sim,
   out->exit_triggered = sim->exit_triggered;
   out->targets_hit = sim->targets_hit;
   out->noshoots_hit = sim->noshoots_hit;
-  out->sim_trig_pad = sim->sim_trig_pad;
+  out->mission_aborted = sim->mission_aborted;
+  out->scene_event_mask = sim->scene_event_mask;
+  out->valor_earned = sim->valor_earned;
   memcpy(out->trig_state, sim->trig_state, sizeof out->trig_state);
   if (sim->loaded == 1 && sim->sub_xfms) {
     for (uint32_t m = 0; m < sim->scn.nsubmodels && m < 256u; m++) {
@@ -5668,6 +6078,14 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
     sim->device_objective_required = 0;
     sim->narrest_objectives = 0;
     sim->nrescue_objectives = 0;
+    sim->nneutralize_objectives = 0;
+    sim->shot_device_mask = 0;
+    sim->prevent_event_mask = 0;
+    sim->require_event_mask = 0;
+    sim->valor_event_mask = 0;
+    memset(sim->valor_event_req, 0, sizeof sim->valor_event_req);
+    memset(sim->scene_event_counts, 0, sizeof sim->scene_event_counts);
+    memset(sim->custom_scene_events, 0, sizeof sim->custom_scene_events);
     memset(&sim->objective_strings, 0, sizeof sim->objective_strings);
     sim->has_arrest_selectors = 0;
     sim->mission_exit_cell = 0;
@@ -5682,7 +6100,9 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
     sim->exit_triggered = 0u;
     sim->targets_hit = 0u;
     sim->noshoots_hit = 0u;
-    sim->sim_trig_pad = 0u;
+    sim->mission_aborted = 0u;
+    sim->scene_event_mask = 0u;
+    sim->valor_earned = 0u;
     prev_disarmed = 0ULL;
   } else if (sm_ieq(snap->map_name, "synthetic")) {
     if (snap->mission_signature != 0ULL || snap->mission_armor_signature != 0ULL ||
@@ -5769,7 +6189,8 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
   if (sim->loaded == 1) {
     uint32_t devices[64];
     const unsigned count = swat3_items_list_toolkit_devices(&sim->scn, devices, 64);
-    const uint64_t valid_mask = count == 64 ? UINT64_MAX : (UINT64_C(1) << count) - 1;
+    const uint64_t valid_mask = (count == 64 ? UINT64_MAX : (UINT64_C(1) << count) - 1) |
+                                sim->shot_device_mask;
     sim->disarmed_devices &= valid_mask;
     uint64_t newly_disarmed = sim->disarmed_devices & ~prev_disarmed;
     for (unsigned ord = 0; sim->scene_sink && ord < count; ord++) {
@@ -5793,7 +6214,18 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
   sim->exit_triggered = snap->exit_triggered ? 1u : 0u;
   sim->targets_hit = snap->targets_hit;
   sim->noshoots_hit = snap->noshoots_hit;
-  sim->sim_trig_pad = 0u;
+  sim->mission_aborted = snap->mission_aborted ? 1u : 0u;
+  sim->scene_event_mask = snap->scene_event_mask & ((1u << SWAT3_MAX_SCENE_EVENTS) - 1u);
+  sim->valor_earned = snap->valor_earned & sim->valor_event_mask;
+  memset(sim->scene_event_counts, 0, sizeof sim->scene_event_counts);
+  for (int b = 0; b < SWAT3_MAX_SCENE_EVENTS; b++) {
+    if (sim->valor_earned & (1u << b))
+      sim->scene_event_counts[b] = sim->valor_event_req[b] ? sim->valor_event_req[b] : 1u;
+    else if (sim->scene_event_mask & (1u << b))
+      sim->scene_event_counts[b] = 1u;
+  }
+  if ((sim->scene_event_mask & (1u << SWAT3_EVT_DEFUSED_BOMB)) && sim->shot_device_mask)
+    sim->disarmed_devices |= sim->shot_device_mask;
   for (size_t i = 0; i < SWAT3_MAX_SIM_TRIGGERS; i++)
     sim->trig_state[i] = (i < sim->nsim_triggers) ? (snap->trig_state[i] & 0x0fu) : 0u;
   size_t sw = 0;

@@ -123,6 +123,7 @@ struct swat3_mission_entry {
   char estab_bmp[48];
   char title[96];
   char *briefing; /* owned by the catalog; NULL if no description is available */
+  char *intel_tabs[3]; /* 0: 911/Events/Demands/Witnesses, 1: Profiles, 2: Location/Weapons */
   int training;
   uint8_t has_explicit_entrypoints;
   uint8_t nentrypoints;
@@ -300,9 +301,11 @@ struct swat3_sim_snapshot {
   uint8_t exit_triggered;
   uint8_t targets_hit;
   uint8_t noshoots_hit;
-  uint8_t sim_trig_pad;
+  uint8_t mission_aborted;
   uint8_t trig_state[SWAT3_MAX_SIM_TRIGGERS];
   uint8_t sub_hidden_bits[32];
+  uint16_t scene_event_mask;
+  uint16_t valor_earned;
 };
 
 struct swat3_skin_gsm_entry {
@@ -388,6 +391,15 @@ struct swat3_sim {
   unsigned narrest_objectives;
   struct swat3_arrest_objective rescue_objectives[SWAT3_MAX_ARREST_OBJECTIVES];
   unsigned nrescue_objectives;
+  struct swat3_arrest_objective neutralize_objectives[SWAT3_MAX_ARREST_OBJECTIVES];
+  unsigned nneutralize_objectives;
+  uint64_t shot_device_mask;
+  uint16_t prevent_event_mask;
+  uint16_t require_event_mask;
+  uint16_t valor_event_mask;
+  uint8_t valor_event_req[SWAT3_MAX_SCENE_EVENTS];
+  uint8_t scene_event_counts[SWAT3_MAX_SCENE_EVENTS];
+  char custom_scene_events[4][32];
   struct swat3_objective_strings objective_strings;
   int has_arrest_selectors; /* A different spawn seed can change their bindings. */
   size_t squad_waypoint_count;
@@ -450,7 +462,9 @@ struct swat3_sim {
   uint8_t exit_triggered;
   uint8_t targets_hit;
   uint8_t noshoots_hit;
-  uint8_t sim_trig_pad;
+  uint8_t mission_aborted;
+  uint16_t scene_event_mask;
+  uint16_t valor_earned;
   uint8_t trig_state[SWAT3_MAX_SIM_TRIGGERS];
 
   int32_t door_ent_idx[SWAT3_MAX_DOORS];
@@ -542,6 +556,7 @@ void swat3_sim_select_weapon(struct swat3_sim *sim, swat3_weapon_id wpn);
 void swat3_sim_set_deployment_view(struct swat3_sim *sim, swat3_weapon_id wpn, int flashlight);
 /* Reload the current map/scenario and entry. A zero seed keeps its variant. */
 int swat3_sim_restart_mission(struct swat3_sim *sim, uint32_t spawn_seed);
+void swat3_sim_abort_mission(struct swat3_sim *sim);
 void swat3_sim_push_radio(struct swat3_sim *sim, const char *msg);
 void swat3_sim_notify_trigger_entity(struct swat3_sim *sim, uint32_t ent_idx, unsigned cause);
 int swat3_sim_officer_elem_role(const struct swat3_sim *sim, int officer_slot);

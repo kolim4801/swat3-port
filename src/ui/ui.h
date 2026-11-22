@@ -76,6 +76,7 @@ struct swat3_ui {
   int defer_deployment;
   enum swat3_ui_screen deployment_return;
   int briefing_scroll, briefing_scroll_max;
+  int briefing_tab;
   swat3_weapon_id chosen_primary, chosen_sidearm;
   enum swat3_roe_mode chosen_roe;
   int cmd_menu_open;
