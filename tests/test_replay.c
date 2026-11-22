@@ -54,6 +54,7 @@ static void key(int scancode, int down)
 static void pad_button(int button, int down)
 {
   SDL_Event e = mk(down ? SDL_CONTROLLERBUTTONDOWN : SDL_CONTROLLERBUTTONUP);
+  e.cbutton.which = SWAT3_INPUT_SYNTHETIC_CONTROLLER;
   e.cbutton.button = (Uint8)button;
   feed(&e);
 }
@@ -61,6 +62,7 @@ static void pad_button(int button, int down)
 static void pad_axis(int axis, int value)
 {
   SDL_Event e = mk(SDL_CONTROLLERAXISMOTION);
+  e.caxis.which = SWAT3_INPUT_SYNTHETIC_CONTROLLER;
   e.caxis.axis = (Uint8)axis;
   e.caxis.value = (Sint16)value;
   feed(&e);

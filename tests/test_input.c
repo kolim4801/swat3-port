@@ -69,6 +69,7 @@ static void key(int scancode, int down)
 static void pad_button(int button, int down)
 {
   SDL_Event e = mk(down ? SDL_CONTROLLERBUTTONDOWN : SDL_CONTROLLERBUTTONUP);
+  e.cbutton.which = SWAT3_INPUT_SYNTHETIC_CONTROLLER;
   e.cbutton.button = (Uint8)button;
   feed(&e);
 }
@@ -76,6 +77,7 @@ static void pad_button(int button, int down)
 static void pad_axis(int axis, int value)
 {
   SDL_Event e = mk(SDL_CONTROLLERAXISMOTION);
+  e.caxis.which = SWAT3_INPUT_SYNTHETIC_CONTROLLER;
   e.caxis.axis = (Uint8)axis;
   e.caxis.value = (Sint16)value;
   feed(&e);
@@ -118,6 +120,16 @@ static int test_tables(void)
   const struct swat3_action_bind *b = swat3_input_binds(&nb);
   const struct swat3_axis_bind *ax = swat3_input_axis_binds(&na);
   CHECK(na == 6);
+  uint32_t mask = 0;
+  for (size_t i = 0; i < nb; i++) {
+    const uint32_t bit = SWAT3_ACTION_BIT(b[i].action);
+    CHECK(bit && !(bit & (bit - 1u)) && !(mask & bit));
+    mask |= bit;
+  }
+  CHECK(mask == 0xffffu);
+  CHECK(!SWAT3_ACTION_BIT(SWAT3_ACTION_NONE));
+  CHECK(!SWAT3_ACTION_BIT(SWAT3_ACTION_MOVE));
+  CHECK(!SWAT3_ACTION_BIT(SWAT3_ACTION_LOOK));
 
   int have_axis[SWAT3_AXIS_AIM_STEP + 1] = { 0 };
   for (size_t i = 0; i < na; i++)
@@ -495,9 +507,224 @@ static int test_menu_transition(void)
   return 0;
 }
 
+static int test_keyboard_preferences(void)
+{
+  struct swat3_settings cfg;
+  swat3_settings_defaults(&cfg);
+  swat3_input_init(&cfg);
+  key(SDL_SCANCODE_W, 1);
+  key(SDL_SCANCODE_F, 1);
+  struct swat3_input_state st = tick();
+  CHECK(st.move_y == 1.f && (st.actions & SWAT3_ACTION_BIT(SWAT3_ACTION_USE)));
+
+  cfg.key_override[SWAT3_KEY_MOVE_FORWARD] = SDL_SCANCODE_I;
+  cfg.key_override[SWAT3_KEY_USE] = SDL_SCANCODE_J;
+  swat3_input_set_settings(&cfg);
+  key(SDL_SCANCODE_W, 0);
+  key(SDL_SCANCODE_F, 0);
+  key(SDL_SCANCODE_W, 1);
+  key(SDL_SCANCODE_F, 1);
+  st = tick();
+  CHECK(st.move_y == 0.f && !(st.actions & SWAT3_ACTION_BIT(SWAT3_ACTION_USE)));
+
+  key(SDL_SCANCODE_I, 1);
+  key(SDL_SCANCODE_J, 1);
+  st = tick();
+  CHECK(st.move_y == 1.f && (st.actions & SWAT3_ACTION_BIT(SWAT3_ACTION_USE)));
+  key(SDL_SCANCODE_J, 0);
+  cfg.key_override[SWAT3_KEY_USE] = SWAT3_KEY_UNBOUND;
+  swat3_input_set_settings(&cfg);
+  key(SDL_SCANCODE_J, 1);
+  CHECK(!(tick().actions & SWAT3_ACTION_BIT(SWAT3_ACTION_USE)));
+  pad_button(SDL_CONTROLLER_BUTTON_A, 1);
+  CHECK(tick().actions & SWAT3_ACTION_BIT(SWAT3_ACTION_USE));
+
+  swat3_input_shutdown();
+  swat3_input_init(&cfg);
+  key(SDL_SCANCODE_I, 1);
+  CHECK(tick().move_y == 1.f);
+  swat3_input_shutdown();
+  return 0;
+}
+
+static int test_controller_preferences(void)
+{
+  struct swat3_settings cfg;
+  swat3_settings_defaults(&cfg);
+  swat3_input_init(&cfg);
+  pad_button(SDL_CONTROLLER_BUTTON_X, 1);
+  CHECK(tick().actions == SWAT3_ACTION_BIT(SWAT3_ACTION_RELOAD));
+
+  cfg.pad_override[SWAT3_PAD_USE] = SDL_CONTROLLER_BUTTON_X + 1;
+  cfg.pad_override[SWAT3_PAD_RELOAD] = SDL_CONTROLLER_BUTTON_A + 1;
+  cfg.pad_override[SWAT3_PAD_ORDER_WHEEL] = SWAT3_PAD_UNBOUND;
+  swat3_input_set_settings(&cfg);
+  CHECK(tick().actions == 0);
+  pad_button(SDL_CONTROLLER_BUTTON_X, 0);
+  CHECK(tick().actions == 0);
+  pad_button(SDL_CONTROLLER_BUTTON_X, 1);
+  CHECK(tick().actions == SWAT3_ACTION_BIT(SWAT3_ACTION_USE));
+  pad_button(SDL_CONTROLLER_BUTTON_X, 0);
+  pad_button(SDL_CONTROLLER_BUTTON_A, 1);
+  CHECK(tick().actions == SWAT3_ACTION_BIT(SWAT3_ACTION_RELOAD));
+  pad_button(SDL_CONTROLLER_BUTTON_A, 0);
+  pad_button(SDL_CONTROLLER_BUTTON_B, 1);
+  CHECK(tick().actions == 0);
+  pad_axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 22000);
+  CHECK(tick().actions == SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE));
+  swat3_input_shutdown();
+
+  swat3_input_init(&cfg);
+  pad_button(SDL_CONTROLLER_BUTTON_X, 1);
+  CHECK(tick().actions == SWAT3_ACTION_BIT(SWAT3_ACTION_USE));
+  swat3_input_shutdown();
+  return 0;
+}
+
+static int test_window_focus(void)
+{
+  reset_input(SWAT3_AIM_ASSIST_OFF, 1, 1, .15f, .15f);
+  key(SDL_SCANCODE_W, 1);
+  key(SDL_SCANCODE_R, 1);
+  key(SDL_SCANCODE_R, 0);
+  mouse_button(SDL_BUTTON_LEFT, 1);
+  mouse_motion(12, -9);
+  pad_axis(SDL_CONTROLLER_AXIS_LEFTY, -16000);
+  pad_axis(SDL_CONTROLLER_AXIS_RIGHTX, 16000);
+  pad_axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 22000);
+
+  SDL_Event focus = mk(SDL_WINDOWEVENT);
+  focus.window.event = SDL_WINDOWEVENT_FOCUS_LOST;
+  feed(&focus);
+  struct swat3_input_state st = tick();
+  CHECK(!st.actions && !st.move_x && !st.move_y && !st.look_dx && !st.look_dy);
+
+  key(SDL_SCANCODE_R, 1);
+  mouse_button(SDL_BUTTON_LEFT, 1);
+  mouse_motion(100, 100);
+  pad_axis(SDL_CONTROLLER_AXIS_LEFTY, -16000);
+  pad_axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 22000);
+  pad_button(SDL_CONTROLLER_BUTTON_X, 1);
+  st = tick();
+  CHECK(!st.actions && !st.move_x && !st.move_y && !st.look_dx && !st.look_dy);
+
+  focus.window.event = SDL_WINDOWEVENT_FOCUS_GAINED;
+  feed(&focus);
+  st = tick();
+  CHECK(!st.actions && !st.move_x && !st.move_y && !st.look_dx && !st.look_dy);
+
+  key(SDL_SCANCODE_W, 1);
+  key(SDL_SCANCODE_R, 1);
+  key(SDL_SCANCODE_R, 0);
+  mouse_motion(8, -5);
+  st = tick();
+  CHECK(st.actions == SWAT3_ACTION_BIT(SWAT3_ACTION_RELOAD));
+  CHECK(st.move_y == 1.f && st.look_dx > 0.f && st.look_dy < 0.f);
+  swat3_input_shutdown();
+  return 0;
+}
+
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+static void controller_device(Uint32 type, int which)
+{
+  SDL_Event e = mk(type);
+  e.cdevice.which = which;
+  feed(&e);
+}
+
+static void controller_axis(SDL_JoystickID which, int axis, int value)
+{
+  SDL_Event e = mk(SDL_CONTROLLERAXISMOTION);
+  e.caxis.which = which;
+  e.caxis.axis = (Uint8)axis;
+  e.caxis.value = (Sint16)value;
+  feed(&e);
+}
+
+static void controller_button(SDL_JoystickID which, int button)
+{
+  SDL_Event e = mk(SDL_CONTROLLERBUTTONDOWN);
+  e.cbutton.which = which;
+  e.cbutton.button = (Uint8)button;
+  feed(&e);
+}
+
+static int attach_controller(void)
+{
+  const int index = SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER,
+                                              SDL_CONTROLLER_AXIS_MAX, SDL_CONTROLLER_BUTTON_MAX, 0);
+  if (index >= 0)
+    controller_device(SDL_CONTROLLERDEVICEADDED, index);
+  return index;
+}
+
+static int test_controller_disconnect(void)
+{
+  reset_input(SWAT3_AIM_ASSIST_AUTO, 1, 1, .15f, .15f);
+  if (SDL_NumJoysticks() != 0) {
+    swat3_input_shutdown();
+    return 0; /* Avoid opening another local controller during this fixture. */
+  }
+
+  int first = attach_controller();
+  CHECK(first >= 0 && SDL_IsGameController(first));
+  SDL_JoystickID first_id = SDL_JoystickGetDeviceInstanceID(first);
+  CHECK(first_id >= 0);
+  key(SDL_SCANCODE_W, 1);
+  key(SDL_SCANCODE_R, 1);
+  key(SDL_SCANCODE_R, 0);
+  mouse_button(SDL_BUTTON_RIGHT, 1);
+  mouse_button(SDL_BUTTON_RIGHT, 0);
+  controller_axis(first_id, SDL_CONTROLLER_AXIS_LEFTX, 30000);
+  controller_axis(first_id, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 22000);
+  controller_button(first_id, SDL_CONTROLLER_BUTTON_X);
+  CHECK(!SDL_JoystickDetachVirtual(first));
+  controller_device(SDL_CONTROLLERDEVICEREMOVED, first_id);
+  struct swat3_input_state st = tick();
+  CHECK(st.actions == (SWAT3_ACTION_BIT(SWAT3_ACTION_RELOAD) | SWAT3_ACTION_BIT(SWAT3_ACTION_AIM_STEP)));
+  CHECK(st.move_y == 1.f && st.move_x == 0.f && !swat3_input_assist_enabled());
+  controller_button(first_id, SDL_CONTROLLER_BUTTON_X);
+  controller_axis(first_id, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 22000);
+  st = tick();
+  CHECK(!st.actions && st.move_y == 1.f);
+  key(SDL_SCANCODE_W, 0);
+
+  first = attach_controller();
+  const int second = attach_controller();
+  CHECK(first >= 0 && second >= 0);
+  first_id = SDL_JoystickGetDeviceInstanceID(first);
+  const SDL_JoystickID second_id = SDL_JoystickGetDeviceInstanceID(second);
+  CHECK(first_id >= 0 && second_id >= 0 && first_id != second_id);
+  controller_button(second_id, SDL_CONTROLLER_BUTTON_X);
+  controller_axis(second_id, SDL_CONTROLLER_AXIS_LEFTX, 30000);
+  st = tick();
+  CHECK(!st.actions && st.move_x == 0.f);
+
+  controller_axis(first_id, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 23000);
+  CHECK(tick().actions == SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE));
+  CHECK(!SDL_JoystickDetachVirtual(first));
+  controller_device(SDL_CONTROLLERDEVICEREMOVED, first_id);
+  CHECK(!tick().actions);
+  controller_button(first_id, SDL_CONTROLLER_BUTTON_X);
+  CHECK(!tick().actions);
+  controller_axis(second_id, SDL_CONTROLLER_AXIS_LEFTX, 28000);
+  controller_button(second_id, SDL_CONTROLLER_BUTTON_X);
+  st = tick();
+  CHECK(st.actions == SWAT3_ACTION_BIT(SWAT3_ACTION_RELOAD) && st.move_x > .5f);
+  CHECK(SDL_JoystickGetDeviceInstanceID(0) == second_id);
+  CHECK(!SDL_JoystickDetachVirtual(0));
+  controller_device(SDL_CONTROLLERDEVICEREMOVED, second_id);
+  CHECK(!tick().actions);
+  swat3_input_shutdown();
+  return 0;
+}
+#endif
+
 int main(void)
 {
   if (test_menu_transition())
+    return 1;
+  if (test_keyboard_preferences() || test_controller_preferences())
     return 1;
   if (test_tables())
     return 1;
@@ -510,6 +737,12 @@ int main(void)
   if (test_passthrough())
     return 1;
   if (test_determinism())
+    return 1;
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+  if (test_controller_disconnect())
+    return 1;
+#endif
+  if (test_window_focus())
     return 1;
   if (test_taps_and_noise())
     return 1;

@@ -22,6 +22,9 @@ const char *swat3_input_component(void);
  * commands, bumpers lean). The exact original action/bind inventory is RE'd
  * from the owner's copy in L1 (OPEN-011) — the table below is data, so the
  * L1 findings extend it without touching code paths. */
+/* The upper 16 bits belong to simulation commands and equipment. */
+#define SWAT3_DIRECT_ACTION_BITS 16
+
 enum swat3_action {
   SWAT3_ACTION_NONE = 0,
   /* digital (bitmask in swat3_input_state.actions) */
@@ -38,20 +41,27 @@ enum swat3_action {
   SWAT3_ACTION_LEAN_RIGHT,
   SWAT3_ACTION_USE,          /* doors / interact */
   SWAT3_ACTION_RUN,          /* walk/run modifier */
-  /* analog (carried by swat3_input_state move/look fields, not the mask) */
-  SWAT3_ACTION_MOVE,         /* left stick / WASD vector */
-  SWAT3_ACTION_LOOK,         /* right stick / mouse deltas */
-  /* Bits 16 through 26 belong to SWAT3_ACT_EXT_* lockstep actions. */
-  SWAT3_ACTION_ZOOM = 27,
   SWAT3_ACTION_AMMO1,
   SWAT3_ACTION_AMMO2,
+  SWAT3_ACTION_ZOOM = SWAT3_DIRECT_ACTION_BITS, /* encoded in bit 0 */
+  /* Analog actions use the move/look fields. */
+  SWAT3_ACTION_MOVE,         /* left stick / WASD vector */
+  SWAT3_ACTION_LOOK,         /* right stick / mouse deltas */
   SWAT3_ACTION_COUNT
 };
 
-#define SWAT3_ACTION_BIT(a) ((uint32_t)1u << (a))
+#define SWAT3_ACTION_BIT(a) \
+  ((a) == SWAT3_ACTION_ZOOM ? UINT32_C(1) : \
+   ((a) > SWAT3_ACTION_NONE && (a) < SWAT3_ACTION_ZOOM ? UINT32_C(1) << (a) : UINT32_C(0)))
 
 /* Stable string id per action ("fire", "move", ...). */
 const char *swat3_action_name(enum swat3_action a);
+int swat3_input_key(const struct swat3_settings *settings, enum swat3_key_binding binding);
+const char *swat3_input_key_label(enum swat3_key_binding binding);
+int swat3_input_pad_button(const struct swat3_settings *settings, enum swat3_pad_binding binding);
+int swat3_input_pad_button_allowed(int button);
+const char *swat3_input_pad_name(int button);
+const char *swat3_input_pad_label(enum swat3_pad_binding binding);
 
 /* ---- Data-driven mapping tables ------------------------------------------
  * One row per digital action: which physical control fires it on each
@@ -59,8 +69,7 @@ const char *swat3_action_name(enum swat3_action a);
  * SDL-free: key = SDL_Scancode (0 unbound), mouse_button = SDL_BUTTON_x
  * (0 unbound), pad_button = SDL_GameControllerButton (-1 unbound; triggers
  * bind via the axis table below). Code never branches on hardware — it
- * scans the table, remapping swaps rows (swat3_input_rebind; a later INI
- * layer serializes them like the family). */
+ * scans the table. Saved preferences override the keyboard column. */
 struct swat3_action_bind {
   enum swat3_action action;
   int key;
@@ -131,6 +140,12 @@ void swat3_input_set_settings(const struct swat3_settings *settings);
  * Signature matches swat3_platform_set_event_sink. Accumulates into the
  * pending tick state — deterministic: same event sequence, same ticks. */
 void swat3_input_sdl_event(void *ctx, const void *sdl_event);
+/* Replays feed controller events without an attached SDL device. */
+enum { SWAT3_INPUT_SYNTHETIC_CONTROLLER = -1 };
+int swat3_input_accepts_controller(int32_t instance);
+
+/* Window focus gates gameplay and menu input. Hot-plug events still run. */
+int swat3_input_has_focus(void);
 
 /* Consume pending events into the tick's input state (call once per tick,
  * from the tick callback). Returns 0, or -1 when not initialized. */

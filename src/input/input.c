@@ -14,42 +14,47 @@
 
 #include "core/log.h"
 
-/* Action bitmask fits the uint32_t state mask. */
-_Static_assert(SWAT3_ACTION_COUNT <= 32, "action bitmask overflow");
+_Static_assert(SWAT3_ACTION_AMMO2 == SWAT3_DIRECT_ACTION_BITS - 1,
+               "direct actions must occupy only the low 16 bits");
 
 static const char *const g_action_names[SWAT3_ACTION_COUNT] = {
   "none",
   "fire", "aim_step", "reload", "swap_weapon", "order_wheel",
   "cmd_up", "cmd_down", "cmd_left", "cmd_right",
   "lean_left", "lean_right", "use", "run",
-  "move", "look",
-  [SWAT3_ACTION_ZOOM] = "zoom",
   [SWAT3_ACTION_AMMO1] = "ammo1",
-  [SWAT3_ACTION_AMMO2] = "ammo2"
+  [SWAT3_ACTION_AMMO2] = "ammo2",
+  [SWAT3_ACTION_ZOOM] = "zoom",
+  [SWAT3_ACTION_MOVE] = "move",
+  [SWAT3_ACTION_LOOK] = "look"
 };
 
 /* Data-driven default mapping (MASTER-PLAN §4.1 controller layout; the
  * keyboard/mouse set is provisional until the original bindings are RE'd
  * from the owner's copy — OPEN-011, L1). Table data, not code branches:
  * remapping swaps rows via swat3_input_rebind. */
-static const struct swat3_action_bind g_binds_default[] = {
-  /* action              key                  mouse             pad */
-  { SWAT3_ACTION_FIRE,        0,                   SDL_BUTTON_LEFT,  -1 },
-  { SWAT3_ACTION_AIM_STEP,    0,                   SDL_BUTTON_RIGHT, -1 },
-  { SWAT3_ACTION_RELOAD,      SDL_SCANCODE_R,      0,  SDL_CONTROLLER_BUTTON_X },
-  { SWAT3_ACTION_SWAP_WEAPON, SDL_SCANCODE_TAB,    0,  SDL_CONTROLLER_BUTTON_Y },
-  { SWAT3_ACTION_ORDER_WHEEL, SDL_SCANCODE_SPACE,  0,  SDL_CONTROLLER_BUTTON_B },
-  { SWAT3_ACTION_CMD_UP,      SDL_SCANCODE_UP,     0,  SDL_CONTROLLER_BUTTON_DPAD_UP },
-  { SWAT3_ACTION_CMD_DOWN,    SDL_SCANCODE_DOWN,   0,  SDL_CONTROLLER_BUTTON_DPAD_DOWN },
-  { SWAT3_ACTION_CMD_LEFT,    SDL_SCANCODE_LEFT,   0,  SDL_CONTROLLER_BUTTON_DPAD_LEFT },
-  { SWAT3_ACTION_CMD_RIGHT,   SDL_SCANCODE_RIGHT,  0,  SDL_CONTROLLER_BUTTON_DPAD_RIGHT },
-  { SWAT3_ACTION_LEAN_LEFT,   SDL_SCANCODE_Q,      0,  SDL_CONTROLLER_BUTTON_LEFTSHOULDER },
-  { SWAT3_ACTION_LEAN_RIGHT,  SDL_SCANCODE_E,      0,  SDL_CONTROLLER_BUTTON_RIGHTSHOULDER },
-  { SWAT3_ACTION_USE,         SDL_SCANCODE_F,      0,  SDL_CONTROLLER_BUTTON_A },
-  { SWAT3_ACTION_RUN,         SDL_SCANCODE_LSHIFT, 0,  SDL_CONTROLLER_BUTTON_LEFTSTICK },
-  { SWAT3_ACTION_ZOOM,        SDL_SCANCODE_N,      0, SDL_CONTROLLER_BUTTON_RIGHTSTICK },
-  { SWAT3_ACTION_AMMO1,       SDL_SCANCODE_F11,    0, -1 },
-  { SWAT3_ACTION_AMMO2,       SDL_SCANCODE_F12,    0, -1 }
+static const struct {
+  enum swat3_action action;
+  enum swat3_key_binding binding;
+  int mouse_button;
+  enum swat3_pad_binding pad;
+} g_binds_default[] = {
+  { SWAT3_ACTION_FIRE,       SWAT3_KEY_FIRE,         SDL_BUTTON_LEFT,   SWAT3_PAD_NONE },
+  { SWAT3_ACTION_AIM_STEP,   SWAT3_KEY_AIM_STEP,     SDL_BUTTON_RIGHT,  SWAT3_PAD_NONE },
+  { SWAT3_ACTION_RELOAD,     SWAT3_KEY_RELOAD,       0,                 SWAT3_PAD_RELOAD },
+  { SWAT3_ACTION_SWAP_WEAPON, SWAT3_KEY_SWAP_WEAPON,  0,                 SWAT3_PAD_SWAP_WEAPON },
+  { SWAT3_ACTION_ORDER_WHEEL, SWAT3_KEY_ORDER_WHEEL,  0,                 SWAT3_PAD_ORDER_WHEEL },
+  { SWAT3_ACTION_CMD_UP,     SWAT3_KEY_CMD_UP,       0,                 SWAT3_PAD_CMD_UP },
+  { SWAT3_ACTION_CMD_DOWN,   SWAT3_KEY_CMD_DOWN,     0,                 SWAT3_PAD_CMD_DOWN },
+  { SWAT3_ACTION_CMD_LEFT,   SWAT3_KEY_CMD_LEFT,     0,                 SWAT3_PAD_CMD_LEFT },
+  { SWAT3_ACTION_CMD_RIGHT,  SWAT3_KEY_CMD_RIGHT,    0,                 SWAT3_PAD_CMD_RIGHT },
+  { SWAT3_ACTION_LEAN_LEFT,  SWAT3_KEY_LEAN_LEFT,    0,                 SWAT3_PAD_LEAN_LEFT },
+  { SWAT3_ACTION_LEAN_RIGHT, SWAT3_KEY_LEAN_RIGHT,   0,                 SWAT3_PAD_LEAN_RIGHT },
+  { SWAT3_ACTION_USE,        SWAT3_KEY_USE,          0,                 SWAT3_PAD_USE },
+  { SWAT3_ACTION_RUN,        SWAT3_KEY_RUN,          0,                 SWAT3_PAD_RUN },
+  { SWAT3_ACTION_ZOOM,       SWAT3_KEY_ZOOM,         0,                 SWAT3_PAD_ZOOM },
+  { SWAT3_ACTION_AMMO1,      SWAT3_KEY_AMMO1,        0,                 SWAT3_PAD_AMMO1 },
+  { SWAT3_ACTION_AMMO2,      SWAT3_KEY_AMMO2,        0,                 SWAT3_PAD_AMMO2 }
 };
 
 /* Analog roles (fixed per §4.1): sticks and triggers; keyboard move axes
@@ -64,19 +69,19 @@ static const struct swat3_axis_bind g_axis_binds[] = {
   { SDL_CONTROLLER_AXIS_TRIGGERLEFT,  SWAT3_AXIS_AIM_STEP }
 };
 
-/* WASD -> move vector (axis 0 = x, 1 = y; +y = forward). */
-static const struct { int key; int axis; int sign; } g_key_axes[] = {
-  { SDL_SCANCODE_W, 1, +1 },
-  { SDL_SCANCODE_S, 1, -1 },
-  { SDL_SCANCODE_A, 0, -1 },
-  { SDL_SCANCODE_D, 0, +1 }
+/* Keyboard movement axes (axis 0 = x, 1 = y; +y = forward). */
+static const struct { enum swat3_key_binding binding; int axis, sign; } g_key_axes[] = {
+  { SWAT3_KEY_MOVE_FORWARD, 1, +1 },
+  { SWAT3_KEY_MOVE_BACK,    1, -1 },
+  { SWAT3_KEY_MOVE_LEFT,    0, -1 },
+  { SWAT3_KEY_MOVE_RIGHT,   0, +1 }
 };
 
 /* Mutable shadow of g_binds_default (rebind edits it, init resets it). */
 static struct swat3_action_bind g_binds[sizeof g_binds_default / sizeof g_binds_default[0]];
 
 static struct {
-  int inited;
+  int inited, window_unfocused;
   struct swat3_settings cfg;
   float mouse_dx, mouse_dy;      /* pending motion counts since last tick */
   uint32_t key_bits;             /* held digital actions via keys */
@@ -86,10 +91,10 @@ static struct {
                                     buttons: one action may be bound to both
                                     at once and the sources must not clear
                                     each other's holds */
-  uint32_t press_bits;           /* taps latched since the last tick — a
-                                    press+release pair between two ticks must
-                                    still reach the sim (frame stalls) */
-  float key_move[2];             /* accumulated WASD vector per axis */
+  /* Keep taps until the next tick, even if both edges arrive first.
+   * Each source can be released independently on rebind or unplug. */
+  uint32_t key_presses, mouse_presses, pad_button_presses, pad_trigger_presses;
+  float key_move[2];             /* accumulated keyboard vector per axis */
   uint8_t key_down[SDL_NUM_SCANCODES];
   float stick[4];                /* lx, ly, rx, ry, normalized -1..1 */
   enum swat3_input_device active;
@@ -109,6 +114,90 @@ const char *swat3_action_name(enum swat3_action a)
   if ((unsigned)a >= (unsigned)SWAT3_ACTION_COUNT || !g_action_names[a])
     return "??";
   return g_action_names[a];
+}
+
+static const struct {
+  int fallback;
+  const char *label;
+} key_defaults[SWAT3_KEY_COUNT] = {
+#define SWAT3_KEY_ROW(id, ini, label, default_key) \
+  [SWAT3_KEY_##id] = {SDL_SCANCODE_##default_key, label},
+  SWAT3_KEY_BINDINGS(SWAT3_KEY_ROW)
+#undef SWAT3_KEY_ROW
+};
+
+_Static_assert((int)SDL_NUM_SCANCODES == SWAT3_KEY_SCANCODE_LIMIT, "unexpected SDL scancode limit");
+
+int swat3_input_key(const struct swat3_settings *settings, enum swat3_key_binding binding)
+{
+  if ((unsigned)binding >= SWAT3_KEY_COUNT)
+    return SDL_SCANCODE_UNKNOWN;
+  const int custom = settings ? settings->key_override[binding] : SWAT3_KEY_DEFAULT;
+  if (custom == SWAT3_KEY_UNBOUND)
+    return SDL_SCANCODE_UNKNOWN;
+  if (custom > SWAT3_KEY_DEFAULT && custom < SDL_NUM_SCANCODES && custom != SDL_SCANCODE_ESCAPE)
+    return custom;
+  return key_defaults[binding].fallback;
+}
+
+const char *swat3_input_key_label(enum swat3_key_binding binding)
+{
+  return (unsigned)binding < SWAT3_KEY_COUNT ? key_defaults[binding].label : "";
+}
+
+static const struct {
+  int button;
+  enum swat3_key_binding key;
+} pad_defaults[SWAT3_PAD_COUNT] = {
+#define SWAT3_PAD_ROW(id, ini, button) [SWAT3_PAD_##id] = {SDL_CONTROLLER_BUTTON_##button, SWAT3_KEY_##id},
+  SWAT3_PAD_BINDINGS(SWAT3_PAD_ROW)
+#undef SWAT3_PAD_ROW
+};
+
+_Static_assert(SDL_CONTROLLER_BUTTON_DPAD_RIGHT + 1 == SWAT3_PAD_BUTTON_COUNT,
+               "unexpected SDL controller button indices");
+
+int swat3_input_pad_button_allowed(int button)
+{
+  return button >= 0 && button < SWAT3_PAD_BUTTON_COUNT &&
+         button != SDL_CONTROLLER_BUTTON_START && button != SDL_CONTROLLER_BUTTON_GUIDE;
+}
+
+int swat3_input_pad_button(const struct swat3_settings *settings, enum swat3_pad_binding binding)
+{
+  if ((unsigned)binding >= SWAT3_PAD_COUNT)
+    return SDL_CONTROLLER_BUTTON_INVALID;
+  const int custom = settings ? settings->pad_override[binding] : SWAT3_PAD_DEFAULT;
+  if (custom == SWAT3_PAD_UNBOUND)
+    return SDL_CONTROLLER_BUTTON_INVALID;
+  if (custom > SWAT3_PAD_DEFAULT && swat3_input_pad_button_allowed(custom - 1))
+    return custom - 1;
+  return pad_defaults[binding].button;
+}
+
+const char *swat3_input_pad_name(int button)
+{
+  static const char *const names[SWAT3_PAD_BUTTON_COUNT] = {
+    [SDL_CONTROLLER_BUTTON_A] = "A",
+    [SDL_CONTROLLER_BUTTON_B] = "B",
+    [SDL_CONTROLLER_BUTTON_X] = "X",
+    [SDL_CONTROLLER_BUTTON_Y] = "Y",
+    [SDL_CONTROLLER_BUTTON_BACK] = "Back",
+    [SDL_CONTROLLER_BUTTON_LEFTSTICK] = "Left stick",
+    [SDL_CONTROLLER_BUTTON_RIGHTSTICK] = "Right stick",
+    [SDL_CONTROLLER_BUTTON_LEFTSHOULDER] = "LB",
+    [SDL_CONTROLLER_BUTTON_RIGHTSHOULDER] = "RB",
+    [SDL_CONTROLLER_BUTTON_DPAD_UP] = "D-pad Up",
+    [SDL_CONTROLLER_BUTTON_DPAD_DOWN] = "D-pad Down",
+    [SDL_CONTROLLER_BUTTON_DPAD_LEFT] = "D-pad Left",
+    [SDL_CONTROLLER_BUTTON_DPAD_RIGHT] = "D-pad Right"
+  };
+  return swat3_input_pad_button_allowed(button) ? names[button] : "Unbound";
+}
+
+const char *swat3_input_pad_label(enum swat3_pad_binding binding)
+{
+  return (unsigned)binding < SWAT3_PAD_COUNT ? swat3_input_key_label(pad_defaults[binding].key) : "";
 }
 
 const struct swat3_action_bind *swat3_input_binds(size_t *n)
@@ -141,7 +230,9 @@ int swat3_input_rebind(enum swat3_action a, int key, int mouse_button,
       g.key_bits &= ~bit;
       g.mouse_bits &= ~bit;
       g.pad_btn_bits &= ~bit;
-      g.press_bits &= ~bit;
+      g.key_presses &= ~bit;
+      g.mouse_presses &= ~bit;
+      g.pad_button_presses &= ~bit;
       g_binds[i].key = key;
       g_binds[i].mouse_button = mouse_button;
       g_binds[i].pad_button = pad_button;
@@ -157,7 +248,12 @@ void swat3_input_init(const struct swat3_settings *settings)
   g.cfg = settings ? *settings : (struct swat3_settings){ 0 };
   if (!settings)
     swat3_settings_defaults(&g.cfg); /* NULL = built-in defaults */
-  memcpy(g_binds, g_binds_default, sizeof g_binds);
+  for (size_t i = 0; i < sizeof g_binds / sizeof g_binds[0]; i++) {
+    g_binds[i] = (struct swat3_action_bind){
+      g_binds_default[i].action, swat3_input_key(&g.cfg, g_binds_default[i].binding),
+      g_binds_default[i].mouse_button, swat3_input_pad_button(&g.cfg, g_binds_default[i].pad)
+    };
+  }
 
   /* Hot-plug support; failure is non-fatal (mouse+KB keep working and
    * synthetic events still drive tests headless). */
@@ -174,19 +270,47 @@ void swat3_input_init(const struct swat3_settings *settings)
             g.cfg.deadzone_left, g.cfg.deadzone_right);
 }
 
+static void clear_pad_state(void)
+{
+  g.pad_btn_bits = g.pad_trig_bits = g.pad_button_presses = g.pad_trigger_presses = 0;
+  memset(g.stick, 0, sizeof g.stick);
+}
+
 void swat3_input_clear(void)
 {
-  g.key_bits = g.mouse_bits = g.pad_btn_bits = g.pad_trig_bits = g.press_bits = 0;
+  g.key_bits = g.mouse_bits = g.key_presses = g.mouse_presses = 0;
+  clear_pad_state();
   memset(g.key_move, 0, sizeof g.key_move);
   memset(g.key_down, 0, sizeof g.key_down);
-  memset(g.stick, 0, sizeof g.stick);
   g.mouse_dx = g.mouse_dy = 0.0f;
   g.has_target = 0;
 }
 
 void swat3_input_set_settings(const struct swat3_settings *settings)
 {
-  if (settings) g.cfg = *settings;
+  if (!settings)
+    return;
+  if (memcmp(settings->key_override, g.cfg.key_override, sizeof g.cfg.key_override) != 0) {
+    for (size_t i = 0; i < sizeof g_binds / sizeof g_binds[0]; i++) {
+      const enum swat3_key_binding binding = g_binds_default[i].binding;
+      if (g.cfg.key_override[binding] != settings->key_override[binding])
+        g_binds[i].key = swat3_input_key(settings, binding);
+    }
+    /* A release for an old binding cannot retire its former held state. */
+    g.key_bits = g.key_presses = 0;
+    memset(g.key_down, 0, sizeof g.key_down);
+    memset(g.key_move, 0, sizeof g.key_move);
+  }
+  if (memcmp(settings->pad_override, g.cfg.pad_override, sizeof g.cfg.pad_override) != 0) {
+    for (size_t i = 0; i < sizeof g_binds / sizeof g_binds[0]; i++) {
+      const enum swat3_pad_binding binding = g_binds_default[i].pad;
+      if (swat3_input_pad_button(settings, binding) != swat3_input_pad_button(&g.cfg, binding))
+        g_binds[i].pad_button = swat3_input_pad_button(settings, binding);
+    }
+    /* Drop buttons held under the old layout. Trigger holds stay independent. */
+    g.pad_btn_bits = g.pad_button_presses = 0;
+  }
+  g.cfg = *settings;
 }
 
 void swat3_input_shutdown(void)
@@ -202,7 +326,7 @@ void swat3_input_shutdown(void)
 
 static void apply_key(int scancode, int down)
 {
-  if (scancode < 0 || scancode >= SDL_NUM_SCANCODES || g.key_down[scancode] == down)
+  if (scancode <= SDL_SCANCODE_UNKNOWN || scancode >= SDL_NUM_SCANCODES || g.key_down[scancode] == down)
     return;
   g.key_down[scancode] = (uint8_t)down;
   for (size_t i = 0; i < sizeof g_binds / sizeof g_binds[0]; i++) {
@@ -210,14 +334,14 @@ static void apply_key(int scancode, int down)
       uint32_t bit = SWAT3_ACTION_BIT(g_binds[i].action);
       if (down) {
         g.key_bits |= bit;
-        g.press_bits |= bit;
+        g.key_presses |= bit;
       } else {
         g.key_bits &= ~bit;
       }
     }
   }
   for (size_t i = 0; i < sizeof g_key_axes / sizeof g_key_axes[0]; i++) {
-    if (g_key_axes[i].key == scancode)
+    if (swat3_input_key(&g.cfg, g_key_axes[i].binding) == scancode)
       g.key_move[g_key_axes[i].axis] += down ? g_key_axes[i].sign
                                              : -g_key_axes[i].sign;
   }
@@ -230,7 +354,7 @@ static void apply_mouse_button(int button, int down)
       uint32_t bit = SWAT3_ACTION_BIT(g_binds[i].action);
       if (down) {
         g.mouse_bits |= bit;
-        g.press_bits |= bit;
+        g.mouse_presses |= bit;
       } else {
         g.mouse_bits &= ~bit;
       }
@@ -245,7 +369,7 @@ static void apply_pad_button(int button, int down)
       uint32_t bit = SWAT3_ACTION_BIT(g_binds[i].action);
       if (down) {
         g.pad_btn_bits |= bit;
-        g.press_bits |= bit;
+        g.pad_button_presses |= bit;
         g.active = SWAT3_DEVICE_CONTROLLER;
       } else {
         g.pad_btn_bits &= ~bit;
@@ -274,7 +398,7 @@ static void apply_pad_axis(int axis, Sint16 value)
                                           : SWAT3_ACTION_AIM_STEP);
       if (value >= SWAT3_TRIGGER_ON) {
         if (!(g.pad_trig_bits & bit))
-          g.press_bits |= bit;
+          g.pad_trigger_presses |= bit;
         g.pad_trig_bits |= bit;
       } else {
         g.pad_trig_bits &= ~bit;
@@ -312,6 +436,8 @@ static void poll_pad_state(void)
             g.pad, (SDL_GameControllerButton)g_binds[i].pad_button))
       g.pad_btn_bits |= SWAT3_ACTION_BIT(g_binds[i].action);
   }
+  if (g.pad_btn_bits)
+    g.active = SWAT3_DEVICE_CONTROLLER;
   for (size_t i = 0; i < sizeof g_axis_binds / sizeof g_axis_binds[0]; i++)
     apply_pad_axis(g_axis_binds[i].axis,
                    SDL_GameControllerGetAxis(
@@ -325,11 +451,23 @@ static int open_pad_at(int device_index)
     return -1;
   SDL_Joystick *j = SDL_GameControllerGetJoystick(g.pad);
   g.pad_instance = j ? SDL_JoystickInstanceID(j) : -1;
+  if (g.pad_instance < 0) {
+    SDL_GameControllerClose(g.pad);
+    g.pad = NULL;
+    return -1;
+  }
   swat3_log(SWAT3_LOG_INFO, "input", "controller: %s",
             SDL_GameControllerName(g.pad) ? SDL_GameControllerName(g.pad)
                                           : "unnamed");
-  poll_pad_state();
+  if (!g.window_unfocused)
+    poll_pad_state();
   return 0;
+}
+
+int swat3_input_accepts_controller(int32_t instance)
+{
+  return instance == SWAT3_INPUT_SYNTHETIC_CONTROLLER ||
+         (g.pad && g.pad_instance == instance);
 }
 
 void swat3_input_sdl_event(void *ctx, const void *sdl_event)
@@ -338,6 +476,18 @@ void swat3_input_sdl_event(void *ctx, const void *sdl_event)
   if (!g.inited || !sdl_event)
     return;
   const SDL_Event *e = sdl_event;
+  if (e->type == SDL_WINDOWEVENT) {
+    if (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+      g.window_unfocused = 1;
+      swat3_input_clear();
+    } else if (e->window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+      g.window_unfocused = 0;
+    }
+    return;
+  }
+  if (g.window_unfocused && e->type != SDL_CONTROLLERDEVICEADDED &&
+      e->type != SDL_CONTROLLERDEVICEREMOVED)
+    return;
 
   switch (e->type) {
   case SDL_MOUSEMOTION:
@@ -385,6 +535,9 @@ void swat3_input_sdl_event(void *ctx, const void *sdl_event)
       SDL_GameControllerClose(g.pad);
       g.pad = NULL;
       g.pad_instance = -1;
+      clear_pad_state();
+      if (g.active == SWAT3_DEVICE_CONTROLLER)
+        g.active = SWAT3_DEVICE_MOUSE_KB;
       for (int i = 0; i < SDL_NumJoysticks(); i++) {
         if (!SDL_IsGameController(i))
           continue;
@@ -396,18 +549,29 @@ void swat3_input_sdl_event(void *ctx, const void *sdl_event)
     }
     break;
   case SDL_CONTROLLERBUTTONDOWN:
+    if (!swat3_input_accepts_controller(e->cbutton.which))
+      break;
     apply_pad_button(e->cbutton.button, 1);
     g.active = SWAT3_DEVICE_CONTROLLER;
     break;
   case SDL_CONTROLLERBUTTONUP:
+    if (!swat3_input_accepts_controller(e->cbutton.which))
+      break;
     apply_pad_button(e->cbutton.button, 0);
     break;
   case SDL_CONTROLLERAXISMOTION:
+    if (!swat3_input_accepts_controller(e->caxis.which))
+      break;
     apply_pad_axis(e->caxis.axis, e->caxis.value);
     break;
   default:
     break;
   }
+}
+
+int swat3_input_has_focus(void)
+{
+  return !g.window_unfocused;
 }
 
 enum swat3_input_device swat3_input_active_device(void)
@@ -441,9 +605,12 @@ int swat3_input_tick(struct swat3_input_state *out)
   if (!g.inited || !out)
     return -1;
   memset(out, 0, sizeof *out);
+  if (g.window_unfocused)
+    return 0;
   out->actions = g.key_bits | g.mouse_bits | g.pad_btn_bits |
-                 g.pad_trig_bits | g.press_bits;
-  g.press_bits = 0; /* taps latched between ticks are consumed exactly once */
+                 g.pad_trig_bits | g.key_presses | g.mouse_presses |
+                 g.pad_button_presses | g.pad_trigger_presses;
+  g.key_presses = g.mouse_presses = g.pad_button_presses = g.pad_trigger_presses = 0;
 
   /* Move: stick (deadzone'd, SDL stick-up = -1 inverted to +y = forward)
    * when a controller drives, otherwise the WASD vector. */

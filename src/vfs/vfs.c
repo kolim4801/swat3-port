@@ -92,15 +92,19 @@ static int bb_read(struct bitbuf *b, int n, uint32_t *out)
   return 0;
 }
 
+enum { HUFF_PREFIX_BITS = 9, HUFF_PREFIX_SIZE = 1 << HUFF_PREFIX_BITS };
+
 struct huff {
   uint16_t counts[16];
   uint16_t symbols[288];
+  uint16_t prefix[HUFF_PREFIX_SIZE]; /* Symbol above four low bits of length. */
 };
 
 static int huff_build(struct huff *h, const uint8_t *lens, int nsym)
 {
   uint16_t offs[16];
   memset(h->counts, 0, sizeof h->counts);
+  memset(h->prefix, 0, sizeof h->prefix);
   for (int i = 0; i < nsym; i++) {
     if (lens[i] > 15)
       return -1;
@@ -124,10 +128,30 @@ static int huff_build(struct huff *h, const uint8_t *lens, int nsym)
     if (lens[i] != 0)
       h->symbols[offs[lens[i]]++] = (uint16_t)i;
   }
+
+  /* DEFLATE assigns canonical codes most significant bit first. The
+   * bit buffer puts the first input bit at the low end of the prefix. */
+  unsigned first = 0, symbol = 0;
+  for (unsigned length = 1; length <= HUFF_PREFIX_BITS; length++) {
+    const unsigned count = h->counts[length];
+    for (unsigned index = 0; index < count; index++) {
+      unsigned code = first + index, reversed = 0;
+      for (unsigned bit = 0; bit < length; bit++) {
+        reversed = (reversed << 1) | (code & 1u);
+        code >>= 1;
+      }
+      const uint16_t entry = (uint16_t)((h->symbols[symbol + index] << 4) | length);
+      const unsigned stride = 1u << length;
+      for (unsigned prefix = reversed; prefix < HUFF_PREFIX_SIZE; prefix += stride)
+        h->prefix[prefix] = entry;
+    }
+    symbol += count;
+    first = (first + count) << 1;
+  }
   return 0;
 }
 
-static int huff_decode(struct bitbuf *b, const struct huff *h)
+static int huff_decode_bits(struct bitbuf *b, const struct huff *h)
 {
   int code = 0, first = 0, index = 0;
   for (int l = 1; l <= 15; l++) {
@@ -144,6 +168,20 @@ static int huff_decode(struct bitbuf *b, const struct huff *h)
     code <<= 1;
   }
   return -1;
+}
+
+static int huff_decode(struct bitbuf *b, const struct huff *h)
+{
+  /* At end of input a short code may still fit in the buffered bits. */
+  (void)bb_fill(b, HUFF_PREFIX_BITS);
+  const uint16_t entry = h->prefix[b->bits & (HUFF_PREFIX_SIZE - 1u)];
+  const int length = entry & 15u;
+  if (length && length <= b->nbits) {
+    b->bits >>= length;
+    b->nbits -= length;
+    return entry >> 4;
+  }
+  return huff_decode_bits(b, h);
 }
 
 int swat3_vfs_inflate(const uint8_t *src, size_t src_len,
@@ -178,6 +216,8 @@ int swat3_vfs_inflate(const uint8_t *src, size_t src_len,
     if (bb_read(&b, 1, &bfinal) != 0 || bb_read(&b, 2, &btype) != 0)
       return -1;
     if (btype == 0) {
+      /* Drop the partial byte and put back whole prefetched bytes. */
+      b.pos -= (unsigned)b.nbits / 8u;
       b.bits = 0;
       b.nbits = 0;
       if (b.pos + 4 > b.len)
@@ -305,17 +345,24 @@ struct zip_entry {
   uint32_t comp_sz, uncomp_sz, lhdr_off;
 };
 
+struct zip_lookup {
+  uint32_t hash, entry;
+};
+
 enum mount_kind { MOUNT_DIR = 0, MOUNT_ZIP_FILE = 1, MOUNT_ZIP_MEM = 2 };
 
 struct vfs_mount {
   enum mount_kind kind;
   char root[512];
+  char mission_archive[160];
+  int mod_override;
   FILE *fp;
   size_t file_sz;
   uint8_t *mem;
   size_t mem_sz;
   size_t nentries;
   struct zip_entry *entries;
+  struct zip_lookup *lookup;
 };
 
 struct swat3_vfs {
@@ -336,6 +383,7 @@ void swat3_vfs_destroy(struct swat3_vfs *v)
     if (v->mounts[i].fp)
       fclose(v->mounts[i].fp);
     free(v->mounts[i].mem);
+    free(v->mounts[i].lookup);
     free(v->mounts[i].entries);
   }
   free(v->mounts);
@@ -379,6 +427,51 @@ static int mread(struct vfs_mount *m, size_t off, uint8_t *dst, size_t n)
   if (fseek(m->fp, (long)off, SEEK_SET) != 0)
     return -1;
   return fread(dst, 1, n, m->fp) == n ? 0 : -1;
+}
+
+static uint32_t zip_name_hash(const char *name)
+{
+  uint32_t hash = UINT32_C(2166136261);
+  while (*name)
+    hash = (hash ^ (unsigned char)*name++) * UINT32_C(16777619);
+  return hash;
+}
+
+static int compare_zip_lookup(const void *left, const void *right)
+{
+  const struct zip_lookup *a = left, *b = right;
+  if (a->hash != b->hash)
+    return a->hash < b->hash ? -1 : 1;
+  /* Retain the old reverse central-directory search for duplicate names. */
+  return (a->entry < b->entry) - (a->entry > b->entry);
+}
+
+static const struct zip_entry *find_zip_entry(const struct vfs_mount *m, const char *name,
+                                              uint32_t hash, int by_basename)
+{
+  if (m->lookup) {
+    const struct zip_lookup *index = m->lookup + (by_basename ? m->nentries : 0);
+    size_t first = 0, last = m->nentries;
+    while (first < last) {
+      const size_t middle = first + (last - first) / 2;
+      if (index[middle].hash < hash)
+        first = middle + 1;
+      else
+        last = middle;
+    }
+    for (size_t i = first; i < m->nentries && index[i].hash == hash; i++) {
+      const struct zip_entry *entry = &m->entries[index[i].entry];
+      if (strcmp(by_basename ? base_part(entry->path) : entry->path, name) == 0)
+        return entry;
+    }
+  } else {
+    for (size_t i = m->nentries; i > 0; i--) {
+      const struct zip_entry *entry = &m->entries[i - 1];
+      if (strcmp(by_basename ? base_part(entry->path) : entry->path, name) == 0)
+        return entry;
+    }
+  }
+  return NULL;
 }
 
 static int parse_zip_cd(struct vfs_mount *m, size_t total_sz)
@@ -450,7 +543,31 @@ static int parse_zip_cd(struct vfs_mount *m, size_t total_sz)
   free(cd);
   m->entries = ents;
   m->nentries = out_n;
+  if (out_n) {
+    m->lookup = malloc(2 * out_n * sizeof *m->lookup);
+    if (m->lookup) {
+      for (size_t i = 0; i < out_n; i++) {
+        const char *path = ents[i].path;
+        m->lookup[i] = (struct zip_lookup){zip_name_hash(path), (uint32_t)i};
+        m->lookup[out_n + i] = (struct zip_lookup){zip_name_hash(base_part(path)), (uint32_t)i};
+      }
+      qsort(m->lookup, out_n, sizeof *m->lookup, compare_zip_lookup);
+      qsort(m->lookup + out_n, out_n, sizeof *m->lookup, compare_zip_lookup);
+    }
+  }
   return 0;
+}
+
+static void identify_mission(struct vfs_mount *m, const char *label, int discovered)
+{
+  char path[sizeof m->root];
+  norm_path(path, sizeof path, label, strlen(label));
+  if (!discovered && !strstr(path, "/missions/") && strncmp(path, "missions/", 9))
+    return;
+  const char *name = base_part(path);
+  const size_t n = strlen(name);
+  if (n > 4 && n < sizeof m->mission_archive && !strcmp(name + n - 4, ".zip"))
+    memcpy(m->mission_archive, name, n + 1);
 }
 
 int swat3_vfs_mount_dir(struct swat3_vfs *v, const char *dir_path)
@@ -494,12 +611,21 @@ int swat3_vfs_mount_zip(struct swat3_vfs *v, const char *zip_path)
   snprintf(m->root, sizeof m->root, "%s", zip_path);
   m->fp = fp;
   m->file_sz = (size_t)sz;
+  identify_mission(m, zip_path, 0);
   if (parse_zip_cd(m, (size_t)sz) != 0) {
     fclose(fp);
     memset(m, 0, sizeof *m);
     return -1;
   }
   v->nmounts++;
+  return 0;
+}
+
+int swat3_vfs_mount_mod_zip(struct swat3_vfs *v, const char *zip_path)
+{
+  if (swat3_vfs_mount_zip(v, zip_path) != 0)
+    return -1;
+  v->mounts[v->nmounts - 1].mod_override = 1;
   return 0;
 }
 
@@ -519,6 +645,7 @@ int swat3_vfs_mount_zip_mem(struct swat3_vfs *v, const uint8_t *buf, size_t len,
   snprintf(m->root, sizeof m->root, "%s", label ? label : "mem.zip");
   m->mem = copy;
   m->mem_sz = len;
+  identify_mission(m, m->root, 0);
   if (parse_zip_cd(m, len) != 0) {
     free(copy);
     memset(m, 0, sizeof *m);
@@ -622,8 +749,8 @@ static int compare_paths(const void *a, const void *b)
   return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
-int swat3_vfs_list(const struct swat3_vfs *v, const char *dir, const char *suffix,
-                   struct swat3_vfs_listing *out)
+static int list_from(const struct swat3_vfs *v, size_t first, const char *dir,
+                      const char *suffix, struct swat3_vfs_listing *out)
 {
   if (!out)
     return -1;
@@ -637,7 +764,7 @@ int swat3_vfs_list(const struct swat3_vfs *v, const char *dir, const char *suffi
       ext[0] != '.' || strchr(ext, '/'))
     return -1;
   size_t prefix = strlen(folder), capacity = 0;
-  for (size_t mi = 0; mi < v->nmounts; mi++) {
+  for (size_t mi = first; mi < v->nmounts; mi++) {
     const struct vfs_mount *m = &v->mounts[mi];
     if (m->kind == MOUNT_DIR) {
       if (list_loose(m->root, folder, ext, out, &capacity) != 0)
@@ -671,7 +798,37 @@ fail:
   return -1;
 }
 
-int swat3_vfs_mount_gamedata(struct swat3_vfs *v, const char *gamedata_dir)
+int swat3_vfs_list(const struct swat3_vfs *v, const char *dir, const char *suffix,
+                   struct swat3_vfs_listing *out)
+{
+  return list_from(v, 0, dir, suffix, out);
+}
+
+int swat3_vfs_mount_mod_archive(struct swat3_vfs *v, const char *root, const char *entry)
+{
+  if (!v || !root || !entry || strncmp(entry, "mods/", 5) ||
+      strpbrk(entry + 5, "/\\\r\n") || !matches_suffix(entry + 5, ".zip"))
+    return -1;
+
+  char folder[768], file[1024];
+  if (loose_child(root, "mods", folder, sizeof folder) == 0 &&
+      loose_child(folder, entry + 5, file, sizeof file) == 0) {
+    struct stat st;
+    return stat(file, &st) == 0 && S_ISREG(st.st_mode) ? swat3_vfs_mount_mod_zip(v, file) : -1;
+  }
+
+  uint8_t *bytes;
+  size_t len;
+  if (swat3_vfs_slurp(v, entry, &bytes, &len) != 0)
+    return -1;
+  int rc = swat3_vfs_mount_zip_mem(v, bytes, len, entry);
+  if (!rc)
+    v->mounts[v->nmounts - 1].mod_override = 1;
+  free(bytes);
+  return rc;
+}
+
+static int mount_gamedata(struct swat3_vfs *v, const char *gamedata_dir, int pack)
 {
   if (!v || !gamedata_dir)
     return -1;
@@ -685,11 +842,12 @@ int swat3_vfs_mount_gamedata(struct swat3_vfs *v, const char *gamedata_dir)
   size_t loose = v->nmounts;
   int has_loose = swat3_vfs_mount_dir(v, gamedata_dir) == 0;
   struct swat3_vfs_listing missions;
-  if (swat3_vfs_list(v, "missions", ".zip", &missions) != 0) {
+  if (list_from(v, pack ? first : 0, "missions", ".zip", &missions) != 0) {
     while (v->nmounts > first) {
       struct vfs_mount *m = &v->mounts[--v->nmounts];
       if (m->fp)
         fclose(m->fp);
+      free(m->lookup);
       free(m->entries);
     }
     return -1;
@@ -698,6 +856,7 @@ int swat3_vfs_mount_gamedata(struct swat3_vfs *v, const char *gamedata_dir)
   int has_mdir = loose_child(gamedata_dir, "missions", mdir, sizeof mdir) == 0;
   for (size_t i = 0; i < missions.count; i++) {
     const char *path = missions.paths[i];
+    const size_t before = v->nmounts;
     if (has_mdir && loose_child(mdir, base_part(path), file, sizeof file) == 0) {
       swat3_vfs_mount_zip(v, file);
     } else {
@@ -708,6 +867,8 @@ int swat3_vfs_mount_gamedata(struct swat3_vfs *v, const char *gamedata_dir)
         free(data);
       }
     }
+    if (v->nmounts > before)
+      identify_mission(&v->mounts[before], path, 1);
   }
   swat3_vfs_free_listing(&missions);
   if (has_loose && loose + 1 < v->nmounts) {
@@ -718,6 +879,16 @@ int swat3_vfs_mount_gamedata(struct swat3_vfs *v, const char *gamedata_dir)
     v->mounts[v->nmounts - 1] = root;
   }
   return v->nmounts > first ? 0 : -1;
+}
+
+int swat3_vfs_mount_gamedata(struct swat3_vfs *v, const char *gamedata_dir)
+{
+  return mount_gamedata(v, gamedata_dir, 0);
+}
+
+int swat3_vfs_mount_mission_pack(struct swat3_vfs *v, const char *pack_dir)
+{
+  return mount_gamedata(v, pack_dir, 1);
 }
 
 static int extract_zip_entry_limit(struct vfs_mount *m, const struct zip_entry *e,
@@ -847,16 +1018,16 @@ int swat3_vfs_slurp(struct swat3_vfs *v, const char *vpath,
   norm_path(want, sizeof want, vpath, strlen(vpath));
   if (!want[0])
     return -1;
+  const uint32_t hash = zip_name_hash(want);
   for (size_t mi = v->nmounts; mi > 0; mi--) {
     struct vfs_mount *m = &v->mounts[mi - 1];
     if (m->kind == MOUNT_DIR) {
       if (slurp_loose_ci(m->root, want, out_buf, out_len) == 0)
         return 0;
     } else {
-      for (size_t ei = m->nentries; ei > 0; ei--) {
-        if (strcmp(m->entries[ei - 1].path, want) == 0)
-          return extract_zip_entry(m, &m->entries[ei - 1], out_buf, out_len);
-      }
+      const struct zip_entry *entry = find_zip_entry(m, want, hash, 0);
+      if (entry)
+        return extract_zip_entry(m, entry, out_buf, out_len);
     }
   }
   return -1;
@@ -870,16 +1041,30 @@ int swat3_vfs_slurp_mission(struct swat3_vfs *v, const char *map,
   snprintf(name, sizeof name, "%s.zip", map);
   norm_path(archive, sizeof archive, name, strlen(name));
   norm_path(want, sizeof want, vpath, strlen(vpath));
+  const uint32_t hash = zip_name_hash(want);
   for (size_t mi = v->nmounts; mi > 0; mi--) {
     struct vfs_mount *m = &v->mounts[mi - 1];
     if (m->kind == MOUNT_DIR) continue;
     norm_path(root, sizeof root, m->root, strlen(m->root));
     if (strcmp(base_part(root), archive)) continue;
-    for (size_t ei = m->nentries; ei > 0; ei--)
-      if (!strcmp(m->entries[ei - 1].path, want))
-        return extract_zip_entry(m, &m->entries[ei - 1], out_buf, out_len);
+    const struct zip_entry *entry = find_zip_entry(m, want, hash, 0);
+    if (entry)
+      return extract_zip_entry(m, entry, out_buf, out_len);
   }
   return -1;
+}
+
+int swat3_vfs_slurp_legacy_mission_sounds(struct swat3_vfs *v, const char *map,
+                                   uint8_t **out_buf, size_t *out_len)
+{
+  if (!map) return -1;
+  if (strlen(map) != 8) return -1;
+  char name[9];
+  norm_path(name, sizeof name, map, strlen(map));
+  if (strncmp(name, "mission", 7) != 0 || !name[7]) return -1;
+  char path[64];
+  snprintf(path, sizeof path, "SWATDATA/Data/Mission/Sound/%c_Sounds.dat", name[7]);
+  return swat3_vfs_slurp(v, path, out_buf, out_len);
 }
 
 int swat3_vfs_slurp_mission_loose(struct swat3_vfs *v, const char *map,
@@ -896,6 +1081,7 @@ int swat3_vfs_slurp_mission_loose(struct swat3_vfs *v, const char *map,
   norm_path(want, sizeof want, vpath, strlen(vpath));
   if (!want[0])
     return -1;
+  const uint32_t hash = zip_name_hash(want);
   for (size_t mi = v->nmounts; mi > 0; mi--) {
     struct vfs_mount *m = &v->mounts[mi - 1];
     if (m->kind == MOUNT_DIR) {
@@ -908,9 +1094,9 @@ int swat3_vfs_slurp_mission_loose(struct swat3_vfs *v, const char *map,
       int is_zip = (bl >= 4 && strcmp(bp + bl - 4, ".zip") == 0);
       if (is_zip && strcmp(bp, archive) != 0)
         continue;
-      for (size_t ei = m->nentries; ei > 0; ei--)
-        if (strcmp(m->entries[ei - 1].path, want) == 0)
-          return extract_zip_entry(m, &m->entries[ei - 1], out_buf, out_len);
+      const struct zip_entry *entry = find_zip_entry(m, want, hash, 0);
+      if (entry)
+        return extract_zip_entry(m, entry, out_buf, out_len);
     }
   }
   return -1;
@@ -919,17 +1105,16 @@ int swat3_vfs_slurp_mission_loose(struct swat3_vfs *v, const char *map,
 static int try_basename_once(struct swat3_vfs *v, const char *wbase,
                              uint8_t **out_buf, size_t *out_len)
 {
+  const uint32_t hash = zip_name_hash(wbase);
   for (size_t mi = v->nmounts; mi > 0; mi--) {
     struct vfs_mount *m = &v->mounts[mi - 1];
     if (m->kind == MOUNT_DIR) {
       if (slurp_loose_ci(m->root, wbase, out_buf, out_len) == 0)
         return 0;
     } else {
-      for (size_t ei = m->nentries; ei > 0; ei--) {
-        const char *bp = base_part(m->entries[ei - 1].path);
-        if (strcmp(bp, wbase) == 0)
-          return out_buf ? extract_zip_entry(m, &m->entries[ei - 1], out_buf, out_len) : 0;
-      }
+      const struct zip_entry *entry = find_zip_entry(m, wbase, hash, 1);
+      if (entry)
+        return out_buf ? extract_zip_entry(m, entry, out_buf, out_len) : 0;
     }
   }
   return -1;
@@ -944,38 +1129,35 @@ int swat3_vfs_has_basename(struct swat3_vfs *v, const char *basename)
   return norm[0] && try_basename_once(v, base_part(norm), NULL, NULL) == 0;
 }
 
-int swat3_vfs_visit_basename(struct swat3_vfs *v, const char *basename,
-                             int (*visit)(const char *, size_t, void *), void *ctx)
+static int visit_files(struct swat3_vfs *v, const char *path, int by_basename,
+                        int (*visit)(const char *, size_t, void *), void *ctx)
 {
   char norm[128];
-  if (!v || !basename || !visit || strlen(basename) >= sizeof norm)
+  if (!v || !path || !visit || strlen(path) >= sizeof norm)
     return -1;
-  norm_path(norm, sizeof norm, basename, strlen(basename));
-  const char *name = base_part(norm);
+  norm_path(norm, sizeof norm, path, strlen(path));
+  const char *name = by_basename ? base_part(norm) : norm;
+  const uint32_t hash = zip_name_hash(name);
   for (size_t i = 0; i < v->nmounts; i++) {
     struct vfs_mount *m = &v->mounts[i];
     uint8_t *data = NULL;
     size_t len = 0;
     if (m->kind == MOUNT_DIR) {
       static const char *const dirs[] = {"", "moddata/", "swatdata/data/global/"};
-      for (size_t d = 0; d < sizeof dirs / sizeof dirs[0]; d++) {
-        char path[160];
-        snprintf(path, sizeof path, "%s%s", dirs[d], name);
-        if (slurp_loose_ci(m->root, path, NULL, NULL) != 0)
+      size_t count = by_basename ? sizeof dirs / sizeof dirs[0] : 1;
+      for (size_t d = 0; d < count; d++) {
+        char file[160];
+        snprintf(file, sizeof file, "%s%s", dirs[d], name);
+        if (slurp_loose_ci(m->root, file, NULL, NULL) != 0)
           continue;
-        if (slurp_loose_ci_limit(m->root, path, &data, &len, 4u * 1024u * 1024u))
+        if (slurp_loose_ci_limit(m->root, file, &data, &len, 4u * 1024u * 1024u))
           return -1;
         break;
       }
     } else {
-      for (size_t e = m->nentries; e > 0; e--) {
-        if (strcmp(base_part(m->entries[e - 1].path), name))
-          continue;
-        if (extract_zip_entry_limit(m, &m->entries[e - 1], &data, &len,
-                                    4u * 1024u * 1024u))
-          return -1;
-        break;
-      }
+      const struct zip_entry *entry = find_zip_entry(m, name, hash, by_basename);
+      if (entry && extract_zip_entry_limit(m, entry, &data, &len, 4u * 1024u * 1024u))
+        return -1;
     }
     if (data) {
       int rc = visit((const char *)data, len, ctx);
@@ -985,6 +1167,18 @@ int swat3_vfs_visit_basename(struct swat3_vfs *v, const char *basename,
     }
   }
   return 0;
+}
+
+int swat3_vfs_visit_basename(struct swat3_vfs *v, const char *basename,
+                             int (*visit)(const char *, size_t, void *), void *ctx)
+{
+  return visit_files(v, basename, 1, visit, ctx);
+}
+
+int swat3_vfs_visit_path(struct swat3_vfs *v, const char *path,
+                         int (*visit)(const char *, size_t, void *), void *ctx)
+{
+  return visit_files(v, path, 0, visit, ctx);
 }
 
 int swat3_vfs_slurp_audio(struct swat3_vfs *v,const char *map,const char *basename,
@@ -1001,6 +1195,7 @@ int swat3_vfs_slurp_audio_limit(struct swat3_vfs *v,const char *map,const char *
   snprintf(name,sizeof name,"%s.zip",map);
   norm_path(archive,sizeof archive,name,strlen(name));
   norm_path(want,sizeof want,basename,strlen(basename));
+  const uint32_t hash = zip_name_hash(want);
   for(size_t mi=v->nmounts;mi>0;mi--) {
     struct vfs_mount *m=&v->mounts[mi-1];
     if(m->kind==MOUNT_DIR) {
@@ -1009,9 +1204,9 @@ int swat3_vfs_slurp_audio_limit(struct swat3_vfs *v,const char *map,const char *
       char root[1024];norm_path(root,sizeof root,m->root,strlen(m->root));
       int mission=strstr(root,"/missions/")!=NULL||!strncmp(root,"missions/",9);
       if(mission&&strcmp(base_part(root),archive))continue;
-      for(size_t ei=m->nentries;ei>0;ei--)
-        if(!strcmp(base_part(m->entries[ei-1].path),want))
-          return extract_zip_entry_limit(m,&m->entries[ei-1],out_buf,out_len,limit);
+      const struct zip_entry *entry = find_zip_entry(m, want, hash, 1);
+      if (entry)
+        return extract_zip_entry_limit(m, entry, out_buf, out_len, limit);
     }
   }
   return -1;
@@ -1036,6 +1231,94 @@ int swat3_vfs_slurp_basename(struct swat3_vfs *v, const char *basename,
     snprintf(cand, sizeof cand, "%s%s", bp, exts[i]);
     if (try_basename_once(v, cand, out_buf, out_len) == 0)
       return 0;
+  }
+  return -1;
+}
+
+struct world_texture_path {
+  char name[160];
+  uint32_t hash;
+};
+
+struct world_texture_names {
+  struct world_texture_path basename, exact, classic;
+};
+
+enum world_texture_layer {
+  WORLD_OVERRIDE, WORLD_MISSION, WORLD_CLASSIC, WORLD_SHARED, WORLD_BORROWED
+};
+
+static int read_world_texture(struct vfs_mount *mount, const struct world_texture_path *key,
+                               int basename, uint8_t **data, size_t *len)
+{
+  if (!key->name[0])
+    return -1;
+  if (mount->kind == MOUNT_DIR)
+    return slurp_loose_ci(mount->root, key->name, data, len);
+  const struct zip_entry *entry = find_zip_entry(mount, key->name, key->hash, basename);
+  return entry ? extract_zip_entry(mount, entry, data, len) : -1;
+}
+
+int swat3_vfs_slurp_world_texture(struct swat3_vfs *v, const char *map, const char *name,
+                                  uint8_t **out_buf, size_t *out_len)
+{
+  char path[128], scene[128], archive[160];
+  if (!v || !map || !*map || strlen(map) >= sizeof scene || !name || strlen(name) >= sizeof path ||
+      !out_buf || !out_len)
+    return -1;
+  norm_path(path, sizeof path, name, strlen(name));
+  norm_path(scene, sizeof scene, map, strlen(map));
+  const char *base = base_part(path);
+  if (!*base)
+    return -1;
+  snprintf(archive, sizeof archive, "%s.zip", scene);
+
+  const int qualified = base != path, has_extension = strchr(base, '.') != NULL;
+  const char *const extensions[] = {has_extension ? "" : ".bmp", ".tga"};
+  const int variants = has_extension ? 1 : 2;
+  struct world_texture_names names[2] = {0};
+  for (int i = 0; i < variants; i++) {
+    struct world_texture_names *set = &names[i];
+    snprintf(set->basename.name, sizeof set->basename.name, "%s%s", base, extensions[i]);
+    set->basename.hash = zip_name_hash(set->basename.name);
+    const int exact = snprintf(set->exact.name, sizeof set->exact.name, "%s%s%s",
+                               qualified ? "" : "mission/textures/", path, extensions[i]);
+    if (exact < 0 || (size_t)exact >= sizeof set->exact.name)
+      set->exact.name[0] = '\0';
+    set->exact.hash = zip_name_hash(set->exact.name);
+    if (!qualified) {
+      const int classic = snprintf(set->classic.name, sizeof set->classic.name, "swatdata/textures/%s/%s%s",
+                                   scene, base, extensions[i]);
+      if (classic < 0 || (size_t)classic >= sizeof set->classic.name)
+        set->classic.name[0] = '\0';
+      set->classic.hash = zip_name_hash(set->classic.name);
+    }
+  }
+
+  for (int layer = WORLD_OVERRIDE; layer <= WORLD_BORROWED; layer++) {
+    for (size_t i = v->nmounts; i > 0; i--) {
+      struct vfs_mount *mount = &v->mounts[i - 1];
+      const int override = mount->mod_override || mount->kind == MOUNT_DIR;
+      if (layer == WORLD_OVERRIDE ? !override :
+          layer == WORLD_MISSION ? override || strcmp(mount->mission_archive, archive) :
+          layer == WORLD_BORROWED ? override || !mount->mission_archive[0] || !strcmp(mount->mission_archive, archive) :
+          override || mount->mission_archive[0])
+        continue;
+      if (layer == WORLD_CLASSIC || layer == WORLD_OVERRIDE) {
+        for (int variant = 0; variant < variants; variant++)
+          if (read_world_texture(mount, &names[variant].classic, 0, out_buf, out_len) == 0)
+            return 0;
+      }
+      if (layer == WORLD_CLASSIC)
+        continue;
+      /* Prefer the requested directory over a same-named sprite or decal. */
+      for (int variant = 0; variant < variants; variant++)
+        if (read_world_texture(mount, &names[variant].exact, 0, out_buf, out_len) == 0)
+          return 0;
+      for (int variant = 0; variant < variants; variant++)
+        if (read_world_texture(mount, &names[variant].basename, 1, out_buf, out_len) == 0)
+          return 0;
+    }
   }
   return -1;
 }

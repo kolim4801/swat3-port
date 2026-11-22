@@ -5,6 +5,10 @@
 #ifndef SWAT3_SETTINGS_H
 #define SWAT3_SETTINGS_H
 
+#include <stdio.h>
+
+#include "core/key_bindings.h"
+
 /* D-003/D-006: aim assist is a settings toggle living in the input mapping
  * layer only. "auto" = on when a controller is the active device. */
 enum swat3_aim_assist {
@@ -21,7 +25,19 @@ struct swat3_settings {
   enum swat3_aim_assist aim_assist;
   float sensitivity_x, sensitivity_y;   /* per-axis multipliers (MASTER-PLAN §4.1) */
   float deadzone_left, deadzone_right;  /* radial stick deadzones, 0..0.5 */
+  int key_override[SWAT3_KEY_COUNT];     /* SDL scancode, default, or unbound. */
+  int pad_override[SWAT3_PAD_COUNT];     /* SDL button plus one, default, or unbound. */
 };
+
+#define SWAT3_SETTINGS_PATH_SIZE 512
+
+int swat3_settings_config_path(char path[SWAT3_SETTINGS_PATH_SIZE], const char *name);
+/* Writer returns zero on success. A failure keeps the previous file. */
+int swat3_settings_write_atomic(const char *path, int (*write)(FILE *, const void *),
+                                  const void *data);
+int swat3_settings_preferences_path(char path[SWAT3_SETTINGS_PATH_SIZE]);
+int swat3_settings_load_preferences(struct swat3_settings *settings, const char *path);
+int swat3_settings_save_preferences(const struct swat3_settings *settings, const char *path);
 
 /* Fill with built-in defaults (same values as config/defaults/settings.ini). */
 void swat3_settings_defaults(struct swat3_settings *s);

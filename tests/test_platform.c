@@ -2,7 +2,11 @@
 /* L0-2 tests: settings INI reader (defaults, shipped file, clamping, junk),
  * aim-assist enum domain, fixed-tick accumulator determinism + hang guards.
  * Usage: test_platform <path-to-config/defaults/settings.ini> */
+#define _POSIX_C_SOURCE 200809L
 #include <math.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -26,9 +30,68 @@ static void run_dt_sequence(const double *dts, size_t n,
     swat3_tick_advance(out, dts[i]);
 }
 
+static int check_preferences(void)
+{
+  char dir[] = "./preferences-test.XXXXXX";
+  CHECK(mkdtemp(dir) != NULL);
+  CHECK(setenv("XDG_CONFIG_HOME", dir, 1) == 0);
+  char path[SWAT3_SETTINGS_PATH_SIZE], parent[SWAT3_SETTINGS_PATH_SIZE];
+  CHECK(swat3_settings_preferences_path(path) == 0);
+  snprintf(parent, sizeof parent, "%s/swat3port", dir);
+  struct swat3_settings configured, loaded;
+  swat3_settings_defaults(&configured);
+  swat3_settings_defaults(&loaded);
+  CHECK(swat3_settings_load_preferences(&loaded, path) == 0);
+  CHECK(loaded.sensitivity_x == 1.f && loaded.fullscreen == 0);
+  configured.sensitivity_x = 1.75f;
+  configured.sensitivity_y = 0.75f;
+  configured.deadzone_left = 0.25f;
+  configured.deadzone_right = 0.05f;
+  configured.aim_assist = SWAT3_AIM_ASSIST_OFF;
+  configured.fullscreen = 1;
+  configured.window_w = 1920;
+  configured.key_override[SWAT3_KEY_MOVE_FORWARD] = 12;
+  configured.key_override[SWAT3_KEY_USE] = SWAT3_KEY_UNBOUND;
+  configured.pad_override[SWAT3_PAD_USE] = 3;
+  configured.pad_override[SWAT3_PAD_RELOAD] = 1;
+  configured.pad_override[SWAT3_PAD_CROUCH] = SWAT3_PAD_UNBOUND;
+  CHECK(swat3_settings_save_preferences(&configured, path) == 0);
+  CHECK(swat3_settings_load_preferences(&loaded, path) == 0);
+  CHECK(loaded.sensitivity_x == configured.sensitivity_x);
+  CHECK(loaded.sensitivity_y == configured.sensitivity_y);
+  CHECK(loaded.deadzone_left == configured.deadzone_left);
+  CHECK(loaded.deadzone_right == configured.deadzone_right);
+  CHECK(loaded.aim_assist == SWAT3_AIM_ASSIST_OFF && loaded.fullscreen == 1);
+  CHECK(loaded.window_w == 800);
+  CHECK(loaded.key_override[SWAT3_KEY_MOVE_FORWARD] == 12);
+  CHECK(loaded.key_override[SWAT3_KEY_USE] == SWAT3_KEY_UNBOUND);
+  CHECK(loaded.key_override[SWAT3_KEY_FIRE] == SWAT3_KEY_DEFAULT);
+  CHECK(loaded.pad_override[SWAT3_PAD_USE] == 3 && loaded.pad_override[SWAT3_PAD_RELOAD] == 1);
+  CHECK(loaded.pad_override[SWAT3_PAD_CROUCH] == SWAT3_PAD_UNBOUND);
+  CHECK(loaded.pad_override[SWAT3_PAD_COMMANDS] == SWAT3_PAD_DEFAULT);
+  configured.aim_assist = SWAT3_AIM_ASSIST_ON;
+  CHECK(swat3_settings_save_preferences(&configured, path) == 0);
+  CHECK(swat3_settings_load_preferences(&loaded, path) == 0);
+  CHECK(loaded.aim_assist == SWAT3_AIM_ASSIST_ON);
+
+  char failed[sizeof dir + sizeof "/swat3port/preferences.ini/blocked"];
+  snprintf(failed, sizeof failed, "%s/swat3port/preferences.ini/blocked", dir);
+  configured.aim_assist = SWAT3_AIM_ASSIST_AUTO;
+  CHECK(swat3_settings_save_preferences(&configured, failed) != 0);
+  CHECK(swat3_settings_load_preferences(&loaded, path) == 0);
+  CHECK(loaded.aim_assist == SWAT3_AIM_ASSIST_ON);
+
+  /* A directory at the destination forces rename to fail after writing. */
+  CHECK(unlink(path) == 0 && mkdir(path, 0700) == 0);
+  CHECK(swat3_settings_save_preferences(&configured, path) != 0);
+  CHECK(rmdir(path) == 0 && rmdir(parent) == 0 && rmdir(dir) == 0);
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
   CHECK(argc == 2);
+  CHECK(check_preferences() == 0);
 
   /* --- settings: built-in defaults --- */
   struct swat3_settings s;

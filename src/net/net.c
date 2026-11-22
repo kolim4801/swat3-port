@@ -1,19 +1,27 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* net: purely self-hosted multiplayer (D-005) — TCP listen server, direct
  * IP:port join, welcome state-sync snapshot, UDP LAN discovery, and lockstep. */
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include "net/net.h"
+#include "core/log.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 const char *swat3_net_component(void)
@@ -31,13 +39,32 @@ struct swat3_net {
   int listen_fd;
   int peer_fds[SWAT3_NET_MAX_PLAYERS];
   int welcome_sent[SWAT3_NET_MAX_PLAYERS];
+  uint64_t hello_deadline[SWAT3_NET_MAX_PLAYERS];
+  unsigned input_buffer;
+  unsigned host_input_index;
+  struct swat3_net_slot_in host_inputs[SWAT3_NET_MAX_INPUT_BUFFER + 1];
+  uint64_t client_input_frame;
+  uint64_t peer_frame[SWAT3_NET_MAX_PLAYERS];
+  unsigned stale_inputs[SWAT3_NET_MAX_PLAYERS];
 
   int welcomed;
+  int redeploy_requested;
+  int expect_scene_ready;
+  uint32_t restoring_peers;
+  uint64_t restore_deadline;
   uint8_t host_snap[SWAT3_NET_MAX_SNAP];
   size_t host_snap_len;
   uint8_t join_snap[SWAT3_NET_MAX_SNAP];
   size_t join_snap_len;
   int has_join_snap;
+
+  int lan_fd;
+  int lan_listener_tried;
+  uint32_t lan_last_attempt_ms;
+  int lan_advertised;
+  uint32_t lan_last_advertisement_ms;
+  struct swat3_net_lan_host lan_hosts[SWAT3_NET_LAN_MAX_HOSTS];
+  size_t lan_count;
 };
 
 static void wr_u32(uint8_t *p, uint32_t v)
@@ -88,7 +115,6 @@ static void configure_peer_sock(int fd)
   (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
   struct timeval tv = { 0, 150000 };
-  (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
   (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 }
 
@@ -117,16 +143,50 @@ static int write_all(int fd, const void *buf, size_t len)
   return 0;
 }
 
-static int read_all(int fd, void *buf, size_t len)
+enum {
+  HOST_INPUT_WAIT_MS = 600,
+  CLIENT_HELLO_WAIT_MS = 5000,
+  NEW_SOCKET_PROBE_MS = 4,
+  CLIENT_FRAME_WAIT_MS = 2000,
+  SCENE_RESTORE_MS = 4000,
+  RESTORING_HOST_WAIT_MS = 6000
+};
+
+static uint64_t monotonic_ms(void)
+{
+  struct timespec now = {0};
+  (void)clock_gettime(CLOCK_MONOTONIC, &now);
+  return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
+
+static int read_all_before(int fd, void *buf, size_t len, uint64_t deadline)
 {
   uint8_t *p = buf;
   size_t off = 0;
   while (off < len) {
-    ssize_t n = recv(fd, p + off, len - off, 0);
-    if (n <= 0) {
-      if (n < 0 && errno == EINTR)
+    const uint64_t now = monotonic_ms();
+    const int wait_ms = now < deadline ? (int)(deadline - now) : 0;
+    struct pollfd ready = {.fd = fd, .events = POLLIN};
+    const int status = poll(&ready, 1, wait_ms);
+    if (status == 0)
+      return SWAT3_NET_TIMED_OUT;
+    if (status < 0) {
+      if (errno == EINTR)
         continue;
       return -1;
+    }
+    const ssize_t n = recv(fd, p + off, len - off, MSG_DONTWAIT);
+    if (n <= 0) {
+      if (!n)
+        return -1;
+      if (errno == EINTR)
+        continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        if (wait_ms)
+          continue;
+        return SWAT3_NET_TIMED_OUT;
+      }
+      return errno == ETIMEDOUT ? SWAT3_NET_TIMED_OUT : -1;
     }
     off += (size_t)n;
   }
@@ -139,6 +199,7 @@ struct swat3_net *swat3_net_create(void)
   if (!n)
     return NULL;
   n->listen_fd = -1;
+  n->lan_fd = -1;
   for (int i = 0; i < SWAT3_NET_MAX_PLAYERS; i++)
     n->peer_fds[i] = -1;
   return n;
@@ -156,11 +217,22 @@ static void close_all(struct swat3_net *n)
       n->peer_fds[i] = -1;
     }
     n->welcome_sent[i] = 0;
+    n->hello_deadline[i] = 0;
   }
   n->mode = SWAT3_NET_OFF;
+  n->lan_advertised = 0;
   n->assigned_slot = 0;
   n->bound_port = 0;
+  n->input_buffer = 0;
+  n->host_input_index = 0;
+  memset(n->host_inputs, 0, sizeof n->host_inputs);
+  n->client_input_frame = 0;
   n->welcomed = 0;
+  n->redeploy_requested = 0;
+  n->expect_scene_ready = 0;
+  n->restoring_peers = 0;
+  n->restore_deadline = 0;
+  n->host_snap_len = 0;
   n->has_join_snap = 0;
   n->join_snap_len = 0;
 }
@@ -176,13 +248,21 @@ void swat3_net_destroy(struct swat3_net *n)
   if (!n)
     return;
   close_all(n);
+  swat3_net_lan_close_listener(n->lan_fd);
   free(n);
 }
 
 int swat3_net_host(struct swat3_net *n, uint16_t tcp_port, int max_players,
                    enum swat3_mp_gamemode gamemode, const char *map_name)
 {
-  if (!n)
+  return swat3_net_host_buffered(n, tcp_port, max_players, gamemode, map_name, 0);
+}
+
+int swat3_net_host_buffered(struct swat3_net *n, uint16_t tcp_port, int max_players,
+                            enum swat3_mp_gamemode gamemode, const char *map_name,
+                            unsigned input_buffer)
+{
+  if (!n || input_buffer > SWAT3_NET_MAX_INPUT_BUFFER)
     return -1;
   close_all(n);
   if (max_players < 2) max_players = 2;
@@ -220,7 +300,74 @@ int swat3_net_host(struct swat3_net *n, uint16_t tcp_port, int max_players,
   n->assigned_slot = 0;
   n->gamemode = gamemode;
   n->max_players = max_players;
-  snprintf(n->map_name, sizeof n->map_name, "%s", map_name ? map_name : "MissionA");
+  n->input_buffer = input_buffer;
+  swat3_net_set_host_map(n, map_name ? map_name : "MissionA");
+  return 0;
+}
+
+static int connect_peer(int fd, const struct sockaddr_in *addr)
+{
+  const int flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+    return -1;
+  if (connect(fd, (const struct sockaddr *)addr, sizeof *addr) != 0) {
+    if (errno != EINPROGRESS && errno != EINTR)
+      return errno == ETIMEDOUT ? SWAT3_NET_TIMED_OUT : -1;
+    struct pollfd ready = { .fd = fd, .events = POLLOUT };
+    int result = poll(&ready, 1, 1000);
+    if (result <= 0)
+      return result == 0 ? SWAT3_NET_TIMED_OUT : -1;
+    int error = 0;
+    socklen_t len = sizeof error;
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) != 0)
+      return -1;
+    if (error)
+      return error == ETIMEDOUT ? SWAT3_NET_TIMED_OUT : -1;
+  }
+  return fcntl(fd, F_SETFL, flags);
+}
+
+int swat3_net_parse_port(const char *text, uint16_t *port)
+{
+  if (!text || !port)
+    return -1;
+  const size_t count = strlen(text);
+  if (!count || count > 5)
+    return -1;
+  uint32_t value = 0;
+  for (size_t i = 0; i < count; i++) {
+    if (text[i] < '0' || text[i] > '9')
+      return -1;
+    value = value * 10u + (uint32_t)(text[i] - '0');
+  }
+  if (value == 0 || value > UINT16_MAX)
+    return -1;
+  *port = (uint16_t)value;
+  return 0;
+}
+
+int swat3_net_parse_endpoint(const char *text, char ip[SWAT3_NET_IPV4_TEXT], uint16_t *port)
+{
+  if (!text || !ip || !port)
+    return -1;
+
+  const char *separator = strchr(text, ':');
+  const size_t address_len = separator ? (size_t)(separator - text) : strlen(text);
+  char address[SWAT3_NET_IPV4_TEXT];
+  if (!address_len || address_len >= sizeof address)
+    return -1;
+  memcpy(address, text, address_len);
+  address[address_len] = '\0';
+  struct in_addr parsed;
+  if (inet_pton(AF_INET, address, &parsed) != 1)
+    return -1;
+
+  uint16_t value = SWAT3_NET_DEFAULT_PORT;
+  if (separator && swat3_net_parse_port(separator + 1, &value) != 0)
+    return -1;
+
+  memcpy(ip, address, address_len + 1);
+  *port = value;
   return 0;
 }
 
@@ -243,9 +390,10 @@ int swat3_net_join(struct swat3_net *n, const char *host_ip, uint16_t tcp_port)
     close(fd);
     return -1;
   }
-  if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+  const int result = connect_peer(fd, &addr);
+  if (result != 0) {
     close(fd);
-    return -1;
+    return result;
   }
   n->peer_fds[0] = fd;
   n->mode = SWAT3_NET_CLIENT;
@@ -275,10 +423,31 @@ int swat3_net_connected_peers(const struct swat3_net *n)
     return 0;
   int c = 0;
   for (int i = 0; i < SWAT3_NET_MAX_PLAYERS; i++) {
-    if (n->peer_fds[i] >= 0)
+    if (n->peer_fds[i] >= 0 && !n->hello_deadline[i])
       c++;
   }
   return c;
+}
+
+int swat3_net_host_capacity(const struct swat3_net *n)
+{
+  return n && n->mode == SWAT3_NET_HOST ? n->max_players : 0;
+}
+
+void swat3_net_set_host_map(struct swat3_net *n, const char *map)
+{
+  if (!n || n->mode != SWAT3_NET_HOST || !map || !strcmp(n->map_name, map))
+    return;
+  snprintf(n->map_name, sizeof n->map_name, "%s", map);
+  n->lan_advertised = 0;
+}
+
+int swat3_net_request_redeploy(struct swat3_net *n)
+{
+  if (!n || n->mode != SWAT3_NET_HOST || !n->host_snap_len)
+    return -1;
+  n->redeploy_requested = 1;
+  return 0;
 }
 
 void swat3_net_set_host_snapshot(struct swat3_net *n, const void *snap, size_t len)
@@ -289,28 +458,73 @@ void swat3_net_set_host_snapshot(struct swat3_net *n, const void *snap, size_t l
   n->host_snap_len = len;
 }
 
-int swat3_net_pop_join_snapshot(struct swat3_net *n, void *out_snap, size_t cap)
+static int take_join_snapshot(struct swat3_net *n, void *out_snap, size_t cap,
+                              size_t *length, int exact)
 {
+  *length = 0;
   if (!n || !out_snap || !n->has_join_snap)
     return 0;
+  const size_t size = n->join_snap_len;
   n->has_join_snap = 0;
-  if (cap == 0 || n->join_snap_len != cap) {
-    n->join_snap_len = 0;
-    return -1;
-  }
-  memcpy(out_snap, n->join_snap, cap);
   n->join_snap_len = 0;
+  if (size > cap || (exact && size != cap))
+    return -1;
+  memcpy(out_snap, n->join_snap, size);
+  *length = size;
   return 1;
 }
 
-/* Explicit zero-padding wire formats:
- * Client packet: 28 bytes [u64 tickno, u32 actions, f32 mx, my, ldx, ldy]
- * Welcome hdr:   12 bytes [u32 magic=0x5357334e, u32 slot, u32 snap_len] + snap_bytes
+int swat3_net_pop_join_snapshot(struct swat3_net *n, void *out_snap, size_t cap)
+{
+  size_t unused;
+  return take_join_snapshot(n, out_snap, cap, &unused, 1);
+}
+
+int swat3_net_take_join_snapshot(struct swat3_net *n, void *out_snap, size_t cap, size_t *length)
+{
+  return length ? take_join_snapshot(n, out_snap, cap, length, 0) : -1;
+}
+
+/* Co-op protocol v9 includes per-officer posture in the mission snapshot.
+ * Both peers must identify their version before
+ * exchanging gameplay input. A neutral hello uses the existing packet size
+ * so even a legacy host never interprets new action bits.
+ * Client packet: 28 bytes [u64 tick, peer frame or hello, u32 actions, f32 mx, my, ldx, ldy]
+ * Welcome hdr:   16 bytes [u32 version, u32 slot, u32 snap_len, u32 input buffer] + snapshot
  * Frame packet:  220 bytes [u64 tickno, u32 mask, u64 hash, 10 * 20B slots]
  */
-#define WIRE_MAGIC_WELCOME 0x5357334eu
+#define WIRE_CLIENT_HELLO  UINT64_C(0x5357415433430009)
+#define WIRE_MAGIC_WELCOME UINT32_C(0x53573339)
 #define WIRE_CLIENT_LEN    28u
+#define WIRE_WELCOME_LEN   16u
 #define WIRE_FRAME_LEN     (20u + SWAT3_NET_MAX_PLAYERS * 20u)
+/* On the frame accompanying a welcome, give existing peers advance notice
+ * that the host may spend the next tick waiting for scene restoration. */
+#define WIRE_SCENE_RESTORE (UINT32_C(1) << 31)
+/* The next exchange starts with a neutral hello on the same connection. */
+#define WIRE_REDEPLOY (UINT32_C(1) << 30)
+
+/* New sockets may still be starting their renderer or loading a mission.
+ * Read only once their complete hello has arrived. A partial hello or a
+ * vanished client must not delay the active squad's lockstep frame. */
+static int pending_hello_ready(int fd, uint64_t deadline, uint64_t probe_until)
+{
+  uint8_t bytes[WIRE_CLIENT_LEN];
+  ssize_t len = recv(fd, bytes, sizeof bytes, MSG_PEEK | MSG_DONTWAIT);
+  if (len < 0 && (errno == EWOULDBLOCK || errno == EAGAIN) && probe_until) {
+    const uint64_t now = monotonic_ms();
+    struct pollfd ready = {.fd = fd, .events = POLLIN};
+    if (now < probe_until && poll(&ready, 1, (int)(probe_until - now)) > 0)
+      len = recv(fd, bytes, sizeof bytes, MSG_PEEK | MSG_DONTWAIT);
+    else
+      return 0;
+  }
+  if (len == (ssize_t)sizeof bytes)
+    return 1;
+  if (len == 0 || (len < 0 && errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR))
+    return -1;
+  return monotonic_ms() < deadline ? 0 : -1;
+}
 
 int swat3_net_client_send(struct swat3_net *n, uint64_t tickno,
                           const struct swat3_input_state *local_in)
@@ -319,12 +533,17 @@ int swat3_net_client_send(struct swat3_net *n, uint64_t tickno,
     return -1;
   uint8_t buf[WIRE_CLIENT_LEN];
   memset(buf, 0, sizeof buf);
-  wr_u64(buf + 0, tickno);
-  wr_u32(buf + 8, local_in->actions);
-  wr_f32(buf + 12, local_in->move_x);
-  wr_f32(buf + 16, local_in->move_y);
-  wr_f32(buf + 20, local_in->look_dx);
-  wr_f32(buf + 24, local_in->look_dy);
+  if (n->welcomed) {
+    const uint64_t frame = n->input_buffer ? ++n->client_input_frame + n->input_buffer : tickno;
+    wr_u64(buf + 0, frame);
+    wr_u32(buf + 8, local_in->actions);
+    wr_f32(buf + 12, local_in->move_x);
+    wr_f32(buf + 16, local_in->move_y);
+    wr_f32(buf + 20, local_in->look_dx);
+    wr_f32(buf + 24, local_in->look_dy);
+  } else {
+    wr_u64(buf + 0, WIRE_CLIENT_HELLO);
+  }
   if (write_all(n->peer_fds[0], buf, sizeof buf) != 0) {
     close_all(n);
     return -1;
@@ -337,40 +556,57 @@ int swat3_net_client_recv(struct swat3_net *n, struct swat3_net_frame *out_frame
   if (!n || !out_frame || n->mode != SWAT3_NET_CLIENT || n->peer_fds[0] < 0)
     return -1;
   int fd = n->peer_fds[0];
+  const uint64_t deadline = monotonic_ms() +
+      (n->expect_scene_ready ? RESTORING_HOST_WAIT_MS : CLIENT_FRAME_WAIT_MS);
 
   if (!n->welcomed) {
-    uint8_t whdr[12];
-    if (read_all(fd, whdr, sizeof whdr) != 0 ||
-        rd_u32(whdr + 0) != WIRE_MAGIC_WELCOME) {
+    uint8_t whdr[WIRE_WELCOME_LEN];
+    const int result = read_all_before(fd, whdr, sizeof whdr, deadline);
+    if (result != 0) {
       close_all(n);
-      return -1;
+      return result;
+    }
+    if (rd_u32(whdr + 0) != WIRE_MAGIC_WELCOME) {
+      close_all(n);
+      return SWAT3_NET_VERSION_MISMATCH;
     }
     uint32_t slot = rd_u32(whdr + 4);
     uint32_t slen = rd_u32(whdr + 8);
-    if (slot >= SWAT3_NET_MAX_PLAYERS || slen > SWAT3_NET_MAX_SNAP) {
+    const uint32_t buffer = rd_u32(whdr + 12);
+    if (!slot || slot >= SWAT3_NET_MAX_PLAYERS || slen > SWAT3_NET_MAX_SNAP ||
+        buffer > SWAT3_NET_MAX_INPUT_BUFFER) {
       close_all(n);
       return -1;
     }
     if (slen > 0) {
-      if (read_all(fd, n->join_snap, slen) != 0) {
+      const int snapshot_result = read_all_before(fd, n->join_snap, slen, deadline);
+      if (snapshot_result != 0) {
         close_all(n);
-        return -1;
+        return snapshot_result;
       }
       n->join_snap_len = slen;
       n->has_join_snap = 1;
     }
     n->assigned_slot = (int)slot;
+    n->input_buffer = buffer;
+    n->client_input_frame = 0;
     n->welcomed = 1;
   }
 
   uint8_t fbuf[WIRE_FRAME_LEN];
-  if (read_all(fd, fbuf, sizeof fbuf) != 0) {
+  const int result = read_all_before(fd, fbuf, sizeof fbuf, deadline);
+  if (result != 0) {
     close_all(n);
-    return -1;
+    return result;
   }
   memset(out_frame, 0, sizeof *out_frame);
   out_frame->tickno = rd_u64(fbuf + 0);
-  out_frame->active_mask = rd_u32(fbuf + 8);
+  const uint32_t mask = rd_u32(fbuf + 8);
+  n->expect_scene_ready = (mask & WIRE_SCENE_RESTORE) != 0;
+  out_frame->active_mask = mask & ~(WIRE_SCENE_RESTORE | WIRE_REDEPLOY);
+  out_frame->redeploy = (mask & WIRE_REDEPLOY) != 0;
+  if (out_frame->redeploy)
+    n->welcomed = 0;
   out_frame->state_hash = rd_u64(fbuf + 12);
   for (int s = 0; s < SWAT3_NET_MAX_PLAYERS; s++) {
     const uint8_t *sp = fbuf + 20u + (size_t)s * 20u;
@@ -406,16 +642,29 @@ int swat3_net_step_tick(struct swat3_net *n, uint64_t tickno,
   }
 
   if (n->mode == SWAT3_NET_HOST) {
+    uint32_t accepted = 0;
     while (n->listen_fd >= 0) {
       int cfd = accept(n->listen_fd, NULL, NULL);
       if (cfd < 0)
         break;
+      /* A peer can inherit the nonblocking listener on BSD. The
+       * lockstep reads and writes use blocking I/O with timeouts. */
+      int flags = fcntl(cfd, F_GETFL, 0);
+      if (flags < 0 || ((flags & O_NONBLOCK) &&
+                        fcntl(cfd, F_SETFL, flags & ~O_NONBLOCK) < 0)) {
+        close(cfd);
+        continue;
+      }
       configure_peer_sock(cfd);
       int placed = 0;
       for (int s = 1; s < n->max_players; s++) {
         if (n->peer_fds[s] < 0) {
           n->peer_fds[s] = cfd;
           n->welcome_sent[s] = 0;
+          n->hello_deadline[s] = monotonic_ms() + CLIENT_HELLO_WAIT_MS;
+          n->peer_frame[s] = 0;
+          n->stale_inputs[s] = 0;
+          accepted |= 1u << s;
           placed = 1;
           break;
         }
@@ -425,33 +674,88 @@ int swat3_net_step_tick(struct swat3_net *n, uint64_t tickno,
     }
 
     out_frame->active_mask = 1u;
-    out_frame->slots[0] = my_slot;
+    if (n->input_buffer) {
+      n->host_inputs[n->host_input_index] = my_slot;
+      n->host_input_index = (n->host_input_index + 1) % (n->input_buffer + 1);
+      out_frame->slots[0] = n->host_inputs[n->host_input_index];
+    } else {
+      out_frame->slots[0] = my_slot;
+    }
+    out_frame->redeploy = n->redeploy_requested;
+    n->redeploy_requested = 0;
 
+    /* All peers share one tick deadline. A later socket can still supply an
+     * input already queued by the time an earlier peer times out. */
+    const uint64_t now = monotonic_ms();
+    const uint64_t tick_deadline = now + HOST_INPUT_WAIT_MS;
+    /* One short shared probe handles hellos already on the way when
+     * accept completes. Later frames never wait on these sockets. */
+    const uint64_t probe_until = now + NEW_SOCKET_PROBE_MS;
+    const uint32_t restoring = n->restoring_peers;
+    n->restoring_peers = 0;
     for (int s = 1; s < n->max_players; s++) {
       int fd = n->peer_fds[s];
       if (fd < 0)
         continue;
+      if (n->hello_deadline[s]) {
+        const uint64_t probe = (accepted & (1u << s)) ? probe_until : 0;
+        const int ready = pending_hello_ready(fd, n->hello_deadline[s], probe);
+        if (ready <= 0) {
+          if (ready < 0) {
+            close(fd);
+            n->peer_fds[s] = -1;
+          }
+          continue;
+        }
+        n->hello_deadline[s] = 0;
+      }
       uint8_t cbuf[WIRE_CLIENT_LEN];
-      if (read_all(fd, cbuf, sizeof cbuf) != 0) {
+      const uint32_t bit = 1u << s;
+      const uint64_t deadline = (restoring & bit) && n->restore_deadline > tick_deadline
+                              ? n->restore_deadline : tick_deadline;
+      const int joining = !n->welcome_sent[s];
+      const unsigned buffer = n->input_buffer;
+      if (!joining && buffer && ++n->peer_frame[s] <= buffer) {
+        /* Start this peer with neutral frames so subsequent inputs can
+         * arrive ahead of the frame that will apply them. */
+        out_frame->active_mask |= bit;
+        n->restoring_peers |= restoring & bit;
+        continue;
+      }
+      const uint64_t expected = joining ? WIRE_CLIENT_HELLO
+                                : buffer ? n->peer_frame[s] : tickno;
+      int input_result = read_all_before(fd, cbuf, sizeof cbuf, deadline);
+      while (!input_result && joining && n->stale_inputs[s]) {
+        /* TCP preserves the order of the old scene's queued inputs and
+         * the hello for the new scene. Skip only that bounded sequence. */
+        const unsigned remaining = n->stale_inputs[s];
+        const uint64_t stale = n->peer_frame[s] + buffer + 1u - remaining;
+        if (rd_u64(cbuf) != stale)
+          break;
+        n->stale_inputs[s]--;
+        input_result = read_all_before(fd, cbuf, sizeof cbuf, deadline);
+      }
+      if (input_result != 0) {
+        if (input_result == SWAT3_NET_TIMED_OUT)
+          swat3_log(SWAT3_LOG_WARN, "net", "officer %d input timed out at tick %llu",
+                    s + 1, (unsigned long long)tickno);
         close(fd);
         n->peer_fds[s] = -1;
         n->welcome_sent[s] = 0;
         continue;
       }
-      uint64_t ctick = rd_u64(cbuf + 0);
-      /* Once welcomed, client tick number must strictly match host lockstep tick */
-      if (n->welcome_sent[s] && ctick != tickno) {
+      if (rd_u64(cbuf + 0) != expected) {
         close(fd);
         n->peer_fds[s] = -1;
         n->welcome_sent[s] = 0;
         continue;
       }
-      if (!n->welcome_sent[s]) {
-        uint8_t whdr[12];
-        memset(whdr, 0, sizeof whdr);
+      if (joining) {
+        uint8_t whdr[WIRE_WELCOME_LEN];
         wr_u32(whdr + 0, WIRE_MAGIC_WELCOME);
         wr_u32(whdr + 4, (uint32_t)s);
         wr_u32(whdr + 8, (uint32_t)n->host_snap_len);
+        wr_u32(whdr + 12, buffer);
         if (write_all(fd, whdr, sizeof whdr) != 0 ||
             (n->host_snap_len > 0 &&
              write_all(fd, n->host_snap, n->host_snap_len) != 0)) {
@@ -460,9 +764,15 @@ int swat3_net_step_tick(struct swat3_net *n, uint64_t tickno,
           continue;
         }
         n->welcome_sent[s] = 1;
+        n->peer_frame[s] = 0;
+        n->stale_inputs[s] = 0;
+        if (n->host_snap_len)
+          n->restoring_peers |= bit;
       }
 
-      out_frame->active_mask |= (1u << s);
+      out_frame->active_mask |= bit;
+      if (joining)
+        continue;
       out_frame->slots[s].actions = rd_u32(cbuf + 8);
       out_frame->slots[s].move_x  = rd_f32(cbuf + 12);
       out_frame->slots[s].move_y  = rd_f32(cbuf + 16);
@@ -473,7 +783,12 @@ int swat3_net_step_tick(struct swat3_net *n, uint64_t tickno,
     uint8_t fbuf[WIRE_FRAME_LEN];
     memset(fbuf, 0, sizeof fbuf);
     wr_u64(fbuf + 0, out_frame->tickno);
-    wr_u32(fbuf + 8, out_frame->active_mask);
+    if (out_frame->redeploy)
+      n->restoring_peers |= out_frame->active_mask & ~1u;
+    const uint32_t restore = n->restoring_peers ? WIRE_SCENE_RESTORE : 0;
+    n->restore_deadline = restore ? monotonic_ms() + SCENE_RESTORE_MS : 0;
+    const uint32_t redeploy = out_frame->redeploy ? WIRE_REDEPLOY : 0;
+    wr_u32(fbuf + 8, out_frame->active_mask | restore | redeploy);
     wr_u64(fbuf + 12, out_frame->state_hash);
     for (int s = 0; s < SWAT3_NET_MAX_PLAYERS; s++) {
       uint8_t *sp = fbuf + 20u + (size_t)s * 20u;
@@ -486,11 +801,22 @@ int swat3_net_step_tick(struct swat3_net *n, uint64_t tickno,
 
     for (int s = 1; s < n->max_players; s++) {
       int fd = n->peer_fds[s];
-      if (fd >= 0 && write_all(fd, fbuf, sizeof fbuf) != 0) {
+      if (fd < 0 || n->hello_deadline[s])
+        continue;
+      if (write_all(fd, fbuf, sizeof fbuf) != 0) {
         close(fd);
         n->peer_fds[s] = -1;
+        n->restoring_peers &= ~(1u << s);
         n->welcome_sent[s] = 0;
+      } else if (out_frame->redeploy) {
+        n->welcome_sent[s] = 0;
+        n->stale_inputs[s] = n->peer_frame[s] < n->input_buffer
+                           ? (unsigned)n->peer_frame[s] : n->input_buffer;
       }
+    }
+    if (out_frame->redeploy) {
+      n->host_input_index = 0;
+      memset(n->host_inputs, 0, sizeof n->host_inputs);
     }
     return 0;
   }
@@ -498,6 +824,30 @@ int swat3_net_step_tick(struct swat3_net *n, uint64_t tickno,
   if (swat3_net_client_send(n, tickno, local_in) != 0)
     return -1;
   return swat3_net_client_recv(n, out_frame);
+}
+
+static int send_lan_subnet_beacons(int fd, struct sockaddr_in dst,
+                                    const void *bytes, size_t length)
+{
+  struct ifaddrs *interfaces;
+  if (getifaddrs(&interfaces) != 0)
+    return 0;
+  int sent = 0;
+  const unsigned usable = IFF_UP | IFF_RUNNING | IFF_BROADCAST;
+  for (const struct ifaddrs *iface = interfaces; iface; iface = iface->ifa_next) {
+    if ((iface->ifa_flags & (usable | IFF_LOOPBACK)) != usable ||
+        !iface->ifa_addr || iface->ifa_addr->sa_family != AF_INET ||
+        !iface->ifa_broadaddr || iface->ifa_broadaddr->sa_family != AF_INET)
+      continue;
+    const struct sockaddr_in *broadcast = (const struct sockaddr_in *)iface->ifa_broadaddr;
+    if (broadcast->sin_addr.s_addr == htonl(INADDR_ANY))
+      continue;
+    dst.sin_addr = broadcast->sin_addr;
+    if (sendto(fd, bytes, length, 0, (struct sockaddr *)&dst, sizeof dst) == (ssize_t)length)
+      sent = 1;
+  }
+  freeifaddrs(interfaces);
+  return sent;
 }
 
 int swat3_net_lan_send_beacon(uint16_t udp_port,
@@ -526,13 +876,16 @@ int swat3_net_lan_send_beacon(uint16_t udp_port,
   dst.sin_family = AF_INET;
   dst.sin_port = htons(udp_port ? udp_port : SWAT3_NET_LAN_PORT);
   dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-  ssize_t n = sendto(s, wire, sizeof wire, 0, (struct sockaddr *)&dst, sizeof dst);
-  if (n != (ssize_t)sizeof wire) {
+  int sent = sendto(s, wire, sizeof wire, 0, (struct sockaddr *)&dst, sizeof dst) == (ssize_t)sizeof wire;
+  /* A LAN can be reachable even without a route to the limited broadcast. */
+  if (!sent)
+    sent = send_lan_subnet_beacons(s, dst, wire, sizeof wire);
+  if (!sent) {
     dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    n = sendto(s, wire, sizeof wire, 0, (struct sockaddr *)&dst, sizeof dst);
+    sent = sendto(s, wire, sizeof wire, 0, (struct sockaddr *)&dst, sizeof dst) == (ssize_t)sizeof wire;
   }
   close(s);
-  return (n == (ssize_t)sizeof wire) ? 0 : -1;
+  return sent ? 0 : -1;
 }
 
 int swat3_net_lan_open_listener(uint16_t udp_port)
@@ -552,8 +905,10 @@ int swat3_net_lan_open_listener(uint16_t udp_port)
     return -1;
   }
   int flags = fcntl(s, F_GETFL, 0);
-  if (flags >= 0)
-    (void)fcntl(s, F_SETFL, flags | O_NONBLOCK);
+  if (flags < 0 || fcntl(s, F_SETFL, flags | O_NONBLOCK) < 0) {
+    close(s);
+    return -1;
+  }
   return s;
 }
 
@@ -562,13 +917,16 @@ int swat3_net_lan_recv_beacon(int udp_sock, struct swat3_net_lan_beacon *out,
 {
   if (udp_sock < 0 || !out)
     return -1;
-  uint8_t wire[69];
+  /* An extra byte distinguishes an oversized datagram from an exact match. */
+  uint8_t wire[70];
   struct sockaddr_in src;
   socklen_t slen = sizeof src;
   ssize_t n = recvfrom(udp_sock, wire, sizeof wire, 0,
                        (struct sockaddr *)&src, &slen);
-  if (n != (ssize_t)sizeof wire)
+  if (n < 0)
     return -1;
+  if (n != 69)
+    return -2;
   memset(out, 0, sizeof *out);
   memcpy(out->server_name, wire + 0, 31);
   memcpy(out->map_name, wire + 32, 31);
@@ -576,8 +934,13 @@ int swat3_net_lan_recv_beacon(int udp_sock, struct swat3_net_lan_beacon *out,
   out->cur_players = wire[66];
   out->max_players = wire[67];
   out->gamemode = wire[68];
-  if (out_ip && ip_cap > 0)
-    (void)inet_ntop(AF_INET, &src.sin_addr, out_ip, (socklen_t)ip_cap);
+  if (out->tcp_port == 0 || out->cur_players == 0 || out->max_players < 2 ||
+      out->max_players > SWAT3_NET_MAX_PLAYERS || out->cur_players > out->max_players ||
+      out->gamemode > SWAT3_MP_DEATHMATCH)
+    return -2;
+  if (out_ip && ip_cap > 0 &&
+      !inet_ntop(AF_INET, &src.sin_addr, out_ip, (socklen_t)ip_cap))
+    return -2;
   return 0;
 }
 
@@ -585,4 +948,107 @@ void swat3_net_lan_close_listener(int udp_sock)
 {
   if (udp_sock >= 0)
     close(udp_sock);
+}
+
+enum {
+  LAN_ANNOUNCE_MS = 1000,
+  LAN_EXPIRE_MS = 4000,
+  LAN_READ_LIMIT = 32
+};
+
+static void lan_announce(struct swat3_net *n, uint16_t port, uint32_t now_ms)
+{
+  if (n->lan_advertised && now_ms - n->lan_last_advertisement_ms < LAN_ANNOUNCE_MS)
+    return;
+  n->lan_advertised = 1;
+  n->lan_last_advertisement_ms = now_ms;
+
+  struct swat3_net_lan_beacon beacon = {0};
+  snprintf(beacon.server_name, sizeof beacon.server_name, "SWAT3 Co-op");
+  snprintf(beacon.map_name, sizeof beacon.map_name, "%s", n->map_name);
+  beacon.tcp_port = n->bound_port;
+  beacon.cur_players = (uint8_t)(swat3_net_connected_peers(n) + 1);
+  beacon.max_players = (uint8_t)n->max_players;
+  beacon.gamemode = (uint8_t)n->gamemode;
+  (void)swat3_net_lan_send_beacon(port, &beacon);
+}
+
+static int lan_update_host(struct swat3_net *n, const struct swat3_net_lan_host *incoming)
+{
+  for (size_t i = 0; i < n->lan_count; i++) {
+    struct swat3_net_lan_host *host = &n->lan_hosts[i];
+    if (host->beacon.tcp_port != incoming->beacon.tcp_port || strcmp(host->ip, incoming->ip))
+      continue;
+    const struct swat3_net_lan_beacon *latest = &incoming->beacon;
+    const int changed = host->beacon.cur_players != latest->cur_players ||
+                        host->beacon.max_players != latest->max_players ||
+                        host->beacon.gamemode != latest->gamemode ||
+                        strcmp(host->beacon.server_name, latest->server_name) ||
+                        strcmp(host->beacon.map_name, latest->map_name);
+    *host = *incoming;
+    return changed;
+  }
+  if (n->lan_count == SWAT3_NET_LAN_MAX_HOSTS)
+    return 0;
+  n->lan_hosts[n->lan_count++] = *incoming;
+  return 1;
+}
+
+int swat3_net_lan_poll(struct swat3_net *n, int browse, uint16_t udp_port, uint32_t now_ms)
+{
+  if (!n)
+    return 0;
+  if (n->mode == SWAT3_NET_HOST)
+    lan_announce(n, udp_port, now_ms);
+  if (!browse || n->mode != SWAT3_NET_OFF) {
+    const int changed = n->lan_fd >= 0 || n->lan_count > 0;
+    swat3_net_lan_close_listener(n->lan_fd);
+    n->lan_fd = -1;
+    n->lan_count = 0;
+    n->lan_listener_tried = 0;
+    return changed;
+  }
+
+  int changed = 0;
+  if (n->lan_fd < 0 && (!n->lan_listener_tried ||
+      now_ms - n->lan_last_attempt_ms >= LAN_ANNOUNCE_MS)) {
+    n->lan_listener_tried = 1;
+    n->lan_last_attempt_ms = now_ms;
+    n->lan_fd = swat3_net_lan_open_listener(udp_port);
+    changed = n->lan_fd >= 0;
+  }
+  if (n->lan_fd < 0)
+    return changed;
+
+  size_t kept = 0;
+  for (size_t i = 0; i < n->lan_count; i++) {
+    if (now_ms - n->lan_hosts[i].last_seen_ms < LAN_EXPIRE_MS)
+      n->lan_hosts[kept++] = n->lan_hosts[i];
+  }
+  changed |= kept != n->lan_count;
+  n->lan_count = kept;
+
+  for (int i = 0; i < LAN_READ_LIMIT; i++) {
+    struct swat3_net_lan_host host = {0};
+    const int result = swat3_net_lan_recv_beacon(n->lan_fd, &host.beacon, host.ip, sizeof host.ip);
+    if (result == -1)
+      break;
+    if (result == 0) {
+      host.last_seen_ms = now_ms;
+      changed |= lan_update_host(n, &host);
+    }
+  }
+  return changed;
+}
+
+const struct swat3_net_lan_host *swat3_net_lan_hosts(const struct swat3_net *n, size_t *count)
+{
+  if (count)
+    *count = n ? n->lan_count : 0;
+  return n ? n->lan_hosts : NULL;
+}
+
+int swat3_net_lan_listening(const struct swat3_net *n)
+{
+  return n && n->lan_fd >= 0;
 }
