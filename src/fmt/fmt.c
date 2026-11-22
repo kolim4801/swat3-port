@@ -2,10 +2,12 @@
 /* fmt: clean-room binary and text asset readers per docs/formats/. */
 #include "fmt/fmt.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 const char *swat3_fmt_component(void)
 {
@@ -368,20 +370,19 @@ int swat3_fmt_load_bmp(const uint8_t *buf, size_t len, int colorkey_transparent,
     return -1;
   unsigned w = (unsigned)w_s, h = (unsigned)h_s;
 
-  uint8_t pal[256][4];
-  memset(pal, 0, sizeof pal);
+  uint32_t pal[256];
   if (bpp <= 8) {
+    const uint32_t missing = apply_colorkey(0, 0, 0, 255, colorkey_transparent);
+    for (size_t i = 0; i < sizeof pal / sizeof *pal; i++)
+      pal[i] = missing;
     size_t pal_off = 14u + dib_sz;
     uint32_t nclr = clr_used ? clr_used : (1u << bpp);
     if (nclr > 256u)
       nclr = 256u;
     size_t step = (dib_sz == 12) ? 3u : 4u;
-    for (uint32_t i = 0; i < nclr && pal_off + step <= len; i++, pal_off += step) {
-      pal[i][2] = buf[pal_off + 0];
-      pal[i][1] = buf[pal_off + 1];
-      pal[i][0] = buf[pal_off + 2];
-      pal[i][3] = 255;
-    }
+    for (uint32_t i = 0; i < nclr && pal_off + step <= len; i++, pal_off += step)
+      pal[i] = apply_colorkey(buf[pal_off + 2], buf[pal_off + 1], buf[pal_off],
+                             255, colorkey_transparent);
   }
 
   if (bf_off >= len)
@@ -398,10 +399,10 @@ int swat3_fmt_load_bmp(const uint8_t *buf, size_t len, int colorkey_transparent,
       uint8_t c0 = buf[p++], c1 = buf[p++];
       if (c0 > 0) {
         unsigned dy = top_down ? y : (h - 1u - y);
-        for (uint8_t k = 0; k < c0 && x < w; k++, x++) {
-          px[(size_t)dy * w + x] = apply_colorkey(
-              pal[c1][0], pal[c1][1], pal[c1][2], 255, colorkey_transparent);
-        }
+        uint32_t *row = px + (size_t)dy * w;
+        const uint32_t color = pal[c1];
+        for (uint8_t k = 0; k < c0 && x < w; k++, x++)
+          row[x] = color;
       } else if (c1 == 0) {
         x = 0;
         y++;
@@ -417,8 +418,7 @@ int swat3_fmt_load_bmp(const uint8_t *buf, size_t len, int colorkey_transparent,
         for (uint8_t k = 0; k < c1 && p < len; k++, p++) {
           uint8_t idx = buf[p];
           if (x < w)
-            px[(size_t)dy * w + x] = apply_colorkey(
-                pal[idx][0], pal[idx][1], pal[idx][2], 255, colorkey_transparent);
+            px[(size_t)dy * w + x] = pal[idx];
           x++;
         }
         if (c1 & 1u)
@@ -442,18 +442,26 @@ int swat3_fmt_load_bmp(const uint8_t *buf, size_t len, int colorkey_transparent,
       unsigned dy = top_down ? sy : (h - 1u - sy);
       const uint8_t *sr = buf + bf_off + (size_t)sy * stride;
       uint32_t *dr = px + (size_t)dy * w;
+      if (bpp == 8) {
+        for (unsigned x = 0; x < w; x++)
+          dr[x] = pal[sr[x]];
+        continue;
+      }
+      if (bpp == 4) {
+        for (unsigned x = 0; x < w; x++) {
+          unsigned idx = (x & 1u) ? (sr[x >> 1] & 0x0fu) : (sr[x >> 1] >> 4);
+          dr[x] = pal[idx];
+        }
+        continue;
+      }
+      if (bpp == 1) {
+        for (unsigned x = 0; x < w; x++)
+          dr[x] = pal[(sr[x >> 3] >> (7u - (x & 7u))) & 1u];
+        continue;
+      }
       for (unsigned x = 0; x < w; x++) {
         uint8_t r = 0, g = 0, b = 0, a = 255;
-        if (bpp == 8) {
-          uint8_t idx = sr[x];
-          r = pal[idx][0]; g = pal[idx][1]; b = pal[idx][2];
-        } else if (bpp == 4) {
-          uint8_t idx = (x & 1u) ? (sr[x >> 1] & 0x0fu) : (sr[x >> 1] >> 4);
-          r = pal[idx][0]; g = pal[idx][1]; b = pal[idx][2];
-        } else if (bpp == 1) {
-          uint8_t idx = (sr[x >> 3] >> (7u - (x & 7u))) & 1u;
-          r = pal[idx][0]; g = pal[idx][1]; b = pal[idx][2];
-        } else if (bpp == 16) {
+        if (bpp == 16) {
           uint16_t v = rd16(sr + x * 2u);
           if (gmask == 0x07e0u || rmask == 0xf800u) {
             r = (uint8_t)(((v >> 11) & 0x1fu) * 255u / 31u);
@@ -745,9 +753,91 @@ int swat3_ccm_get_cube(const struct swat3_ccm *ccm, size_t index,
 
 /* ---- FMT-4: .scn (NCSM v0x10d) 3D mission scenes ------------------------ */
 
-static int decode_bsp_nodes(const uint8_t *data, uint32_t count,
-                            uint32_t planes, uint32_t polys,
-                            struct swat3_bsp_node *nodes)
+static int validate_bsp_nodes_raw(const uint8_t *base, uint32_t count,
+                                  uint32_t planes, uint32_t polys,
+                                  uint32_t *out_min_poly, uint32_t *out_max_end)
+{
+  uint32_t min_p = polys, max_end = 0;
+  if (out_min_poly) *out_min_poly = 0;
+  if (out_max_end) *out_max_end = 0;
+  if (count == 0 || count > SWAT3_BSP_NO_INDEX)
+    return 0;
+  for (uint32_t i = 0; i < count; i++) {
+    const uint8_t *nd = base + (size_t)i * 16u;
+    uint16_t pidx = rd16(nd);
+    uint16_t first = rd16(nd + 4), second = rd16(nd + 6);
+    uint16_t parent = rd16(nd + 8), cidx = rd16(nd + 10);
+    if (i == 0) {
+      if (parent != SWAT3_BSP_NO_INDEX)
+        return 0;
+    } else {
+      if (parent >= count || parent == i)
+        return 0;
+      const uint8_t *pnd = base + (size_t)parent * 16u;
+      if (rd16(pnd) == SWAT3_BSP_NO_INDEX ||
+          (rd16(pnd + 4) != i && rd16(pnd + 6) != i))
+        return 0;
+    }
+    if (pidx == SWAT3_BSP_NO_INDEX) {
+      if (first ? (second == SWAT3_BSP_NO_INDEX || (uint32_t)second + first > polys)
+                : (second != SWAT3_BSP_NO_INDEX))
+        return 0;
+      if (first > 0 && cidx != SWAT3_BSP_NO_INDEX) {
+        uint32_t p0 = (uint32_t)second;
+        uint32_t pend = p0 + (uint32_t)first;
+        if (p0 < min_p) min_p = p0;
+        if (pend > max_end) max_end = pend;
+      }
+    } else {
+      if (pidx >= planes || first == 0 || second == 0 ||
+          first == i || second == i ||
+          first >= count || second >= count || first == second ||
+          rd16(base + (size_t)first * 16u + 8u) != i ||
+          rd16(base + (size_t)second * 16u + 8u) != i)
+        return 0;
+    }
+  }
+  /* Require a single rooted acyclic tree regardless of node storage order. */
+  uint8_t *seen = calloc(count, 1u);
+  uint16_t *stack = malloc((size_t)count * sizeof *stack);
+  if (!seen || !stack) {
+    free(stack);
+    free(seen);
+    return 0;
+  }
+  uint32_t sp = 0, visited = 0;
+  seen[0] = 1u;
+  stack[sp++] = 0u;
+  while (sp > 0u) {
+    uint16_t u = stack[--sp];
+    visited++;
+    const uint8_t *nd = base + (size_t)u * 16u;
+    if (rd16(nd) != SWAT3_BSP_NO_INDEX) {
+      uint16_t c0 = rd16(nd + 4), c1 = rd16(nd + 6);
+      if (seen[c0] || seen[c1] || sp + 2u > count) {
+        free(stack);
+        free(seen);
+        return 0;
+      }
+      seen[c0] = 1u;
+      seen[c1] = 1u;
+      stack[sp++] = c0;
+      stack[sp++] = c1;
+    }
+  }
+  free(stack);
+  free(seen);
+  if (visited != count)
+    return 0;
+  if (max_end > min_p) {
+    if (out_min_poly) *out_min_poly = min_p;
+    if (out_max_end) *out_max_end = max_end;
+  }
+  return 1;
+}
+
+static void decode_bsp_nodes(const uint8_t *data, uint32_t count,
+                             struct swat3_bsp_node *nodes)
 {
   for (uint32_t i = 0; i < count; i++, data += 16u) {
     struct swat3_bsp_node *node = &nodes[i];
@@ -758,34 +848,29 @@ static int decode_bsp_nodes(const uint8_t *data, uint32_t count,
     node->cell_idx = rd16(data + 10);
     node->word_0c = rd16(data + 12);
     node->word_0e = rd16(data + 14);
-    if (i == 0) {
-      if (node->parent != SWAT3_BSP_NO_INDEX)
-        return -1;
-    } else {
-      if (node->parent >= i || node->parent == SWAT3_BSP_NO_INDEX)
-        return -1;
-      const struct swat3_bsp_node *parent = &nodes[node->parent];
-      if (parent->plane_idx == SWAT3_BSP_NO_INDEX ||
-          (parent->branch.first_child != i && parent->branch.second_child != i))
-        return -1;
-    }
     if (node->plane_idx == SWAT3_BSP_NO_INDEX) {
-      if (first ? second == SWAT3_BSP_NO_INDEX || (uint32_t)second + first > polys
-                : second != SWAT3_BSP_NO_INDEX)
-        return -1;
       node->leaf.polygon_count = first;
       node->leaf.first_polygon = second;
     } else {
-      if (node->plane_idx >= planes || first <= i || second <= i ||
-          first >= count || second >= count || first == second ||
-          first == SWAT3_BSP_NO_INDEX || second == SWAT3_BSP_NO_INDEX ||
-          rd16(data + (size_t)(first - i) * 16u + 8u) != i ||
-          rd16(data + (size_t)(second - i) * 16u + 8u) != i)
-        return -1;
       node->branch.first_child = first;
       node->branch.second_child = second;
     }
   }
+}
+
+struct scn_bsp_layout {
+  size_t nodes, geometry_end;
+};
+
+static int scn_flowing_material(const char *name)
+{
+  const char *leaf = name;
+  for (const char *p = name; *p; p++)
+    if (*p == '/' || *p == '\\')
+      leaf = p + 1;
+  for (const char *p = leaf; *p; p++)
+    if (!strncasecmp(p, "flowing", 7))
+      return 1;
   return 0;
 }
 
@@ -799,7 +884,8 @@ static int parse_bsp_model(const uint8_t *sec, size_t sec_len,
                            uint32_t **out_indices,
                            uint32_t **out_crgba,
                            struct swat3_vec3 *bmin, struct swat3_vec3 *bmax,
-                           uint32_t *out_nnodes, struct swat3_bsp_node **out_nodes)
+                           uint32_t *out_nnodes, struct swat3_bsp_node **out_nodes,
+                           struct scn_bsp_layout *layout)
 {
   if (sec_len < 40)
     return -1;
@@ -837,6 +923,7 @@ static int parse_bsp_model(const uint8_t *sec, size_t sec_len,
     struct swat3_scn_poly *dst = &polys[i];
     memcpy(dst->tex_name, p, 31u);
     dst->tex_name[31] = '\0';
+    dst->flowing = scn_flowing_material(dst->tex_name);
     dst->u_off = rdf32(p + 0x20);
     dst->v_off = rdf32(p + 0x24);
     dst->flags = rd16(p + 0x28);
@@ -885,10 +972,76 @@ static int parse_bsp_model(const uint8_t *sec, size_t sec_len,
   if (o + need_tail > sec_len)
     goto fail;
 
+  if (layout)
+    layout->nodes = o;
+  uint32_t min_p = 0, max_end = 0;
+  if (nnodes > 0 &&
+      !validate_bsp_nodes_raw(sec + o, nnodes, nplanes, npolys, &min_p, &max_end))
+    goto fail;
   if (out_nodes && nnodes) {
     nodes = malloc(nnodes * sizeof *nodes);
-    if (!nodes || decode_bsp_nodes(sec + o, nnodes, nplanes, npolys, nodes))
+    if (!nodes)
       goto fail;
+    decode_bsp_nodes(sec + o, nnodes, nodes);
+  }
+  if (npolys > 0 && nnodes > 0 && max_end > min_p) {
+    uint32_t span = max_end - min_p;
+    int32_t *d_cnt = calloc((size_t)span + 1u, sizeof *d_cnt);
+    int64_t *d_sum = calloc((size_t)span + 1u, sizeof *d_sum);
+    int64_t *d_sq = calloc((size_t)span + 1u, sizeof *d_sq);
+    if (!d_cnt || !d_sum || !d_sq) {
+      free(d_cnt);
+      free(d_sum);
+      free(d_sq);
+      goto fail;
+    }
+    for (uint32_t i = 0; i < nnodes; i++) {
+      const uint8_t *nd = sec + o + (size_t)i * 16u;
+      if (rd16(nd) == SWAT3_BSP_NO_INDEX) {
+        uint16_t pcount = rd16(nd + 4);
+        uint16_t pfirst = rd16(nd + 6);
+        uint16_t cidx = rd16(nd + 10);
+        if (cidx != SWAT3_BSP_NO_INDEX && pcount > 0 &&
+            (uint32_t)pfirst >= min_p && (uint32_t)pfirst + pcount <= max_end) {
+          uint32_t rel_s = (uint32_t)pfirst - min_p;
+          uint32_t rel_e = rel_s + (uint32_t)pcount;
+          int64_t c = (int64_t)cidx;
+          int64_t c2 = c * c;
+          d_cnt[rel_s] += 1;
+          d_cnt[rel_e] -= 1;
+          d_sum[rel_s] += c;
+          d_sum[rel_e] -= c;
+          d_sq[rel_s] += c2;
+          d_sq[rel_e] -= c2;
+        }
+      }
+    }
+    int32_t cnt = 0;
+    int64_t sum = 0;
+    int64_t sq = 0;
+    for (uint32_t p = min_p; p < max_end; p++) {
+      uint32_t dp = p - min_p;
+      cnt += d_cnt[dp];
+      sum += d_sum[dp];
+      sq += d_sq[dp];
+      if (cnt > 0) {
+        uint32_t resolved = UINT32_MAX;
+        if (sum >= 0 && sq >= 0) {
+          uint64_t ucnt = (uint64_t)cnt;
+          uint64_t usum = (uint64_t)sum;
+          uint64_t usq = (uint64_t)sq;
+          if (usum % ucnt == 0u) {
+            uint64_t q = usum / ucnt;
+            if (q < SWAT3_BSP_NO_INDEX && usq == ucnt * q * q)
+              resolved = (uint32_t)q;
+          }
+        }
+        polys[p].cell_id = resolved;
+      }
+    }
+    free(d_sq);
+    free(d_sum);
+    free(d_cnt);
   }
   o += (size_t)nnodes * 16u;
   for (uint32_t i = 0; i < nplanes; i++, o += 16u) {
@@ -946,12 +1099,216 @@ static int parse_bsp_model(const uint8_t *sec, size_t sec_len,
   *out_nnodes = nnodes;
   if (out_nodes)
     *out_nodes = nodes;
+  if (layout)
+    layout->geometry_end = o;
   return 0;
 
 fail:
   free(polys); free(planes); free(verts); free(uvs); free(indices); free(crgba);
   free(nodes);
   return -1;
+}
+
+enum {
+  SCN_TEXTURE_PROJECTION_BYTES = 36,
+  SCN_CELL_HEADER_BYTES = 76,
+  SCN_PORTAL_HEADER_BYTES = 84,
+  SCN_SOLID_REFERENCE_BYTES = 32,
+  SCN_CELL_BOX_BYTES = 28,
+  SCN_MAX_COMPILED_PORTALS = 4096
+};
+
+static struct swat3_vec3 scn_vec3(const uint8_t *p)
+{
+  return (struct swat3_vec3){rdf32(p), rdf32(p + 4), rdf32(p + 8)};
+}
+
+static int scn_same_point(struct swat3_vec3 a, struct swat3_vec3 b)
+{
+  return a.x == b.x && a.y == b.y && a.z == b.z;
+}
+
+static int scn_valid_bounds(struct swat3_vec3 lo, struct swat3_vec3 hi)
+{
+  return isfinite(lo.x) && isfinite(lo.y) && isfinite(lo.z) &&
+         isfinite(hi.x) && isfinite(hi.y) && isfinite(hi.z) &&
+         lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z;
+}
+
+static int scn_portal_aperture(struct swat3_scn_portal *portal, const uint8_t *record,
+                               uint32_t corners)
+{
+  if (corners != 4)
+    return 0;
+  const struct swat3_vec3 n = portal->normal, lo = portal->bmin, hi = portal->bmax;
+  const float d = rdf32(record + 48), tolerance = .125f;
+  for (size_t i = 0; i < 4; i++) {
+    const struct swat3_vec3 p = scn_vec3(record + SCN_PORTAL_HEADER_BYTES + i * 12);
+    if (!(p.x >= lo.x - tolerance && p.x <= hi.x + tolerance &&
+          p.y >= lo.y - tolerance && p.y <= hi.y + tolerance &&
+          p.z >= lo.z - tolerance && p.z <= hi.z + tolerance &&
+          fabsf(n.x*p.x + n.y*p.y + n.z*p.z + d) <= tolerance))
+      return 0;
+    portal->aperture[i] = p;
+  }
+  for (size_t i = 0; i < 4; i++) {
+    const struct swat3_vec3 p = portal->aperture[i];
+    const struct swat3_vec3 q = portal->aperture[(i + 1) % 4];
+    const struct swat3_vec3 r = portal->aperture[(i + 2) % 4];
+    const struct swat3_vec3 a = {q.x - p.x, q.y - p.y, q.z - p.z};
+    const struct swat3_vec3 b = {r.x - q.x, r.y - q.y, r.z - q.z};
+    const float turn = n.x*(a.y*b.z - a.z*b.y) + n.y*(a.z*b.x - a.x*b.z) + n.z*(a.x*b.y - a.y*b.x);
+    if (!isfinite(turn) || turn <= 0.f)
+      return 0;
+  }
+  return 1;
+}
+
+static int scn_pair_aperture(struct swat3_scn_portal *portal, const uint8_t *record,
+                             uint32_t corners)
+{
+  if (corners != 4)
+    return 0;
+  for (size_t start = 0; start < 4; start++) {
+    struct swat3_vec3 middle[4];
+    size_t i = 0;
+    for (; i < 4; i++) {
+      const struct swat3_vec3 a = portal->aperture[i];
+      const struct swat3_vec3 b = scn_vec3(record + SCN_PORTAL_HEADER_BYTES + ((start + 4 - i) % 4) * 12);
+      /* The two compiler records sit just inside their respective rooms. */
+      const float tolerance = .0625f;
+      if (!(fabsf(a.x - b.x) <= tolerance && fabsf(a.y - b.y) <= tolerance &&
+            fabsf(a.z - b.z) <= tolerance))
+        break;
+      middle[i] = (struct swat3_vec3){.5f*a.x + .5f*b.x, .5f*a.y + .5f*b.y, .5f*a.z + .5f*b.z};
+    }
+    if (i == 4) {
+      memcpy(portal->aperture, middle, sizeof middle);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int scn_skip_cell_boxes(const uint8_t *sec, size_t end, size_t *at)
+{
+  size_t pending = 1;
+  while (pending) {
+    if (pending > (end - *at) / SCN_CELL_BOX_BYTES)
+      return -1;
+    const uint8_t *node = sec + *at;
+    pending = pending - 1 + rd16(node + 24);
+    size_t refs = rd16(node + 26);
+    *at += SCN_CELL_BOX_BYTES;
+    if (refs > (end - *at) / 2)
+      return -1;
+    *at += refs * 2;
+  }
+  return 0;
+}
+
+static void scn_compiled_portals(const uint8_t *sec, size_t len,
+                                 const struct scn_bsp_layout *layout, struct swat3_scn *scn)
+{
+  size_t at = layout->geometry_end;
+  const uint32_t cells = rd32(sec + 28), solids = rd32(sec + 32);
+  if (!cells || cells > scn->nnodes || !solids ||
+      solids > (len - at) / SCN_SOLID_REFERENCE_BYTES)
+    return;
+  const size_t end = len - (size_t)solids * SCN_SOLID_REFERENCE_BYTES;
+  if (scn->npolys > (end - at) / SCN_TEXTURE_PROJECTION_BYTES)
+    return;
+  at += (size_t)scn->npolys * SCN_TEXTURE_PROJECTION_BYTES;
+  size_t capacity = (end - at) / (2 * (SCN_PORTAL_HEADER_BYTES + 3 * 12));
+  if (capacity > solids)
+    capacity = solids;
+  if (capacity > SCN_MAX_COMPILED_PORTALS)
+    capacity = SCN_MAX_COMPILED_PORTALS;
+  if (!capacity)
+    return;
+  struct swat3_scn_portal *portals = calloc(capacity, sizeof *portals);
+  uint8_t *paired = calloc(capacity, sizeof *paired);
+  if (!portals || !paired)
+    goto done;
+
+  size_t count = 0;
+  for (uint32_t cell = 0; cell < cells; cell++) {
+    if (end - at < SCN_CELL_HEADER_BYTES)
+      goto done;
+    uint32_t leaves = rd32(sec + at + 32), links = rd32(sec + at + 36);
+    if (rd32(sec + at + 40) != 0)
+      goto done;
+    at += SCN_CELL_HEADER_BYTES;
+    if (leaves > scn->nnodes || leaves > (end - at) / 2)
+      goto done;
+    for (uint32_t i = 0; i < leaves; i++, at += 2) {
+      uint16_t id = rd16(sec + at);
+      if (id >= scn->nnodes)
+        goto done;
+      const uint8_t *node = sec + layout->nodes + (size_t)id * 16;
+      if (rd16(node) != SWAT3_BSP_NO_INDEX || rd16(node + 10) != cell)
+        goto done;
+    }
+    for (uint32_t i = 0; i < links; i++) {
+      if (end - at < SCN_PORTAL_HEADER_BYTES)
+        goto done;
+      const uint8_t *r = sec + at;
+      uint32_t other = rd32(r + 32), corners = rd32(r + 56);
+      at += SCN_PORTAL_HEADER_BYTES;
+      if (corners < 3 || corners > (end - at) / 12)
+        goto done;
+      at += (size_t)corners * 12;
+      if (other == SWAT3_BSP_NO_INDEX)
+        continue; /* A reflection has no neighboring room. */
+      struct swat3_vec3 lo = scn_vec3(r + 60), hi = scn_vec3(r + 72);
+      if (other >= cells || !scn_valid_bounds(lo, hi))
+        goto done;
+      if (other == cell)
+        continue; /* A compiled partition within one cell is not a transition. */
+      if (cell < other) {
+        if (count == capacity)
+          goto done;
+        struct swat3_vec3 normal = scn_vec3(r + 36);
+        float norm2 = normal.x * normal.x + normal.y * normal.y + normal.z * normal.z;
+        if (!isfinite(norm2) || norm2 < 0.25f || norm2 > 4.0f)
+          goto done;
+        struct swat3_scn_portal *portal = &portals[count++];
+        *portal = (struct swat3_scn_portal){
+          .cell_a = (uint16_t)cell, .cell_b = (uint16_t)other,
+          .normal = normal, .bmin = lo, .bmax = hi
+        };
+        portal->has_aperture = scn_portal_aperture(portal, r, corners);
+      } else {
+        size_t match = 0;
+        while (match < count &&
+               (paired[match] || portals[match].cell_a != other ||
+                portals[match].cell_b != cell ||
+                !scn_same_point(portals[match].bmin, lo) || !scn_same_point(portals[match].bmax, hi)))
+          match++;
+        if (match == count)
+          goto done;
+        struct swat3_scn_portal *portal = &portals[match];
+        if (portal->has_aperture)
+          portal->has_aperture = scn_pair_aperture(portal, r, corners);
+        paired[match] = 1;
+      }
+    }
+    if (scn_skip_cell_boxes(sec, end, &at) != 0)
+      goto done;
+  }
+  if (at == end && count) {
+    for (size_t i = 0; i < count; i++)
+      if (!paired[i])
+        goto done;
+    scn->compiled_portals = portals;
+    scn->ncompiled_portals = count;
+    scn->ncompiled_cells = cells;
+    portals = NULL;
+  }
+
+done:
+  free(paired);
+  free(portals);
 }
 
 struct scn_lm_block { size_t offset, bytes; };
@@ -1116,6 +1473,65 @@ static int load_scn_entities(const uint8_t *buf, size_t len, uint32_t count,
   return 0;
 }
 
+static double scn_flow_rate(const struct swat3_scn *scene)
+{
+  for (uint32_t i = 0; i < scene->nentities; i++) {
+    const struct swat3_scn_entity *entity = &scene->entities[i];
+    if (!ascii_ieq(swat3_scn_ent_get(entity, "classname"), "worldspawn"))
+      continue;
+    const char *text = swat3_scn_ent_get(entity, "flowrate");
+    if (!text) break;
+    char *end;
+    const double value = strtod(text, &end);
+    if (text == end || !isfinite(value)) break;
+    while (isspace((unsigned char)*end)) end++;
+    return *end ? 0.0 : value;
+  }
+  return 0.0;
+}
+
+static void scn_skybox_names(struct swat3_scn *scene)
+{
+  const char **cell_skies = scene->ncompiled_cells
+    ? calloc(scene->ncompiled_cells, sizeof *cell_skies) : NULL;
+  const char *first_compiled = NULL;
+  int has_alternate = 0;
+  for (uint32_t i = 0; i < scene->nentities; i++) {
+    const struct swat3_scn_entity *ent = &scene->entities[i];
+    const char *classname = swat3_scn_ent_get(ent, "classname");
+    if (!scene->skybox_name && ascii_ieq(classname, "worldspawn")) {
+      scene->skybox_name = swat3_scn_ent_get(ent, "sky");
+    } else if (ascii_ieq(classname, "cell")) {
+      const char *name = swat3_scn_ent_get(ent, "SkyboxName");
+      if (!name || !*name)
+        continue;
+      if (!scene->default_skybox_name)
+        scene->default_skybox_name = name;
+      const char *index = swat3_scn_ent_get(ent, "cell_index");
+      if (!cell_skies || !index)
+        continue;
+      while (isspace((unsigned char)*index)) index++;
+      if (*index < '0' || *index > '9')
+        continue;
+      char *end;
+      const unsigned long cell = strtoul(index, &end, 10);
+      while (isspace((unsigned char)*end)) end++;
+      if (*end || cell >= scene->ncompiled_cells || cell_skies[cell])
+        continue;
+      cell_skies[cell] = name;
+      if (!first_compiled)
+        first_compiled = name;
+      else if (!ascii_ieq(first_compiled, name))
+        has_alternate = 1;
+    }
+  }
+  if (has_alternate || (first_compiled && scene->skybox_name && *scene->skybox_name &&
+                        !ascii_ieq(first_compiled, scene->skybox_name)))
+    scene->compiled_cell_skies = cell_skies;
+  else
+    free(cell_skies);
+}
+
 static int load_scn(const uint8_t *buf, size_t len, struct swat3_scn *out,
                     int decode_nodes)
 {
@@ -1154,12 +1570,14 @@ static int load_scn(const uint8_t *buf, size_t len, struct swat3_scn *out,
       nent > (limit - ent_off) / 8u)
     return -1;
 
+  struct scn_bsp_layout world_layout;
   if (parse_bsp_model(buf + geom_off, geom_len,
                       &out->npolys, &out->nplanes, &out->nverts, &out->ncorners,
                       &out->polys, &out->planes, &out->verts, &out->uvs,
                       &out->indices, &out->corner_rgba,
                       &out->bmin, &out->bmax,
-                      &out->nnodes, decode_nodes ? &out->nodes : NULL) != 0)
+                      &out->nnodes, decode_nodes ? &out->nodes : NULL,
+                      &world_layout) != 0)
     return -1;
 
   if (sub_len) {
@@ -1184,7 +1602,7 @@ static int load_scn(const uint8_t *buf, size_t len, struct swat3_scn *out,
                           &sm->polys, &sm->planes, &sm->verts, &sm->uvs,
                           &sm->indices, &sm->corner_rgba,
                           &sm->bmin, &sm->bmax,
-                          &sm->nnodes, decode_nodes ? &sm->nodes : NULL) != 0)
+                          &sm->nnodes, decode_nodes ? &sm->nodes : NULL, NULL) != 0)
         goto fail;
       cur += ssz;
       out->nsubmodels++;
@@ -1194,6 +1612,10 @@ static int load_scn(const uint8_t *buf, size_t len, struct swat3_scn *out,
   size_t entity_used;
   if (load_scn_entities(buf + ent_off, limit - ent_off, nent, out, &entity_used))
     goto fail;
+
+  out->texture_flow_rate = scn_flow_rate(out);
+  scn_compiled_portals(buf + geom_off, geom_len, &world_layout, out);
+  scn_skybox_names(out);
 
   if (lightmap_off && (entity_used != limit - ent_off ||
                        scn_lightmaps(buf, len, lightmap_off, out) != 0))
@@ -1235,6 +1657,8 @@ void swat3_fmt_free_scn(struct swat3_scn *scn)
     free(scn->submodels[i].corner_rgba);
   }
   free(scn->submodels);
+  free(scn->compiled_portals);
+  free(scn->compiled_cell_skies);
   free(scn->entity_kv);
   free(scn->entities);
   free(scn->lightmap_data);
@@ -1337,6 +1761,38 @@ static int read_bones(const uint8_t *buf, size_t len, size_t *offset,
     memcpy(bones[i].quat,v+3,sizeof bones[i].quat);
   }
   *offset=o; return 0;
+}
+
+enum { BONE_NAME_SLOTS = 2 * SWAT3_MAX_BONES };
+
+struct swat3_bone_name_index {
+  uint16_t slots[BONE_NAME_SLOTS];
+};
+
+static uint32_t bone_name_hash(const struct swat3_bone *bone)
+{
+  uint32_t hash = 2166136261u;
+  for (size_t i = 0; i < sizeof bone->name && bone->name[i]; i++)
+    hash = (hash ^ (uint8_t)bone->name[i]) * 16777619u;
+  return hash;
+}
+
+static struct swat3_bone_name_index *index_bone_names(const struct swat3_bone *bones, uint32_t count)
+{
+  struct swat3_bone_name_index *names = calloc(1, sizeof *names);
+  if (!names)
+    return NULL;
+
+  /* A duplicate keeps the first bone, as in the original linear lookup. */
+  for (uint32_t i = 0; i < count; i++) {
+    size_t slot = bone_name_hash(&bones[i]) & (BONE_NAME_SLOTS - 1);
+    while (names->slots[slot] &&
+           strncmp(bones[names->slots[slot] - 1].name, bones[i].name, sizeof bones[i].name))
+      slot = (slot + 1) & (BONE_NAME_SLOTS - 1);
+    if (!names->slots[slot])
+      names->slots[slot] = (uint16_t)(i + 1);
+  }
+  return names;
 }
 
 int swat3_fmt_load_gsm(const uint8_t *buf, size_t len, struct swat3_gsm *out)
@@ -1650,6 +2106,7 @@ int swat3_fmt_load_gsm(const uint8_t *buf, size_t len, struct swat3_gsm *out)
   }
   free(vbone);
   free(bworld);
+  out->bone_names = index_bone_names(out->bones, out->nbones);
   return 0;
 
 gsm_fail:
@@ -1668,6 +2125,7 @@ void swat3_fmt_free_gsm(struct swat3_gsm *m)
   free(m->corners);
   free(m->tris);
   free(m->bones);
+  free(m->bone_names);
   free(m->local_pos);
   free(m->vertex_bone);
   free(m->blend_stream);
@@ -1887,6 +2345,26 @@ static void quat_mul(float *out,const float *a,const float *b)
   memcpy(out,q,sizeof q);
 }
 
+static uint32_t animation_bone(const struct swat3_gsm *m, const struct swat3_bone *bone)
+{
+  if (m->bone_names) {
+    size_t slot = bone_name_hash(bone) & (BONE_NAME_SLOTS - 1);
+    const uint16_t *names = m->bone_names->slots;
+    while (names[slot]) {
+      const uint32_t id = (uint32_t)names[slot] - 1;
+      if (id < m->nbones && !strncmp(m->bones[id].name, bone->name, sizeof bone->name))
+        return id;
+      slot = (slot + 1) & (BONE_NAME_SLOTS - 1);
+    }
+    return m->nbones;
+  }
+
+  uint32_t id = 0;
+  while (id < m->nbones && strncmp(m->bones[id].name, bone->name, sizeof bone->name))
+    id++;
+  return id;
+}
+
 int swat3_gsa_sample(const struct swat3_gsa *a,const struct swat3_gsm *m,
                       double seconds,int loop,struct swat3_bone_pose *pose)
 {
@@ -1896,9 +2374,7 @@ int swat3_gsa_sample(const struct swat3_gsa *a,const struct swat3_gsm *m,
   uint32_t ids[SWAT3_MAX_BONES];
   for(uint16_t k=0;k<a->ntracks;k++) {
     if(a->tracks[k]>=a->nbones)return -1;
-    const struct swat3_bone *bone=&a->bones[a->tracks[k]];
-    uint32_t id=0;
-    while(id<m->nbones&&strncmp(m->bones[id].name,bone->name,sizeof bone->name))id++;
+    const uint32_t id = animation_bone(m, &a->bones[a->tracks[k]]);
     if(id==m->nbones)return -1;
     ids[k]=id;
   }

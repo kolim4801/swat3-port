@@ -1,8 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* render (L0-3): scene API host + backend dispatch. AUTO tries GLES2 first
- * (GPU targets) and falls back to the software rasterizer — never the other
- * way round (MASTER-PLAN §4: software is not the default on GPU-equipped
- * targets). */
+/* Scene API and backend dispatch. AUTO prefers the native accelerated presenter. */
 #include "render/render.h"
 
 #include <stdlib.h>
@@ -30,7 +27,15 @@ struct swat3_renderer *swat3_renderer_create(enum swat3_render_path path,
   if (!r)
     return NULL;
 
-  if (path == SWAT3_RENDER_GLES2 || path == SWAT3_RENDER_AUTO) {
+#if defined(__APPLE__)
+  if (path == SWAT3_RENDER_AUTO) {
+    r->state = swat3_metal_create(sdl_window, w, h);
+    if (r->state)
+      r->ops = &swat3_metal_ops;
+  }
+#endif
+
+  if (!r->ops && (path == SWAT3_RENDER_GLES2 || path == SWAT3_RENDER_AUTO)) {
     r->state = swat3_gles2_create(sdl_window, w, h);
     if (r->state) {
       r->ops = &swat3_gles2_ops;

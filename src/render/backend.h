@@ -18,12 +18,17 @@ struct swat3_backend_ops {
   void *(*teardown)(void *state);
 };
 
-/* Both return NULL on failure (reason logged). soft_create tolerates
+/* Creation returns NULL on failure (reason logged). soft_create tolerates
  * sdl_window == NULL (headless/CI mode: rasterize + readback only). */
 void *swat3_gles2_create(void *sdl_window, unsigned w, unsigned h);
 void *swat3_soft_create(void *sdl_window, unsigned w, unsigned h);
 
 extern const struct swat3_backend_ops swat3_gles2_ops;
 extern const struct swat3_backend_ops swat3_soft_ops;
+
+#if defined(__APPLE__)
+void *swat3_metal_create(void *sdl_window, unsigned w, unsigned h);
+extern const struct swat3_backend_ops swat3_metal_ops;
+#endif
 
 #endif

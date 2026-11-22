@@ -61,6 +61,7 @@ int main(void)
     if (!lightmapped) { fprintf(stderr,"mission has no decoded lightmaps\n"); return 1; }
     struct swat3_tex_cache tc;
     swat3_tex_cache_init(&tc, vfs);
+    swat3_tex_cache_use_map(&tc, sim->missions[m].map_name);
     uint64_t before = digest(sim);
     fprintf(stderr,"%s: models officer=%d suspect=%d civilian=%d\n", sim->missions[m].map_name,
             sim->has_gsm_officer, sim->has_gsm_suspect, sim->has_gsm_hostage);
@@ -90,7 +91,7 @@ int main(void)
       alarm(5);
       double start = now_ms();
       swat3_canvas_draw_scn(&c, &cam, &sim->scn,
-          (const struct swat3_submodel_xfm *)sim->sub_xfms, &tc);
+          sim->sub_xfms, sim->scn.nsubmodels, &tc);
       for (size_t n = 0; n < sim->nnpcs; n++) {
         const struct swat3_gsm *gm = sim->npcs[n].role == SWAT3_ROLE_OFFICER ? &sim->gsm_officer :
             sim->npcs[n].role == SWAT3_ROLE_HOSTAGE ? &sim->gsm_hostage : &sim->gsm_suspect;

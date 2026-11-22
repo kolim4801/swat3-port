@@ -10,10 +10,18 @@
 #include "fmt/fmt.h"
 #include "vfs/vfs.h"
 
+struct swat3_gpu_world;
+
 struct swat3_canvas {
   unsigned w, h;
   uint32_t *fb; /* w * h top-down 0xRRGGBBAA */
   float *zb;    /* w * h inverse-depth 1/z (0 = far clear) */
+  struct swat3_gpu_world *gpu_world; /* Borrowed by the main world canvas. */
+  uint64_t gpu_revision; /* Scene generation, or 0 when unknown. */
+  uint64_t scene_tick; /* Mission time for flowing world materials. */
+  const char *skybox_name; /* Optional skybox for this camera's cell. */
+  unsigned skybox_cell; /* One plus the compiled cell index, or zero if unknown. */
+  uint32_t *face_priority; /* Optional original face order for depth ties. */
 };
 
 int swat3_canvas_init(struct swat3_canvas *c, unsigned w, unsigned h);
@@ -30,31 +38,67 @@ struct swat3_camera {
   float flash_blind; /* 0..1 flashbang screen bloom */
 };
 
+struct swat3_camera_basis {
+  struct swat3_vec3 pos;
+  struct swat3_vec3 right, up, fwd;
+  float focal_x, focal_y;
+  float half_w, half_h;
+  int flashlight_on;
+};
+void swat3_camera_basis_init(const struct swat3_canvas *c, const struct swat3_camera *camera,
+                              struct swat3_camera_basis *basis);
+int swat3_bsp_face_drawable(const struct swat3_scn_poly *p);
+
 /* Texture cache backed by VFS */
 #define SWAT3_TEX_CACHE_MAX 1024
 struct swat3_tex_entry {
   char name[128]; /* Shell paths exceed 63 bytes; never truncate cache keys. */
   struct swat3_image img;
+  uint32_t hash;
   int loaded;
   int colorkey_mode;
+  uint8_t has_opaque_alpha, has_partial_alpha;
+  int scope;
+  char mission[32];
 };
+struct swat3_brush_material;
+struct swat3_decal_materials;
+struct swat3_sky_cache;
+struct swat3_translucent_scene;
+
 struct swat3_tex_cache {
   struct swat3_vfs *vfs;
   size_t count;
+  uint16_t slots[2 * SWAT3_TEX_CACHE_MAX]; /* One-based indexes into entries. */
   struct swat3_tex_entry entries[SWAT3_TEX_CACHE_MAX];
+  struct swat3_brush_material *brush_materials;
+  struct swat3_decal_materials *decal_materials;
+  struct swat3_sky_cache *sky_cache;
+  struct swat3_translucent_scene *translucent_scene;
+  const struct swat3_scn *brush_scene;
+  uint64_t brush_revision;
+  char active_map[32];
 };
 
 void swat3_tex_cache_init(struct swat3_tex_cache *tc, struct swat3_vfs *vfs);
 void swat3_tex_cache_free(struct swat3_tex_cache *tc);
+/* A different map retires its texture and material references before drawing.
+ * Re-entering the same map keeps textures cached, even with a new scene revision. */
+void swat3_tex_cache_use_map(struct swat3_tex_cache *tc, const char *map);
 const struct swat3_image *swat3_tex_cache_get(struct swat3_tex_cache *tc,
                                               const char *name,
                                               int colorkey_mode);
 
-/* Submodel dynamic transform (e.g. rotating Door around hinge_pos by yaw_deg) */
-struct swat3_submodel_xfm {
-  struct swat3_vec3 hinge;
-  float yaw_deg;
-};
+/* BSP materials use the active map's mount scope. */
+const struct swat3_image *swat3_tex_cache_get_world(struct swat3_tex_cache *tc, const char *name);
+const struct swat3_tex_entry *swat3_tex_cache_world_entry(struct swat3_tex_cache *tc, const char *name);
+/* Called for a drawable face with its resolved material, if available. */
+int swat3_bsp_face_writes_depth(const struct swat3_scn_poly *poly, const struct swat3_tex_entry *entry);
+
+/* Use an exact virtual path from the given mission archive, or the global VFS
+ * when mission is NULL. Missing images do not take a texture cache slot. */
+const struct swat3_image *swat3_tex_cache_get_asset(struct swat3_tex_cache *tc,
+                                         const char *mission, const char *path, int colorkey_mode);
 
 /* Low-level 3D convex polygon draw (used by SCN, GSM, and unit tests) */
 struct swat3_vtx3d {
@@ -68,11 +112,33 @@ void swat3_canvas_draw_poly3d(struct swat3_canvas *c,
                               const struct swat3_vtx3d *verts, int nverts,
                               const struct swat3_image *tex, int double_sided);
 
+/* World-space alpha/additive overlay. Tests depth without writing it. */
+void swat3_canvas_draw_decal(struct swat3_canvas *c, const struct swat3_camera *cam,
+                            const struct swat3_vtx3d verts[4], const struct swat3_image *tex,
+                            unsigned opacity, int additive);
+
+/* Diffuse U phase, wrapped to one repeat at a fixed simulation tick. */
+float swat3_world_flow_phase(const struct swat3_scn *scene, uint64_t tick);
+
 /* High-level 3D world & mesh rendering */
 void swat3_canvas_draw_scn(struct swat3_canvas *c,
                            const struct swat3_camera *cam,
                            const struct swat3_scn *scn,
                            const struct swat3_submodel_xfm *sub_xfms,
+                           size_t nsub_xfms,
+                           struct swat3_tex_cache *tc);
+/* Insert depth-writing objects between these passes when drawing a live view. */
+void swat3_canvas_draw_scn_opaque(struct swat3_canvas *c,
+                           const struct swat3_camera *cam,
+                           const struct swat3_scn *scn,
+                           const struct swat3_submodel_xfm *sub_xfms,
+                           size_t nsub_xfms,
+                           struct swat3_tex_cache *tc);
+void swat3_canvas_draw_scn_translucent(struct swat3_canvas *c,
+                           const struct swat3_camera *cam,
+                           const struct swat3_scn *scn,
+                           const struct swat3_submodel_xfm *sub_xfms,
+                           size_t nsub_xfms,
                            struct swat3_tex_cache *tc);
 
 typedef const char *(*swat3_gsm_tex_resolve_fn)(const char *base_tex,

@@ -96,6 +96,8 @@ struct swat3_bsp_node {
   uint16_t word_0c, word_0e;
 };
 
+#define SWAT3_SCN_SURFACE_REFLECTIVE 0x0040u
+
 struct swat3_scn_poly {
   char tex_name[32];
   float u_off, v_off;
@@ -107,8 +109,14 @@ struct swat3_scn_poly {
   uint16_t num_verts;
   uint32_t cell_id;
   uint8_t vcolor_rgba[4]; /* average/base vertex tint when vcolor styles > 0 */
-  uint8_t has_vcolor;
+  uint8_t has_vcolor, flowing;
   const uint8_t *lightmap_rgb; /* borrowed from scene lightmap_data; RGB8 */
+};
+
+/* Rigid scene brush transform around a world-space hinge. */
+struct swat3_submodel_xfm {
+  struct swat3_vec3 hinge;
+  float yaw_deg;
 };
 
 struct swat3_scn_submodel {
@@ -134,6 +142,13 @@ struct swat3_scn_entity {
   struct swat3_scn_kv *kv; /* view in file order */
 };
 
+struct swat3_scn_portal {
+  uint16_t cell_a, cell_b; /* Compiled cell indices, with cell_a < cell_b. */
+  struct swat3_vec3 normal, bmin, bmax;
+  struct swat3_vec3 aperture[4];
+  uint8_t has_aperture; /* Validated convex quad, ordered around the normal. */
+};
+
 struct swat3_scn {
   uint32_t npolys, nplanes, nverts, ncorners, nsubmodels, nentities, nnodes;
   struct swat3_bsp_node *nodes;
@@ -144,17 +159,23 @@ struct swat3_scn {
   uint32_t *indices;
   uint32_t *corner_rgba; /* per-corner 0xRRGGBBAA baked lightstyle color */
   struct swat3_scn_submodel *submodels;
+  struct swat3_scn_portal *compiled_portals; /* Owned, excludes reflected surfaces. */
+  size_t ncompiled_portals;
+  uint32_t ncompiled_cells;
+  const char **compiled_cell_skies; /* Owned index of borrowed names for multi-sky maps. */
   struct swat3_scn_entity *entities;
   struct swat3_scn_kv *entity_kv; /* owns the pairs and their string storage */
   size_t entity_bytes; /* allocated bytes for entities, pairs and strings */
   uint8_t *lightmap_data; /* owned tail storage; polygon views remain stable */
   size_t lightmap_bytes;
+  double texture_flow_rate; /* Diffuse U repeats per second. */
+  const char *skybox_name, *default_skybox_name; /* Borrowed SCN property text. */
   struct swat3_vec3 bmin, bmax;
 };
 
 int swat3_fmt_load_scn(const uint8_t *buf, size_t len, struct swat3_scn *out);
-/* Also decode and validate the world and brush BSP trees. The scene owns the
- * arrays. The geometry-only loader reports counts and leaves nodes NULL. */
+/* Also retain the validated world and brush BSP nodes. Both loaders decode
+ * the optional compiled portal table. The scene owns the returned arrays. */
 int swat3_fmt_load_scn_bsp(const uint8_t *buf, size_t len, struct swat3_scn *out);
 void swat3_fmt_free_scn(struct swat3_scn *scn);
 /* ASCII case-insensitive first match in file order. Returned strings live
@@ -204,6 +225,8 @@ struct swat3_gsm_grip {
   float axes[12]; /* three basis vectors, then origin; bone-local */
   uint16_t bone;
 };
+struct swat3_bone_name_index;
+
 struct swat3_gsm {
   char root_name[32];
   uint32_t nbones, npos, nuvs, ncorners, ntris, ntex;
@@ -214,6 +237,7 @@ struct swat3_gsm {
   char tex_names[64][64]; /* diffuse basenames indexed by material ID */
   struct swat3_vec3 bmin, bmax;
   struct swat3_bone *bones;
+  struct swat3_bone_name_index *bone_names;
   uint32_t nrigid;
   struct swat3_vec3 *local_pos;
   uint16_t *vertex_bone;

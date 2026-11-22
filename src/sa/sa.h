@@ -24,18 +24,38 @@ enum swat3_sa_event_kind {
   SWAT3_SA_RADIO
 };
 
-#define SWAT3_SA_MAX_CELLS   64
-#define SWAT3_SA_MAX_PORTALS 128
-#define SWAT3_SA_MAX_DOORS   64
+#define SWAT3_SA_MAX_CELLS   96
+#define SWAT3_SA_MAX_PORTALS 192
+#define SWAT3_SA_ROUTE_STATES (2 * SWAT3_SA_MAX_PORTALS + 1)
+/* The installed training map has 145 doors. Keep snapshots within 96 KiB. */
+#define SWAT3_SA_MAX_DOORS   160
 #define SWAT3_SA_MAX_VOICES  16
+#define SWAT3_SA_FLOOR_GRID_DIM  16
+#define SWAT3_SA_FLOOR_GRID_REFS 8192
+#define SWAT3_SA_SAMPLE_RATE 22050
+#define SWAT3_SA_MAX_ECHOES 3
+#define SWAT3_SA_ECHO_BUFFER (SWAT3_SA_SAMPLE_RATE * SWAT3_SA_MAX_ECHOES + 1)
+
+struct swat3_sa_echo {
+  uint16_t delay_frames;
+  uint8_t count;
+  float decay;
+};
 
 struct swat3_sa_cell {
   char name[32];
+  int cell_index;
   struct swat3_vec3 center;
   struct swat3_vec3 bmin, bmax;
   float light_level; /* 0.0 dark .. 1.0 bright */
   float noise_db;    /* ambient masking floor */
+  float quiet_noise_db;
+  uint64_t noise_disabled_by;
   float reverb;      /* 0.0 dry .. 0.85 large room */
+  const char *sound_environment; /* Borrowed from the scene. */
+  const char *skybox_name; /* Borrowed from the scene. */
+  uint8_t has_reverb_preset;
+  struct swat3_sa_echo echo;
 };
 
 struct swat3_sa_portal {
@@ -50,6 +70,7 @@ struct swat3_sa_hearing {
   float perceived_db;
   float lowpass_cutoff; /* 1.0 clear .. 0.12 heavily muffled */
   float reverb_mix;
+  struct swat3_sa_echo echo;
   int hops;
   struct swat3_vec3 arrival_dir; /* unit vector toward portal/source (SA-P07) */
 };
@@ -65,22 +86,65 @@ struct swat3_sa_voice {
   float lowpass_cutoff;
   float lp_state_l, lp_state_r;
   float reverb_send;
+  struct swat3_sa_echo echo;
+};
+
+struct swat3_sa_floor_ref {
+  uint16_t polygon;
+  float x0, z0, x1, z1;
+};
+
+struct swat3_sa_door_panel {
+  uint32_t model;
+  float row_lower[2], row_upper[2];
+  uint8_t rows;
 };
 
 struct swat3_sa_world {
+  uint64_t disarmed_devices;
   int ncells;
   struct swat3_sa_cell cells[SWAT3_SA_MAX_CELLS];
   int nportals;
   struct swat3_sa_portal portals[SWAT3_SA_MAX_PORTALS];
+  /* Each portal contributes one directed edge to each room's ordered list.
+   * One-based edge indices leave zero as the end-of-list marker. */
+  uint16_t first_portal_edge[SWAT3_SA_MAX_CELLS];
+  uint16_t last_portal_edge[SWAT3_SA_MAX_CELLS];
+  uint16_t next_portal_edge[2 * SWAT3_SA_MAX_PORTALS + 1];
+  /* Distance loss for pairs of portals that share a room, stored by pair. */
+  float portal_pair_loss[SWAT3_SA_MAX_PORTALS * (SWAT3_SA_MAX_PORTALS - 1) / 2];
+  /* Least possible remaining loss with fully open portals. */
+  float route_min_loss[SWAT3_SA_MAX_CELLS][SWAT3_SA_ROUTE_STATES];
+  uint8_t route_min_loss_valid;
   uint8_t door_tracked[SWAT3_SA_MAX_DOORS];
   float door_open[SWAT3_SA_MAX_DOORS];
+  /* Scene-order indices share the same door IDs as tracked openings. */
+  int nscene_doors;
+  struct swat3_sa_door_panel door_panels[SWAT3_SA_MAX_DOORS];
   struct swat3_sa_voice voices[SWAT3_SA_MAX_VOICES];
   float rev_buf[4096];
   size_t rev_pos;
+  float echo_buf[SWAT3_SA_ECHO_BUFFER];
+  size_t echo_pos;
+  int16_t index_to_slot[256];
+  uint8_t slot_lut_valid;
+  uint8_t floor_grid_valid;
+  uint8_t has_inferred_portals;
+  const struct swat3_scn *scene; /* Borrowed until this world is reset or rebuilt. */
+  uint32_t floor_scn_npolys;
+  const void *floor_scn_polys;
+  float floor_gx0, floor_gz0, floor_gx1, floor_gz1;
+  float floor_inv_dx, floor_inv_dz;
+  uint16_t floor_grid_off[SWAT3_SA_FLOOR_GRID_DIM * SWAT3_SA_FLOOR_GRID_DIM + 1];
+  struct swat3_sa_floor_ref floor_grid_refs[SWAT3_SA_FLOOR_GRID_REFS];
 };
 
 void swat3_sa_init(struct swat3_sa_world *sa);
 void swat3_sa_build_from_scn(struct swat3_sa_world *sa, const struct swat3_scn *scn);
+/* Apply valid SoundEnvironments rows in source order. Rooms without a
+ * matching preset retain the previous mix. */
+void swat3_sa_apply_sound_environments(struct swat3_sa_world *sa,
+                                       const struct swat3_dat_table *table);
 int swat3_sa_add_cell(struct swat3_sa_world *sa, const char *name,
                       struct swat3_vec3 bmin, struct swat3_vec3 bmax,
                       float light_level, float noise_db, float reverb);
@@ -90,6 +154,10 @@ void swat3_sa_set_door_open(struct swat3_sa_world *sa, int door_idx,
                             float open_fraction);
 
 int swat3_sa_cell_at(const struct swat3_sa_world *sa, struct swat3_vec3 pos);
+int swat3_sa_perception_cell_at(const struct swat3_sa_world *sa, struct swat3_vec3 pos);
+int swat3_sa_floor_cell_at(const struct swat3_sa_world *sa,
+                           const struct swat3_scn *scn,
+                           float x, float y_ref, float z);
 
 /* Evaluate acoustic propagation from src_pos to listener_pos (SA-P01..SA-P07). */
 void swat3_sa_propagate(const struct swat3_sa_world *sa,
@@ -103,6 +171,10 @@ void swat3_sa_propagate_adjusted(const struct swat3_sa_world *sa,
                                  struct swat3_vec3 source, struct swat3_vec3 listener,
                                  int same_squad_radio, float source_db_offset,
                                  struct swat3_sa_hearing *out);
+
+/* Test a segment against opaque surfaces and current door panels. */
+int swat3_sa_segment_clear(const struct swat3_sa_world *sa, const struct swat3_scn *scn,
+                            struct swat3_vec3 from, struct swat3_vec3 to);
 
 /* Evaluate AI sight with light-level, closed-door & flashlight awareness (SA-P08). */
 int swat3_sa_can_see(const struct swat3_sa_world *sa,
@@ -118,6 +190,13 @@ int swat3_sa_trigger_voice(struct swat3_sa_world *sa,
                            struct swat3_vec3 src_pos,
                            struct swat3_vec3 listener_pos,
                            float listener_yaw_rad);
+int swat3_sa_trigger_voice_in_world(struct swat3_sa_world *mixer,
+                                    const struct swat3_sa_world *acoustics,
+                                    const struct swat3_pcm *clip,
+                                    enum swat3_sa_event_kind kind,
+                                    struct swat3_vec3 src_pos,
+                                    struct swat3_vec3 listener_pos,
+                                    float listener_yaw_rad);
 void swat3_sa_mix_stereo(struct swat3_sa_world *sa, int16_t *out_lr,
                          size_t frames);
 

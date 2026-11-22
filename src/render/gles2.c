@@ -1,50 +1,65 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* GLES2 present path: SDL_Renderer explicitly forced to "opengles2"
- * (Mali-G31/Panfrost on VIM1S, Mesa on MSI Claw, llvmpipe offscreen on CI). */
+/* SDL accelerated presentation: GLES2 on Linux and Metal on macOS. */
 #include "render/backend.h"
 
 #include <SDL2/SDL.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "core/log.h"
 #include "core/lsan.h"
 
-struct gles2_state {
+struct stream_state {
   unsigned w, h;
   SDL_Renderer *ren;
   SDL_Texture *stream_tex;
+  int streamed_frame;
 };
 
-static int gles2_driver_index(void)
+static int stream_driver_index(const char *driver)
 {
   int n = SDL_GetNumRenderDrivers();
   for (int i = 0; i < n; i++) {
     SDL_RendererInfo info;
     if (SDL_GetRenderDriverInfo(i, &info) == 0 && info.name &&
-        SDL_strcasecmp(info.name, "opengles2") == 0)
+        SDL_strcasecmp(info.name, driver) == 0)
       return i;
   }
   return -1;
 }
 
-static int gles2_draw(void *v, const struct swat3_scene *s)
+/* The byte-swap builtin lets the compiler convert multiple canvas words
+ * to RGBA bytes at once. */
+static void copy_rgba_row(uint8_t *restrict dst, const uint32_t *restrict src, unsigned width)
 {
-  struct gles2_state *st = v;
+#if SDL_BYTEORDER == SDL_BIG_ENDIAN
+  memcpy(dst, src, (size_t)width * sizeof *src);
+#else
+  for (unsigned x = 0; x < width; x++) {
+    const uint32_t rgba = __builtin_bswap32(src[x]);
+    memcpy(dst + (size_t)x * sizeof rgba, &rgba, sizeof rgba);
+  }
+#endif
+}
+
+static int stream_draw(void *v, const struct swat3_scene *s)
+{
+  struct stream_state *st = v;
+  st->streamed_frame = 0;
   if (s->w != st->w || s->h != st->h) {
-    swat3_log(SWAT3_LOG_ERROR, "render/gles2",
+    swat3_log(SWAT3_LOG_ERROR, "render/stream",
               "scene %ux%u does not match target %ux%u", s->w, s->h, st->w,
               st->h);
     return -1;
   }
   if (s->fb) {
-    /* OpenGL ES 2.0 native GL_RGBA byte-order is SDL_PIXELFORMAT_ABGR8888
-     * on little-endian hosts ([R, G, B, A] in memory). */
+    /* Use RGBA bytes regardless of host integer endianness. */
     if (!st->stream_tex) {
       st->stream_tex = SDL_CreateTexture(
-          st->ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING,
+          st->ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING,
           (int)st->w, (int)st->h);
       if (!st->stream_tex) {
-        swat3_log(SWAT3_LOG_ERROR, "render/gles2",
+        swat3_log(SWAT3_LOG_ERROR, "render/stream",
                   "SDL_CreateTexture: %s", SDL_GetError());
         return -1;
       }
@@ -60,27 +75,22 @@ static int gles2_draw(void *v, const struct swat3_scene *s)
     void *dst_pixels = NULL;
     int pitch = 0;
     if (SDL_LockTexture(st->stream_tex, NULL, &dst_pixels, &pitch) != 0) {
-      swat3_log(SWAT3_LOG_ERROR, "render/gles2",
+      swat3_log(SWAT3_LOG_ERROR, "render/stream",
                 "SDL_LockTexture: %s", SDL_GetError());
       return -1;
     }
     for (unsigned y = 0; y < st->h; y++) {
       const uint32_t *src = s->fb + (size_t)y * st->w;
       uint8_t *dst = (uint8_t *)dst_pixels + (size_t)y * (size_t)pitch;
-      for (unsigned x = 0; x < st->w; x++) {
-        uint32_t px = src[x]; /* 0xRRGGBBAA */
-        dst[x * 4u + 0] = (uint8_t)((px >> 24) & 0xffu);
-        dst[x * 4u + 1] = (uint8_t)((px >> 16) & 0xffu);
-        dst[x * 4u + 2] = (uint8_t)((px >> 8)  & 0xffu);
-        dst[x * 4u + 3] = (uint8_t)(px & 0xffu);
-      }
+      copy_rgba_row(dst, src, st->w);
     }
     SDL_UnlockTexture(st->stream_tex);
     if (SDL_RenderCopy(st->ren, st->stream_tex, NULL, NULL) != 0) {
-      swat3_log(SWAT3_LOG_ERROR, "render/gles2",
+      swat3_log(SWAT3_LOG_ERROR, "render/stream",
                 "SDL_RenderCopy: %s", SDL_GetError());
       return -1;
     }
+    st->streamed_frame = 1;
     return 0;
   }
 
@@ -88,7 +98,7 @@ static int gles2_draw(void *v, const struct swat3_scene *s)
   if (SDL_SetRenderDrawColor(st->ren, s->clear.r, s->clear.g, s->clear.b,
                              s->clear.a) != 0 ||
       SDL_RenderClear(st->ren) != 0) {
-    swat3_log(SWAT3_LOG_ERROR, "render/gles2", "clear: %s", SDL_GetError());
+    swat3_log(SWAT3_LOG_ERROR, "render/stream", "clear: %s", SDL_GetError());
     return -1;
   }
   for (unsigned i = 0; i < s->nquads; i++) {
@@ -96,7 +106,7 @@ static int gles2_draw(void *v, const struct swat3_scene *s)
     SDL_Rect r = { q->x, q->y, (int)q->w, (int)q->h };
     if (SDL_SetRenderDrawColor(st->ren, q->c.r, q->c.g, q->c.b, q->c.a) != 0 ||
         SDL_RenderFillRect(st->ren, &r) != 0) {
-      swat3_log(SWAT3_LOG_ERROR, "render/gles2", "fill quad %u: %s", i,
+      swat3_log(SWAT3_LOG_ERROR, "render/stream", "fill quad %u: %s", i,
                 SDL_GetError());
       return -1;
     }
@@ -104,31 +114,52 @@ static int gles2_draw(void *v, const struct swat3_scene *s)
   return 0;
 }
 
-static int gles2_readback(void *v, uint32_t *px, size_t n)
+static int stream_readback(void *v, uint32_t *px, size_t n)
 {
-  struct gles2_state *st = v;
+  struct stream_state *st = v;
   if (n < (size_t)st->w * st->h)
     return -1;
   SDL_Rect rect = { 0, 0, (int)st->w, (int)st->h };
-  if (SDL_RenderReadPixels(st->ren, &rect, SDL_PIXELFORMAT_RGBA8888, px,
-                           (int)(st->w * sizeof(uint32_t))) != 0) {
-    swat3_log(SWAT3_LOG_ERROR, "render/gles2", "SDL_RenderReadPixels: %s",
-              SDL_GetError());
+  int output_w, output_h;
+  if (SDL_GetRendererOutputSize(st->ren, &output_w, &output_h) != 0)
     return -1;
+
+  SDL_Texture *capture = NULL;
+  SDL_Texture *previous = SDL_GetRenderTarget(st->ren);
+  int result = 0;
+  if (st->streamed_frame && (output_w != rect.w || output_h != rect.h)) {
+    /* Present scales to the window. Capture at the original scene resolution
+     * so output scaling and fullscreen never crop or resample the image. */
+    capture = SDL_CreateTexture(st->ren, SDL_PIXELFORMAT_ABGR8888,
+                                SDL_TEXTUREACCESS_TARGET, rect.w, rect.h);
+    if (!capture || SDL_SetRenderTarget(st->ren, capture) != 0 ||
+        SDL_RenderCopy(st->ren, st->stream_tex, NULL, NULL) != 0)
+      result = -1;
   }
-  return 0;
+
+  if (result == 0)
+    result = SDL_RenderReadPixels(st->ren, &rect, SDL_PIXELFORMAT_RGBA8888,
+                                 px, (int)(st->w * sizeof *px));
+  if (result != 0)
+    swat3_log(SWAT3_LOG_ERROR, "render/stream", "frame readback: %s", SDL_GetError());
+  if (capture) {
+    if (SDL_SetRenderTarget(st->ren, previous) != 0)
+      result = -1;
+    SDL_DestroyTexture(capture);
+  }
+  return result;
 }
 
-static int gles2_present(void *v)
+static int stream_present(void *v)
 {
-  struct gles2_state *st = v;
+  struct stream_state *st = v;
   SDL_RenderPresent(st->ren);
   return 0;
 }
 
-static void *gles2_teardown(void *v)
+static void *stream_teardown(void *v)
 {
-  struct gles2_state *st = v;
+  struct stream_state *st = v;
   if (!st)
     return NULL;
   if (st->stream_tex)
@@ -139,17 +170,17 @@ static void *gles2_teardown(void *v)
 }
 
 const struct swat3_backend_ops swat3_gles2_ops = {
-  "gles2", gles2_draw, gles2_readback, gles2_present, gles2_teardown
+  "gles2", stream_draw, stream_readback, stream_present, stream_teardown
 };
 
-void *swat3_gles2_create(void *sdl_window, unsigned w, unsigned h)
+static void *stream_create(void *sdl_window, unsigned w, unsigned h, const char *driver)
 {
   if (!sdl_window)
     return NULL;
-  int idx = gles2_driver_index();
+  int idx = stream_driver_index(driver);
   if (idx < 0) {
-    swat3_log(SWAT3_LOG_WARN, "render/gles2",
-              "SDL build has no opengles2 render driver");
+    swat3_log(SWAT3_LOG_WARN, "render/stream",
+              "SDL build has no %s render driver", driver);
     return NULL;
   }
   SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
@@ -159,11 +190,11 @@ void *swat3_gles2_create(void *sdl_window, unsigned w, unsigned h)
     ren = SDL_CreateRenderer((SDL_Window *)sdl_window, idx, 0);
   swat3_lsan_external_end();
   if (!ren) {
-    swat3_log(SWAT3_LOG_WARN, "render/gles2",
-              "opengles2 renderer unavailable: %s", SDL_GetError());
+    swat3_log(SWAT3_LOG_WARN, "render/stream",
+              "%s renderer unavailable: %s", driver, SDL_GetError());
     return NULL;
   }
-  struct gles2_state *st = calloc(1, sizeof *st);
+  struct stream_state *st = calloc(1, sizeof *st);
   if (!st) {
     swat3_lsan_external_begin();
     SDL_DestroyRenderer(ren);
@@ -175,3 +206,19 @@ void *swat3_gles2_create(void *sdl_window, unsigned w, unsigned h)
   st->ren = ren;
   return st;
 }
+
+void *swat3_gles2_create(void *sdl_window, unsigned w, unsigned h)
+{
+  return stream_create(sdl_window, w, h, "opengles2");
+}
+
+#if defined(__APPLE__)
+const struct swat3_backend_ops swat3_metal_ops = {
+  "metal", stream_draw, stream_readback, stream_present, stream_teardown
+};
+
+void *swat3_metal_create(void *sdl_window, unsigned w, unsigned h)
+{
+  return stream_create(sdl_window, w, h, "metal");
+}
+#endif

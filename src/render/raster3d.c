@@ -3,12 +3,58 @@
  * VFS texture cache, 2D Shell/HUD blitter + 8x8 ASCII font, and PNG writer. */
 #define _POSIX_C_SOURCE 200809L
 #include "render/raster3d.h"
+#include "render/decals.h"
+#include "render/gpu_world.h"
+#include "render/sky.h"
+#include "core/loop.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+struct translucent_face {
+  const struct swat3_scn_poly *poly;
+  const struct swat3_image *texture;
+  struct swat3_vec3 center;
+  float radius;
+  uint32_t model; /* Zero for the world model, otherwise one-based. */
+};
+
+struct translucent_draw {
+  const struct translucent_face *face;
+  float depth;
+};
+
+struct translucent_view {
+  struct swat3_camera camera;
+  struct swat3_submodel_xfm *transforms;
+  uint32_t *pixels;
+  float *depth;
+  size_t pixel_capacity, transform_capacity, transform_count;
+  unsigned w, h;
+  float phase;
+  int animated, valid;
+};
+
+struct swat3_translucent_scene {
+  struct translucent_view view;
+  const struct swat3_scn *scene;
+  uint64_t revision;
+  struct translucent_face *faces;
+  struct translucent_draw *visible;
+  size_t count, capacity, visible_capacity;
+};
+
+static void free_translucent_scene(struct swat3_translucent_scene *cache)
+{
+  free(cache->faces);
+  free(cache->visible);
+  free(cache->view.pixels);
+  free(cache->view.depth);
+  free(cache->view.transforms);
+}
 
 static char r_lo(char c)
 {
@@ -63,6 +109,7 @@ void swat3_canvas_free(struct swat3_canvas *c)
     return;
   free(c->fb);
   free(c->zb);
+  free(c->face_priority);
   memset(c, 0, sizeof *c);
 }
 
@@ -78,6 +125,11 @@ void swat3_canvas_clear(struct swat3_canvas *c, uint32_t rgba)
 }
 
 /* ---- Texture cache ------------------------------------------------------ */
+
+_Static_assert((SWAT3_TEX_CACHE_MAX & (SWAT3_TEX_CACHE_MAX - 1)) == 0,
+               "Texture cache index requires a power of two");
+_Static_assert(SWAT3_TEX_CACHE_MAX <= UINT16_MAX, "Texture cache entries must fit the index");
+
 
 void swat3_tex_cache_init(struct swat3_tex_cache *tc, struct swat3_vfs *vfs)
 {
@@ -95,7 +147,30 @@ void swat3_tex_cache_free(struct swat3_tex_cache *tc)
     if (tc->entries[i].loaded)
       swat3_fmt_free_image(&tc->entries[i].img);
   }
+  free(tc->brush_materials);
+  swat3_decal_materials_free(tc->decal_materials);
+  swat3_sky_cache_free(tc->sky_cache);
+  if (tc->translucent_scene) {
+    free_translucent_scene(tc->translucent_scene);
+    free(tc->translucent_scene);
+  }
   memset(tc, 0, sizeof *tc);
+}
+
+void swat3_tex_cache_use_map(struct swat3_tex_cache *tc, const char *map)
+{
+  if (!tc || !map || !*map || r_ieq(tc->active_map, map))
+    return;
+  const size_t len = strlen(map);
+  if (len >= sizeof tc->active_map)
+    return;
+
+  char active_map[sizeof tc->active_map];
+  memcpy(active_map, map, len + 1);
+  struct swat3_vfs *vfs = tc->vfs;
+  swat3_tex_cache_free(tc);
+  tc->vfs = vfs;
+  memcpy(tc->active_map, active_map, len + 1);
 }
 
 static void make_fallback_tex(const char *name, struct swat3_image *out)
@@ -126,61 +201,124 @@ static void make_fallback_tex(const char *name, struct swat3_image *out)
   }
 }
 
-const struct swat3_image *swat3_tex_cache_get(struct swat3_tex_cache *tc,
-                                              const char *name,
-                                              int colorkey_mode)
+enum texture_scope { TEXTURE_UNSCOPED, TEXTURE_EXACT, TEXTURE_WORLD };
+
+static const struct swat3_tex_entry *get_texture(struct swat3_tex_cache *tc, const char *name,
+                            int colorkey_mode, enum texture_scope scope, const char *mission)
 {
-  if (!tc || !name || !*name)
+  if (!tc || !name || !*name || (mission && strlen(mission) >= sizeof tc->entries[0].mission))
     return NULL;
-  if (strlen(name) >= sizeof tc->entries[0].name)
-    return NULL;
-  for (size_t i = 0; i < tc->count; i++) {
-    if (r_ieq(tc->entries[i].name, name) && tc->entries[i].colorkey_mode == colorkey_mode)
-      return tc->entries[i].loaded ? &tc->entries[i].img : NULL;
+
+  uint32_t hash = 2166136261u ^ (uint32_t)colorkey_mode ^ ((uint32_t)scope * 0x95afb65eu);
+  if (mission)
+    for (const char *p = mission; *p; p++)
+      hash = (hash ^ (uint8_t)r_lo(*p)) * 16777619u;
+  size_t length = 0;
+  while (name[length]) {
+    if (length + 1 == sizeof tc->entries[0].name)
+      return NULL;
+    hash = (hash ^ (uint8_t)r_lo(name[length])) * 16777619u;
+    length++;
+  }
+
+  const size_t slot_mask = 2 * SWAT3_TEX_CACHE_MAX - 1;
+  size_t slot = hash & slot_mask;
+  while (tc->slots[slot]) {
+    const struct swat3_tex_entry *hit = &tc->entries[tc->slots[slot] - 1];
+    if (hit->hash == hash && hit->colorkey_mode == colorkey_mode && hit->scope == (int)scope &&
+        r_ieq(hit->name, name) && r_ieq(hit->mission, mission ? mission : ""))
+      return hit->loaded ? hit : NULL;
+    slot = (slot + 1) & slot_mask;
   }
   if (tc->count >= SWAT3_TEX_CACHE_MAX)
     return NULL;
 
-  struct swat3_tex_entry *e = &tc->entries[tc->count++];
-  snprintf(e->name, sizeof e->name, "%s", name);
-  e->loaded = 0;
-  e->colorkey_mode = colorkey_mode;
-
+  struct swat3_image image = {0};
+  const int has_path = strchr(name, '/') || strchr(name, '\\');
   if (tc->vfs) {
     uint8_t *buf = NULL;
     size_t len = 0;
     int ok = -1;
-    if (strchr(name, '/') || strchr(name, '\\'))
+    if (scope == TEXTURE_WORLD)
+      ok = swat3_vfs_slurp_world_texture(tc->vfs, mission, name, &buf, &len);
+    else if (mission)
+      ok = swat3_vfs_slurp_mission(tc->vfs, mission, name, &buf, &len);
+    else if (scope == TEXTURE_EXACT || has_path)
       ok = swat3_vfs_slurp(tc->vfs, name, &buf, &len);
-    if (ok != 0)
+    if (ok != 0 && scope == TEXTURE_UNSCOPED)
       ok = swat3_vfs_slurp_basename(tc->vfs, name, &buf, &len);
     if (ok == 0 && buf) {
-      if (swat3_fmt_load_image(buf, len, colorkey_mode, &e->img) == 0)
-        e->loaded = 1;
+      (void)swat3_fmt_load_image(buf, len, colorkey_mode, &image);
       free(buf);
     }
   }
-  if (!e->loaded && !strchr(name, '/') && !strchr(name, '\\')) {
-    make_fallback_tex(name, &e->img);
-    if (e->img.px)
-      e->loaded = 1;
+  const int decoded = image.px != NULL;
+  if (!image.px && scope == TEXTURE_EXACT)
+    return NULL;
+  if (!image.px && !has_path)
+    make_fallback_tex(name, &image);
+
+  struct swat3_tex_entry *e = &tc->entries[tc->count++];
+  tc->slots[slot] = (uint16_t)tc->count;
+  e->hash = hash;
+  memcpy(e->name, name, length + 1);
+  if (mission)
+    memcpy(e->mission, mission, strlen(mission) + 1);
+  e->scope = scope;
+  e->img = image;
+  e->loaded = image.px != NULL;
+  e->colorkey_mode = colorkey_mode;
+  if (decoded && colorkey_mode && scope != TEXTURE_EXACT) {
+    const size_t count = (size_t)image.w * image.h;
+    for (size_t i = 0; i < count; i++) {
+      const unsigned alpha = image.px[i] & 255u;
+      e->has_opaque_alpha |= alpha == 255u;
+      e->has_partial_alpha |= alpha >= 16u && alpha < 255u;
+      if (e->has_opaque_alpha && e->has_partial_alpha)
+        break;
+    }
+  } else {
+    e->has_opaque_alpha = e->loaded;
   }
-  return e->loaded ? &e->img : NULL;
+  return e->loaded ? e : NULL;
+}
+
+static const struct swat3_image *entry_image(const struct swat3_tex_entry *entry)
+{
+  return entry ? &entry->img : NULL;
+}
+
+const struct swat3_tex_entry *swat3_tex_cache_world_entry(struct swat3_tex_cache *tc, const char *name)
+{
+  if (tc && tc->active_map[0])
+    return get_texture(tc, name, 1, TEXTURE_WORLD, tc->active_map);
+  return get_texture(tc, name, 1, TEXTURE_UNSCOPED, NULL);
+}
+
+const struct swat3_image *swat3_tex_cache_get(struct swat3_tex_cache *tc,
+                                             const char *name, int colorkey_mode)
+{
+  return entry_image(get_texture(tc, name, colorkey_mode, TEXTURE_UNSCOPED, NULL));
+}
+
+const struct swat3_image *swat3_tex_cache_get_world(struct swat3_tex_cache *tc, const char *name)
+{
+  return entry_image(swat3_tex_cache_world_entry(tc, name));
+}
+
+const struct swat3_image *swat3_tex_cache_get_asset(struct swat3_tex_cache *tc,
+                                     const char *mission, const char *path, int colorkey_mode)
+{
+  return entry_image(get_texture(tc, path, colorkey_mode, TEXTURE_EXACT, mission));
 }
 
 /* ---- 3D Camera & Perspective-Correct Span Rasterizer -------------------- */
 
-struct cam_basis {
-  struct swat3_vec3 pos;
-  struct swat3_vec3 right, up, fwd;
-  float focal_x, focal_y;
-  float half_w, half_h;
-  int flashlight_on;
-};
+static const float camera_near = 2.5f;
 
-static void build_cam_basis(const struct swat3_canvas *c,
+void swat3_camera_basis_init(const struct swat3_canvas *c,
                             const struct swat3_camera *cam,
-                            struct cam_basis *b)
+                            struct swat3_camera_basis *b)
 {
   b->pos = cam->pos;
   float cy = cosf(cam->yaw_rad), sy = sinf(cam->yaw_rad);
@@ -236,38 +374,70 @@ struct pvtx {
   float rz, gz, bz;
 };
 
-static void sample_lightmap(const struct swat3_scn_poly *p, float u, float v,
-                            float *r, float *g, float *b)
+struct lightmap_cell {
+  size_t index;
+  float top[3], bottom[3], top_span[3], bottom_span[3];
+};
+
+static void sample_lightmap(const struct swat3_scn_poly *p, struct lightmap_cell *cell,
+                           float u, float v, float *r, float *g, float *b)
 {
   float x = (u * p->tex_w - p->u_off) * (1.f / 16.f) - 0.5f;
   float y = (v * p->tex_h - p->v_off) * (1.f / 16.f) - 0.5f;
   /* Clamp before integer conversion, including overflow from hostile UVs. */
-  float xmax = (float)p->lmap_w - 1, ymax = (float)p->lmap_h - 1;
+  const float xmax = (float)p->lmap_w - 1, ymax = (float)p->lmap_h - 1;
   if (!(x > 0)) x = 0; else if (x > xmax) x = xmax;
   if (!(y > 0)) y = 0; else if (y > ymax) y = ymax;
-  unsigned ix = (unsigned)x, iy = (unsigned)y;
-  unsigned jx = ix + 1 < p->lmap_w ? ix + 1 : ix;
-  unsigned jy = iy + 1 < p->lmap_h ? iy + 1 : iy;
-  float fx = x - ix, fy = y - iy, rgb[3];
-  const uint8_t *a = p->lightmap_rgb + ((size_t)iy * p->lmap_w + ix) * 3;
-  const uint8_t *c = p->lightmap_rgb + ((size_t)jy * p->lmap_w + ix) * 3;
-  const uint8_t *d = p->lightmap_rgb + ((size_t)iy * p->lmap_w + jx) * 3;
-  const uint8_t *e = p->lightmap_rgb + ((size_t)jy * p->lmap_w + jx) * 3;
+  const unsigned ix = (unsigned)x, iy = (unsigned)y;
+  const size_t index = (size_t)iy * p->lmap_w + ix;
+  if (cell->index != index) {
+    const size_t vertical = iy + 1 < p->lmap_h ? p->lmap_w : 0;
+    const size_t horizontal = ix + 1 < p->lmap_w ? 3 : 0;
+    const uint8_t *top = p->lightmap_rgb + index * 3;
+    const uint8_t *bottom = top + vertical * 3;
+    cell->index = index;
+    for (unsigned k = 0; k < 3; k++) {
+      cell->top[k] = top[k];
+      cell->bottom[k] = bottom[k];
+      cell->top_span[k] = top[k + horizontal] - top[k];
+      cell->bottom_span[k] = bottom[k + horizontal] - bottom[k];
+    }
+  }
+  const float fx = x - ix, fy = y - iy;
+  float rgb[3];
   for (unsigned k = 0; k < 3; k++) {
-    float top = a[k] + (d[k] - a[k]) * fx;
-    float bottom = c[k] + (e[k] - c[k]) * fx;
+    const float top = cell->top[k] + cell->top_span[k] * fx;
+    const float bottom = cell->bottom[k] + cell->bottom_span[k] * fx;
     rgb[k] = top + (bottom - top) * fy;
   }
   *r = rgb[0]; *g = rgb[1]; *b = rgb[2];
 }
 
+enum {
+  DECAL_ADDITIVE = 1u << 8,
+  BSP_OPAQUE_TEXELS = 1u << 9,
+  BSP_BLEND_TEXELS = 1u << 10
+};
+
+static uint32_t blend_px(uint32_t dst, uint32_t src);
+
+static uint32_t add_decal_px(uint32_t dst, unsigned r, unsigned g, unsigned b, unsigned a)
+{
+  r = (dst >> 24) + r * a / 255u;
+  g = ((dst >> 16) & 255u) + g * a / 255u;
+  b = ((dst >> 8) & 255u) + b * a / 255u;
+  return ((r > 255u ? 255u : r) << 24) | ((g > 255u ? 255u : g) << 16) |
+         ((b > 255u ? 255u : b) << 8) | 255u;
+}
+
 static void raster_tri_projected(struct swat3_canvas *c,
-                                 const struct cam_basis *cb,
+                                 const struct swat3_camera_basis *cb,
                                  const struct pvtx *v0,
                                  const struct pvtx *v1,
                                  const struct pvtx *v2,
                                  const struct swat3_image *tex,
-                                 const struct swat3_scn_poly *lightmap)
+                                 const struct swat3_scn_poly *lightmap,
+                                 uint32_t face, unsigned overlay, float flow_u)
 {
   /* Sort vertices by sy ascending: a.sy <= b.sy <= d.sy */
   const struct pvtx *a = v0, *b = v1, *d = v2, *tmp;
@@ -286,10 +456,14 @@ static void raster_tri_projected(struct swat3_canvas *c,
   if (y_start > y_end)
     return;
 
+  const unsigned opacity = overlay & 255u;
+  const unsigned min_alpha = opacity && !(overlay & BSP_BLEND_TEXELS) ? 1u : 16u;
+
   float fl_rad2 = (cb->half_h * 0.44f) * (cb->half_h * 0.44f);
   int tw = tex ? (int)tex->w : 0;
   int th = tex ? (int)tex->h : 0;
   const uint32_t *tpx = tex ? tex->px : NULL;
+  struct lightmap_cell light = {.index = SIZE_MAX};
 
   for (int y = y_start; y <= y_end; y++) {
     float py = (float)y + 0.5f;
@@ -358,6 +532,7 @@ static void raster_tri_projected(struct swat3_canvas *c,
 
     uint32_t *fb_row = c->fb + (size_t)y * c->w;
     float *zb_row = c->zb + (size_t)y * c->w;
+    uint32_t *priority = face == UINT32_MAX ? NULL : c->face_priority + (size_t)y * c->w;
     float dy_c = py - cb->half_h;
     float dy2 = dy_c * dy_c;
 
@@ -386,13 +561,15 @@ static void raster_tri_projected(struct swat3_canvas *c,
       float u = u0, v = v0_c, r = r0, g = g0, b_col = b0;
       for (int k = 0; k < chunk; k++) {
         int x = base + k;
-        if (cur_iz > zb_row[x]) {
+        if (cur_iz > zb_row[x] ||
+            (priority && cur_iz == zb_row[x] && cur_iz > 0.f && face < priority[x])) {
           uint32_t tr = 255u, tg = 255u, tb_c = 255u, ta_c = 255u;
           if (tpx && tw > 0 && th > 0) {
             if (!isfinite(u) || !isfinite(v))
               goto skip_px;
             /* Reduce before conversion: very large UVs must not overflow int. */
-            float wu = u - floorf(u), wv = v - floorf(v);
+            const float diffuse_u = u + flow_u;
+            float wu = diffuse_u - floorf(diffuse_u), wv = v - floorf(v);
             int tx = (int)(wu * (float)tw);
             int ty = (int)(wv * (float)th);
             if (tx >= tw) tx = 0;
@@ -401,17 +578,23 @@ static void raster_tri_projected(struct swat3_canvas *c,
             if (ty < 0) ty += th;
             uint32_t texel = tpx[ty * tw + tx];
             ta_c = texel & 0xffu;
-            if (ta_c < 16u)
+            if (ta_c < min_alpha || ((overlay & BSP_OPAQUE_TEXELS) && ta_c < 255u))
               goto skip_px;
             tr = (texel >> 24) & 0xffu;
             tg = (texel >> 16) & 0xffu;
             tb_c = (texel >> 8) & 0xffu;
           }
-          zb_row[x] = cur_iz;
+          if ((overlay & BSP_BLEND_TEXELS) && opacity == 255u && ta_c == 255u)
+            goto skip_px;
+          if (!opacity) {
+            zb_row[x] = cur_iz;
+            if (priority)
+              priority[x] = face;
+          }
 
           float lr = r, lg = g, lb = b_col;
           if (lightmap)
-            sample_lightmap(lightmap, u, v, &lr, &lg, &lb);
+            sample_lightmap(lightmap, &light, u, v, &lr, &lg, &lb);
           if (cb->flashlight_on) {
             float dx_c = ((float)x + 0.5f) - cb->half_w;
             float r2 = dx_c * dx_c + dy2;
@@ -435,8 +618,14 @@ static void raster_tri_projected(struct swat3_canvas *c,
           if (fr < 0) fr = 0; else if (fr > 255) fr = 255;
           if (fg < 0) fg = 0; else if (fg > 255) fg = 255;
           if (fb < 0) fb = 0; else if (fb > 255) fb = 255;
-          fb_row[x] = ((uint32_t)fr << 24) | ((uint32_t)fg << 16) |
-                      ((uint32_t)fb << 8) | 0xffu;
+          const uint32_t rgb = ((uint32_t)fr << 24) | ((uint32_t)fg << 16) | ((uint32_t)fb << 8);
+          if (!opacity) {
+            fb_row[x] = rgb | 255u;
+          } else {
+            const unsigned alpha = (ta_c * opacity + 127u) / 255u;
+            fb_row[x] = overlay & DECAL_ADDITIVE ? add_decal_px(fb_row[x], (unsigned)fr, (unsigned)fg, (unsigned)fb, alpha)
+                                      : blend_px(fb_row[x], rgb | alpha);
+          }
         }
       skip_px:
         cur_iz += d_invz;
@@ -449,57 +638,137 @@ static void raster_tri_projected(struct swat3_canvas *c,
   }
 }
 
-static void draw_cam_poly(struct swat3_canvas *c, const struct cam_basis *cb,
+enum {
+  DEPTH_TILE_SIZE = 16,
+  DEPTH_ORDER_MIN_FACES = 256,
+  BRUSH_DEPTH_MIN_MODELS = 96,
+  BRUSH_OVERLAP_MAX_MODELS = 8,
+  BRUSH_DEPTH_MAX_TILES = 512
+};
+
+struct depth_tiles {
+  unsigned columns, rows;
+  float *min_z;
+};
+
+static void snapshot_tile_depth(const struct swat3_canvas *c, struct depth_tiles *tiles)
+{
+  for (unsigned ty = 0; ty < tiles->rows; ty++) {
+    unsigned y0 = ty * DEPTH_TILE_SIZE;
+    unsigned y1 = y0 + DEPTH_TILE_SIZE < c->h ? y0 + DEPTH_TILE_SIZE : c->h;
+    for (unsigned tx = 0; tx < tiles->columns; tx++) {
+      unsigned x0 = tx * DEPTH_TILE_SIZE;
+      unsigned x1 = x0 + DEPTH_TILE_SIZE < c->w ? x0 + DEPTH_TILE_SIZE : c->w;
+      float min_z = c->zb[(size_t)y0 * c->w + x0];
+      for (unsigned y = y0; min_z > 0.f && y < y1; y++) {
+        const float *depth = c->zb + (size_t)y * c->w;
+        for (unsigned x = x0; x < x1; x++) {
+          if (depth[x] < min_z)
+            min_z = depth[x];
+        }
+      }
+      tiles->min_z[(size_t)ty * tiles->columns + tx] = min_z;
+    }
+  }
+}
+
+static int behind_depth_tiles(const struct swat3_canvas *c, const struct depth_tiles *tiles,
+                              const struct pvtx *polygon, int count)
+{
+  float xmin = polygon[0].sx, xmax = xmin;
+  float ymin = polygon[0].sy, ymax = ymin;
+  float near = polygon[0].inv_z;
+  for (int i = 1; i < count; i++) {
+    const struct pvtx *p = &polygon[i];
+    xmin = fminf(xmin, p->sx);
+    xmax = fmaxf(xmax, p->sx);
+    ymin = fminf(ymin, p->sy);
+    ymax = fmaxf(ymax, p->sy);
+    near = fmaxf(near, p->inv_z);
+  }
+  /* Perspective inverse depth is affine on the screen. Leave room for
+   * interpolation rounding even across the widest supported canvas. */
+  near = near * 1.001f + 1e-7f;
+  unsigned left = (unsigned)xmin / DEPTH_TILE_SIZE;
+  unsigned right = (unsigned)fminf(xmax, (float)c->w - 1.f) / DEPTH_TILE_SIZE;
+  unsigned top = (unsigned)ymin / DEPTH_TILE_SIZE;
+  unsigned bottom = (unsigned)fminf(ymax, (float)c->h - 1.f) / DEPTH_TILE_SIZE;
+  for (unsigned y = top; y <= bottom; y++)
+    for (unsigned x = left; x <= right; x++)
+      if (tiles->min_z[(size_t)y * tiles->columns + x] <= near)
+        return 0;
+  return 1;
+}
+
+static void draw_cam_poly(struct swat3_canvas *c, const struct swat3_camera_basis *cb,
                           const struct cvtx *in_v, int nv,
                           const struct swat3_image *tex,
-                          const struct swat3_scn_poly *lightmap)
+                          const struct swat3_scn_poly *lightmap, uint32_t face,
+                          const struct depth_tiles *tiles, unsigned overlay, float flow_u)
 {
   if (nv < 3 || nv > 28)
     return;
   /* Clip in camera space, including the four viewport planes. Clamping each
    * projected vertex separately distorts geometry and texture interpolation.
    * Reject non-finite input before any float-to-int conversion in scan setup. */
-  struct cvtx work[2][40];
+  const double planes[5][4] = {
+    {0, 0, 1, -camera_near},
+    {cb->focal_x, 0, cb->half_w, 0},
+    {-cb->focal_x, 0, cb->half_w, 0},
+    {0, cb->focal_y, cb->half_h, 0},
+    {0, -cb->focal_y, cb->half_h, 0}
+  };
+  unsigned outside_all = (1u << 5) - 1;
+  unsigned outside_any = 0;
   for (int i = 0; i < nv; i++) {
     const struct cvtx *v = &in_v[i];
     if (!isfinite(v->cx) || !isfinite(v->cy) || !isfinite(v->cz) ||
         !isfinite(v->u) || !isfinite(v->v) || !isfinite(v->r) ||
         !isfinite(v->g) || !isfinite(v->b))
       return;
-    work[0][i] = *v;
-  }
-  const double planes[5][4] = {
-    {0, 0, 1, -2.5},
-    {cb->focal_x, 0, cb->half_w, 0},
-    {-cb->focal_x, 0, cb->half_w, 0},
-    {0, cb->focal_y, cb->half_h, 0},
-    {0, -cb->focal_y, cb->half_h, 0}
-  };
-  int nc = nv, src = 0;
-  for (int p = 0; p < 5; p++, src ^= 1) {
-    int count = 0;
-    for (int i = 0; i < nc; i++) {
-      const struct cvtx *a = &work[src][i], *b = &work[src][(i + 1) % nc];
-      double da = planes[p][0]*a->cx + planes[p][1]*a->cy + planes[p][2]*a->cz + planes[p][3];
-      double db = planes[p][0]*b->cx + planes[p][1]*b->cy + planes[p][2]*b->cz + planes[p][3];
-      if (da >= 0) {
-        if (count == 40) return;
-        work[src ^ 1][count++] = *a;
-      }
-      if ((da >= 0) != (db >= 0)) {
-        if (count == 40) return;
-        double t = da / (da - db);
-        struct cvtx *m = &work[src ^ 1][count++];
-#define INTERP(field) m->field = (float)((1.0 - t)*a->field + t*b->field)
-        INTERP(cx); INTERP(cy); INTERP(cz); INTERP(u); INTERP(v);
-        INTERP(r); INTERP(g); INTERP(b);
-#undef INTERP
-      }
+    unsigned mask = 0;
+    for (unsigned p = 0; p < 5; p++) {
+      const double distance = planes[p][0]*v->cx + planes[p][1]*v->cy + planes[p][2]*v->cz + planes[p][3];
+      if (distance < 0)
+        mask |= 1u << p;
     }
-    nc = count;
-    if (nc < 3) return;
+    outside_all &= mask;
+    outside_any |= mask;
   }
-  const struct cvtx *clp = work[src];
+  if (outside_all)
+    return;
+
+  struct cvtx work[2][40];
+  const struct cvtx *clp = in_v;
+  int nc = nv;
+  if (outside_any) {
+    memcpy(work[0], in_v, (size_t)nv * sizeof *in_v);
+    int src = 0;
+    for (int p = 0; p < 5; p++, src ^= 1) {
+      int count = 0;
+      for (int i = 0; i < nc; i++) {
+        const struct cvtx *a = &work[src][i], *b = &work[src][i + 1 < nc ? i + 1 : 0];
+        double da = planes[p][0]*a->cx + planes[p][1]*a->cy + planes[p][2]*a->cz + planes[p][3];
+        double db = planes[p][0]*b->cx + planes[p][1]*b->cy + planes[p][2]*b->cz + planes[p][3];
+        if (da >= 0) {
+          if (count == 40) return;
+          work[src ^ 1][count++] = *a;
+        }
+        if ((da >= 0) != (db >= 0)) {
+          if (count == 40) return;
+          double t = da / (da - db);
+          struct cvtx *m = &work[src ^ 1][count++];
+#define INTERP(field) m->field = (float)((1.0 - t)*a->field + t*b->field)
+          INTERP(cx); INTERP(cy); INTERP(cz); INTERP(u); INTERP(v);
+          INTERP(r); INTERP(g); INTERP(b);
+#undef INTERP
+        }
+      }
+      nc = count;
+      if (nc < 3) return;
+    }
+    clp = work[src];
+  }
   struct pvtx pv[40];
   for (int i = 0; i < nc; i++) {
     float iz = 1.0f / clp[i].cz;
@@ -516,20 +785,20 @@ static void draw_cam_poly(struct swat3_canvas *c, const struct cam_basis *cb,
     pv[i].gz = clp[i].g * iz;
     pv[i].bz = clp[i].b * iz;
   }
+  if (tiles && behind_depth_tiles(c, tiles, pv, nc))
+    return;
   for (int i = 1; i + 1 < nc; i++)
-    raster_tri_projected(c, cb, &pv[0], &pv[i], &pv[i + 1], tex, lightmap);
+    raster_tri_projected(c, cb, &pv[0], &pv[i], &pv[i + 1], tex, lightmap, face, overlay, flow_u);
 }
 
-void swat3_canvas_draw_poly3d(struct swat3_canvas *c,
-                              const struct swat3_camera *cam,
-                              const struct swat3_vtx3d *verts, int nverts,
-                              const struct swat3_image *tex, int double_sided)
+static void draw_world_poly(struct swat3_canvas *c, const struct swat3_camera *cam,
+                             const struct swat3_vtx3d *verts, int nverts,
+                             const struct swat3_image *tex, unsigned overlay)
 {
-  (void)double_sided;
   if (!c || !cam || !verts || nverts < 3 || nverts > 24)
     return;
-  struct cam_basis cb;
-  build_cam_basis(c, cam, &cb);
+  struct swat3_camera_basis cb;
+  swat3_camera_basis_init(c, cam, &cb);
 
   struct cvtx cv[24];
   for (int i = 0; i < nverts; i++) {
@@ -545,7 +814,23 @@ void swat3_canvas_draw_poly3d(struct swat3_canvas *c,
     cv[i].g = (float)((verts[i].rgba >> 16) & 0xffu);
     cv[i].b = (float)((verts[i].rgba >> 8)  & 0xffu);
   }
-  draw_cam_poly(c, &cb, cv, nverts, tex, NULL);
+  draw_cam_poly(c, &cb, cv, nverts, tex, NULL, UINT32_MAX, NULL, overlay, 0.f);
+}
+
+void swat3_canvas_draw_poly3d(struct swat3_canvas *c, const struct swat3_camera *cam,
+                              const struct swat3_vtx3d *verts, int nverts,
+                              const struct swat3_image *tex, int double_sided)
+{
+  (void)double_sided;
+  draw_world_poly(c, cam, verts, nverts, tex, 0);
+}
+
+void swat3_canvas_draw_decal(struct swat3_canvas *c, const struct swat3_camera *cam,
+                            const struct swat3_vtx3d verts[4], const struct swat3_image *tex,
+                            unsigned opacity, int additive)
+{
+  if (opacity && opacity <= 255)
+    draw_world_poly(c, cam, verts, 4, tex, opacity | (additive ? DECAL_ADDITIVE : 0));
 }
 
 static int is_tool_tex(const char *tname)
@@ -558,90 +843,423 @@ static int is_tool_tex(const char *tname)
          r_icontains(tname, "portal") || r_icontains(tname, "windowbox") || r_icontains(tname, "default");
 }
 
-static void draw_bsp_polys(struct swat3_canvas *c, const struct cam_basis *cb,
-                           uint32_t npolys, const struct swat3_scn_poly *polys,
-                           uint32_t nplanes, const struct swat3_plane *planes,
-                           uint32_t nverts, const struct swat3_vec3 *verts,
-                           const struct swat3_vec2 *uvs,
-                           const uint32_t *indices,
-                           const uint32_t *crgba,
-                           const struct swat3_submodel_xfm *xfm,
-                           struct swat3_tex_cache *tc)
+struct depth_sort_face {
+  const struct swat3_image *texture;
+  float near;
+  uint32_t index;
+};
+
+static int depth_order(const void *left, const void *right)
 {
-  float cyaw = 1.0f, syaw = 0.0f;
-  int has_rot = 0;
-  if (xfm && fabsf(xfm->yaw_deg) > 0.05f) {
-    float rad = xfm->yaw_deg * (3.14159265f / 180.0f);
-    cyaw = cosf(rad);
-    syaw = sinf(rad);
-    has_rot = 1;
+  const struct depth_sort_face *a = left, *b = right;
+  if (a->near < b->near) return -1;
+  if (a->near > b->near) return 1;
+  return (a->index > b->index) - (a->index < b->index);
+}
+
+int swat3_bsp_face_drawable(const struct swat3_scn_poly *p)
+{
+  return p->num_verts >= 3 && p->num_verts <= 24 && p->alpha > 1 &&
+         !is_tool_tex(p->tex_name) && !r_icontains(p->tex_name, "sky");
+}
+
+int swat3_bsp_face_writes_depth(const struct swat3_scn_poly *poly, const struct swat3_tex_entry *entry)
+{
+  /* Keep compiled mirror faces solid until the reflection pass is available. */
+  return (poly->flags & SWAT3_SCN_SURFACE_REFLECTIVE) ||
+         (poly->alpha >= 255u && (!entry || entry->has_opaque_alpha));
+}
+
+struct swat3_brush_material {
+  const struct swat3_image *texture;
+  int drawable;
+};
+
+static void load_brush_materials(struct swat3_tex_cache *tc, const struct swat3_scn *scene)
+{
+  free(tc->brush_materials);
+  tc->brush_materials = NULL;
+  size_t faces = 0;
+  for (uint32_t i = 0; i < scene->nsubmodels; i++) {
+    if (scene->submodels[i].npolys > SIZE_MAX / sizeof *tc->brush_materials - faces)
+      return;
+    faces += scene->submodels[i].npolys;
   }
+  if (!faces)
+    return;
+  tc->brush_materials = malloc(faces * sizeof *tc->brush_materials);
+  if (!tc->brush_materials)
+    return;
 
-  for (uint32_t i = 0; i < npolys; i++) {
-    const struct swat3_scn_poly *p = &polys[i];
-    if (p->num_verts < 3 || p->num_verts > 24 || is_tool_tex(p->tex_name))
-      continue;
-    if (p->alpha < 40u || r_icontains(p->tex_name, "sky"))
-      continue;
-
-    /* Directional shading boost + baked per-corner lightmap color */
-    float dir_shade = 1.05f;
-    if (p->plane_idx < nplanes) {
-      const struct swat3_plane *pl = &planes[p->plane_idx];
-      dir_shade = 0.82f + 0.25f * fabsf(pl->ny) + 0.12f * fabsf(pl->nx);
+  /* Take texture slots in the same scene order as the uncached pass. */
+  struct swat3_brush_material *material = tc->brush_materials;
+  for (uint32_t i = 0; i < scene->nsubmodels; i++) {
+    const struct swat3_scn_submodel *brush = &scene->submodels[i];
+    for (uint32_t face = 0; face < brush->npolys; face++, material++) {
+      const struct swat3_scn_poly *poly = &brush->polys[face];
+      const int drawable = swat3_bsp_face_drawable(poly);
+      const struct swat3_tex_entry *entry = drawable ? swat3_tex_cache_world_entry(tc, poly->tex_name) : NULL;
+      material->drawable = drawable && swat3_bsp_face_writes_depth(poly, entry);
+      material->texture = entry_image(entry);
     }
-
-    const struct swat3_image *tex = tc ? swat3_tex_cache_get(tc, p->tex_name, 1) : NULL;
-    struct cvtx cv[24];
-    int any_front = 0;
-
-    for (uint16_t k = 0; k < p->num_verts; k++) {
-      uint32_t ci = p->first_corner + k;
-      uint32_t vi = indices[ci];
-      if (vi >= nverts)
-        vi = 0;
-      struct swat3_vec3 wp = verts[vi];
-      if (has_rot) {
-        float rx = wp.x - xfm->hinge.x;
-        float rz = wp.z - xfm->hinge.z;
-        wp.x = xfm->hinge.x + rx * cyaw - rz * syaw;
-        wp.z = xfm->hinge.z + rx * syaw + rz * cyaw;
-      }
-      float dx = wp.x - cb->pos.x;
-      float dy = wp.y - cb->pos.y;
-      float dz = wp.z - cb->pos.z;
-      cv[k].cx = dx * cb->right.x + dy * cb->right.y + dz * cb->right.z;
-      cv[k].cy = dx * cb->up.x    + dy * cb->up.y    + dz * cb->up.z;
-      cv[k].cz = dx * cb->fwd.x   + dy * cb->fwd.y   + dz * cb->fwd.z;
-      if (cv[k].cz >= 2.5f)
-        any_front = 1;
-      cv[k].u = uvs[ci].u;
-      cv[k].v = uvs[ci].v;
-
-      uint32_t lc = crgba ? crgba[ci] : 0xdcdcdcffu;
-      float r = (float)((lc >> 24) & 0xffu) * dir_shade * 1.25f;
-      float g = (float)((lc >> 16) & 0xffu) * dir_shade * 1.25f;
-      float b = (float)((lc >> 8)  & 0xffu) * dir_shade * 1.25f;
-      if (r < 42.f) r = 42.f; else if (r > 255.f) r = 255.f;
-      if (g < 42.f) g = 42.f; else if (g > 255.f) g = 255.f;
-      if (b < 42.f) b = 42.f; else if (b > 255.f) b = 255.f;
-      cv[k].r = r; cv[k].g = g; cv[k].b = b;
-    }
-    if (any_front)
-      draw_cam_poly(c, cb, cv, p->num_verts, tex,
-                    p->lightmap_rgb && p->lmap_w && p->lmap_h ? p : NULL);
   }
 }
 
-void swat3_canvas_draw_scn(struct swat3_canvas *c,
-                           const struct swat3_camera *cam,
-                           const struct swat3_scn *scn,
-                           const struct swat3_submodel_xfm *sub_xfms,
-                           struct swat3_tex_cache *tc)
-{
-  if (!c || !cam || !scn)
-    return;
+struct brush_rotation {
+  struct swat3_vec3 hinge;
+  float cosine, sine;
+  int active;
+};
 
+static struct brush_rotation brush_rotation(const struct swat3_submodel_xfm *xfm)
+{
+  struct brush_rotation rotation = {0};
+  if (xfm && fabsf(xfm->yaw_deg) > 0.05f) {
+    const float radians = xfm->yaw_deg * (3.14159265f / 180.f);
+    rotation = (struct brush_rotation){xfm->hinge, cosf(radians), sinf(radians), 1};
+  }
+  return rotation;
+}
+
+static struct swat3_vec3 rotate_brush_point(struct swat3_vec3 point,
+                                            const struct brush_rotation *rotation)
+{
+  if (rotation->active) {
+    const float x = point.x - rotation->hinge.x, z = point.z - rotation->hinge.z;
+    point.x = rotation->hinge.x + x * rotation->cosine - z * rotation->sine;
+    point.z = rotation->hinge.z + x * rotation->sine + z * rotation->cosine;
+  }
+  return point;
+}
+
+static struct swat3_scn_submodel world_geometry(const struct swat3_scn *scene)
+{
+  return (struct swat3_scn_submodel){
+    .npolys = scene->npolys, .polys = scene->polys,
+    .nplanes = scene->nplanes, .planes = scene->planes,
+    .nverts = scene->nverts, .verts = scene->verts,
+    .ncorners = scene->ncorners, .indices = scene->indices,
+    .uvs = scene->uvs, .corner_rgba = scene->corner_rgba
+  };
+}
+
+static void draw_bsp_face(struct swat3_canvas *c, const struct swat3_camera_basis *cb,
+                          const struct swat3_scn_submodel *model, const struct swat3_scn_poly *p,
+                          const struct brush_rotation *rotation, const struct swat3_image *tex,
+                          uint32_t face, const struct depth_tiles *occlusion, unsigned overlay,
+                          float flow_u)
+{
+  /* Directional shading boost + baked per-corner lightmap color */
+  float dir_shade = 1.05f;
+  if (p->plane_idx < model->nplanes) {
+    const struct swat3_plane *pl = &model->planes[p->plane_idx];
+    dir_shade = 0.82f + 0.25f * fabsf(pl->ny) + 0.12f * fabsf(pl->nx);
+  }
+
+  struct cvtx cv[24];
+  int any_front = 0;
+
+  for (uint16_t k = 0; k < p->num_verts; k++) {
+    uint32_t ci = p->first_corner + k;
+    uint32_t vi = model->indices[ci];
+    if (vi >= model->nverts)
+      vi = 0;
+    const struct swat3_vec3 wp = rotate_brush_point(model->verts[vi], rotation);
+    float dx = wp.x - cb->pos.x;
+    float dy = wp.y - cb->pos.y;
+    float dz = wp.z - cb->pos.z;
+    cv[k].cx = dx * cb->right.x + dy * cb->right.y + dz * cb->right.z;
+    cv[k].cy = dx * cb->up.x    + dy * cb->up.y    + dz * cb->up.z;
+    cv[k].cz = dx * cb->fwd.x   + dy * cb->fwd.y   + dz * cb->fwd.z;
+    if (cv[k].cz >= camera_near)
+      any_front = 1;
+    cv[k].u = model->uvs[ci].u;
+    cv[k].v = model->uvs[ci].v;
+
+    uint32_t lc = model->corner_rgba ? model->corner_rgba[ci] : 0xdcdcdcffu;
+    float r = (float)((lc >> 24) & 0xffu) * dir_shade * 1.25f;
+    float g = (float)((lc >> 16) & 0xffu) * dir_shade * 1.25f;
+    float b = (float)((lc >> 8)  & 0xffu) * dir_shade * 1.25f;
+    if (r < 42.f) r = 42.f; else if (r > 255.f) r = 255.f;
+    if (g < 42.f) g = 42.f; else if (g > 255.f) g = 255.f;
+    if (b < 42.f) b = 42.f; else if (b > 255.f) b = 255.f;
+    cv[k].r = r; cv[k].g = g; cv[k].b = b;
+  }
+  if (any_front)
+    draw_cam_poly(c, cb, cv, p->num_verts, tex,
+                  p->lightmap_rgb && p->lmap_w && p->lmap_h ? p : NULL,
+                  face, occlusion, overlay, p->flowing ? flow_u : 0.f);
+}
+
+static void draw_bsp_polys(struct swat3_canvas *c, const struct swat3_camera_basis *cb,
+                           const struct swat3_scn_submodel *model,
+                           const struct swat3_submodel_xfm *xfm,
+                           struct swat3_tex_cache *tc, int reorder, int skip_geometry,
+                           const struct swat3_brush_material *materials, float flow_u)
+{
+  const uint32_t npolys = model->npolys;
+  const struct swat3_scn_poly *polys = model->polys;
+  const struct brush_rotation rotation = brush_rotation(xfm);
+
+  struct depth_sort_face *order = NULL;
+  if (reorder && npolys) {
+    if (!c->face_priority)
+      c->face_priority = malloc((size_t)c->w * c->h * sizeof *c->face_priority);
+    if (c->face_priority)
+      order = malloc((size_t)npolys * sizeof *order);
+  }
+
+  struct depth_tiles tiles = {
+    (c->w + DEPTH_TILE_SIZE - 1) / DEPTH_TILE_SIZE,
+    (c->h + DEPTH_TILE_SIZE - 1) / DEPTH_TILE_SIZE, NULL
+  };
+  uint32_t next_snapshot = 32;
+  const struct depth_tiles *occlusion = NULL;
+  uint32_t drawable = npolys;
+  if (order) {
+    memset(c->face_priority, 0xff, (size_t)c->w * c->h * sizeof *c->face_priority);
+    drawable = 0;
+    for (uint32_t i = 0; i < npolys; i++) {
+      const struct swat3_scn_poly *p = &polys[i];
+      if (!swat3_bsp_face_drawable(p))
+        continue;
+      /* Reserve/load materials in file order even when the cache is full. */
+      const struct swat3_tex_entry *entry = swat3_tex_cache_world_entry(tc, p->tex_name);
+      if (!swat3_bsp_face_writes_depth(p, entry))
+        continue;
+      float near = 1e30f, far = -1e30f;
+      for (uint16_t k = 0; k < p->num_verts; k++) {
+        uint32_t ix = model->indices[p->first_corner + k];
+        if (ix >= model->nverts) ix = 0;
+        struct swat3_vec3 v = model->verts[ix];
+        float depth = (v.x - cb->pos.x) * cb->fwd.x +
+                      (v.y - cb->pos.y) * cb->fwd.y +
+                      (v.z - cb->pos.z) * cb->fwd.z;
+        if (depth < near) near = depth;
+        if (depth > far) far = depth;
+      }
+      if (far < camera_near)
+        continue;
+      order[drawable++] = (struct depth_sort_face){entry_image(entry), near, i};
+    }
+    qsort(order, drawable, sizeof *order, depth_order);
+    tiles.min_z = malloc((size_t)tiles.columns * tiles.rows * sizeof *tiles.min_z);
+  }
+
+  for (uint32_t i = 0; i < drawable; i++) {
+    if (tiles.min_z && i == next_snapshot) {
+      snapshot_tile_depth(c, &tiles);
+      occlusion = &tiles;
+      next_snapshot *= 4;
+    }
+    const uint32_t index = order ? order[i].index : i;
+    const struct swat3_scn_poly *p = &polys[index];
+    if (!order && !(materials ? materials[index].drawable : swat3_bsp_face_drawable(p)))
+      continue;
+
+    const struct swat3_tex_entry *entry = order || materials ? NULL : swat3_tex_cache_world_entry(tc, p->tex_name);
+    if (skip_geometry || (!order && !materials && !swat3_bsp_face_writes_depth(p, entry)))
+      continue;
+    const struct swat3_image *tex = order ? order[i].texture
+                                  : materials ? materials[index].texture : entry_image(entry);
+    const unsigned filter = p->flags & SWAT3_SCN_SURFACE_REFLECTIVE ? 0u : BSP_OPAQUE_TEXELS;
+    draw_bsp_face(c, cb, model, p, &rotation, tex,
+                  order ? index : UINT32_MAX, occlusion, filter, flow_u);
+  }
+  free(tiles.min_z);
+  free(order);
+}
+
+struct frustum_plane {
+  double x, y, z, offset, scale;
+};
+
+static struct frustum_plane screen_plane(struct swat3_vec3 axis, double focal,
+                                          struct swat3_vec3 forward, double half)
+{
+  return (struct frustum_plane){
+    focal * axis.x + half * forward.x,
+    focal * axis.y + half * forward.y,
+    focal * axis.z + half * forward.z, 0, fabs(focal) + half
+  };
+}
+
+static int brush_has_bounds(const struct swat3_scn_submodel *brush)
+{
+  const struct swat3_vec3 lo = brush->bmin, hi = brush->bmax;
+  return lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z &&
+         (lo.x < hi.x || lo.y < hi.y || lo.z < hi.z);
+}
+
+static int brush_outside(const struct swat3_scn_submodel *brush,
+                         const struct swat3_submodel_xfm *xf,
+                         const struct swat3_camera_basis *camera,
+                         const struct frustum_plane planes[5])
+{
+  if (xf && fabsf(xf->yaw_deg) > 0.05f)
+    return 0;
+  const struct swat3_vec3 lower = brush->bmin, upper = brush->bmax;
+  if (!brush_has_bounds(brush))
+    return 0;
+  const double min_x = (double)lower.x - camera->pos.x;
+  const double min_y = (double)lower.y - camera->pos.y;
+  const double min_z = (double)lower.z - camera->pos.z;
+  const double max_x = (double)upper.x - camera->pos.x;
+  const double max_y = (double)upper.y - camera->pos.y;
+  const double max_z = (double)upper.z - camera->pos.z;
+  /* Bound roundoff before combining the camera axes into a plane normal. */
+  const double tolerance = 0.000002 * (fabs(min_x) + fabs(max_x) + fabs(min_y) +
+                                       fabs(max_y) + fabs(min_z) + fabs(max_z) + 1.0);
+  for (unsigned i = 0; i < 5; i++) {
+    const struct frustum_plane p = planes[i];
+    const double x = p.x * (p.x < 0 ? min_x : max_x);
+    const double y = p.y * (p.y < 0 ? min_y : max_y);
+    const double z = p.z * (p.z < 0 ? min_z : max_z);
+    /* The support point is the furthest corner toward the inside. */
+    if (x + y + z + p.offset < -tolerance * p.scale)
+      return 1;
+  }
+  return 0;
+}
+
+struct brush_range {
+  double low, high;
+};
+
+static struct brush_range brush_camera_range(const struct swat3_scn_submodel *brush,
+                                              struct swat3_vec3 eye, struct swat3_vec3 axis)
+{
+  const double x0 = ((double)brush->bmin.x - eye.x) * axis.x;
+  const double x1 = ((double)brush->bmax.x - eye.x) * axis.x;
+  const double y0 = ((double)brush->bmin.y - eye.y) * axis.y;
+  const double y1 = ((double)brush->bmax.y - eye.y) * axis.y;
+  const double z0 = ((double)brush->bmin.z - eye.z) * axis.z;
+  const double z1 = ((double)brush->bmax.z - eye.z) * axis.z;
+  const double margin = 0.000002 * (fabs(x0) + fabs(x1) + fabs(y0) + fabs(y1) +
+                                    fabs(z0) + fabs(z1) + 1.0);
+  return (struct brush_range){
+    fmin(x0, x1) + fmin(y0, y1) + fmin(z0, z1) - margin,
+    fmax(x0, x1) + fmax(y0, y1) + fmax(z0, z1) + margin
+  };
+}
+
+static int brush_behind_world(const struct swat3_canvas *canvas,
+                               const struct swat3_camera_basis *camera,
+                               const struct swat3_scn_submodel *brush,
+                               const struct swat3_submodel_xfm *xf,
+                               const struct depth_tiles *tiles)
+{
+  if (xf && fabsf(xf->yaw_deg) > 0.05f)
+    return 0;
+  if (!brush_has_bounds(brush))
+    return 0;
+  const struct brush_range z = brush_camera_range(brush, camera->pos, camera->fwd);
+  if (!(z.low >= camera_near && z.high < INFINITY))
+    return 0;
+  const struct brush_range x = brush_camera_range(brush, camera->pos, camera->right);
+  const struct brush_range y = brush_camera_range(brush, camera->pos, camera->up);
+  const double left = camera->half_w + camera->focal_x * x.low / (x.low < 0 ? z.low : z.high);
+  const double right = camera->half_w + camera->focal_x * x.high / (x.high > 0 ? z.low : z.high);
+  const double top = camera->half_h - camera->focal_y * y.high / (y.high > 0 ? z.low : z.high);
+  const double bottom = camera->half_h - camera->focal_y * y.low / (y.low < 0 ? z.low : z.high);
+  if (!isfinite(left) || !isfinite(right) || !isfinite(top) || !isfinite(bottom))
+    return 0;
+  /* Include an extra pixel on each side so float conversion and scanline
+   * rounding cannot reduce the coverage being tested. */
+  const double max_x = (double)canvas->w - 1.0, max_y = (double)canvas->h - 1.0;
+  const struct pvtx bounds[] = {
+    {.sx = (float)fmin(max_x, fmax(0.0, left - 1.0)),
+     .sy = (float)fmin(max_y, fmax(0.0, top - 1.0)), .inv_z = (float)(1.0 / z.low)},
+    {.sx = (float)fmin(max_x, fmax(0.0, right + 1.0)),
+     .sy = (float)fmin(max_y, fmax(0.0, bottom + 1.0)), .inv_z = 0}
+  };
+  return behind_depth_tiles(canvas, tiles, bounds, 2);
+}
+
+float swat3_world_flow_phase(const struct swat3_scn *scene, uint64_t tick)
+{
+  if (!scene || !tick || !scene->texture_flow_rate || !isfinite(scene->texture_flow_rate))
+    return 0.f;
+  const double per_tick = fmod(scene->texture_flow_rate / SWAT3_TICK_RATE_HZ, 1.0);
+  const double phase = fmod(per_tick * (double)tick, 1.0);
+  return (float)(phase < 0.0 ? phase + 1.0 : phase);
+}
+
+struct opaque_brush_pass {
+  struct swat3_canvas *c;
+  const struct swat3_camera_basis *camera;
+  const struct swat3_scn *scn;
+  const struct swat3_submodel_xfm *sub_xfms;
+  size_t nsub_xfms;
+  struct swat3_tex_cache *tc;
+  float flow_u;
+  int drew;
+};
+
+static void draw_brushes(struct opaque_brush_pass *pass, int static_gpu)
+{
+  struct swat3_canvas *c = pass->c;
+  const struct swat3_camera_basis cb = *pass->camera;
+  const struct swat3_scn *scn = pass->scn;
+  const struct swat3_submodel_xfm *sub_xfms = pass->sub_xfms;
+  const size_t nsub_xfms = pass->nsub_xfms;
+  struct swat3_tex_cache *tc = pass->tc;
+  const float flow_u = pass->flow_u;
+  const struct frustum_plane planes[] = {
+    {cb.fwd.x, cb.fwd.y, cb.fwd.z, -camera_near, 1},
+    screen_plane(cb.right, cb.focal_x, cb.fwd, cb.half_w),
+    screen_plane(cb.right, -cb.focal_x, cb.fwd, cb.half_w),
+    screen_plane(cb.up, cb.focal_y, cb.fwd, cb.half_h),
+    screen_plane(cb.up, -cb.focal_y, cb.fwd, cb.half_h)
+  };
+  /* Reuse the GPU world depth for dense maps at handheld resolutions. */
+  float small_tiles[BRUSH_DEPTH_MAX_TILES];
+  struct depth_tiles brush_tiles = {
+    (c->w + DEPTH_TILE_SIZE - 1) / DEPTH_TILE_SIZE,
+    (c->h + DEPTH_TILE_SIZE - 1) / DEPTH_TILE_SIZE, NULL
+  };
+  if (static_gpu && scn->nsubmodels >= BRUSH_DEPTH_MIN_MODELS &&
+      (size_t)brush_tiles.columns * brush_tiles.rows <= sizeof small_tiles / sizeof small_tiles[0]) {
+    brush_tiles.min_z = small_tiles;
+    snapshot_tile_depth(c, &brush_tiles);
+  }
+  const int track_brushes = tc && c->gpu_revision;
+  const int materials_touched = track_brushes && tc->brush_scene == scn &&
+                                tc->brush_revision == c->gpu_revision;
+  if (track_brushes && !materials_touched)
+    load_brush_materials(tc, scn);
+  const struct swat3_brush_material *materials = track_brushes ? tc->brush_materials : NULL;
+  for (uint32_t s = 0; s < scn->nsubmodels; s++) {
+    const struct swat3_scn_submodel *sm = &scn->submodels[s];
+    const struct swat3_brush_material *brush_materials = materials;
+    if (!sm->npolys)
+      continue;
+    if (materials)
+      materials += sm->npolys;
+    const struct swat3_submodel_xfm *xf = sub_xfms && s < nsub_xfms ? &sub_xfms[s] : NULL;
+    const int hidden = brush_outside(sm, xf, &cb, planes) ||
+                        (brush_tiles.min_z && brush_behind_world(c, &cb, sm, xf, &brush_tiles));
+    /* The first pass resolves all materials in file order. Later passes can
+     * skip a hidden brush because the texture cache never evicts. */
+    if (hidden && (!tc || materials_touched || brush_materials))
+      continue;
+    draw_bsp_polys(c, &cb, sm, xf, tc, 0, hidden, brush_materials, flow_u);
+  }
+  if (track_brushes) {
+    tc->brush_scene = scn;
+    tc->brush_revision = c->gpu_revision;
+  }
+}
+
+static void draw_in_flight_brushes(void *data)
+{
+  struct opaque_brush_pass *pass = data;
+  draw_brushes(pass, 0);
+  pass->drew = 1;
+}
+
+static void paint_world_backdrop(struct swat3_canvas *c)
+{
   /* California afternoon / dusk sky gradient for exterior windows & porches */
   for (unsigned y = 0; y < c->h; y++) {
     float t = (float)y / (float)c->h;
@@ -663,27 +1281,391 @@ void swat3_canvas_draw_scn(struct swat3_canvas *c,
       zr[x] = 0.0f;
     }
   }
+}
 
-  struct cam_basis cb;
-  build_cam_basis(c, cam, &cb);
+void swat3_canvas_draw_scn_opaque(struct swat3_canvas *c,
+                           const struct swat3_camera *cam,
+                           const struct swat3_scn *scn,
+                           const struct swat3_submodel_xfm *sub_xfms,
+                           size_t nsub_xfms,
+                           struct swat3_tex_cache *tc)
+{
+  if (!c || !cam || !scn)
+    return;
 
-  draw_bsp_polys(c, &cb, scn->npolys, scn->polys, scn->nplanes, scn->planes,
-                 scn->nverts, scn->verts, scn->uvs, scn->indices,
-                 scn->corner_rgba, NULL, tc);
+  paint_world_backdrop(c);
 
-  for (uint32_t s = 0; s < scn->nsubmodels; s++) {
-    const struct swat3_scn_submodel *sm = &scn->submodels[s];
-    const struct swat3_submodel_xfm *xf = sub_xfms ? &sub_xfms[s] : NULL;
-    draw_bsp_polys(c, &cb, sm->npolys, sm->polys, sm->nplanes, sm->planes,
-                   sm->nverts, sm->verts, sm->uvs, sm->indices,
-                   sm->corner_rgba, xf, tc);
+  struct swat3_camera_basis cb;
+  swat3_camera_basis_init(c, cam, &cb);
+
+  const float flow_u = swat3_world_flow_phase(scn, c->scene_tick);
+  struct opaque_brush_pass brushes = {
+    .c = c, .camera = &cb, .scn = scn, .sub_xfms = sub_xfms,
+    .nsub_xfms = nsub_xfms, .tc = tc, .flow_u = flow_u
+  };
+  /* Overlap small brush sets even at larger resolutions. Dense scenes can
+   * reject more covered samples when static depth is available first. */
+  const size_t tiles_x = (c->w + DEPTH_TILE_SIZE - 1) / DEPTH_TILE_SIZE;
+  const size_t tiles_y = (c->h + DEPTH_TILE_SIZE - 1) / DEPTH_TILE_SIZE;
+  void (*overlap)(void *) = scn->nsubmodels &&
+                            (tiles_x * tiles_y <= BRUSH_DEPTH_MAX_TILES ||
+                             scn->nsubmodels <= BRUSH_OVERLAP_MAX_MODELS)
+                           ? draw_in_flight_brushes : NULL;
+  const int static_gpu = c->gpu_world &&
+    swat3_gpu_world_draw_interleaved(c->gpu_world, c->gpu_revision, c, &cb, scn, tc, overlap, &brushes) == 0;
+  if (!static_gpu) {
+    if (brushes.drew)
+      paint_world_backdrop(c);
+    const struct swat3_scn_submodel world = world_geometry(scn);
+    draw_bsp_polys(c, &cb, &world, NULL, tc, scn->npolys >= DEPTH_ORDER_MIN_FACES, 0, NULL, flow_u);
   }
+  if (!brushes.drew || !static_gpu)
+    draw_brushes(&brushes, static_gpu);
+
+  swat3_canvas_draw_sky(c, &cb, scn, tc);
 
   if (cam->flash_blind > 0.02f) {
     float fb_a = cam->flash_blind > 0.92f ? 0.92f : cam->flash_blind;
     swat3_canvas_fill_rect(c, 0, 0, (int)c->w, (int)c->h,
                            0xfff8e800u | (uint32_t)(fb_a * 255.0f));
   }
+}
+
+static int collect_translucent_faces(struct swat3_translucent_scene *cache,
+                                     const struct swat3_scn_submodel *model, uint32_t model_index,
+                                     struct swat3_tex_cache *textures)
+{
+  for (uint32_t i = 0; i < model->npolys; i++) {
+    const struct swat3_scn_poly *poly = &model->polys[i];
+    if (!swat3_bsp_face_drawable(poly) || (poly->flags & SWAT3_SCN_SURFACE_REFLECTIVE))
+      continue;
+    const struct swat3_tex_entry *entry = swat3_tex_cache_world_entry(textures, poly->tex_name);
+    if (poly->alpha >= 255u && (!entry || !entry->has_partial_alpha))
+      continue;
+    if (!model->nverts || poly->first_corner > model->ncorners ||
+        poly->num_verts > model->ncorners - poly->first_corner)
+      continue;
+
+    struct swat3_vec3 center = {0}, points[24];
+    for (uint16_t j = 0; j < poly->num_verts; j++) {
+      const uint32_t index = model->indices[poly->first_corner + j];
+      points[j] = model->verts[index < model->nverts ? index : 0];
+      center.x += points[j].x;
+      center.y += points[j].y;
+      center.z += points[j].z;
+    }
+    const float weight = 1.f / poly->num_verts;
+    center.x *= weight;
+    center.y *= weight;
+    center.z *= weight;
+    if (!isfinite(center.x) || !isfinite(center.y) || !isfinite(center.z))
+      continue;
+    float radius_squared = 0.f;
+    for (uint16_t j = 0; j < poly->num_verts; j++) {
+      const float x = points[j].x - center.x, y = points[j].y - center.y, z = points[j].z - center.z;
+      radius_squared = fmaxf(radius_squared, x*x + y*y + z*z);
+    }
+    if (cache->count == cache->capacity) {
+      if (cache->capacity > SIZE_MAX / 2 / sizeof *cache->faces)
+        return -1;
+      const size_t size = cache->capacity ? 2 * cache->capacity : 32;
+      struct translucent_face *faces = realloc(cache->faces, size * sizeof *faces);
+      if (!faces)
+        return -1;
+      cache->faces = faces;
+      cache->capacity = size;
+    }
+    cache->faces[cache->count++] = (struct translucent_face){
+      poly, entry_image(entry), center, sqrtf(radius_squared), model_index
+    };
+  }
+  return 0;
+}
+
+static int prepare_translucent_scene(struct swat3_translucent_scene *cache,
+                                       const struct swat3_scn *scene, uint64_t revision,
+                                       const struct swat3_scn_submodel *world,
+                                       struct swat3_tex_cache *textures)
+{
+  if (revision && cache->scene == scene && cache->revision == revision)
+    return 0;
+  cache->scene = NULL;
+  cache->count = 0;
+  cache->view.w = 0;
+  cache->view.valid = 0;
+  cache->view.animated = 0;
+  if (collect_translucent_faces(cache, world, 0, textures))
+    return -1;
+  for (uint32_t m = 0; m < scene->nsubmodels; m++)
+    if (collect_translucent_faces(cache, &scene->submodels[m], m + 1, textures))
+      return -1;
+  if (cache->visible_capacity < cache->count) {
+    struct translucent_draw *visible = realloc(cache->visible, cache->count * sizeof *visible);
+    if (!visible)
+      return -1;
+    cache->visible = visible;
+    cache->visible_capacity = cache->count;
+  }
+  cache->scene = scene;
+  cache->revision = revision;
+  return 0;
+}
+
+static int translucent_order(const void *left, const void *right)
+{
+  const struct translucent_draw *a = left, *b = right;
+  if (a->depth > b->depth) return -1;
+  if (a->depth < b->depth) return 1;
+  return (a->face > b->face) - (a->face < b->face);
+}
+
+static const struct swat3_submodel_xfm *face_transform(const struct translucent_face *face,
+          const struct swat3_submodel_xfm *transforms, size_t count)
+{
+  return transforms && face->model && face->model <= count ? &transforms[face->model - 1] : NULL;
+}
+
+static int draw_translucent_faces(struct swat3_canvas *canvas, const struct swat3_camera_basis *camera,
+                                     const struct swat3_scn *scene, const struct swat3_scn_submodel *world,
+                                     const struct swat3_submodel_xfm *transforms, size_t transform_count,
+                                     struct swat3_translucent_scene *cache, float phase)
+{
+  const float horizontal = camera->half_w / camera->focal_x;
+  const float vertical = camera->half_h / camera->focal_y;
+  const float horizontal_scale = sqrtf(1.f + horizontal * horizontal);
+  const float vertical_scale = sqrtf(1.f + vertical * vertical);
+  size_t count = 0;
+  for (size_t i = 0; i < cache->count; i++) {
+    const struct translucent_face *face = &cache->faces[i];
+    const struct brush_rotation rotation = brush_rotation(face_transform(face, transforms, transform_count));
+    const struct swat3_vec3 center = rotate_brush_point(face->center, &rotation);
+    const float x = center.x - camera->pos.x, y = center.y - camera->pos.y, z = center.z - camera->pos.z;
+    const float depth = x * camera->fwd.x + y * camera->fwd.y + z * camera->fwd.z;
+    if (depth + face->radius < camera_near)
+      continue;
+    const float cx = x * camera->right.x + y * camera->right.y + z * camera->right.z;
+    const float cy = x * camera->up.x + y * camera->up.y + z * camera->up.z;
+    if (!isfinite(depth) || fabsf(cx) > depth * horizontal + face->radius * horizontal_scale ||
+        fabsf(cy) > depth * vertical + face->radius * vertical_scale)
+      continue;
+    cache->visible[count++] = (struct translucent_draw){face, depth};
+  }
+  if (!count)
+    return 0;
+  qsort(cache->visible, count, sizeof *cache->visible, translucent_order);
+  float small_tiles[BRUSH_DEPTH_MAX_TILES];
+  struct depth_tiles tiles = {
+    (canvas->w + DEPTH_TILE_SIZE - 1) / DEPTH_TILE_SIZE,
+    (canvas->h + DEPTH_TILE_SIZE - 1) / DEPTH_TILE_SIZE, NULL
+  };
+  if (count > 16 && (size_t)tiles.columns * tiles.rows <= sizeof small_tiles / sizeof small_tiles[0]) {
+    tiles.min_z = small_tiles;
+    snapshot_tile_depth(canvas, &tiles);
+  }
+
+  int animated = 0;
+  for (size_t i = 0; i < count; i++) {
+    const struct translucent_face *face = cache->visible[i].face;
+    animated |= face->poly->flowing;
+    const struct swat3_scn_submodel *model = face->model ? &scene->submodels[face->model - 1] : world;
+    const struct brush_rotation rotation = brush_rotation(face_transform(face, transforms, transform_count));
+    const unsigned opacity = face->poly->alpha < 255u ? face->poly->alpha : 255u;
+    draw_bsp_face(canvas, camera, model, face->poly, &rotation, face->texture,
+                   UINT32_MAX, tiles.min_z ? &tiles : NULL, opacity | BSP_BLEND_TEXELS, phase);
+  }
+  return animated;
+}
+
+static int same_translucent_view(const struct translucent_view *view, const struct swat3_canvas *canvas,
+                                 const struct swat3_camera *camera)
+{
+  const struct swat3_camera *before = &view->camera;
+  return view->w == canvas->w && view->h == canvas->h &&
+         before->pos.x == camera->pos.x && before->pos.y == camera->pos.y &&
+         before->pos.z == camera->pos.z && before->yaw_rad == camera->yaw_rad &&
+         before->pitch_rad == camera->pitch_rad && before->roll_rad == camera->roll_rad &&
+         before->fov_y_deg == camera->fov_y_deg && before->flashlight_on == camera->flashlight_on;
+}
+
+static int reserve_translucent_view(struct translucent_view *view, size_t count, size_t transform_count)
+{
+  if (count > view->pixel_capacity) {
+    uint32_t *pixels = realloc(view->pixels, 2 * count * sizeof *pixels);
+    if (!pixels)
+      return -1;
+    view->pixels = pixels;
+    float *depth = realloc(view->depth, count * sizeof *depth);
+    if (!depth)
+      return -1;
+    view->depth = depth;
+    view->pixel_capacity = count;
+  }
+  if (transform_count > view->transform_capacity) {
+    struct swat3_submodel_xfm *transforms = realloc(view->transforms, transform_count * sizeof *transforms);
+    if (!transforms)
+      return -1;
+    view->transforms = transforms;
+    view->transform_capacity = transform_count;
+  }
+  return 0;
+}
+
+/* A stationary view can reuse the finished blend only when the opaque
+ * pixels and depth still match, including any independently moving actors. */
+static void draw_translucent_view(struct swat3_canvas *canvas, const struct swat3_camera *camera,
+                                  const struct swat3_scn *scene, const struct swat3_scn_submodel *world,
+                                  const struct swat3_submodel_xfm *transforms, size_t transform_count,
+                                  struct swat3_translucent_scene *cache)
+{
+  struct translucent_view *view = &cache->view;
+  const size_t count = (size_t)canvas->w * canvas->h;
+  const size_t color_bytes = count * sizeof *canvas->fb, depth_bytes = count * sizeof *canvas->zb;
+  const size_t transform_bytes = transform_count * sizeof *transforms;
+  const float phase = swat3_world_flow_phase(scene, canvas->scene_tick);
+  const int stationary = same_translucent_view(view, canvas, camera);
+  const int phase_changed = view->animated && view->phase != phase;
+  if (stationary && view->valid && !phase_changed && view->transform_count == transform_count &&
+      (!transform_bytes || !memcmp(view->transforms, transforms, transform_bytes)) &&
+      !memcmp(view->pixels, canvas->fb, color_bytes) &&
+      !memcmp(view->depth, canvas->zb, depth_bytes)) {
+    memcpy(canvas->fb, view->pixels + count, color_bytes);
+    return;
+  }
+
+  /* Keep the buffer bounded at larger software viewports. */
+  const int remember = stationary && !phase_changed && canvas->gpu_revision && count <= 1024u * 1024u &&
+                       !reserve_translucent_view(view, count, transform_count);
+  view->w = canvas->w;
+  view->h = canvas->h;
+  view->camera = *camera;
+  view->phase = phase;
+  view->valid = 0;
+  if (remember) {
+    memcpy(view->pixels, canvas->fb, color_bytes);
+    memcpy(view->depth, canvas->zb, depth_bytes);
+    if (transform_bytes)
+      memcpy(view->transforms, transforms, transform_bytes);
+    view->transform_count = transform_count;
+  }
+
+  struct swat3_camera_basis basis;
+  swat3_camera_basis_init(canvas, camera, &basis);
+  view->animated = draw_translucent_faces(canvas, &basis, scene, world, transforms, transform_count, cache, phase);
+  if (remember) {
+    memcpy(view->pixels + count, canvas->fb, color_bytes);
+    view->valid = 1;
+  }
+}
+
+void swat3_canvas_draw_scn_translucent(struct swat3_canvas *canvas, const struct swat3_camera *camera,
+                                        const struct swat3_scn *scene,
+                                        const struct swat3_submodel_xfm *transforms,
+                                        size_t transform_count, struct swat3_tex_cache *textures)
+{
+  if (!canvas || !canvas->fb || !canvas->zb || !camera || !scene)
+    return;
+  struct swat3_translucent_scene scratch = {0};
+  if (textures && !textures->translucent_scene)
+    textures->translucent_scene = calloc(1, sizeof *textures->translucent_scene);
+  struct swat3_translucent_scene *cache = textures && textures->translucent_scene
+    ? textures->translucent_scene : &scratch;
+  const struct swat3_scn_submodel world = world_geometry(scene);
+  if (!transforms)
+    transform_count = 0;
+  if (transform_count > scene->nsubmodels)
+    transform_count = scene->nsubmodels;
+  if (!prepare_translucent_scene(cache, scene, canvas->gpu_revision, &world, textures) && cache->count)
+    draw_translucent_view(canvas, camera, scene, &world, transforms, transform_count, cache);
+  free_translucent_scene(&scratch);
+}
+
+void swat3_canvas_draw_scn(struct swat3_canvas *canvas, const struct swat3_camera *camera,
+                            const struct swat3_scn *scene,
+                            const struct swat3_submodel_xfm *transforms,
+                            size_t transform_count, struct swat3_tex_cache *textures)
+{
+  swat3_canvas_draw_scn_opaque(canvas, camera, scene, transforms, transform_count, textures);
+  swat3_canvas_draw_scn_translucent(canvas, camera, scene, transforms, transform_count, textures);
+}
+
+struct gsm_camera_vertex {
+  struct swat3_vec3 pos;
+  float shade;
+  unsigned outside;
+};
+
+static struct gsm_camera_vertex gsm_camera_vertex(const struct swat3_camera_basis *cb,
+                                                  const struct swat3_gsm *gsm,
+                                                  struct swat3_vec3 gp,
+                                                  struct swat3_vec3 foot_pos, float fx, float fz,
+                                                  float cx_m, float cz_m, float scale_y)
+{
+  const float lat = gp.x - cx_m;
+  const float fwd = -(gp.z - cz_m);
+  const float up = (gp.y - gsm->bmin.y) * scale_y;
+  const struct swat3_vec3 wp = {
+    foot_pos.x + lat * fz + fwd * fx,
+    foot_pos.y + up,
+    foot_pos.z + lat * (-fx) + fwd * fz
+  };
+  const float dx = wp.x - cb->pos.x;
+  const float dy = wp.y - cb->pos.y;
+  const float dz = wp.z - cb->pos.z;
+  struct gsm_camera_vertex vertex = {
+    .pos = {
+      dx * cb->right.x + dy * cb->right.y + dz * cb->right.z,
+      dx * cb->up.x    + dy * cb->up.y    + dz * cb->up.z,
+      dx * cb->fwd.x   + dy * cb->fwd.y   + dz * cb->fwd.z
+    },
+    .shade = 185.0f + 55.0f * (up / 72.0f)
+  };
+  const double x = (double)cb->focal_x * vertex.pos.x;
+  const double y = (double)cb->focal_y * vertex.pos.y;
+  const double w = (double)cb->half_w * vertex.pos.z;
+  const double h = (double)cb->half_h * vertex.pos.z;
+  vertex.outside = (unsigned)(x + w < 0.0) | ((unsigned)(-x + w < 0.0) << 1) |
+                   ((unsigned)(y + h < 0.0) << 2) | ((unsigned)(-y + h < 0.0) << 3);
+  return vertex;
+}
+
+static int gsm_behind_depth(const struct swat3_canvas *canvas,
+                            const struct swat3_camera_basis *camera,
+                            const struct gsm_camera_vertex *vertices, uint32_t count)
+{
+  if (!canvas->zb)
+    return 0;
+  float x0 = INFINITY, y0 = INFINITY, z0 = INFINITY;
+  float x1 = -INFINITY, y1 = -INFINITY, z1 = -INFINITY;
+  for (uint32_t i = 0; i < count; i++) {
+    const struct swat3_vec3 p = vertices[i].pos;
+    if (p.z < camera_near || !isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z))
+      return 0;
+    if (p.x < x0) x0 = p.x;
+    if (p.y < y0) y0 = p.y;
+    if (p.z < z0) z0 = p.z;
+    if (p.x > x1) x1 = p.x;
+    if (p.y > y1) y1 = p.y;
+    if (p.z > z1) z1 = p.z;
+  }
+
+  /* Project a conservative box. Mixed near-plane meshes use normal clipping. */
+  const double left = camera->half_w + (double)camera->focal_x * x0 / (x0 < 0 ? z0 : z1);
+  const double right = camera->half_w + (double)camera->focal_x * x1 / (x1 > 0 ? z0 : z1);
+  const double top = camera->half_h - (double)camera->focal_y * y1 / (y1 > 0 ? z0 : z1);
+  const double bottom = camera->half_h - (double)camera->focal_y * y0 / (y0 < 0 ? z0 : z1);
+  /* Cover scan conversion roundoff and inverse-depth interpolation error. */
+  const unsigned min_x = (unsigned)fmin((double)canvas->w, fmax(0.0, floor(left) - 1.0));
+  const unsigned max_x = (unsigned)fmin((double)canvas->w, fmax(0.0, ceil(right) + 1.0));
+  const unsigned min_y = (unsigned)fmin((double)canvas->h, fmax(0.0, floor(top) - 1.0));
+  const unsigned max_y = (unsigned)fmin((double)canvas->h, fmax(0.0, ceil(bottom) + 1.0));
+  const float nearest = (1.0f / z0) * 1.001f + 1e-7f;
+  for (unsigned y = min_y; y < max_y; y++) {
+    const float *depth = canvas->zb + (size_t)y * canvas->w;
+    for (unsigned x = min_x; x < max_x; x++)
+      if (!(depth[x] > nearest))
+        return 0;
+  }
+  return 1;
 }
 
 void swat3_canvas_draw_gsm_world_skinned(struct swat3_canvas *c,
@@ -698,60 +1680,61 @@ void swat3_canvas_draw_gsm_world_skinned(struct swat3_canvas *c,
 {
   if (!c || !cam || !gsm || !gsm->pos || !gsm->tris)
     return;
-  struct cam_basis cb;
-  build_cam_basis(c, cam, &cb);
+  struct swat3_camera_basis cb;
+  swat3_camera_basis_init(c, cam, &cb);
 
   float fx = cosf(yaw_rad), fz = sinf(yaw_rad);
-  float rx = fz, rz = -fx;
   float tr = (float)((tint_rgba >> 24) & 0xffu) / 255.0f;
   float tg = (float)((tint_rgba >> 16) & 0xffu) / 255.0f;
   float tb = (float)((tint_rgba >> 8)  & 0xffu) / 255.0f;
 
   float cx_m = 0.5f * (gsm->bmin.x + gsm->bmax.x);
   float cz_m = 0.5f * (gsm->bmin.z + gsm->bmax.z);
+  /* Positions are shared across triangles and UV seams. Cache their
+   * camera coordinates and viewport tests for this draw of the posed mesh. */
+  enum { MAX_CACHED_POSITIONS = 8192 };
+  struct gsm_camera_vertex camera_vertices[MAX_CACHED_POSITIONS];
+  const int cached = gsm->npos && gsm->npos <= MAX_CACHED_POSITIONS;
+  unsigned outside_mesh = 15u;
+  int mesh_front = 0;
+  if (cached) {
+    for (uint32_t i = 0; i < gsm->npos; i++) {
+      camera_vertices[i] = gsm_camera_vertex(&cb, gsm, gsm->pos[i],
+                                             foot_pos, fx, fz, cx_m, cz_m, scale_y);
+      outside_mesh &= camera_vertices[i].outside;
+      mesh_front |= camera_vertices[i].pos.z >= camera_near;
+    }
+    if (!mesh_front)
+      return;
+  }
+  const int hidden = cached && (outside_mesh || gsm_behind_depth(c, &cb, camera_vertices, gsm->npos));
+
   uint8_t mat_ready[64] = { 0 };
   const struct swat3_image *mat_tex[64] = { 0 };
 
   for (uint32_t t = 0; t < gsm->ntris; t++) {
     const struct swat3_gsm_tri *tri = &gsm->tris[t];
+    const uint32_t mid = (uint32_t)tri->mat_id;
+    /* Hidden triangles can only affect the first lookup of a material. */
+    if (hidden && (!tc || mid >= 64u || mid >= gsm->ntex ||
+                   mat_ready[mid] || !gsm->tex_names[mid][0]))
+      continue;
     uint16_t cs[3] = { tri->c0, tri->c1, tri->c2 };
-    struct cvtx cv[3];
+    struct gsm_camera_vertex vertex[3];
     int front = 0;
+    unsigned outside = 15u;
     for (int k = 0; k < 3; k++) {
-      const struct swat3_gsm_corner *cor = &gsm->corners[cs[k]];
-      struct swat3_vec3 gp = gsm->pos[cor->pos_idx];
-      float lat = gp.x - cx_m;
-      float fwd = -(gp.z - cz_m);
-      float up  = (gp.y - gsm->bmin.y) * scale_y;
-      struct swat3_vec3 wp = {
-        foot_pos.x + lat * rx + fwd * fx,
-        foot_pos.y + up,
-        foot_pos.z + lat * rz + fwd * fz
-      };
-      float dx = wp.x - cb.pos.x;
-      float dy = wp.y - cb.pos.y;
-      float dz = wp.z - cb.pos.z;
-      cv[k].cx = dx * cb.right.x + dy * cb.right.y + dz * cb.right.z;
-      cv[k].cy = dx * cb.up.x    + dy * cb.up.y    + dz * cb.up.z;
-      cv[k].cz = dx * cb.fwd.x   + dy * cb.fwd.y   + dz * cb.fwd.z;
-      if (cv[k].cz >= 2.5f)
-        front = 1;
-      if (gsm->uvs && cor->uv_idx < gsm->nuvs) {
-        cv[k].u = gsm->uvs[cor->uv_idx].u;
-        cv[k].v = gsm->uvs[cor->uv_idx].v;
-      } else {
-        cv[k].u = cv[k].v = 0.0f;
-      }
-      float shade = 185.0f + 55.0f * (up / 72.0f);
-      cv[k].r = shade * tr;
-      cv[k].g = shade * tg;
-      cv[k].b = shade * tb;
+      const uint16_t pos = gsm->corners[cs[k]].pos_idx;
+      vertex[k] = cached ? camera_vertices[pos]
+                         : gsm_camera_vertex(&cb, gsm, gsm->pos[pos],
+                                              foot_pos, fx, fz, cx_m, cz_m, scale_y);
+      front |= vertex[k].pos.z >= camera_near;
+      outside &= vertex[k].outside;
     }
     if (!front)
       continue;
 
     const struct swat3_image *tex = NULL;
-    uint32_t mid = (uint32_t)tri->mat_id;
     if (tc && mid < 64u && mid < gsm->ntex && gsm->tex_names[mid][0]) {
       if (!mat_ready[mid]) {
         const char *tname = gsm->tex_names[mid];
@@ -766,7 +1749,20 @@ void swat3_canvas_draw_gsm_world_skinned(struct swat3_canvas *c,
       }
       tex = mat_tex[mid];
     }
-    draw_cam_poly(c, &cb, cv, 3, tex, NULL);
+    /* Preserve material lookup order even when a triangle is off screen. */
+    if (hidden || outside)
+      continue;
+    struct cvtx cv[3];
+    for (int k = 0; k < 3; k++) {
+      const struct swat3_gsm_corner *corner = &gsm->corners[cs[k]];
+      const struct swat3_vec2 uv = gsm->uvs && corner->uv_idx < gsm->nuvs
+          ? gsm->uvs[corner->uv_idx] : (struct swat3_vec2){0};
+      const struct swat3_vec3 pos = vertex[k].pos;
+      const float shade = vertex[k].shade;
+      cv[k] = (struct cvtx){pos.x, pos.y, pos.z, uv.u, uv.v,
+                            shade * tr, shade * tg, shade * tb};
+    }
+    draw_cam_poly(c, &cb, cv, 3, tex, NULL, UINT32_MAX, NULL, 0, 0.f);
   }
 }
 
@@ -800,8 +1796,8 @@ void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
   memset(&vcam, 0, sizeof vcam);
   vcam.yaw_rad = 1.5707963f; /* +Z forward */
   vcam.fov_y_deg = 60.0f;
-  struct cam_basis cb;
-  build_cam_basis(c, &vcam, &cb);
+  struct swat3_camera_basis cb;
+  swat3_camera_basis_init(c, &vcam, &cb);
 
   for (uint32_t t = 0; t < gsm->ntris; t++) {
     const struct swat3_gsm_tri *tri = &gsm->tris[t];
@@ -833,7 +1829,7 @@ void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
       if (sh < 110.f) sh = 110.f; else if (sh > 255.f) sh = 255.f;
       cv[k].r = sh; cv[k].g = sh; cv[k].b = sh * 1.02f > 255.f ? 255.f : sh * 1.02f;
     }
-    draw_cam_poly(c, &cb, cv, 3, tex, NULL);
+    draw_cam_poly(c, &cb, cv, 3, tex, NULL, UINT32_MAX, NULL, 0, 0.f);
   }
 
   if (muzzle_flash > 0.f) {
@@ -859,11 +1855,14 @@ static uint32_t blend_px(uint32_t dst, uint32_t src)
     return src;
   if (a == 0u)
     return dst;
-  uint32_t ia = 255u - a;
-  uint32_t r = (((src >> 24) & 0xffu) * a + ((dst >> 24) & 0xffu) * ia) / 255u;
-  uint32_t g = (((src >> 16) & 0xffu) * a + ((dst >> 16) & 0xffu) * ia) / 255u;
-  uint32_t b = (((src >> 8)  & 0xffu) * a + ((dst >> 8)  & 0xffu) * ia) / 255u;
-  return (r << 24) | (g << 16) | (b << 8) | 0xffu;
+  const uint32_t inverse = 255u - a;
+  /* Red and blue each occupy a 16-bit lane. For these products,
+   * floor(x / 255) equals (x + 1 + (x >> 8)) >> 8. */
+  const uint32_t lanes = 0x00ff00ffu;
+  uint32_t rb = ((src >> 8) & lanes) * a + ((dst >> 8) & lanes) * inverse;
+  rb += 0x00010001u + ((rb >> 8) & lanes);
+  const uint32_t green = ((src >> 16) & 255u) * a + ((dst >> 16) & 255u) * inverse;
+  return (rb & 0xff00ff00u) | ((green / 255u) << 16) | 255u;
 }
 
 void swat3_canvas_fill_rect(struct swat3_canvas *c, int x, int y, int w, int h,
@@ -898,6 +1897,16 @@ void swat3_canvas_blit_scaled(struct swat3_canvas *c,
   if (img) swat3_canvas_blit_region_scaled(c,img,0,0,img->w,img->h,dx,dy,dw,dh,alpha_blend);
 }
 
+static int blit_buffers_disjoint(const struct swat3_canvas *dst, const struct swat3_image *src)
+{
+  const uintptr_t a = (uintptr_t)dst->fb;
+  const uintptr_t b = (uintptr_t)src->px;
+  /* Divide the address gap instead of multiplying untrusted image dimensions. */
+  if (a < b)
+    return (b - a) / sizeof *dst->fb / dst->w >= dst->h;
+  return (a - b) / sizeof *src->px / src->w >= src->h;
+}
+
 void swat3_canvas_blit_region_scaled(struct swat3_canvas *c,
                               const struct swat3_image *img,
                               unsigned sx, unsigned sy, unsigned sw, unsigned sh,
@@ -911,14 +1920,88 @@ void swat3_canvas_blit_region_scaled(struct swat3_canvas *c,
   int64_t right = (int64_t)dx + dw, bottom = (int64_t)dy + dh;
   int x1 = right > (int)c->w ? (int)c->w : (int)right;
   int y1 = bottom > (int)c->h ? (int)c->h : (int)bottom;
+  /* The gameplay upscaler duplicates opaque pixels at an exact 2:1 ratio. */
+  if (!alpha_blend && x0 == dx && y0 == dy && x1 == right && y1 == bottom &&
+      (uint64_t)dw == 2ull * sw && (uint64_t)dh == 2ull * sh) {
+    for (unsigned y = 0; y < sh; y++) {
+      const uint32_t *srow = img->px + (size_t)(sy + y) * img->w + sx;
+      uint32_t *drow = c->fb + ((size_t)dy + 2u * y) * c->w + dx;
+      for (unsigned x = 0; x < sw; x++) {
+        const uint32_t pixel = srow[x] | 0xffu;
+        drow[2u * x] = pixel;
+        drow[2u * x + 1] = pixel;
+      }
+      memcpy(drow + c->w, drow, (size_t)dw * sizeof *drow);
+    }
+    return;
+  }
+  if (x0 >= x1 || y0 >= y1)
+    return;
+  const unsigned out_w = (unsigned)dw;
+  const uint64_t offset = (uint64_t)((int64_t)x0 - dx) * sw;
+  const unsigned first_ix = sx + (unsigned)(offset / out_w);
+  const unsigned first_fraction = (unsigned)(offset % out_w);
+  const unsigned step = sw / out_w;
+  const unsigned fraction_step = sw % out_w;
+  enum { MAX_BLIT_COLUMNS = 4096 };
+  const unsigned count = (unsigned)(x1 - x0);
+  if (!alpha_blend && count <= MAX_BLIT_COLUMNS && blit_buffers_disjoint(c, img)) {
+    const int five_for_two = count == out_w && (uint64_t)sw * 5 == (uint64_t)out_w * 2;
+    unsigned columns[MAX_BLIT_COLUMNS];
+    if (!five_for_two) {
+      unsigned ix = first_ix, fraction = first_fraction;
+      for (unsigned x = 0; x < count; x++) {
+        columns[x] = ix;
+        ix += step;
+        fraction += fraction_step;
+        if (fraction >= out_w) {
+          fraction -= out_w;
+          ix++;
+        }
+      }
+    }
+    /* Nearest-neighbor upscaling often repeats the entire source row. */
+    const uint32_t *previous = NULL;
+    unsigned previous_y = 0;
+    for (int y = y0; y < y1; y++) {
+      const unsigned iy = sy + (unsigned)(((int64_t)y - dy) * sh / dh);
+      uint32_t *drow = c->fb + (size_t)y * c->w + x0;
+      if (previous && iy == previous_y) {
+        memcpy(drow, previous, (size_t)count * sizeof *drow);
+      } else {
+        const uint32_t *srow = img->px + (size_t)iy * img->w;
+        if (five_for_two) {
+          /* An exact 2.5x expansion uses three pixels, then two. */
+          for (unsigned x = 0, out = 0; x < sw; x += 2, out += 5) {
+            const uint32_t first = srow[sx + x] | 0xffu;
+            const uint32_t second = srow[sx + x + 1] | 0xffu;
+            drow[out] = drow[out + 1] = drow[out + 2] = first;
+            drow[out + 3] = drow[out + 4] = second;
+          }
+        } else {
+          for (unsigned x = 0; x < count; x++)
+            drow[x] = srow[columns[x]] | 0xffu;
+        }
+        previous = drow;
+        previous_y = iy;
+      }
+    }
+    return;
+  }
   for (int py = y0; py < y1; py++) {
-    unsigned iy = sy + (unsigned)(((int64_t)py - dy) * sh / dh);
+    const unsigned iy = sy + (unsigned)(((int64_t)py - dy) * sh / dh);
     const uint32_t *srow = img->px + (size_t)iy * img->w;
     uint32_t *drow = c->fb + (size_t)py * c->w;
+    unsigned ix = first_ix, fraction = first_fraction;
     for (int px = x0; px < x1; px++) {
-      unsigned ix = sx + (unsigned)(((int64_t)px - dx) * sw / dw);
-      uint32_t sp = srow[ix];
+      const uint32_t sp = srow[ix];
       drow[px] = alpha_blend ? blend_px(drow[px], sp) : (sp | 0xffu);
+      ix += step;
+      fraction += fraction_step;
+      if (fraction >= out_w) {
+        fraction -= out_w;
+        ix++;
+      }
     }
   }
 }
