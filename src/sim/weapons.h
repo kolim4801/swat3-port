@@ -39,13 +39,19 @@ struct swat3_weapon_catalog {
 };
 
 struct swat3_vfs;
+struct swat3_text_catalog;
 int swat3_weapons_load(struct swat3_weapon_catalog *catalog, struct swat3_vfs *vfs);
+int swat3_weapons_load_with_text(struct swat3_weapon_catalog *catalog, struct swat3_vfs *vfs,
+                                 const struct swat3_text_catalog *text);
 swat3_weapon_id swat3_weapon_find(const struct swat3_weapon_catalog *catalog, const char *key);
 swat3_weapon_id swat3_weapon_next(const struct swat3_weapon_catalog *catalog,
                                    swat3_weapon_id current, int sidearm);
 const struct swat3_weapon *swat3_weapon_get(const struct swat3_weapon_catalog *catalog,
                                             swat3_weapon_id id);
 const char *swat3_weapon_name(const struct swat3_weapon_catalog *catalog, swat3_weapon_id id);
+const char *swat3_weapon_desc(const struct swat3_weapon *gun,
+                              const struct swat3_text_catalog *text,
+                              char *out, size_t cap);
 const char *swat3_weapon_model(const struct swat3_weapon *gun);
 const char *swat3_weapon_preview(const struct swat3_weapon *gun);
 

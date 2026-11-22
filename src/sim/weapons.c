@@ -10,6 +10,7 @@
 #include "core/replay.h"
 #include "fmt/mission.h"
 #include "fmt/shell.h"
+#include "sim/text.h"
 #include "vfs/vfs.h"
 
 static int same_key(const char *a, const char *b)
@@ -266,23 +267,46 @@ static int load_guns(const char *data, size_t len, void *ctx)
   return rc;
 }
 
-static int load_names(const char *data, size_t len, void *ctx)
+const char *swat3_weapon_desc(const struct swat3_weapon *gun,
+                              const struct swat3_text_catalog *text,
+                              char *out, size_t cap)
 {
-  struct swat3_weapon_catalog *catalog = ctx;
-  struct swat3_shell_strings strings;
-  size_t line = 0;
-  if (swat3_fmt_parse_shell_strings(data, len, &strings, &line)) {
-    swat3_log(SWAT3_LOG_ERROR, "weapons", "invalid string table at line %zu", line);
-    return -1;
+  if (!out || !cap)
+    return "";
+  out[0] = '\0';
+  if (!gun)
+    return out;
+  const char *raw = NULL;
+  if (text && gun->name_key[0]) {
+    char dkey[80];
+    size_t klen = strlen(gun->name_key);
+    if (klen > 5 && same_key(gun->name_key + klen - 5, "_name") && klen + 1 < sizeof dkey) {
+      memcpy(dkey, gun->name_key, klen - 5);
+      memcpy(dkey + klen - 5, "_desc", 6);
+      raw = swat3_text_find(text, dkey);
+    }
+    if (!raw) {
+      static const struct { const char *key, *menu_desc; } k_legacy[] = {
+        { "m4", "ARDesc" },
+        { "mp5", "MP-5Desc" },
+        { "mp5s", "MP-5SDesc" },
+        { "benelli", "BenelliDesc" },
+        { "1911", "1911Desc" }
+      };
+      for (size_t i = 0; i < sizeof k_legacy / sizeof k_legacy[0]; i++) {
+        if (same_key(gun->key, k_legacy[i].key)) {
+          raw = swat3_text_find_menu(text, k_legacy[i].menu_desc);
+          break;
+        }
+      }
+    }
   }
-  for (size_t i = 0; i < catalog->count; i++) {
-    struct swat3_weapon *gun = &catalog->defs[i];
-    const struct swat3_shell_string *entry = swat3_shell_find_string(&strings, gun->name_key);
-    if (entry)
-      snprintf(gun->name, sizeof gun->name, "%s", entry->value);
+  if (raw && *raw) {
+    (void)swat3_text_unescape_display(raw, out, cap);
+    return out;
   }
-  swat3_fmt_free_shell_strings(&strings);
-  return 0;
+  snprintf(out, cap, "%s", gun->name[0] ? gun->name : gun->key);
+  return out;
 }
 
 static int load_reticles(const char *data, size_t len, void *ctx)
@@ -383,7 +407,8 @@ static uint64_t catalog_signature(const struct swat3_weapon_catalog *catalog)
   return swat3_replay_digest(&hash);
 }
 
-int swat3_weapons_load(struct swat3_weapon_catalog *catalog, struct swat3_vfs *vfs)
+int swat3_weapons_load_with_text(struct swat3_weapon_catalog *catalog, struct swat3_vfs *vfs,
+                                 const struct swat3_text_catalog *text)
 {
   memset(catalog, 0, sizeof *catalog);
   if (vfs && load_file(vfs, "swatdata/data/global/guns.dat", load_guns, catalog))
@@ -391,15 +416,31 @@ int swat3_weapons_load(struct swat3_weapon_catalog *catalog, struct swat3_vfs *v
   if (!catalog->count)
     synthetic_weapons(catalog);
   if (vfs && (swat3_vfs_visit_basename(vfs, "modguns.dat", load_guns, catalog) ||
-              load_file(vfs, "strings.dat", load_names, catalog) ||
-              swat3_vfs_visit_basename(vfs, "modstrings.dat", load_names, catalog) ||
               load_file(vfs, "swatdata/data/global/items.dat", load_reticles, catalog) ||
               swat3_vfs_visit_basename(vfs, "moditems.dat", load_reticles, catalog)))
     return -1;
+
+  struct swat3_text_catalog *local_text = NULL;
+  const struct swat3_text_catalog *eff_text = text;
+  if (vfs && !eff_text) {
+    local_text = calloc(1, sizeof *local_text);
+    if (!local_text || swat3_text_load(local_text, vfs) != 0) {
+      free(local_text);
+      return -1;
+    }
+    eff_text = local_text;
+  }
   for (size_t i = 0; i < catalog->count; i++) {
     struct swat3_weapon *gun = &catalog->defs[i];
-    if (!gun->name[0])
-      (void)swat3_shell_resolve_string(NULL, gun->name_key, gun->name, sizeof gun->name);
+    if (!gun->name[0]) {
+      char resolved[sizeof gun->name];
+      const char *val = swat3_text_resolve(eff_text, gun->name_key, resolved, sizeof resolved);
+      snprintf(gun->name, sizeof gun->name, "%s", val ? val : gun->name_key);
+    }
+  }
+  if (local_text) {
+    swat3_text_free(local_text);
+    free(local_text);
   }
   catalog->primary = swat3_weapon_find(catalog, "m4");
   catalog->sidearm = swat3_weapon_find(catalog, "1911");
@@ -414,4 +455,9 @@ int swat3_weapons_load(struct swat3_weapon_catalog *catalog, struct swat3_vfs *v
     catalog->suspect = catalog->primary;
   catalog->signature = catalog_signature(catalog);
   return 0;
+}
+
+int swat3_weapons_load(struct swat3_weapon_catalog *catalog, struct swat3_vfs *vfs)
+{
+  return swat3_weapons_load_with_text(catalog, vfs, NULL);
 }

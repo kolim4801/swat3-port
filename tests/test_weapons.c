@@ -8,6 +8,7 @@
 
 #include "net/net.h"
 #include "sim/sim.h"
+#include "sim/text.h"
 
 #define CHECK(x) do { if (!(x)) { \
   fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); return 1; \
@@ -180,9 +181,36 @@ static int test_owner(const char *root)
   CHECK(vfs && !swat3_vfs_mount_gamedata(vfs, root) && !swat3_weapons_load(&catalog, vfs));
   CHECK(catalog.count == 46);
   size_t missing = 0;
-  for (size_t i = 0; i < catalog.count; i++)
-    missing += strstr(catalog.defs[i].name, " not found") != NULL;
+  for (size_t i = 0; i < catalog.count; i++) {
+    const struct swat3_weapon *g = &catalog.defs[i];
+    if (strstr(g->name, " not found") != NULL) {
+      CHECK(!g->selectable);
+      missing++;
+    }
+  }
   CHECK(missing == 12);
+  static const char *const k_unpopulated_guns[12] = {
+    "glock_hip", "glock_shld", "glock_ankle", "ak47", "uzi", "ar15",
+    "cz75", "scorpion", "aug", "1187", "makarov", "win70"
+  };
+  for (size_t i = 0; i < 12; i++) {
+    const struct swat3_weapon *ug = swat3_weapon_get(&catalog, swat3_weapon_find(&catalog, k_unpopulated_guns[i]));
+    CHECK(ug && !ug->selectable && strstr(ug->name, " not found") != NULL);
+  }
+  struct swat3_sim *osim = calloc(1, sizeof *osim);
+  CHECK(osim && !swat3_sim_init(osim, vfs) && osim->text != NULL && osim->nmissions >= 28);
+  for (size_t i = 0; i < osim->nmissions; i++)
+    CHECK(osim->missions[i].estab_loading[0] != '\0');
+  static const char *const k_desc_guns[4] = { "m4", "mp5", "benelli", "1911" };
+  for (size_t i = 0; i < 4; i++) {
+    const struct swat3_weapon *dg = swat3_weapon_get(&osim->weapons, swat3_weapon_find(&osim->weapons, k_desc_guns[i]));
+    char d[512];
+    CHECK(dg && swat3_weapon_desc(dg, osim->text, d, sizeof d)[0] != '\0' && strchr(d, '\n') != NULL);
+  }
+  CHECK(strcmp(swat3_items_util_display_name(&osim->items, SWAT3_UTIL_FLASHBANG),
+               swat3_util_name(SWAT3_UTIL_FLASHBANG)) != 0);
+  swat3_sim_shutdown(osim);
+  free(osim);
   const struct swat3_weapon *m4 = swat3_weapon_get(&catalog, catalog.primary);
   CHECK(m4 && m4->ammo[0].capacity == 30 && m4->ammo[1].capacity == 5 && m4->burst == 2);
   const struct swat3_weapon *ben = swat3_weapon_get(&catalog, swat3_weapon_find(&catalog, "benelli"));

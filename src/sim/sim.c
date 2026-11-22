@@ -15,6 +15,7 @@
 #include "fmt/mission.h"
 #include "fmt/shell.h"
 #include "sim/objectives.h"
+#include "sim/text.h"
 
 _Static_assert(sizeof(struct swat3_sim_snapshot) <= 98304,
                "simulation snapshot exceeds the 96 KiB world-state budget");
@@ -580,24 +581,13 @@ static void catalog_set_bitmap(char *dest, size_t cap, const char *name)
 }
 
 static void catalog_map_labels(struct swat3_mission_entry *m,
-                               const struct swat3_shell_strings *strings,
+                               const struct swat3_text_catalog *text,
                                const char *short_key, const char *bitmap)
 {
-  const struct swat3_shell_string *title = swat3_shell_find_string(strings, short_key);
+  const char *title = swat3_text_find(text, short_key);
   if (title)
-    snprintf(m->title, sizeof m->title, "%s", title->value);
+    snprintf(m->title, sizeof m->title, "%s", title);
   catalog_set_bitmap(m->estab_bmp, sizeof m->estab_bmp, bitmap);
-}
-
-static void catalog_read_strings(struct swat3_vfs *vfs, const char *path,
-                                  struct swat3_shell_strings *out)
-{
-  uint8_t *data;
-  size_t len;
-  if (swat3_vfs_slurp(vfs, path, &data, &len) == 0) {
-    swat3_fmt_parse_shell_strings((const char *)data, len, out, NULL);
-    free(data);
-  }
 }
 
 struct catalog_info {
@@ -727,7 +717,7 @@ static void catalog_add_entrypoint(struct swat3_mission_entry *m, uint8_t port,
 }
 
 static void catalog_entry_from_menu(struct swat3_mission_entry *m,
-                                    const struct swat3_shell_strings *menu_strings,
+                                    const struct swat3_text_catalog *text,
                                     uint8_t port, const char *const *cols,
                                     size_t ncols)
 {
@@ -736,13 +726,13 @@ static void catalog_entry_from_menu(struct swat3_mission_entry *m,
   char key[48], skey[56];
   snprintf(key, sizeof key, "%s%u", m->map_name, (unsigned)port);
   snprintf(skey, sizeof skey, "%s%uShort", m->map_name, (unsigned)port);
-  const struct swat3_shell_string *lbl = swat3_shell_find_string(menu_strings, key);
-  const struct swat3_shell_string *slbl = swat3_shell_find_string(menu_strings, skey);
+  const char *lbl = swat3_text_find_menu(text, key);
+  const char *slbl = swat3_text_find_menu(text, skey);
   uint8_t tr = (uint8_t)(strcmp(cols[2], "1") == 0);
   m->has_explicit_entrypoints = 1u;
   catalog_add_entrypoint(m, port, (int)tr,
-                         lbl ? lbl->value : NULL,
-                         slbl ? slbl->value : NULL,
+                         lbl,
+                         slbl,
                          cols[3],
                          ncols >= 5 ? cols[4] : NULL,
                          ncols >= 6 ? cols[5] : NULL,
@@ -751,8 +741,7 @@ static void catalog_entry_from_menu(struct swat3_mission_entry *m,
 }
 
 static int catalog_mission_info(struct swat3_vfs *vfs, struct swat3_mission_entry *m,
-                                const struct swat3_shell_strings *strings,
-                                const struct swat3_shell_strings *menu_strings)
+                                const struct swat3_text_catalog *text)
 {
   uint8_t *data;
   size_t len;
@@ -786,11 +775,11 @@ static int catalog_mission_info(struct swat3_vfs *vfs, struct swat3_mission_entr
         if (!sm_ieq(fields[0], m->map_name))
           continue;
         if (block->section == SWAT3_SECTION_MAPS && row->nfields >= 11) {
-          catalog_map_labels(m, strings, fields[9], fields[10]);
+          catalog_map_labels(m, text, fields[9], fields[10]);
         } else if (block->section == SWAT3_SECTION_MAP_LOAD_DATA && row->nfields >= 4) {
           unsigned long p = strtoul(fields[1], NULL, 10);
           if (p < SWAT3_MAX_ENTRYPOINTS)
-            catalog_entry_from_menu(m, menu_strings, (uint8_t)p, fields, row->nfields);
+            catalog_entry_from_menu(m, text, (uint8_t)p, fields, row->nfields);
           if (!load || !strcmp(fields[1], "0"))
             load = fields;
         }
@@ -929,14 +918,19 @@ static void append_intel_str(char **dst, size_t *len, size_t *cap,
     *len += hlen;
     (*dst)[(*len)++] = '\n';
   }
-  size_t tlen = strlen(txt);
-  memcpy(*dst + *len, txt, tlen);
-  *len += tlen;
+  for (size_t r = 0u; txt[r]; r++) {
+    if (txt[r] == '\\' && txt[r + 1u] == 'n') {
+      (*dst)[(*len)++] = '\n';
+      r++;
+    } else {
+      (*dst)[(*len)++] = txt[r];
+    }
+  }
   (*dst)[*len] = '\0';
 }
 
 static void append_intel_series(char **buf, size_t *len, size_t *cap,
-                                const struct swat3_shell_strings *ms,
+                                const struct swat3_text_catalog *text,
                                 const char *heading, const char *prefix,
                                 int max_idx, char suffix)
 {
@@ -944,16 +938,16 @@ static void append_intel_series(char **buf, size_t *len, size_t *cap,
   char key[64];
   for (int n = 1; n <= max_idx; n++) {
     snprintf(key, sizeof key, "%s%d%c", prefix, n, suffix);
-    const struct swat3_shell_string *e = swat3_shell_find_string(ms, key);
-    if (e && e->value && *e->value) {
-      append_intel_str(buf, len, cap, first ? heading : NULL, e->value);
+    const char *e = swat3_text_find_menu(text, key);
+    if (e && *e) {
+      append_intel_str(buf, len, cap, first ? heading : NULL, e);
       first = 0;
     }
   }
 }
 
 static void catalog_build_intel_tabs(struct swat3_vfs *vfs, struct swat3_mission_entry *m,
-                                     const struct swat3_shell_strings *ms)
+                                     const struct swat3_text_catalog *text)
 {
   if (!m)
     return;
@@ -965,32 +959,32 @@ static void catalog_build_intel_tabs(struct swat3_vfs *vfs, struct swat3_mission
     memcpy(pref, m->map_name, 7u);
     pref[7] = '\0';
   }
-  if (ms && sm_ieq(pref, "Mission")) {
+  if (text && sm_ieq(pref, "Mission")) {
     char suf = m->map_name[7];
     if (suf >= 'a' && suf <= 'z') suf = (char)(suf - 32);
     char key[64];
     snprintf(key, sizeof key, "Career_CrimeInfo%c", suf);
-    const struct swat3_shell_string *ci = swat3_shell_find_string(ms, key);
-    if (ci && ci->value && *ci->value)
-      append_intel_str(&tabs[0], &len[0], &cap[0], "CRIME INFO:", ci->value);
-    append_intel_series(&tabs[0], &len[0], &cap[0], ms, "OBJECTIVES:", "Objective_", 16, suf);
+    const char *ci = swat3_text_find_menu(text, key);
+    if (ci && *ci)
+      append_intel_str(&tabs[0], &len[0], &cap[0], "CRIME INFO:", ci);
+    append_intel_series(&tabs[0], &len[0], &cap[0], text, "OBJECTIVES:", "Objective_", 16, suf);
 
     int first_ev = 1;
     for (int n = 1; n <= 12; n++) {
       snprintf(key, sizeof key, "EventTime_%d%c", n, suf);
-      const struct swat3_shell_string *t = swat3_shell_find_string(ms, key);
+      const char *t = swat3_text_find_menu(text, key);
       snprintf(key, sizeof key, "Event_desc_%d%c", n, suf);
-      const struct swat3_shell_string *d = swat3_shell_find_string(ms, key);
+      const char *d = swat3_text_find_menu(text, key);
       snprintf(key, sizeof key, "EventAction_%d%c", n, suf);
-      const struct swat3_shell_string *a = swat3_shell_find_string(ms, key);
+      const char *a = swat3_text_find_menu(text, key);
       char line[768] = "";
       size_t loff = 0u;
-      if (t && t->value && *t->value)
-        loff += (size_t)snprintf(line + loff, sizeof line - loff, "%s ", t->value);
-      if (d && d->value && *d->value && loff < sizeof line)
-        loff += (size_t)snprintf(line + loff, sizeof line - loff, "%s ", d->value);
-      if (a && a->value && *a->value && loff < sizeof line)
-        (void)snprintf(line + loff, sizeof line - loff, "- %s", a->value);
+      if (t && *t)
+        loff += (size_t)snprintf(line + loff, sizeof line - loff, "%s ", t);
+      if (d && *d && loff < sizeof line)
+        loff += (size_t)snprintf(line + loff, sizeof line - loff, "%s ", d);
+      if (a && *a && loff < sizeof line)
+        (void)snprintf(line + loff, sizeof line - loff, "- %s", a);
       if (line[0]) {
         append_intel_str(&tabs[0], &len[0], &cap[0], first_ev ? "TIMELINE / 911:" : NULL, line);
         first_ev = 0;
@@ -999,23 +993,23 @@ static void catalog_build_intel_tabs(struct swat3_vfs *vfs, struct swat3_mission
     int first_dm = 1;
     for (int n = 1; n <= 6; n++) {
       snprintf(key, sizeof key, "DemandTime_%d%c", n, suf);
-      const struct swat3_shell_string *t = swat3_shell_find_string(ms, key);
+      const char *t = swat3_text_find_menu(text, key);
       snprintf(key, sizeof key, "Demand_%d%c", n, suf);
-      const struct swat3_shell_string *d = swat3_shell_find_string(ms, key);
+      const char *d = swat3_text_find_menu(text, key);
       snprintf(key, sizeof key, "DemandDeadline_%d%c", n, suf);
-      const struct swat3_shell_string *dl = swat3_shell_find_string(ms, key);
+      const char *dl = swat3_text_find_menu(text, key);
       snprintf(key, sizeof key, "DemandAction_%d%c", n, suf);
-      const struct swat3_shell_string *a = swat3_shell_find_string(ms, key);
+      const char *a = swat3_text_find_menu(text, key);
       char line[768] = "";
       size_t loff = 0u;
-      if (t && t->value && *t->value)
-        loff += (size_t)snprintf(line + loff, sizeof line - loff, "%s ", t->value);
-      if (d && d->value && *d->value && loff < sizeof line)
-        loff += (size_t)snprintf(line + loff, sizeof line - loff, "%s ", d->value);
-      if (dl && dl->value && *dl->value && loff < sizeof line)
-        loff += (size_t)snprintf(line + loff, sizeof line - loff, "[%s] ", dl->value);
-      if (a && a->value && *a->value && loff < sizeof line)
-        (void)snprintf(line + loff, sizeof line - loff, "- %s", a->value);
+      if (t && *t)
+        loff += (size_t)snprintf(line + loff, sizeof line - loff, "%s ", t);
+      if (d && *d && loff < sizeof line)
+        loff += (size_t)snprintf(line + loff, sizeof line - loff, "%s ", d);
+      if (dl && *dl && loff < sizeof line)
+        loff += (size_t)snprintf(line + loff, sizeof line - loff, "[%s] ", dl);
+      if (a && *a && loff < sizeof line)
+        (void)snprintf(line + loff, sizeof line - loff, "- %s", a);
       if (line[0]) {
         append_intel_str(&tabs[0], &len[0], &cap[0], first_dm ? "DEMANDS:" : NULL, line);
         first_dm = 0;
@@ -1024,29 +1018,29 @@ static void catalog_build_intel_tabs(struct swat3_vfs *vfs, struct swat3_mission
     int first_wt = 1;
     for (int n = 1; n <= 6; n++) {
       snprintf(key, sizeof key, "Witness_Name_%d%c", n, suf);
-      const struct swat3_shell_string *wn = swat3_shell_find_string(ms, key);
+      const char *wn = swat3_text_find_menu(text, key);
       snprintf(key, sizeof key, "Witness_relation_%d%c", n, suf);
-      const struct swat3_shell_string *wr = swat3_shell_find_string(ms, key);
+      const char *wr = swat3_text_find_menu(text, key);
       snprintf(key, sizeof key, "Witness_info_%d%c", n, suf);
-      const struct swat3_shell_string *wi = swat3_shell_find_string(ms, key);
+      const char *wi = swat3_text_find_menu(text, key);
       char line[768] = "";
       size_t loff = 0u;
-      if (wn && wn->value && *wn->value)
-        loff += (size_t)snprintf(line + loff, sizeof line - loff, "%s ", wn->value);
-      if (wr && wr->value && *wr->value && loff < sizeof line)
-        loff += (size_t)snprintf(line + loff, sizeof line - loff, "(%s) ", wr->value);
-      if (wi && wi->value && *wi->value && loff < sizeof line)
-        (void)snprintf(line + loff, sizeof line - loff, "%s", wi->value);
+      if (wn && *wn)
+        loff += (size_t)snprintf(line + loff, sizeof line - loff, "%s ", wn);
+      if (wr && *wr && loff < sizeof line)
+        loff += (size_t)snprintf(line + loff, sizeof line - loff, "(%s) ", wr);
+      if (wi && *wi && loff < sizeof line)
+        (void)snprintf(line + loff, sizeof line - loff, "%s", wi);
       if (line[0]) {
         append_intel_str(&tabs[0], &len[0], &cap[0], first_wt ? "WITNESSES:" : NULL, line);
         first_wt = 0;
       }
     }
 
-    append_intel_series(&tabs[1], &len[1], &cap[1], ms, "SUSPECTS:", "Career_Suspects_", 12, suf);
-    append_intel_series(&tabs[1], &len[1], &cap[1], ms, "HOSTAGES:", "Career_Hostages_", 16, suf);
-    append_intel_series(&tabs[2], &len[2], &cap[2], ms, "LOCATION:", "Career_LocationTarget_", 4, suf);
-    append_intel_series(&tabs[2], &len[2], &cap[2], ms, "WEAPONS:", "Career_Weapons_", 6, suf);
+    append_intel_series(&tabs[1], &len[1], &cap[1], text, "SUSPECTS:", "Career_Suspects_", 12, suf);
+    append_intel_series(&tabs[1], &len[1], &cap[1], text, "HOSTAGES:", "Career_Hostages_", 16, suf);
+    append_intel_series(&tabs[2], &len[2], &cap[2], text, "LOCATION:", "Career_LocationTarget_", 4, suf);
+    append_intel_series(&tabs[2], &len[2], &cap[2], text, "WEAPONS:", "Career_Weapons_", 6, suf);
   }
 
   if (!tabs[0] && vfs) {
@@ -1093,7 +1087,7 @@ static int load_catalog(struct swat3_sim *sim)
   if (swat3_vfs_list(vfs, "missions", ".zip", &archives) != 0)
     return -1;
   struct swat3_dat_table maps = {0};
-  struct swat3_shell_strings strings = {0}, menu_strings = {0};
+  const struct swat3_text_catalog *text = sim->text;
   uint8_t *data;
   size_t len;
   int rc = -1;
@@ -1133,8 +1127,6 @@ static int load_catalog(struct swat3_sim *sim)
     map[name_len] = '\0';
     catalog_map(sim, map);
   }
-  catalog_read_strings(vfs, "strings.dat", &strings);
-  catalog_read_strings(vfs, "SWATDATA/Data/Global/MenuStrings.dat", &menu_strings);
   for (size_t i = 0; i < maps.nrows; i++) {
     const struct swat3_dat_row *row = &maps.rows[i];
     if (sm_ieq(row->block, "MapLoadData") && row->ncols >= 4 && !sm_ieq(row->cols[0], "default")) {
@@ -1142,7 +1134,7 @@ static int load_catalog(struct swat3_sim *sim)
       if (m) {
         unsigned long p = strtoul(row->cols[1], NULL, 10);
         if (p < SWAT3_MAX_ENTRYPOINTS)
-          catalog_entry_from_menu(m, &menu_strings, (uint8_t)p,
+          catalog_entry_from_menu(m, text, (uint8_t)p,
                                   (const char *const *)row->cols, (size_t)row->ncols);
       }
       continue;
@@ -1151,7 +1143,7 @@ static int load_catalog(struct swat3_sim *sim)
       continue;
     struct swat3_mission_entry *m = find_mission(sim, row->cols[0]);
     if (m)
-      catalog_map_labels(m, &strings, row->cols[9], row->cols[10]);
+      catalog_map_labels(m, text, row->cols[9], row->cols[10]);
   }
 
   for (size_t i = 0; i < sim->nmissions; i++) {
@@ -1160,11 +1152,11 @@ static int load_catalog(struct swat3_sim *sim)
     if (strlen(m->map_name) == sizeof "MissionA" - 1) {
       char key[sizeof "MissionInfoA"];
       snprintf(key, sizeof key, "%.7sInfo%c", m->map_name, m->map_name[7]);
-      const struct swat3_shell_string *entry = swat3_shell_find_string(&menu_strings, key);
-      if (entry && catalog_set_briefing(m, entry->value))
+      const char *entry = swat3_text_find_menu(text, key);
+      if (entry && catalog_set_briefing(m, entry))
         goto done;
     }
-    if (catalog_mission_info(vfs, m, &strings, &menu_strings))
+    if (catalog_mission_info(vfs, m, text))
       goto done;
   }
   if (catalog_scenario_fallbacks(sim))
@@ -1173,6 +1165,13 @@ static int load_catalog(struct swat3_sim *sim)
     struct swat3_mission_entry *m = &sim->missions[i];
     if (!m->title[0])
       snprintf(m->title, sizeof m->title, "%s", m->map_name);
+    char lkey[64];
+    snprintf(lkey, sizeof lkey, "Loading_%s", m->map_name);
+    const char *lt = swat3_text_find_global(text, lkey);
+    if (!lt)
+      lt = swat3_text_find_global(text, "Loading_default");
+    if (lt && *lt)
+      (void)swat3_text_unescape_display(lt, m->estab_loading, sizeof m->estab_loading);
     if (m->nentrypoints == 0) {
       catalog_add_entrypoint(m, 0, (m->training != 0),
                              "Entry 0", "Entry 0",
@@ -1192,13 +1191,11 @@ static int load_catalog(struct swat3_sim *sim)
         }
       }
     }
-    catalog_build_intel_tabs(vfs, m, &menu_strings);
+    catalog_build_intel_tabs(vfs, m, text);
   }
   rc = 0;
 
 done:
-  swat3_fmt_free_shell_strings(&menu_strings);
-  swat3_fmt_free_shell_strings(&strings);
   swat3_fmt_free_dat(&maps);
   swat3_vfs_free_listing(&archives);
   return rc;
@@ -1257,9 +1254,16 @@ int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs)
   sim->vfs = vfs;
   sim->rng_state = 0x53574154u;
   sim->configured_spawn_seed = 0x51a70003u;
-  if (swat3_weapons_load(&sim->weapons, vfs) != 0 ||
+  if (vfs) {
+    sim->text = calloc(1, sizeof *sim->text);
+    if (!sim->text || swat3_text_load(sim->text, vfs) != 0) {
+      swat3_sim_shutdown(sim);
+      return -1;
+    }
+  }
+  if (swat3_weapons_load_with_text(&sim->weapons, vfs, sim->text) != 0 ||
       swat3_ballistics_load(&sim->ballistics, vfs) != 0 ||
-      swat3_items_load(&sim->items, vfs) != 0 ||
+      swat3_items_load_with_text(&sim->items, vfs, sim->text) != 0 ||
       swat3_roster_load(&sim->roster, vfs) != 0) {
     swat3_sim_shutdown(sim);
     return -1;
@@ -1461,21 +1465,6 @@ static uint32_t sim_parse_ticks(const char *s, uint32_t fallback)
   return (uint32_t)t;
 }
 
-static int modstrings_tutorial_cb(const char *vpath, size_t size, void *ctx)
-{
-  (void)size;
-  struct swat3_sim *sim = ctx;
-  struct swat3_shell_strings mod = {0};
-  catalog_read_strings(sim->vfs, vpath, &mod);
-  for (size_t i = 0; i < sim->ntutorial_strings; i++) {
-    const struct swat3_shell_string *e = swat3_shell_find_string(&mod, sim->tutorial_strings[i].key);
-    if (e && e->value && e->value[0])
-      snprintf(sim->tutorial_strings[i].text, sizeof sim->tutorial_strings[i].text, "%s", e->value);
-  }
-  swat3_fmt_free_shell_strings(&mod);
-  return 0;
-}
-
 static void add_tutorial_key(struct swat3_sim *sim, size_t *cap, const char *key)
 {
   if (!key || !*key || strlen(key) >= sizeof sim->tutorial_key)
@@ -1508,32 +1497,14 @@ static void cache_tutorial_strings(struct swat3_sim *sim)
     add_tutorial_key(sim, &cap, swat3_scn_ent_get(e, "TutorialMsg"));
     add_tutorial_key(sim, &cap, swat3_scn_ent_get(e, "TutorialMsgDynamic"));
   }
-  if (!sim->ntutorial_strings || !sim->vfs)
+  if (!sim->ntutorial_strings || !sim->text)
     return;
-  static const char *const k_paths[] = {
-    "strings.dat", "swatdata/strings.dat", "data/strings.dat"
-  };
-  struct swat3_shell_strings base = {0};
-  for (size_t pi = 0; pi < sizeof k_paths / sizeof k_paths[0] && base.nentries == 0u; pi++) {
-    swat3_fmt_free_shell_strings(&base);
-    catalog_read_strings(sim->vfs, k_paths[pi], &base);
-  }
-  if (base.nentries == 0u) {
-    uint8_t *sbuf = NULL;
-    size_t slen = 0u;
-    if (swat3_vfs_slurp_basename(sim->vfs, "strings.dat", &sbuf, &slen) == 0) {
-      swat3_fmt_free_shell_strings(&base);
-      swat3_fmt_parse_shell_strings((const char *)sbuf, slen, &base, NULL);
-      free(sbuf);
-    }
-  }
   for (size_t i = 0; i < sim->ntutorial_strings; i++) {
-    const struct swat3_shell_string *s = swat3_shell_find_string(&base, sim->tutorial_strings[i].key);
-    if (s && s->value && s->value[0])
-      snprintf(sim->tutorial_strings[i].text, sizeof sim->tutorial_strings[i].text, "%s", s->value);
+    const char *s = swat3_text_find(sim->text, sim->tutorial_strings[i].key);
+    if (s && s[0])
+      (void)swat3_text_unescape_display(s, sim->tutorial_strings[i].text,
+                                        sizeof sim->tutorial_strings[i].text);
   }
-  swat3_fmt_free_shell_strings(&base);
-  (void)swat3_vfs_visit_basename(sim->vfs, "modstrings.dat", modstrings_tutorial_cb, sim);
 }
 
 static uint32_t sim_sched_rem_ticks(struct swat3_trig_sched s)
@@ -1639,7 +1610,7 @@ static void sim_emit_trigger_dialog(struct swat3_sim *sim, const struct swat3_sc
   char cue[112];
   snprintf(cue, sizeof cue, "@DLG:%s:%s:%s", noun, verb, var);
   swat3_sim_emit_sound(sim, SWAT3_SA_RADIO, sim->player.pos, -1, cue);
-  char logline[96];
+  char logline[112];
   snprintf(logline, sizeof logline, "%s: %s (%s)", noun, verb, var);
   push_radio_text_only(sim, logline);
 }
@@ -2218,6 +2189,8 @@ static void clear_scene(struct swat3_sim *sim)
   sim->tutorial_strings = NULL;
   sim->ntutorial_strings = 0;
   sim->tutorial_text[0] = '\0';
+  if (sim->text)
+    swat3_text_clear_mission(sim->text);
   if (sim->loaded == 1)
     swat3_fmt_free_scn(&sim->scn);
   free(sim->floor_surfaces);
@@ -2267,6 +2240,11 @@ void swat3_sim_shutdown(struct swat3_sim *sim)
   swat3_vfs_free_listing(&sim->campaigns);
   swat3_vfs_free_listing(&sim->mods);
   swat3_roster_free(&sim->roster);
+  if (sim->text) {
+    swat3_text_free(sim->text);
+    free(sim->text);
+    sim->text = NULL;
+  }
   memset(sim, 0, sizeof *sim);
 }
 
@@ -4173,6 +4151,8 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
   }
   swat3_objectives_bind_arrests(sim, &staged_objectives);
   collect_sim_triggers(sim);
+  if (sim->text)
+    swat3_text_load_mission(sim->text, sim->vfs, raw_map[0] ? raw_map : next_map, allow_loose);
   cache_tutorial_strings(sim);
   run_startup_random_triggers(sim, &spawn_rng);
 

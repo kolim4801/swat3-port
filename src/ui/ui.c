@@ -5,6 +5,7 @@
 #include "render/decals.h"
 #include "core/loop.h"
 #include "sim/objectives.h"
+#include "sim/text.h"
 #include <SDL2/SDL_gamecontroller.h>
 #include <SDL2/SDL_keyboard.h>
 #include <SDL2/SDL_scancode.h>
@@ -17,6 +18,24 @@
 const char *swat3_ui_component(void)
 {
   return "ui";
+}
+
+static const char *ui_util_label(const struct swat3_sim *sim, enum swat3_util_id id)
+{
+  return (sim && sim->vfs) ? swat3_items_util_display_name(&sim->items, id)
+                           : swat3_util_name(id);
+}
+
+static const char *ui_con_label(const struct swat3_sim *sim, const char *token,
+                                const char *fallback, char *scratch, size_t cap)
+{
+  if (!sim || !sim->text)
+    return fallback ? fallback : (token ? token : "");
+  const char *hit = swat3_text_find(sim->text, token);
+  if (hit && *hit)
+    return hit;
+  return fallback ? fallback
+                  : swat3_text_resolve_con_label(sim->text, token, scratch, cap);
 }
 
 void swat3_ui_init(struct swat3_ui *ui)
@@ -3025,7 +3044,7 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
                                              : command_extras[k - SWAT3_CMD_COUNT].label;
       swat3_canvas_draw_text(c, pad + 6 * sc, row_y + k * row_h, sc, cc, label);
     }
-    snprintf(hdr, sizeof hdr, "USE %s", swat3_util_name((enum swat3_util_id)local.kit.active_util));
+    snprintf(hdr, sizeof hdr, "USE %s", ui_util_label(sim, (enum swat3_util_id)local.kit.active_util));
     uint32_t utility_color = ui->cmd_selected == COMMAND_UTILITY ? 0xf2c94cffu : 0xc8d8e8ffu;
     swat3_canvas_draw_text(c, pad + 6 * sc, row_y + COMMAND_UTILITY * row_h, sc,
                            utility_color, hdr);
@@ -3101,7 +3120,7 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
       swat3_canvas_fill_rect(c, ax, uy, aw, 13 * sc, 0x081322c0u);
       swat3_canvas_stroke_rect(c, ax, uy, aw, 13 * sc, 0x2d5378ffu);
       snprintf(hdr, sizeof hdr, "UTIL: %s x%u%s",
-               swat3_util_name((enum swat3_util_id)local.kit.active_util),
+               ui_util_label(sim, (enum swat3_util_id)local.kit.active_util),
                (unsigned)local.kit.util_counts[local.kit.active_util],
                (local.kit.active_util == SWAT3_UTIL_OPTIWAND && local.kit.optiwand_active)
                ? " [ON]" : "");
@@ -3638,6 +3657,22 @@ void swat3_ui_render_world(struct swat3_ui *ui, const struct swat3_sim *sim,
       if (ew < 120) ew = 120;
       add_btn(ui, 5, (int)c->w - pad - 14 - ew, y0 + bh + 8, ew, bh, elbl);
       draw_btn_range(ui, c, 1, first_extra);
+      if (sim->text && !used_shell && (int)c->w >= 640 && (int)c->h >= 420) {
+        const struct swat3_weapon *pgun = swat3_weapon_get(weapons, primary);
+        char label_buf[96], wdesc[512];
+        const char *ptitle = pgun
+          ? ui_con_label(sim, pgun->name_key, swat3_weapon_name(weapons, primary), label_buf, sizeof label_buf)
+          : "";
+        (void)ptitle;
+        if (pgun) {
+          swat3_weapon_desc(pgun, sim->text, wdesc, sizeof wdesc);
+          if (wdesc[0]) {
+            (void)draw_wrapped_text(c, (int)c->w - pad - 14 - ew,
+                                    y0 + (bh + 8) * 2 + 4, ew, 1,
+                                    0xc8d8e8ffu, wdesc, 0, 5);
+          }
+        }
+      }
     }
     if (used_shell) return;
   } else if (ui->screen == SWAT3_UI_HOST_SETUP) {

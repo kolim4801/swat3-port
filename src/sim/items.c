@@ -13,6 +13,7 @@
 #include "fmt/mission.h"
 #include "sim/ballistics.h"
 #include "sim/sim.h"
+#include "sim/text.h"
 #include "vfs/vfs.h"
 
 static char i_lo(char c)
@@ -49,6 +50,17 @@ static const char *const util_labels[SWAT3_UTIL_COUNT] = {
 const char *swat3_util_name(enum swat3_util_id id)
 {
   return (unsigned)id < SWAT3_UTIL_COUNT ? util_labels[id] : "Item";
+}
+
+const char *swat3_items_util_display_name(const struct swat3_item_catalog *cat,
+                                          enum swat3_util_id id)
+{
+  if (cat && (unsigned)id < SWAT3_UTIL_COUNT) {
+    int idx = cat->util_idx[id];
+    if (idx >= 0 && (size_t)idx < cat->count && cat->defs[idx].display_name[0])
+      return cat->defs[idx].display_name;
+  }
+  return swat3_util_name(id);
 }
 
 static int alloc_item(struct swat3_item_catalog *cat, const char *key)
@@ -97,7 +109,8 @@ static int parse_items_cb(const char *data, size_t len, void *ctx)
   return rc;
 }
 
-int swat3_items_load(struct swat3_item_catalog *cat, struct swat3_vfs *vfs)
+int swat3_items_load_with_text(struct swat3_item_catalog *cat, struct swat3_vfs *vfs,
+                               const struct swat3_text_catalog *text)
 {
   if (!cat) return -1;
   memset(cat, 0, sizeof *cat);
@@ -138,6 +151,41 @@ int swat3_items_load(struct swat3_item_catalog *cat, struct swat3_vfs *vfs)
       cat->util_idx[u] = (int)(found - cat->defs);
     }
   }
+
+  struct swat3_text_catalog *local_text = NULL;
+  const struct swat3_text_catalog *eff_text = text;
+  if (vfs && !eff_text) {
+    local_text = calloc(1, sizeof *local_text);
+    if (local_text && swat3_text_load(local_text, vfs) == 0)
+      eff_text = local_text;
+  }
+  if (eff_text) {
+    for (size_t i = 0; i < cat->count; i++) {
+      struct swat3_item_def *d = &cat->defs[i];
+      char kbuf[64];
+      const char *name = NULL;
+      snprintf(kbuf, sizeof kbuf, "btn_%s", d->key);
+      name = swat3_text_find(eff_text, kbuf);
+      if (!name) {
+        snprintf(kbuf, sizeof kbuf, "ui_%s", d->key);
+        name = swat3_text_find(eff_text, kbuf);
+      }
+      if (!name)
+        name = swat3_text_find(eff_text, d->key);
+      if (name && *name)
+        i_copy(d->display_name, sizeof d->display_name, name);
+    }
+  }
+  for (int u = 0; u < SWAT3_UTIL_COUNT; u++) {
+    int idx = cat->util_idx[u];
+    if (idx >= 0 && (size_t)idx < cat->count && !cat->defs[idx].display_name[0])
+      i_copy(cat->defs[idx].display_name, sizeof cat->defs[idx].display_name, util_labels[u]);
+  }
+  if (local_text) {
+    swat3_text_free(local_text);
+    free(local_text);
+  }
+
   struct swat3_replay r;
   swat3_replay_init(&r);
   swat3_replay_mix_u32(&r, 0x01, (uint32_t)cat->count);
@@ -151,6 +199,11 @@ int swat3_items_load(struct swat3_item_catalog *cat, struct swat3_vfs *vfs)
     swat3_replay_mix_i32(&r, 0x04, cat->util_idx[u]);
   cat->signature = swat3_replay_digest(&r);
   return 0;
+}
+
+int swat3_items_load(struct swat3_item_catalog *cat, struct swat3_vfs *vfs)
+{
+  return swat3_items_load_with_text(cat, vfs, NULL);
 }
 
 const struct swat3_item_def *swat3_items_find(const struct swat3_item_catalog *cat,

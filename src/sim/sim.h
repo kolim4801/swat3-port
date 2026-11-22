@@ -121,6 +121,7 @@ struct swat3_mission_entry {
   char scn_file[64];
   char slide_bmp[48];
   char estab_bmp[48];
+  char estab_loading[96];
   char title[96];
   char *briefing; /* owned by the catalog; NULL if no description is available */
   char *intel_tabs[3]; /* 0: 911/Events/Demands/Witnesses, 1: Profiles, 2: Location/Weapons */
@@ -473,6 +474,7 @@ struct swat3_sim {
   struct swat3_tutorial_entry *tutorial_strings;
   size_t ntutorial_strings;
   char tutorial_text[512];
+  struct swat3_text_catalog *text;
 
   struct swat3_gsm gsm_officer;
   struct swat3_gsm gsm_suspect;

@@ -1,14 +1,127 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#define _POSIX_C_SOURCE 200809L
 #include "fmt/shell.h"
+#include "sim/text.h"
 #include "vfs/vfs.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define CHECK(expr) do { if (!(expr)) { \
   fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr); return 1; \
 } } while (0)
+
+static int write_txt_file(const char *path, const char *data)
+{
+  FILE *f = fopen(path, "wb");
+  if (!f) return -1;
+  int rc = fputs(data, f);
+  return fclose(f) || rc == EOF ? -1 : 0;
+}
+
+static int test_shared_text_resolver(void)
+{
+  const char *tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) tmp = "/srv/storage/tmp";
+  char root[320], swd[340], dat[360], glb[380], mdir[340], md1[360], md2[360], mlc[360];
+  CHECK(snprintf(root, sizeof root, "%s/s3txt-XXXXXX", tmp) < (int)sizeof root && mkdtemp(root));
+  snprintf(swd, sizeof swd, "%s/SWATDATA", root);
+  snprintf(dat, sizeof dat, "%s/Data", swd);
+  snprintf(glb, sizeof glb, "%s/Global", dat);
+  snprintf(mdir, sizeof mdir, "%s/Missions", root);
+  snprintf(md1, sizeof md1, "%s/mod1", root);
+  snprintf(md2, sizeof md2, "%s/mod2", root);
+  snprintf(mlc, sizeof mlc, "%s/MissionZ", mdir);
+  char mlc_dat[380];
+  snprintf(mlc_dat, sizeof mlc_dat, "%s/data", mlc);
+  CHECK(!mkdir(swd, 0700) && !mkdir(dat, 0700) && !mkdir(glb, 0700) &&
+        !mkdir(mdir, 0700) && !mkdir(md1, 0700) && !mkdir(md2, 0700) &&
+        !mkdir(mlc, 0700) && !mkdir(mlc_dat, 0700));
+
+  char p_base[400], p_menu[400], p_m1g[400], p_m1m[400], p_m2g[400], p_m2m[400], p_loc[400];
+  snprintf(p_base, sizeof p_base, "%s/strings.dat", root);
+  snprintf(p_menu, sizeof p_menu, "%s/MenuStrings.dat", glb);
+  snprintf(p_m1g, sizeof p_m1g, "%s/modstrings.dat", md1);
+  snprintf(p_m1m, sizeof p_m1m, "%s/modmenustrings.dat", md1);
+  snprintf(p_m2g, sizeof p_m2g, "%s/modstrings.dat", md2);
+  snprintf(p_m2m, sizeof p_m2m, "%s/modmenustrings.dat", md2);
+  snprintf(p_loc, sizeof p_loc, "%s/strings.dat", mlc_dat);
+
+  CHECK(!write_txt_file(p_base,
+    "Strings\r\n{\r\n"
+    "Loading_default\tFirst Default\\nLine2\r\n"
+    "Loading_default\tSecond Default\r\n"
+    "shared_key\tBase Val\r\n"
+    "mod1_only\tFrom Base\r\n"
+    "btn_flashbang\tFLASHBANG BASE\r\n"
+    "}\r\n"));
+  CHECK(!write_txt_file(p_menu,
+    "Strings\r\n{\r\n"
+    "MenuLabel\tMenu Base\r\n"
+    "[Sec_1A]\r\nIntro [tag]\\n// keep comment\\nTail\r\n[End]\r\n"
+    "}\r\n"));
+  CHECK(!write_txt_file(p_m1g,
+    "Strings\n{\nshared_key\tFrom Mod1\nmod1_only\tMod1 Only\n}\n"));
+  CHECK(!write_txt_file(p_m1m,
+    "Strings\n{\nMenuLabel\tMenu Mod1\n}\n"));
+  CHECK(!write_txt_file(p_m2g,
+    "Strings\n{\nshared_key\tFrom Mod2\n}\n"));
+  CHECK(!write_txt_file(p_m2m,
+    "Strings\n{\nMenuLabel\tMenu Mod2\n}\n"));
+  CHECK(!write_txt_file(p_loc,
+    "Strings\n{\nshared_key\tMission Local Override\n}\n"));
+
+  struct swat3_vfs *vfs = swat3_vfs_create();
+  CHECK(vfs && !swat3_vfs_mount_dir(vfs, root) &&
+        !swat3_vfs_mount_dir(vfs, md1) && !swat3_vfs_mount_dir(vfs, md2));
+  struct swat3_text_catalog cat;
+  swat3_text_init(&cat);
+  CHECK(!swat3_text_load(&cat, vfs));
+
+  /* Duplicate Loading_default resolves first occurrence in base */
+  const char *ld = swat3_text_find_global(&cat, "LOADING_default");
+  CHECK(ld && !strcmp(ld, "First Default\\nLine2"));
+
+  /* Later mounted mod overrides earlier mod and base; global/menu tables stay distinct */
+  CHECK(!strcmp(swat3_text_find_global(&cat, "$shared_key"), "From Mod2"));
+  CHECK(!strcmp(swat3_text_find_global(&cat, "mod1_only"), "Mod1 Only"));
+  CHECK(!strcmp(swat3_text_find_menu(&cat, "#MenuLabel"), "Menu Mod2"));
+
+  /* Unescape display keeps inline [brackets] and // inside multiline prose */
+  const char *sec = swat3_text_find_menu(&cat, "sec_1a");
+  CHECK(sec != NULL);
+  char disp[128];
+  swat3_text_unescape_display(sec, disp, sizeof disp);
+  CHECK(!strcmp(disp, "Intro [tag]\n// keep comment\nTail"));
+
+  /* Missing placeholder & CON label resolution */
+  char scratch[64];
+  CHECK(!strcmp(swat3_text_resolve(&cat, "$missing_lbl", scratch, sizeof scratch),
+                "missing_lbl not found"));
+  CHECK(!strcmp(swat3_text_resolve_con_label(&cat, "#btn_flashbang", scratch, sizeof scratch),
+                "FLASHBANG BASE"));
+  CHECK(!strcmp(swat3_text_resolve_con_label(&cat, "#unseen_con", scratch, sizeof scratch),
+                "unseen_con not found"));
+  CHECK(!strcmp(swat3_text_resolve_con_label(&cat, "Literal Text", scratch, sizeof scratch),
+                "Literal Text"));
+
+  /* Mission-local override highest priority and cleared cleanly */
+  swat3_text_load_mission(&cat, vfs, "MissionZ", 1);
+  CHECK(!strcmp(swat3_text_find(&cat, "shared_key"), "Mission Local Override"));
+  swat3_text_clear_mission(&cat);
+  CHECK(!strcmp(swat3_text_find(&cat, "shared_key"), "From Mod2"));
+
+  swat3_text_free(&cat);
+  swat3_vfs_destroy(vfs);
+  unlink(p_base); unlink(p_menu); unlink(p_m1g); unlink(p_m1m);
+  unlink(p_m2g); unlink(p_m2m); unlink(p_loc);
+  rmdir(mlc_dat); rmdir(mlc); rmdir(md2); rmdir(md1); rmdir(mdir);
+  rmdir(glb); rmdir(dat); rmdir(swd); rmdir(root);
+  return 0;
+}
 
 static int synthetic(void)
 {
@@ -96,6 +209,7 @@ static int synthetic(void)
   memset(bitmap + 69, 0, 6);
   CHECK(swat3_fmt_load_bitmap_font(bitmap, sizeof(bitmap), &font) == -1);
   CHECK(!font.image.px && !font.marks);
+  CHECK(!test_shared_text_resolver());
   return 0;
 }
 
@@ -286,6 +400,25 @@ static int data_index(struct swat3_vfs *vfs, FILE *index)
     occurrences++;
   }
   CHECK(occurrences == 2);
+  {
+    struct swat3_text_catalog cat;
+    swat3_text_init(&cat);
+    CHECK(!swat3_text_load(&cat, vfs));
+    CHECK(cat.menu_base.nentries == 1108 && cat.global_base.nentries == 1114);
+    for (size_t i = 0; i < cat.menu_base.nentries; i++) {
+      const char *k = cat.menu_base.entries[i].key;
+      const char *v = swat3_text_find_menu(&cat, k);
+      const struct swat3_shell_string *ref = swat3_shell_find_string(&menu, k);
+      CHECK(v && ref && !strcmp(v, ref->value));
+    }
+    for (size_t i = 0; i < cat.global_base.nentries; i++) {
+      const char *k = cat.global_base.entries[i].key;
+      const char *v = swat3_text_find_global(&cat, k);
+      const struct swat3_shell_string *ref = swat3_shell_find_string(&global, k);
+      CHECK(v && ref && !strcmp(v, ref->value));
+    }
+    swat3_text_free(&cat);
+  }
   swat3_fmt_free_shell_strings(&menu);
   swat3_fmt_free_shell_strings(&global);
   return 0;

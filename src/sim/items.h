@@ -11,6 +11,7 @@
 
 struct swat3_sim;
 struct swat3_vfs;
+struct swat3_text_catalog;
 
 /* Pcontrol.con default utility slot order (+F3 .. +F9). */
 enum swat3_util_id {
@@ -45,6 +46,7 @@ enum swat3_item_style {
 
 struct swat3_item_def {
   char key[48];
+  char display_name[48];
   char sprite[48];
   char reticle[48];
   char dim_reticle[48];
@@ -88,9 +90,13 @@ struct swat3_chemlite {
 };
 
 int swat3_items_load(struct swat3_item_catalog *cat, struct swat3_vfs *vfs);
+int swat3_items_load_with_text(struct swat3_item_catalog *cat, struct swat3_vfs *vfs,
+                               const struct swat3_text_catalog *text);
 const struct swat3_item_def *swat3_items_find(const struct swat3_item_catalog *cat,
                                               const char *key);
 const char *swat3_util_name(enum swat3_util_id id);
+const char *swat3_items_util_display_name(const struct swat3_item_catalog *cat,
+                                          enum swat3_util_id id);
 
 void swat3_items_detonate_flashbang(struct swat3_sim *sim, struct swat3_vec3 pos);
 void swat3_items_spawn_gas(struct swat3_sim *sim, struct swat3_vec3 pos);
