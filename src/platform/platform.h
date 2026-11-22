@@ -35,11 +35,13 @@ void swat3_platform_set_event_sink(swat3_event_sink_fn fn, void *ctx);
 int swat3_platform_set_relative_mouse(int on);
 
 /* Per-tick / per-frame callbacks of the fixed-tick loop. tickno starts at 1.
- * render() receives the interpolation alpha in [0,1]. */
+ * render() receives the interpolation alpha in [0,1]. Return nonzero
+ * after presenting the first frame of a new scene to start timing at that
+ * presentation. */
 struct swat3_loop_callbacks {
   void *ctx;
   void (*tick)(void *ctx, uint64_t tickno);
-  void (*render)(void *ctx, double alpha);
+  int (*render)(void *ctx, double alpha);
 };
 
 /* Run the fixed-tick loop (SWAT3_TICK_RATE_HZ) until SDL quit / window

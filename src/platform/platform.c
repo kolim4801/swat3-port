@@ -132,7 +132,12 @@ int swat3_platform_run_loop(const struct swat3_loop_callbacks *cb,
       n = (unsigned)(max_ticks - first);
     for (unsigned i = 0; i < n; i++)
       cb->tick(cb->ctx, first + 1u + i);
-    cb->render(cb->ctx, swat3_tick_alpha(&clk));
+    if (cb->render(cb->ctx, swat3_tick_alpha(&clk))) {
+      /* Mission preparation ends once its first frame is presented. */
+      last = SDL_GetPerformanceCounter();
+      clk.acc = 0.0;
+      clk.alpha = 0.0;
+    }
 
     if (max_ticks && clk.tick >= max_ticks)
       running = 0;

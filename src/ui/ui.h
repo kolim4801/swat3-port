@@ -10,6 +10,8 @@
 #include "net/net.h"
 #include "render/raster3d.h"
 #include "sim/sim.h"
+#include "ui/career.h"
+#include "vfs/mods.h"
 
 const char *swat3_ui_component(void);
 
@@ -25,7 +27,16 @@ enum swat3_ui_screen {
   SWAT3_UI_EDIT_OFFICER,
   SWAT3_UI_CONFIRM_DEL_OFFICER,
   SWAT3_UI_MOVIE_UNAVAILABLE,
-  SWAT3_UI_QUIT_REQUESTED
+  SWAT3_UI_QUIT_REQUESTED,
+  SWAT3_UI_KEY_BINDINGS,
+  SWAT3_UI_MISSION_MENU,
+  SWAT3_UI_PAD_BINDINGS,
+  SWAT3_UI_CONFIRM_RESTART,
+  SWAT3_UI_LOADING_MISSION,
+  SWAT3_UI_MODS,
+  SWAT3_UI_JOIN_ADDRESS,
+  SWAT3_UI_HOST_SETUP,
+  SWAT3_UI_HOST_PORT
 };
 
 struct swat3_ui_btn {
@@ -34,30 +45,61 @@ struct swat3_ui_btn {
   char label[112];
 };
 
+enum swat3_ui_coop_action {
+  SWAT3_UI_COOP_STAY = 0,
+  SWAT3_UI_COOP_ADVANCE,
+  SWAT3_UI_COOP_RETRY
+};
+
 struct swat3_ui {
   enum swat3_ui_screen screen;
   int selected_idx;
   int local_slot; /* 0 = Element Lead / Host; 1..9 = Co-op Officer slot */
+  struct swat3_settings options_draft;
+  int options_editing;
+  enum swat3_ui_screen options_return;
+  int options_save_requested;
+  int key_page;
+  int key_capture; /* Binding ID plus one while waiting for a key. */
+  char options_error[80];
+  struct swat3_mods *mods;
+  struct swat3_mod_order mod_draft;
+  size_t mod_page;
+  enum swat3_ui_screen mod_return;
+  char mod_status[96];
   struct swat3_net *net;
   size_t mission_cursor;
+  int entry_cursor;
+  int scenario_cursor; /* 0 = Standard Mission, >=1 = scenario_defs[cursor - 1] */
+  uint32_t launch_seed;
+  int launch_failed;
+  int defer_deployment;
+  enum swat3_ui_screen deployment_return;
   int briefing_scroll, briefing_scroll_max;
   swat3_weapon_id chosen_primary, chosen_sidearm;
   enum swat3_roe_mode chosen_roe;
   int cmd_menu_open;
   int cmd_selected;
-  int career_stage;
-  int career_total_score;
+  int career_active;
+  struct swat3_career career;
   enum swat3_ui_screen movie_return;
   char movie_name[96];
-  char mp_ip[64];
+  char mp_join_address[SWAT3_NET_ENDPOINT_TEXT];
+  char mp_port_text[6];
   uint16_t mp_port;
+  int mp_host_players;
+  unsigned mp_input_buffer;
+  char mp_last_ip[SWAT3_NET_IPV4_TEXT];
+  uint16_t mp_last_port;
   char mp_status[192];
+  enum swat3_ui_coop_action coop_action;
   char radio_caption[512]; /* Spoken asset text; presentation-only lifetime. */
   int last_w, last_h;
   int nbtns;
   enum swat3_ui_screen btns_screen;
   struct swat3_ui_btn btns[16];
   enum swat3_ui_screen roster_return;
+  int preparing_squad;
   int roster_slot; /* 0..4: Lead, Red 1, Red 2, Blue 1, Blue 2 */
   int edit_officer_id;
   int edit_field;  /* 0 = last, 1 = first, 2 = nick */
@@ -84,14 +126,28 @@ struct swat3_ui {
 };
 
 void swat3_ui_init(struct swat3_ui *ui);
+void swat3_ui_open_mods(struct swat3_ui *ui, enum swat3_ui_screen return_to);
+const struct swat3_settings *swat3_ui_pending_options(const struct swat3_ui *ui);
+void swat3_ui_finish_options(struct swat3_ui *ui, const char *error);
+int swat3_ui_load_career(struct swat3_ui *ui, struct swat3_sim *sim, const char *path);
+void swat3_ui_show_debrief(struct swat3_ui *ui, const struct swat3_sim *sim);
+/* The app presents the loading screen before calling finish_deployment. */
+void swat3_ui_finish_deployment(struct swat3_ui *ui, struct swat3_sim *sim);
+const char *swat3_ui_loading_cue(const struct swat3_ui *ui, const struct swat3_sim *sim,
+                                 const char **map);
 /* Honest continuation while native movie decoding is unavailable. */
 void swat3_ui_movie_unavailable(struct swat3_ui *ui, const char *name,
                                 enum swat3_ui_screen return_to);
 void swat3_ui_set_net(struct swat3_ui *ui, struct swat3_net *net);
+void swat3_ui_note_join(struct swat3_ui *ui, const char *ip, uint16_t port);
+void swat3_ui_return_to_lobby(struct swat3_ui *ui, const char *notice);
+int swat3_ui_poll_lan(struct swat3_ui *ui, uint16_t udp_port, uint32_t now_ms);
 /* Returns whether UI consumes the button; actions stay in lockstep input. */
 int swat3_ui_pad_nav(struct swat3_ui *ui, struct swat3_sim *sim,
                     struct swat3_settings *settings, int button, uint32_t *actions);
 int swat3_ui_in_shell(const struct swat3_ui *ui);
+/* True for the mission menu and settings opened from it. */
+int swat3_ui_in_mission_menu(const struct swat3_ui *ui);
 
 /* Menus-only touch/pointer click handler (D-004: returns 0 in IN_GAME). */
 int swat3_ui_pointer_tap(struct swat3_ui *ui, struct swat3_sim *sim,
@@ -103,14 +159,25 @@ int swat3_ui_pointer_tap(struct swat3_ui *ui, struct swat3_sim *sim,
 uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
                           struct swat3_settings *settings, int scancode);
 
-/* Appends layout-resolved UTF-8 text (e.g. from SDL_TEXTINPUT) into the active
- * SWAT3_UI_EDIT_OFFICER field as single-byte Windows-1252, preserving user case.
- * Returns 1 when SWAT3_UI_EDIT_OFFICER consumes the input, 0 otherwise. */
+int swat3_ui_accepts_text(const struct swat3_ui *ui);
+/* Handle layout-resolved SDL text for officer names, direct join and host ports.
+ * Returns 1 when the active screen consumes the input. */
 int swat3_ui_text_input(struct swat3_ui *ui, const char *utf8_text);
 
 void swat3_ui_render(struct swat3_ui *ui, const struct swat3_sim *sim,
                      const struct swat3_settings *settings,
                      struct swat3_canvas *canvas,
                      struct swat3_tex_cache *tc);
+
+void swat3_ui_game_camera(const struct swat3_ui *ui, const struct swat3_sim *sim,
+                          struct swat3_camera *camera);
+
+struct swat3_scene_sprite_state;
+/* Optional native-resolution HUD over a lower-resolution 3D canvas. */
+void swat3_ui_render_world(struct swat3_ui *ui, const struct swat3_sim *sim,
+                          const struct swat3_settings *settings,
+                          struct swat3_canvas *output, struct swat3_canvas *world,
+                          struct swat3_tex_cache *tc,
+                          const struct swat3_scene_sprite_state *sprite_states);
 
 #endif

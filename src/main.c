@@ -1,11 +1,17 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* swat3port engine entry point — full playable C11 SWAT 3: Tactical GOTY port. */
+#define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #include <SDL2/SDL.h>
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <time.h>
 
 #include "core/core.h"
 #include "core/log.h"
@@ -15,33 +21,53 @@
 #include "core/settings.h"
 #include "input/input.h"
 #include "net/net.h"
+#include "net/coop_snapshot.h"
 #include "platform/platform.h"
+#include "render/gpu_world.h"
 #include "render/raster3d.h"
 #include "render/render.h"
 #include "sa/audio.h"
 #include "sim/sim.h"
 #include "ui/ui.h"
 #include "vfs/vfs.h"
+#include "vfs/mods.h"
+
+struct app_profile {
+  uint64_t frequency, started;
+  uint64_t sim_calls, sim_cpu, max_sim_cpu;
+  uint64_t drawn, presented, dropped, draw_wall, max_draw_wall, present_wall;
+  uint64_t last_game_present, last_game_tick, game_scene;
+  uint64_t game_intervals, game_interval_time, max_game_interval, skipped_game_ticks;
+  uint64_t last_game_cpu, game_cpu_ns, game_cpu_interval_time;
+};
 
 struct app {
   struct swat3_settings st;
+  char preferences_path[SWAT3_SETTINGS_PATH_SIZE];
   struct swat3_renderer *ren;
   struct swat3_scene scene;
 
   int has_game;
   struct swat3_vfs *vfs;
+  struct swat3_mods mods;
   struct swat3_sim sim;
   struct swat3_ui ui;
   struct swat3_canvas canvas;
+  struct swat3_canvas world_canvas;
+  struct swat3_gpu_world *gpu_world;
   struct swat3_tex_cache tc;
   struct swat3_net *net;
   struct swat3_audio *audio;
   int dirty;
+  int loading_scene;
   enum swat3_ui_screen drawn_screen;
-  uint64_t drawn_tick;
+  uint64_t drawn_tick, drawn_scene;
 
-  uint32_t pending_ext_actions;
+  uint32_t pending_key_actions, pending_pad_actions;
   const char *start_mission;
+  const char *start_scenario;
+  int start_entry;
+  uint32_t start_seed;
   const char *script;
   int start_flashlight;
   swat3_weapon_id start_wpn;
@@ -50,6 +76,7 @@ struct app {
   struct swat3_replay replay_hash;
   uint64_t replay_hashed;
   int last_rel_mouse;
+  struct app_profile profile;
 };
 
 static void replay_key(int scancode, int down)
@@ -76,6 +103,7 @@ static void replay_pad_button(int button, int down)
   SDL_Event e;
   SDL_zero(e);
   e.type = down ? SDL_CONTROLLERBUTTONDOWN : SDL_CONTROLLERBUTTONUP;
+  e.cbutton.which = SWAT3_INPUT_SYNTHETIC_CONTROLLER;
   e.cbutton.button = (Uint8)button;
   swat3_input_sdl_event(NULL, &e);
 }
@@ -85,6 +113,7 @@ static void replay_pad_axis(int axis, int value)
   SDL_Event e;
   SDL_zero(e);
   e.type = SDL_CONTROLLERAXISMOTION;
+  e.caxis.which = SWAT3_INPUT_SYNTHETIC_CONTROLLER;
   e.caxis.axis = (Uint8)axis;
   e.caxis.value = (Sint16)value;
   swat3_input_sdl_event(NULL, &e);
@@ -132,7 +161,7 @@ static void replay_script(uint64_t t)
 
 static void sync_text_input(const struct app *a)
 {
-  SDL_bool want = (a->has_game && a->ui.screen == SWAT3_UI_EDIT_OFFICER)
+  SDL_bool want = (a->has_game && swat3_ui_accepts_text(&a->ui))
                 ? SDL_TRUE : SDL_FALSE;
   if (SDL_IsTextInputActive() != want) {
     if (want)
@@ -142,14 +171,65 @@ static void sync_text_input(const struct app *a)
   }
 }
 
+static void apply_pending_options(struct app *a)
+{
+  const struct swat3_settings *draft = swat3_ui_pending_options(&a->ui);
+  if (!draft)
+    return;
+  if (!a->preferences_path[0]) {
+    swat3_ui_finish_options(&a->ui, "Preferences folder is unavailable");
+    return;
+  }
+
+  SDL_Window *window = swat3_platform_window();
+  const int changed_video = draft->fullscreen != a->st.fullscreen;
+  const Uint32 next_mode = draft->fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0;
+  const Uint32 previous_mode = a->st.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0;
+  if (changed_video && SDL_SetWindowFullscreen(window, next_mode) != 0) {
+    swat3_log(SWAT3_LOG_WARN, "settings", "display change: %s", SDL_GetError());
+    swat3_ui_finish_options(&a->ui, "Could not change fullscreen mode");
+    return;
+  }
+  if (swat3_settings_save_preferences(draft, a->preferences_path) != 0) {
+    swat3_log(SWAT3_LOG_WARN, "settings", "could not save %s", a->preferences_path);
+    if (changed_video && SDL_SetWindowFullscreen(window, previous_mode) != 0) {
+      swat3_log(SWAT3_LOG_WARN, "settings", "display rollback: %s", SDL_GetError());
+      a->st.fullscreen = !!(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN);
+      swat3_ui_finish_options(&a->ui, "Save failed and the display could not be restored");
+      return;
+    }
+    swat3_ui_finish_options(&a->ui, "Could not save preferences. Retry or discard changes.");
+    return;
+  }
+  a->st = *draft;
+  swat3_ui_finish_options(&a->ui, NULL);
+}
+
+static int app_network_active(const struct app *a)
+{
+  return a->net && swat3_net_mode(a->net) != SWAT3_NET_OFF;
+}
+
 static void on_sdl_event(void *ctx, const void *sdl_ev)
 {
   struct app *a = ctx;
   const SDL_Event *e = sdl_ev;
-  if (!a->has_game) {
+  if (e->type == SDL_WINDOWEVENT &&
+      (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST || e->window.event == SDL_WINDOWEVENT_FOCUS_GAINED)) {
+    swat3_input_sdl_event(NULL, sdl_ev);
+    if (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST)
+      a->pending_key_actions = a->pending_pad_actions = 0;
+    a->dirty = 1;
+    return;
+  }
+  if (!a->has_game || (!swat3_input_has_focus() && e->type != SDL_WINDOWEVENT)) {
     swat3_input_sdl_event(NULL, sdl_ev);
     return;
   }
+
+  if (e->type == SDL_CONTROLLERDEVICEREMOVED &&
+      swat3_input_accepts_controller(e->cdevice.which))
+    a->pending_pad_actions = 0;
 
   int shell = swat3_ui_in_shell(&a->ui);
   enum swat3_ui_screen before = a->ui.screen;
@@ -159,10 +239,10 @@ static void on_sdl_event(void *ctx, const void *sdl_ev)
 
   if (e->type == SDL_KEYDOWN &&
       (!e->key.repeat ||
-       (a->ui.screen == SWAT3_UI_EDIT_OFFICER &&
+       (swat3_ui_accepts_text(&a->ui) &&
         (e->key.keysym.scancode == SDL_SCANCODE_BACKSPACE ||
          e->key.keysym.scancode == SDL_SCANCODE_DELETE)))) {
-    a->pending_ext_actions |=
+    a->pending_key_actions |=
         swat3_ui_key_nav(&a->ui, &a->sim, &a->st, (int)e->key.keysym.scancode);
     activate = e->key.keysym.scancode == SDL_SCANCODE_RETURN;
     a->dirty = 1;
@@ -172,9 +252,11 @@ static void on_sdl_event(void *ctx, const void *sdl_ev)
       a->dirty = 1;
     }
   } else if (e->type == SDL_CONTROLLERBUTTONDOWN) {
+    if (!swat3_input_accepts_controller(e->cbutton.which))
+      return;
     uint32_t actions = 0;
     consumed = swat3_ui_pad_nav(&a->ui, &a->sim, &a->st, e->cbutton.button, &actions);
-    a->pending_ext_actions |= actions;
+    a->pending_pad_actions |= actions;
     activate = e->cbutton.button == SDL_CONTROLLER_BUTTON_A ||
                e->cbutton.button == SDL_CONTROLLER_BUTTON_START;
     a->dirty = 1;
@@ -182,7 +264,8 @@ static void on_sdl_event(void *ctx, const void *sdl_ev)
     /* D-004: menus-only touch */
     activate = swat3_ui_pointer_tap(&a->ui, &a->sim, &a->st, e->tfinger.x, e->tfinger.y);
     a->dirty |= activate;
-  } else if (e->type == SDL_MOUSEBUTTONDOWN && e->button.button == SDL_BUTTON_LEFT) {
+  } else if (e->type == SDL_MOUSEBUTTONDOWN && e->button.button == SDL_BUTTON_LEFT &&
+             e->button.which != SDL_TOUCH_MOUSEID) {
     int w = 0, h = 0;
     SDL_GetWindowSize(swat3_platform_window(), &w, &h);
     if (shell && w > 0 && h > 0) {
@@ -198,11 +281,14 @@ static void on_sdl_event(void *ctx, const void *sdl_ev)
       e->type == SDL_CONTROLLERDEVICEREMOVED || e->type == SDL_KEYUP ||
       e->type == SDL_CONTROLLERBUTTONUP || e->type == SDL_MOUSEBUTTONUP)
     swat3_input_sdl_event(NULL, sdl_ev);
+  apply_pending_options(a);
+  if (swat3_ui_in_mission_menu(&a->ui) && !app_network_active(a))
+    swat3_audio_set_paused(a->audio, 1);
   if (shell && (activate || before != a->ui.screen || selected != a->ui.selected_idx))
     swat3_audio_menu(a->audio, activate || before != a->ui.screen);
   if (shell != swat3_ui_in_shell(&a->ui)) {
     swat3_input_clear();
-    a->pending_ext_actions = 0;
+    a->pending_key_actions = a->pending_pad_actions = 0;
   }
   swat3_input_set_settings(&a->st);
   sync_text_input(a);
@@ -293,17 +379,94 @@ static void apply_walkthrough_script(struct app *a, uint64_t t,
   }
 }
 
+static uint64_t cpu_clock_ns(clockid_t clock)
+{
+  struct timespec now;
+  if (clock_gettime(clock, &now) != 0)
+    return 0;
+  return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+}
+
+static int coop_mission_over(const struct swat3_sim *sim)
+{
+  return sim->score.mission_complete || sim->score.mission_failed || sim->player.health <= 0;
+}
+
+static void show_coop_mission(struct app *a)
+{
+  a->ui.screen = SWAT3_UI_IN_GAME;
+  a->ui.mission_cursor = a->sim.current_mission;
+  a->ui.entry_cursor = a->sim.selected_entry;
+  a->ui.launch_seed = a->sim.spawn_seed;
+  a->ui.launch_failed = 0;
+  a->ui.cmd_menu_open = 0;
+  a->ui.cmd_selected = 0;
+  a->ui.radio_caption[0] = 0;
+  a->ui.anim_valid = 0;
+  a->profile.last_game_present = 0;
+  a->pending_key_actions = a->pending_pad_actions = 0;
+  swat3_input_clear();
+  a->dirty = 1;
+}
+
+static void redeploy_coop_host(struct app *a)
+{
+  const enum swat3_ui_coop_action action = a->ui.coop_action;
+  a->ui.coop_action = SWAT3_UI_COOP_STAY;
+  const uint64_t previous_scene = a->sim.scene_generation;
+  const size_t next = a->sim.current_mission + 1;
+  int result = -1;
+  if (action == SWAT3_UI_COOP_RETRY)
+    result = swat3_sim_restart_mission(&a->sim, 0);
+  else if (action == SWAT3_UI_COOP_ADVANCE && next < swat3_sim_career_count(&a->sim))
+    result = swat3_sim_load_mission_ex(&a->sim, a->sim.missions[next].map_name, 0, 0);
+
+  if (result != 0 && a->sim.scene_generation == previous_scene) {
+    a->ui.launch_failed = 1;
+    a->dirty = 1;
+    return;
+  }
+  if (result != 0 || (swat3_net_host_capacity(a->net) == SWAT3_NET_MAX_PLAYERS &&
+                      swat3_sim_prepare_ten_player_coop(&a->sim) != 0)) {
+    swat3_ui_return_to_lobby(&a->ui, "Could not deploy the co-op squad");
+    a->dirty = 1;
+    return;
+  }
+
+  swat3_net_set_host_map(a->net, a->sim.loaded_map);
+  show_coop_mission(a);
+  swat3_log(SWAT3_LOG_INFO, "net", "hosting next deployment in %s", a->sim.loaded_map);
+}
+
 static void on_tick(void *ctx, uint64_t tickno)
 {
   struct app *a = ctx;
+  if (a->has_game && a->ui.screen == SWAT3_UI_LOADING_MISSION) {
+    if (a->loading_scene) {
+      swat3_ui_finish_deployment(&a->ui, &a->sim);
+      swat3_input_clear();
+      a->pending_key_actions = a->pending_pad_actions = 0;
+      a->dirty = 1;
+      if (a->ui.screen != SWAT3_UI_IN_GAME) {
+        swat3_audio_end_loading(a->audio);
+        a->loading_scene = 0;
+      }
+    }
+    return;
+  }
+  if (a->loading_scene)
+    return;
   if (a->replay)
     replay_script(tickno);
+
+  else if (a->has_game && swat3_ui_poll_lan(&a->ui, 0, SDL_GetTicks()))
+    a->dirty = 1;
 
   struct swat3_input_state in;
   if (swat3_input_tick(&in) != 0)
     return;
-  in.actions |= a->pending_ext_actions;
-  a->pending_ext_actions = 0;
+  in.actions |= a->pending_key_actions | a->pending_pad_actions;
+  a->pending_key_actions = a->pending_pad_actions = 0;
 
   if (a->has_game) {
     int want_rel = (a->ui.screen == SWAT3_UI_IN_GAME && !a->replay);
@@ -312,54 +475,77 @@ static void on_tick(void *ctx, uint64_t tickno)
       a->last_rel_mouse = want_rel;
     }
 
-    if (a->ui.screen == SWAT3_UI_IN_GAME) {
-      apply_walkthrough_script(a, tickno, &in);
-      if (a->net && swat3_net_mode(a->net) != SWAT3_NET_OFF) {
+    const int mission_menu = swat3_ui_in_mission_menu(&a->ui);
+    const int network = app_network_active(a);
+    const int coop_debrief = network && a->ui.screen == SWAT3_UI_DEBRIEF;
+    if (a->ui.screen == SWAT3_UI_IN_GAME || (mission_menu && network) || coop_debrief) {
+      if (mission_menu || coop_debrief)
+        in = (struct swat3_input_state){0};
+      else
+        apply_walkthrough_script(a, tickno, &in);
+      const uint64_t start_cpu = a->profile.frequency ? cpu_clock_ns(CLOCK_THREAD_CPUTIME_ID) : 0;
+      if (network) {
         enum swat3_net_mode nm = swat3_net_mode(a->net);
-        struct swat3_sim_snapshot snap;
+        struct swat3_coop_snapshot snap;
+        const size_t scene_offset = offsetof(struct swat3_coop_snapshot, scene);
         if (nm == SWAT3_NET_HOST) {
-          swat3_sim_export_snapshot(&a->sim, &snap);
-          swat3_net_set_host_snapshot(a->net, &snap, sizeof snap);
+          swat3_sim_export_snapshot(&a->sim, &snap.world);
+          const size_t scene_length = swat3_audio_export_scene(a->audio, &a->sim, &snap.scene);
+          swat3_net_set_host_snapshot(a->net, &snap, scene_offset + scene_length);
+          if (coop_debrief && a->ui.coop_action != SWAT3_UI_COOP_STAY &&
+              swat3_net_request_redeploy(a->net) != 0) {
+            a->ui.coop_action = SWAT3_UI_COOP_STAY;
+            a->ui.launch_failed = 1;
+            a->dirty = 1;
+          }
         }
 
         struct swat3_replay rh;
         swat3_replay_init(&rh);
-        swat3_sim_mix_replay(&a->sim, &rh);
+        swat3_sim_mix_coop_replay(&a->sim, &rh);
         uint64_t pre_hash = swat3_replay_digest(&rh);
         uint64_t lock_tick = a->sim.tick + 1u;
 
         struct swat3_net_frame nf;
-        if (swat3_net_step_tick(a->net, lock_tick, &in, pre_hash, &nf) == 0) {
+        const int net_result = swat3_net_step_tick(a->net, lock_tick, &in, pre_hash, &nf);
+        if (net_result == 0) {
           int sync_ok = 1;
           if (nm == SWAT3_NET_CLIENT) {
-            int pop_rc = swat3_net_pop_join_snapshot(a->net, &snap, sizeof snap);
-            if (pop_rc < 0) {
-              sync_ok = 0;
-            } else if (pop_rc > 0) {
-              if (swat3_sim_import_snapshot(&a->sim, &snap) != 0) {
-                sync_ok = 0;
-              } else {
-                a->ui.local_slot = swat3_net_assigned_slot(a->net);
-                swat3_replay_init(&rh);
-                swat3_sim_mix_replay(&a->sim, &rh);
-                pre_hash = swat3_replay_digest(&rh);
-              }
+            size_t length = 0;
+            const int received = swat3_net_take_join_snapshot(a->net, &snap, sizeof snap, &length);
+            const int imported = received > 0 && length >= scene_offset &&
+              swat3_sim_import_snapshot(&a->sim, &snap.world) == 0 &&
+              swat3_audio_import_scene(a->audio, &a->sim, &snap.scene, length - scene_offset) == 0;
+            if (imported) {
+              swat3_replay_init(&rh);
+              swat3_sim_mix_coop_replay(&a->sim, &rh);
+              pre_hash = swat3_replay_digest(&rh);
             }
-            if (!sync_ok || pre_hash != nf.state_hash) {
+            sync_ok = (received == 0 || imported) && nf.tickno == a->sim.tick + 1u &&
+                      pre_hash == nf.state_hash;
+            if (!sync_ok) {
               swat3_log(SWAT3_LOG_ERROR, "net",
-                        "lockstep desync at tick %llu (%016llx != %016llx); disconnecting",
-                        (unsigned long long)nf.tickno,
-                        (unsigned long long)pre_hash,
-                        (unsigned long long)nf.state_hash);
-              swat3_net_disconnect(a->net);
-              a->ui.local_slot = 0;
-              a->ui.screen = SWAT3_UI_MULTIPLAYER;
-              snprintf(a->ui.mp_status, sizeof a->ui.mp_status,
-                       "Disconnected: lockstep state mismatch with host");
-              sync_ok = 0;
+                        "lockstep desync (client tick %llu, host tick %llu, hashes %016llx and %016llx)",
+                        (unsigned long long)a->sim.tick, (unsigned long long)nf.tickno,
+                        (unsigned long long)pre_hash, (unsigned long long)nf.state_hash);
+              const char *notice = received > 0 && !imported
+                ? "Disconnected: mission data is missing or differs from the host"
+                : "Disconnected: lockstep state mismatch with host";
+              swat3_ui_return_to_lobby(&a->ui, notice);
+              swat3_input_clear();
+              a->dirty = 1;
+            } else if (imported) {
+              a->ui.local_slot = swat3_net_assigned_slot(a->net);
+              a->profile.last_game_present = 0;
+              if (coop_debrief && !coop_mission_over(&a->sim))
+                show_coop_mission(a);
+              swat3_log(SWAT3_LOG_INFO, "net", "synced mission %s as officer %d",
+                        a->sim.loaded_map, a->ui.local_slot + 1);
             }
           }
-          if (sync_ok) {
+          if (sync_ok && nm == SWAT3_NET_HOST && nf.redeploy) {
+            redeploy_coop_host(a);
+          } else if (sync_ok && !coop_mission_over(&a->sim)) {
             struct swat3_input_state coop_slots[SWAT3_NET_MAX_PLAYERS];
             memset(coop_slots, 0, sizeof coop_slots);
             for (int s = 0; s < SWAT3_NET_MAX_PLAYERS; s++) {
@@ -373,35 +559,59 @@ static void on_tick(void *ctx, uint64_t tickno)
                                 SWAT3_NET_MAX_PLAYERS);
           }
         } else if (nm == SWAT3_NET_CLIENT) {
-          swat3_log(SWAT3_LOG_WARN, "net", "lost connection to lockstep host");
-          swat3_net_disconnect(a->net);
-          a->ui.local_slot = 0;
-          a->ui.screen = SWAT3_UI_MULTIPLAYER;
-          snprintf(a->ui.mp_status, sizeof a->ui.mp_status,
-                   "Disconnected: connection to host lost");
+          const char *notice = "Disconnected: connection to host lost";
+          if (net_result == SWAT3_NET_VERSION_MISMATCH)
+            notice = "Disconnected: incompatible multiplayer version";
+          else if (net_result == SWAT3_NET_TIMED_OUT)
+            notice = "Disconnected: host stopped responding";
+          swat3_log(SWAT3_LOG_WARN, "net", "%s", notice);
+          swat3_ui_return_to_lobby(&a->ui, notice);
+          swat3_input_clear();
+          a->dirty = 1;
         } else {
           swat3_sim_step(&a->sim, &in);
         }
       } else {
         swat3_sim_step(&a->sim, &in);
       }
-    } else {
+      if (start_cpu) {
+        const uint64_t end_cpu = cpu_clock_ns(CLOCK_THREAD_CPUTIME_ID);
+        if (end_cpu >= start_cpu) {
+          const uint64_t elapsed = end_cpu - start_cpu;
+          a->profile.sim_calls++;
+          a->profile.sim_cpu += elapsed;
+          if (elapsed > a->profile.max_sim_cpu)
+            a->profile.max_sim_cpu = elapsed;
+        }
+      }
+    } else if (!mission_menu) {
       apply_walkthrough_script(a, tickno, &in);
     }
   }
 
+  if (a->has_game && !a->replay && app_network_active(a) &&
+      (a->ui.screen == SWAT3_UI_IN_GAME || swat3_ui_in_mission_menu(&a->ui)) &&
+      coop_mission_over(&a->sim)) {
+    swat3_ui_show_debrief(&a->ui, &a->sim);
+    a->dirty = 1;
+    swat3_input_clear();
+  }
   if (a->has_game && !a->replay && a->ui.screen == SWAT3_UI_IN_GAME &&
-      (!a->net || swat3_net_mode(a->net) == SWAT3_NET_OFF) &&
-      (a->sim.score.mission_complete || a->sim.player.health <= 0)) {
-    a->ui.screen = SWAT3_UI_DEBRIEF;
-    a->ui.selected_idx = 0;
-    a->ui.nbtns = 0;
+      !app_network_active(a) &&
+      (a->sim.score.mission_complete || a->sim.player.health <= 0 ||
+       (a->ui.career_active && a->sim.score.mission_failed))) {
+    swat3_ui_show_debrief(&a->ui, &a->sim);
     swat3_input_clear();
   }
   if (a->has_game) {
-    swat3_audio_update(a->audio, &a->sim, a->ui.screen == SWAT3_UI_IN_GAME,
-                       a->ui.local_slot);
-    snprintf(a->ui.radio_caption,sizeof a->ui.radio_caption,"%s",swat3_audio_caption(a->audio));
+    const int mission_menu = swat3_ui_in_mission_menu(&a->ui);
+    if (!mission_menu || app_network_active(a)) {
+      swat3_audio_update(a->audio, &a->sim,
+                         a->ui.screen == SWAT3_UI_IN_GAME || mission_menu, a->ui.local_slot);
+      swat3_audio_set_paused(a->audio, 0);
+      snprintf(a->ui.radio_caption, sizeof a->ui.radio_caption, "%s",
+               swat3_audio_caption(a->audio));
+    }
   }
 
   if (a->replay) {
@@ -413,25 +623,150 @@ static void on_tick(void *ctx, uint64_t tickno)
   }
 }
 
-static void on_render(void *ctx, double alpha)
+static void profile_game_present(struct app *a, uint64_t when)
+{
+  struct app_profile *p = &a->profile;
+  if (!a->has_game || a->ui.screen != SWAT3_UI_IN_GAME)
+    return;
+  const uint64_t cpu = cpu_clock_ns(CLOCK_PROCESS_CPUTIME_ID);
+  if (p->last_game_present && p->game_scene == a->sim.scene_generation &&
+      a->sim.tick >= p->last_game_tick) {
+    const uint64_t gap = when - p->last_game_present;
+    p->game_intervals++;
+    p->game_interval_time += gap;
+    if (p->last_game_cpu && cpu >= p->last_game_cpu) {
+      p->game_cpu_ns += cpu - p->last_game_cpu;
+      p->game_cpu_interval_time += gap;
+    }
+    if (gap > p->max_game_interval)
+      p->max_game_interval = gap;
+    if (a->sim.tick > p->last_game_tick)
+      p->skipped_game_ticks += a->sim.tick - p->last_game_tick - 1;
+  }
+  p->last_game_present = when;
+  p->last_game_cpu = cpu;
+  p->last_game_tick = a->sim.tick;
+  p->game_scene = a->sim.scene_generation;
+}
+
+static int on_render(void *ctx, double alpha)
 {
   (void)alpha;
   struct app *a = ctx;
-  if (a->has_game && !a->dirty && a->drawn_screen == a->ui.screen &&
-      (swat3_ui_in_shell(&a->ui) || a->drawn_tick == a->sim.tick))
-    return;
+  if (a->ui.screen != SWAT3_UI_IN_GAME)
+    a->profile.last_game_present = 0;
+  const int new_scene = a->has_game && a->ui.screen == SWAT3_UI_IN_GAME &&
+      (a->drawn_screen != SWAT3_UI_IN_GAME || a->drawn_scene != a->sim.scene_generation ||
+       a->sim.tick < a->drawn_tick);
+  const int live_menu = a->ui.screen == SWAT3_UI_MISSION_MENU && app_network_active(a);
+  const int static_menu = swat3_ui_in_shell(&a->ui) && !live_menu;
+  if (a->has_game && !a->dirty && !new_scene && a->drawn_screen == a->ui.screen &&
+      (static_menu || a->drawn_tick == a->sim.tick))
+    return 0;
+  struct app_profile *profile = &a->profile;
+  const uint64_t start = profile->frequency ? SDL_GetPerformanceCounter() : 0;
   if (a->has_game) {
-    swat3_ui_render(&a->ui, &a->sim, &a->st, &a->canvas, &a->tc);
+    swat3_ui_render_world(&a->ui, &a->sim, &a->st, &a->canvas,
+                          a->world_canvas.fb ? &a->world_canvas : NULL, &a->tc,
+                          swat3_audio_sprite_state(a->audio, &a->sim));
     a->scene.fb = a->canvas.fb;
   }
-  if (swat3_renderer_draw(a->ren, &a->scene) != 0 ||
-      swat3_renderer_present(a->ren) != 0) {
+  const int drew = swat3_renderer_draw(a->ren, &a->scene) == 0;
+  const uint64_t drew_at = start ? SDL_GetPerformanceCounter() : 0;
+  const int presented = drew && swat3_renderer_present(a->ren) == 0;
+  if (start) {
+    const uint64_t elapsed = drew_at - start;
+    profile->drawn++;
+    profile->draw_wall += elapsed;
+    if (elapsed > profile->max_draw_wall)
+      profile->max_draw_wall = elapsed;
+    if (presented) {
+      profile->presented++;
+      const uint64_t when = SDL_GetPerformanceCounter();
+      profile->present_wall += when - drew_at;
+      profile_game_present(a, when);
+    } else {
+      profile->dropped++;
+    }
+  }
+  if (!presented) {
     swat3_log(SWAT3_LOG_WARN, "render", "frame dropped (draw/present)");
   } else {
+    if (a->ui.screen == SWAT3_UI_LOADING_MISSION && !a->loading_scene) {
+      const char *map;
+      const char *cue = swat3_ui_loading_cue(&a->ui, &a->sim, &map);
+      swat3_audio_begin_loading(a->audio, map, cue);
+      a->loading_scene = 1;
+    } else if (a->ui.screen == SWAT3_UI_IN_GAME && a->loading_scene) {
+      swat3_audio_end_loading(a->audio);
+      a->loading_scene = 0;
+    }
     a->dirty = 0;
     a->drawn_screen = a->ui.screen;
     a->drawn_tick = a->sim.tick;
+    a->drawn_scene = a->sim.scene_generation;
   }
+  return presented && new_scene;
+}
+
+static void report_profile(struct app *a)
+{
+  const struct app_profile *p = &a->profile;
+  const struct swat3_audio_callback_stats audio = swat3_audio_get_callback_stats(a->audio);
+  const double ms = 1000.0 / (double)p->frequency;
+  const double elapsed = ms * (SDL_GetPerformanceCounter() - p->started);
+  swat3_log(SWAT3_LOG_INFO, "profile",
+    "video=%s renderer=%s elapsed_ms=%.3f sim_calls=%llu sim_cpu_ms=%.3f sim_cpu_max_ms=%.3f",
+    SDL_GetCurrentVideoDriver(), swat3_renderer_name(a->ren), elapsed,
+    (unsigned long long)p->sim_calls, p->sim_cpu / 1e6, p->max_sim_cpu / 1e6);
+  const unsigned out_width = a->scene.w, out_height = a->scene.h;
+  swat3_log(SWAT3_LOG_INFO, "profile", "world=%ux%u output=%ux%u",
+    a->world_canvas.fb ? a->world_canvas.w : out_width,
+    a->world_canvas.fb ? a->world_canvas.h : out_height, out_width, out_height);
+  swat3_log(SWAT3_LOG_INFO, "profile",
+    "presented=%llu dropped=%llu draw_avg_ms=%.3f draw_max_ms=%.3f present_avg_ms=%.3f",
+    (unsigned long long)p->presented, (unsigned long long)p->dropped,
+    p->drawn ? ms * p->draw_wall / p->drawn : 0, ms * p->max_draw_wall,
+    p->presented ? ms * p->present_wall / p->presented : 0);
+  if (a->gpu_world) {
+    swat3_log(SWAT3_LOG_INFO, "profile", "gpu_world_renders=%llu",
+              (unsigned long long)swat3_gpu_world_render_count(a->gpu_world));
+    const struct swat3_gpu_world_timings gpu = swat3_gpu_world_get_timings(a->gpu_world);
+    if (gpu.frames)
+      swat3_log(SWAT3_LOG_INFO, "profile",
+        "gpu_world_submit_avg_ms=%.3f gpu_world_color_wait_avg_ms=%.3f gpu_world_depth_read_avg_ms=%.3f",
+        gpu.submit_ms, gpu.color_wait_ms, gpu.depth_read_ms);
+    if (gpu.packed_frames)
+      swat3_log(SWAT3_LOG_INFO, "profile",
+        "gpu_world_packed_frames=%llu gpu_world_packed_wait_avg_ms=%.3f",
+        (unsigned long long)gpu.packed_frames, gpu.packed_wait_ms);
+  }
+  if (p->game_intervals) {
+    const double fps = p->game_interval_time
+        ? (double)p->frequency * p->game_intervals / p->game_interval_time : 0.0;
+    swat3_log(SWAT3_LOG_INFO, "profile",
+      "gameplay_fps=%.2f gameplay_intervals=%llu gameplay_max_gap_ms=%.3f gameplay_skipped_ticks=%llu",
+      fps, (unsigned long long)p->game_intervals, ms * p->max_game_interval,
+      (unsigned long long)p->skipped_game_ticks);
+  }
+  if (p->game_cpu_interval_time) {
+    const double cores = (double)p->game_cpu_ns * p->frequency /
+                        (1e9 * p->game_cpu_interval_time);
+    swat3_log(SWAT3_LOG_INFO, "profile", "gameplay_cpu_cores=%.3f", cores);
+  }
+  struct rusage usage;
+  if (getrusage(RUSAGE_SELF, &usage) == 0 && usage.ru_maxrss > 0) {
+    unsigned long peak_kib = (unsigned long)usage.ru_maxrss;
+#if defined(__APPLE__)
+    peak_kib /= 1024;
+#endif
+    swat3_log(SWAT3_LOG_INFO, "profile", "process_peak_rss_kib=%lu", peak_kib);
+  }
+  swat3_log(SWAT3_LOG_INFO, "profile",
+    "audio_callbacks=%llu frames=%llu late_starts=%llu mix_over_budget=%llu max_gap_ms=%.3f",
+    (unsigned long long)audio.callbacks, (unsigned long long)audio.frames,
+    (unsigned long long)audio.late_starts, (unsigned long long)audio.mix_over_budget,
+    audio.frequency ? 1000.0 * audio.max_gap / audio.frequency : 0);
 }
 
 static int parse_u64(const char *s, uint64_t *out)
@@ -456,20 +791,70 @@ static enum swat3_ui_screen parse_screen_name(const char *s)
   if (!strcmp(s, "armory"))      return SWAT3_UI_ARMORY;
   if (!strcmp(s, "multiplayer")) return SWAT3_UI_MULTIPLAYER;
   if (!strcmp(s, "options"))     return SWAT3_UI_OPTIONS;
+  if (!strcmp(s, "mods"))        return SWAT3_UI_MODS;
   if (!strcmp(s, "debrief"))     return SWAT3_UI_DEBRIEF;
   if (!strcmp(s, "ingame"))      return SWAT3_UI_IN_GAME;
   return SWAT3_UI_MAIN_MENU;
 }
 
+static int mount_mission_packs(struct swat3_vfs *vfs, const char *const *paths, size_t count)
+{
+  for (size_t i = 0; i < count; i++) {
+    if (swat3_vfs_mount_mission_pack(vfs, paths[i]) != 0) {
+      fprintf(stderr, "swat3port: cannot mount mission pack '%s'\n", paths[i]);
+      return -1;
+    }
+  }
+  return 0;
+}
+
 static int mount_mods(struct swat3_vfs *vfs, const char *const *paths, size_t count)
 {
   for (size_t i = 0; i < count; i++) {
-    if (swat3_vfs_mount_zip(vfs, paths[i]) != 0) {
+    if (swat3_vfs_mount_mod_zip(vfs, paths[i]) != 0) {
       fprintf(stderr, "swat3port: cannot mount mod '%s'\n", paths[i]);
       return -1;
     }
   }
   return 0;
+}
+
+static int mount_base_game(struct app *a, const char *root, const char *const *packs, size_t count)
+{
+  a->vfs = swat3_vfs_create();
+  return a->vfs && swat3_vfs_mount_gamedata(a->vfs, root) == 0 &&
+         mount_mission_packs(a->vfs, packs, count) == 0 ? 0 : -1;
+}
+
+static int init_game_assets(struct app *a, const char *root,
+                            const char *const *packs, size_t pack_count,
+                            const char *const *mods, size_t mod_count, int skip_saved)
+{
+  if (mount_base_game(a, root, packs, pack_count) != 0)
+    return -1;
+  if (swat3_mods_open(&a->mods, a->vfs) != 0)
+    swat3_log(SWAT3_LOG_WARN, "mods", "could not list installed mods");
+
+  if (mod_count) {
+    if (mount_mods(a->vfs, mods, mod_count) != 0)
+      return -1;
+    snprintf(a->mods.notice, sizeof a->mods.notice, "This launch uses explicit --mod archives.");
+  } else if (!skip_saved) {
+    swat3_mods_mount(&a->mods, a->vfs, root);
+  }
+
+  if (swat3_sim_init(&a->sim, a->vfs) == 0)
+    return 0;
+  if (!a->mods.active.count)
+    return -1;
+
+  /* A saved archive with incompatible data must leave the selector usable. */
+  swat3_log(SWAT3_LOG_WARN, "mods", "saved mods prevented startup; starting without them");
+  a->mods.active.count = 0;
+  snprintf(a->mods.notice, sizeof a->mods.notice, "Saved mods failed to load. Review the selection.");
+  swat3_vfs_destroy(a->vfs);
+  return mount_base_game(a, root, packs, pack_count) == 0 &&
+         swat3_sim_init(&a->sim, a->vfs) == 0 ? 0 : -1;
 }
 
 int main(int argc, char **argv)
@@ -478,16 +863,29 @@ int main(int argc, char **argv)
   uint64_t replay_ticks = 0;
   const char *settings_path = "config/defaults/settings.ini";
   const char *gamedata_dir = NULL;
+  const char *career_save = NULL;
+  const char *career_prelude = NULL;
   const char *mission_name = NULL;
+  const char *scenario_name = NULL;
   const char *screen_arg = NULL;
   const char *screenshot_path = NULL;
   const char *script_spec = NULL;
   const char *join_spec = NULL;
+  int cli_entry = 0;
+  uint32_t cli_seed = 0;
+  int has_seed = 0;
   uint16_t host_port = 0;
+  uint64_t host_players = 0, input_buffer = 0;
+  int has_input_buffer = 0;
   int start_fl = 0;
   int lsan_check = 0;
-  const char *weapon_key = NULL, *mod_paths[32];
-  size_t mod_count = 0;
+  int profile = 0;
+  int no_saved_mods = 0;
+  int gpu_world = 0;
+  unsigned world_percent = 100;
+  const char *weapon_key = NULL, *mod_paths[SWAT3_MOD_ORDER_MAX];
+  const char *pack_paths[32];
+  size_t mod_count = 0, pack_count = 0;
   enum swat3_render_path path = SWAT3_RENDER_AUTO;
 
   for (int i = 1; i < argc; i++) {
@@ -505,16 +903,78 @@ int main(int argc, char **argv)
         fprintf(stderr, "swat3port: invalid --replay value '%s'\n", argv[i]);
         return 2;
       }
+    } else if (!strcmp(argv[i], "--profile")) {
+      profile = 1;
+    } else if (!strcmp(argv[i], "--gpu-world")) {
+      gpu_world = 1;
+    } else if (!strcmp(argv[i], "--cpu-world")) {
+      gpu_world = 0;
+    } else if (!strcmp(argv[i], "--world-half")) {
+      world_percent = 50;
+    } else if (!strcmp(argv[i], "--world-full")) {
+      world_percent = 100;
+    } else if (!strcmp(argv[i], "--world-percent")) {
+      uint64_t percent;
+      if (i + 1 >= argc || parse_u64(argv[++i], &percent) != 0 || percent < 25 || percent > 100) {
+        fprintf(stderr, "swat3port: --world-percent requires an integer from 25 to 100\n");
+        return 2;
+      }
+      world_percent = (unsigned)percent;
     } else if (!strcmp(argv[i], "--settings") && i + 1 < argc) {
       settings_path = argv[++i];
     } else if (!strcmp(argv[i], "--gamedata") && i + 1 < argc) {
       gamedata_dir = argv[++i];
+    } else if (!strcmp(argv[i], "--career-prelude")) {
+      if (i + 1 >= argc || !argv[i + 1][0] || !strncmp(argv[i + 1], "--", 2)) {
+        fprintf(stderr, "swat3port: --career-prelude requires a chapter title\n");
+        return 2;
+      }
+      career_prelude = argv[++i];
+    } else if (!strcmp(argv[i], "--career-save")) {
+      if (i + 1 >= argc || !argv[i + 1][0] || !strncmp(argv[i + 1], "--", 2)) {
+        fprintf(stderr, "swat3port: --career-save requires a file path\n");
+        return 2;
+      }
+      career_save = argv[++i];
     } else if (!strcmp(argv[i], "--mission") && i + 1 < argc) {
       mission_name = argv[++i];
+    } else if (!strcmp(argv[i], "--entry") && i + 1 < argc) {
+      const char *arg = argv[++i];
+      errno = 0;
+      char *end = NULL;
+      long ev = strtol(arg, &end, 10);
+      if (!*arg || errno != 0 || end == arg || *end != '\0' || ev < 0 || ev > 255) {
+        fprintf(stderr, "swat3port: invalid --entry value '%s'\n", arg);
+        return 2;
+      }
+      cli_entry = (int)ev;
+    } else if (!strcmp(argv[i], "--scenario") && i + 1 < argc) {
+      scenario_name = argv[++i];
+    } else if (!strcmp(argv[i], "--seed") && i + 1 < argc) {
+      const char *arg = argv[++i];
+      errno = 0;
+      char *end = NULL;
+      unsigned long v = strtoul(arg, &end, 0);
+      if (!*arg || strchr(arg, '-') != NULL || errno != 0 ||
+          end == arg || *end != '\0' || v > (unsigned long)UINT32_MAX) {
+        fprintf(stderr, "swat3port: invalid --seed value '%s'\n", arg);
+        return 2;
+      }
+      cli_seed = (uint32_t)v;
+      has_seed = 1;
     } else if (!strcmp(argv[i], "--screen") && i + 1 < argc) {
       screen_arg = argv[++i];
     } else if (!strcmp(argv[i], "--weapon") && i + 1 < argc) {
       weapon_key = argv[++i];
+    } else if (!strcmp(argv[i], "--mission-pack")) {
+      if (i + 1 == argc || !argv[i + 1][0] || !strncmp(argv[i + 1], "--", 2) ||
+          pack_count == sizeof pack_paths / sizeof pack_paths[0]) {
+        fprintf(stderr, "swat3port: --mission-pack requires a directory (max 32)\n");
+        return 2;
+      }
+      pack_paths[pack_count++] = argv[++i];
+    } else if (!strcmp(argv[i], "--no-saved-mods")) {
+      no_saved_mods = 1;
     } else if (!strcmp(argv[i], "--mod")) {
       if (i + 1 == argc || mod_count == sizeof mod_paths / sizeof mod_paths[0]) {
         fprintf(stderr, "swat3port: --mod requires an archive path (max 32)\n");
@@ -529,9 +989,30 @@ int main(int argc, char **argv)
       script_spec = argv[++i];
     } else if (!strcmp(argv[i], "--screenshot") && i + 1 < argc) {
       screenshot_path = argv[++i];
-    } else if (!strcmp(argv[i], "--host") && i + 1 < argc) {
-      host_port = (uint16_t)atoi(argv[++i]);
-    } else if (!strcmp(argv[i], "--join") && i + 1 < argc) {
+    } else if (!strcmp(argv[i], "--host")) {
+      if (i + 1 >= argc || swat3_net_parse_port(argv[++i], &host_port) != 0) {
+        fprintf(stderr, "swat3port: --host requires a port from 1 to 65535\n");
+        return 2;
+      }
+    } else if (!strcmp(argv[i], "--host-players")) {
+      if (i + 1 >= argc || parse_u64(argv[++i], &host_players) != 0 ||
+          (host_players != SWAT3_NET_DEFAULT_PLAYERS && host_players != SWAT3_NET_MAX_PLAYERS)) {
+        fprintf(stderr, "swat3port: --host-players requires 5 or 10\n");
+        return 2;
+      }
+    } else if (!strcmp(argv[i], "--input-buffer")) {
+      if (i + 1 >= argc || parse_u64(argv[++i], &input_buffer) != 0 ||
+          input_buffer > SWAT3_NET_MAX_INPUT_BUFFER) {
+        fprintf(stderr, "swat3port: --input-buffer requires 0 to %u ticks\n",
+                SWAT3_NET_MAX_INPUT_BUFFER);
+        return 2;
+      }
+      has_input_buffer = 1;
+    } else if (!strcmp(argv[i], "--join")) {
+      if (i + 1 >= argc) {
+        fprintf(stderr, "swat3port: --join requires an IPv4 address with an optional port\n");
+        return 2;
+      }
       join_spec = argv[++i];
     } else if (!strcmp(argv[i], "--render") && i + 1 < argc) {
       const char *v = argv[++i];
@@ -543,6 +1024,24 @@ int main(int argc, char **argv)
         return 2;
       }
     }
+  }
+
+  if (host_players && (!host_port || join_spec)) {
+    fprintf(stderr, "swat3port: --host-players requires --host\n");
+    return 2;
+  }
+  if (has_input_buffer && (!host_port || join_spec)) {
+    fprintf(stderr, "swat3port: --input-buffer requires --host\n");
+    return 2;
+  }
+  if (!host_players)
+    host_players = SWAT3_NET_DEFAULT_PLAYERS;
+
+  char join_ip[SWAT3_NET_IPV4_TEXT];
+  uint16_t join_port = 0;
+  if (join_spec && swat3_net_parse_endpoint(join_spec, join_ip, &join_port) != 0) {
+    fprintf(stderr, "swat3port: --join requires an IPv4 address with an optional port from 1 to 65535\n");
+    return 2;
   }
 
   printf("swat3port %s\ncomponents:", swat3_version());
@@ -561,10 +1060,17 @@ int main(int argc, char **argv)
     swat3_log(SWAT3_LOG_WARN, "settings",
               "using built-in defaults (%s not found)", settings_path);
 
+  /* Replay and timed test runs use their explicit/default INI in isolation. */
+  if (!replay_ticks && !max_ticks &&
+      swat3_settings_preferences_path(a.preferences_path) == 0 &&
+      swat3_settings_load_preferences(&a.st, a.preferences_path) != 0)
+    swat3_log(SWAT3_LOG_WARN, "settings", "using base settings after preferences read failure");
+
   a.net = swat3_net_create();
 
   char auto_gd[512] = "";
-  if (!gamedata_dir && ((replay_ticks == 0 && max_ticks == 0) || mod_count || weapon_key)) {
+  if (!gamedata_dir && ((replay_ticks == 0 && max_ticks == 0) || pack_count ||
+                       mod_count || weapon_key || scenario_name || career_prelude)) {
     const char *env_gd = getenv("SWAT3_GAMEDATA");
     if (env_gd && *env_gd) {
       gamedata_dir = env_gd;
@@ -581,19 +1087,51 @@ int main(int argc, char **argv)
   }
 
   if (gamedata_dir && *gamedata_dir) {
-    a.vfs = swat3_vfs_create();
-    if (a.vfs && swat3_vfs_mount_gamedata(a.vfs, gamedata_dir) == 0 &&
-        mount_mods(a.vfs, mod_paths, mod_count) == 0 &&
-        swat3_canvas_init(&a.canvas, (unsigned)a.st.window_w,
-                          (unsigned)a.st.window_h) == 0 &&
-        swat3_sim_init(&a.sim, a.vfs) == 0) {
+    const int skip_saved = no_saved_mods || replay_ticks || max_ticks;
+    if (swat3_canvas_init(&a.canvas, (unsigned)a.st.window_w, (unsigned)a.st.window_h) == 0 &&
+        init_game_assets(&a, gamedata_dir, pack_paths, pack_count,
+                         mod_paths, mod_count, skip_saved) == 0) {
+      if (career_prelude) {
+        if (swat3_sim_prepend_campaign(&a.sim, career_prelude) != 0) {
+          fprintf(stderr, "swat3port: --career-prelude requires unlisted missions, an explicit campaign, and a valid title\n");
+          swat3_sim_shutdown(&a.sim);
+          swat3_canvas_free(&a.canvas);
+          swat3_vfs_destroy(a.vfs);
+          swat3_mods_free(&a.mods);
+          swat3_net_destroy(a.net);
+          return 2;
+        }
+        swat3_log(SWAT3_LOG_INFO, "career", "%zu prelude missions, %zu total in %zu chapters",
+                  a.sim.career_prelude_missions, swat3_sim_career_count(&a.sim), a.sim.nchapters);
+      }
       swat3_tex_cache_init(&a.tc, a.vfs);
       swat3_ui_init(&a.ui);
       swat3_ui_set_net(&a.ui, a.net);
+      if (a.mods.files.count)
+        a.ui.mods = &a.mods;
       a.has_game = 1;
-      if (!mission_name && !host_port && !join_spec && !max_ticks && !replay_ticks)
+      if (a.sim.nmissions && !replay_ticks && !max_ticks) {
+        char default_save[SWAT3_CAREER_PATH_SIZE];
+        const char *save = career_save;
+        if (!save && swat3_career_default_path(default_save, &a.sim) == 0)
+          save = default_save;
+        if (!save || swat3_ui_load_career(&a.ui, &a.sim, save) != 0) {
+          a.ui.career.save_failed = 1;
+          swat3_log(SWAT3_LOG_WARN, "career", "progress save is unavailable");
+        }
+      }
+      if (!career_prelude && !mission_name && !host_port && !join_spec && !max_ticks &&
+          !replay_ticks && swat3_vfs_has_basename(a.vfs, "swat_intro.avi"))
         swat3_ui_movie_unavailable(&a.ui, "swat_intro.avi", SWAT3_UI_MAIN_MENU);
       a.start_mission = mission_name;
+      a.start_scenario = scenario_name;
+      a.start_entry = cli_entry;
+      a.start_seed = has_seed ? cli_seed : 0u;
+      a.ui.entry_cursor = cli_entry;
+      if (has_seed) {
+        a.sim.configured_spawn_seed = cli_seed;
+        a.ui.launch_seed = cli_seed;
+      }
       a.script = script_spec;
       a.start_flashlight = start_fl;
       if (weapon_key) {
@@ -605,6 +1143,7 @@ int main(int argc, char **argv)
           swat3_tex_cache_free(&a.tc);
           swat3_canvas_free(&a.canvas);
           swat3_vfs_destroy(a.vfs);
+          swat3_mods_free(&a.mods);
           swat3_net_destroy(a.net);
           return 2;
         }
@@ -617,59 +1156,90 @@ int main(int argc, char **argv)
           a.sim.player.kit.primary_wpn = id;
         }
       }
-      if (mission_name) {
-        if (swat3_sim_load_mission(&a.sim, mission_name) == 0) {
+      if (scenario_name) {
+        if (swat3_sim_load_scenario(&a.sim, scenario_name, cli_entry, a.start_seed) != 0) {
+          fprintf(stderr, "swat3port: failed to load scenario '%s'\n", scenario_name);
+          swat3_sim_shutdown(&a.sim);
+          swat3_tex_cache_free(&a.tc);
+          swat3_canvas_free(&a.canvas);
+          swat3_vfs_destroy(a.vfs);
+          swat3_mods_free(&a.mods);
+          swat3_net_destroy(a.net);
+          return 2;
+        }
+        a.ui.screen = SWAT3_UI_IN_GAME;
+        swat3_sim_set_deployment_view(&a.sim, a.start_wpn, start_fl);
+      } else if (mission_name) {
+        if (swat3_sim_load_mission_ex(&a.sim, mission_name, cli_entry, a.start_seed) == 0) {
           a.ui.screen = SWAT3_UI_IN_GAME;
-          swat3_sim_select_weapon(&a.sim, a.start_wpn);
-          if (start_fl)
-            a.sim.player.flashlight_on = 1;
+          swat3_sim_set_deployment_view(&a.sim, a.start_wpn, start_fl);
         }
       }
-      if (screen_arg)
+      if (screen_arg) {
         a.ui.screen = parse_screen_name(screen_arg);
+        if (a.ui.screen == SWAT3_UI_MODS)
+          swat3_ui_open_mods(&a.ui, SWAT3_UI_MAIN_MENU);
+      }
       swat3_log(SWAT3_LOG_INFO, "vfs", "mounted gamedata '%s' (%zu missions)",
                 gamedata_dir, a.sim.nmissions);
     } else {
       swat3_canvas_free(&a.canvas);
       swat3_vfs_destroy(a.vfs);
+      swat3_mods_free(&a.mods);
       a.vfs = NULL;
     }
   }
 
-  if (!a.has_game && (mod_count || weapon_key)) {
-    fprintf(stderr, "swat3port: weapon and mod options require loadable game data\n");
+  if (!a.has_game && (pack_count || mod_count || weapon_key || scenario_name || career_prelude)) {
+    fprintf(stderr, "swat3port: mission pack, weapon, scenario, mod, and career prelude options require loadable game data\n");
     swat3_net_destroy(a.net);
     return 2;
   }
 
   if (a.net && (host_port > 0 || join_spec)) {
     if (host_port > 0) {
-      if (swat3_net_host(a.net, host_port, 5, SWAT3_MP_COOP,
-                         mission_name ? mission_name : "MissionA") == 0) {
+      if (a.has_game && !a.sim.loaded && !mission_name) {
+        const char *map = a.sim.nmissions ? a.sim.missions[0].map_name : "synthetic";
+        (void)swat3_sim_load_mission_ex(&a.sim, map, cli_entry, a.start_seed);
+      }
+      if (host_players == SWAT3_NET_MAX_PLAYERS &&
+          (!a.has_game || swat3_sim_prepare_ten_player_coop(&a.sim) != 0)) {
+        fprintf(stderr, "swat3port: this mission entry has no ten-player deployment\n");
+        if (a.has_game) {
+          swat3_sim_shutdown(&a.sim);
+          swat3_tex_cache_free(&a.tc);
+          swat3_canvas_free(&a.canvas);
+          swat3_vfs_destroy(a.vfs);
+          swat3_mods_free(&a.mods);
+        }
+        swat3_net_destroy(a.net);
+        return 2;
+      }
+      if (!a.has_game || !a.sim.loaded) {
+        swat3_log(SWAT3_LOG_WARN, "net", "could not load a mission to host");
+      } else if (swat3_net_host_buffered(a.net, host_port, (int)host_players, SWAT3_MP_COOP,
+                                          a.sim.loaded_map, (unsigned)input_buffer) == 0) {
         a.ui.local_slot = 0;
-        swat3_log(SWAT3_LOG_INFO, "net", "hosting Co-op on TCP :%u", host_port);
+        a.ui.screen = SWAT3_UI_IN_GAME;
+        swat3_log(SWAT3_LOG_INFO, "net", "hosting %u-player co-op on TCP :%u", (unsigned)host_players, host_port);
+        if (input_buffer)
+          swat3_log(SWAT3_LOG_INFO, "net", "co-op input buffer is %u ticks", (unsigned)input_buffer);
       }
     } else if (join_spec) {
-      char ip[64] = "127.0.0.1";
-      uint16_t jp = SWAT3_NET_DEFAULT_PORT;
-      const char *col = strchr(join_spec, ':');
-      if (col) {
-        size_t il = (size_t)(col - join_spec);
-        if (il < sizeof ip) {
-          memcpy(ip, join_spec, il);
-          ip[il] = '\0';
-        }
-        jp = (uint16_t)atoi(col + 1);
-      } else {
-        snprintf(ip, sizeof ip, "%s", join_spec);
-      }
-      if (swat3_net_join(a.net, ip, jp) == 0) {
+      const int join_result = swat3_net_join(a.net, join_ip, join_port);
+      if (join_result == 0) {
+        swat3_ui_note_join(&a.ui, join_ip, join_port);
         a.ui.local_slot = swat3_net_assigned_slot(a.net);
-        if (a.has_game && a.sim.loaded == 0) {
-          (void)swat3_sim_load_mission(&a.sim, mission_name ? mission_name : "MissionA");
+        const char *map = mission_name ? mission_name :
+                          a.sim.nmissions ? a.sim.missions[0].map_name : "synthetic";
+        if (a.has_game && a.sim.loaded == 0 &&
+            swat3_sim_load_mission_ex(&a.sim, map, cli_entry, a.start_seed) == 0)
           a.ui.screen = SWAT3_UI_IN_GAME;
-        }
-        swat3_log(SWAT3_LOG_INFO, "net", "joined %s:%u", ip, jp);
+        swat3_log(SWAT3_LOG_INFO, "net", "joined %s:%u", join_ip, join_port);
+      } else {
+        swat3_log(SWAT3_LOG_WARN, "net", "%s %s:%u",
+                  join_result == SWAT3_NET_TIMED_OUT ? "connection timed out to" : "connect failed to",
+                  join_ip, join_port);
       }
     }
   }
@@ -677,8 +1247,12 @@ int main(int argc, char **argv)
   if (swat3_platform_init() != 0)
     return 1;
   if (swat3_platform_open_window(a.st.window_w, a.st.window_h, a.st.fullscreen) != 0) {
-    swat3_platform_shutdown();
-    return 1;
+    if (!a.st.fullscreen || swat3_platform_open_window(a.st.window_w, a.st.window_h, 0) != 0) {
+      swat3_platform_shutdown();
+      return 1;
+    }
+    a.st.fullscreen = 0;
+    swat3_log(SWAT3_LOG_WARN, "settings", "starting windowed after fullscreen initialization failed");
   }
   sync_text_input(&a);
 
@@ -690,12 +1264,32 @@ int main(int argc, char **argv)
   }
   swat3_scene_test_pattern(&a.scene, (unsigned)a.st.window_w,
                            (unsigned)a.st.window_h);
-  if (a.has_game)
+  if (a.has_game) {
     a.scene.fb = a.canvas.fb;
+    if (world_percent < 100) {
+      const unsigned render_w = (a.canvas.w * world_percent + 99) / 100;
+      const unsigned render_h = (a.canvas.h * world_percent + 99) / 100;
+      if (swat3_canvas_init(&a.world_canvas, render_w, render_h) != 0)
+        swat3_log(SWAT3_LOG_WARN, "render", "scaled world buffer unavailable");
+    }
+    if (gpu_world) {
+      struct swat3_canvas *world = a.world_canvas.fb ? &a.world_canvas : &a.canvas;
+      a.gpu_world = swat3_gpu_world_create(world->w, world->h);
+      world->gpu_world = a.gpu_world;
+      if (profile)
+        swat3_gpu_world_enable_profiling(a.gpu_world);
+      if (!a.gpu_world)
+        swat3_log(SWAT3_LOG_WARN, "gpu-world", "ES3 unavailable, using CPU");
+    }
+  }
 
+  if (profile)
+    a.profile.frequency = SDL_GetPerformanceFrequency();
   struct swat3_loop_callbacks cb = { &a, on_tick, on_render };
   if (a.has_game) {
     a.audio = swat3_audio_create(a.vfs);
+    if (profile)
+      swat3_audio_enable_callback_stats(a.audio);
     /* Failed open selects audio_update's silent tick clock for captions. */
     (void)swat3_audio_open(a.audio);
     a.sim.sound_sink = swat3_audio_event;
@@ -707,18 +1301,27 @@ int main(int argc, char **argv)
       swat3_audio_event(a.audio, SWAT3_SA_RADIO, a.sim.player.pos, -1, a.sim.radio_log[3]);
   }
   int rc;
+  if (profile)
+    a.profile.started = SDL_GetPerformanceCounter();
   if (replay_ticks) {
     uint64_t h[2] = { 0, 0 };
     a.replay = 1;
     swat3_platform_set_event_sink(NULL, NULL);
     for (int run = 0; run < 2; run++) {
-      a.pending_ext_actions = 0;
-      if (a.has_game && a.start_mission) {
-        (void)swat3_sim_load_mission(&a.sim, a.start_mission);
-        a.ui.screen = SWAT3_UI_IN_GAME;
-        swat3_sim_select_weapon(&a.sim, a.start_wpn);
-        if (a.start_flashlight)
-          a.sim.player.flashlight_on = 1;
+      a.profile.last_game_present = 0;
+      a.pending_key_actions = a.pending_pad_actions = 0;
+      if (a.has_game && a.start_scenario) {
+        if (swat3_sim_load_scenario(&a.sim, a.start_scenario,
+                                    a.start_entry, a.start_seed) == 0) {
+          a.ui.screen = SWAT3_UI_IN_GAME;
+          swat3_sim_set_deployment_view(&a.sim, a.start_wpn, a.start_flashlight);
+        }
+      } else if (a.has_game && a.start_mission) {
+        if (swat3_sim_load_mission_ex(&a.sim, a.start_mission,
+                                      a.start_entry, a.start_seed) == 0) {
+          a.ui.screen = SWAT3_UI_IN_GAME;
+          swat3_sim_set_deployment_view(&a.sim, a.start_wpn, a.start_flashlight);
+        }
       }
       swat3_replay_init(&a.replay_hash);
       a.replay_hashed = 0;
@@ -740,6 +1343,7 @@ int main(int argc, char **argv)
       rc = -1;
   } else {
     a.replay = 0;
+    a.ui.defer_deployment = 1;
     swat3_input_init(&a.st);
     swat3_platform_set_event_sink(on_sdl_event, &a);
     swat3_platform_set_relative_mouse(a.has_game ? (a.ui.screen == SWAT3_UI_IN_GAME) : 1);
@@ -748,9 +1352,14 @@ int main(int argc, char **argv)
     swat3_input_shutdown();
   }
 
+  if (a.profile.frequency)
+    report_profile(&a);
+
   if (screenshot_path && *screenshot_path && rc == 0) {
     if (a.has_game) {
-      swat3_ui_render(&a.ui, &a.sim, &a.st, &a.canvas, &a.tc);
+      swat3_ui_render_world(&a.ui, &a.sim, &a.st, &a.canvas,
+                            a.world_canvas.fb ? &a.world_canvas : NULL, &a.tc,
+                            swat3_audio_sprite_state(a.audio, &a.sim));
       a.scene.fb = a.canvas.fb;
     }
     if (swat3_renderer_draw(a.ren, &a.scene) == 0) {
@@ -767,12 +1376,15 @@ int main(int argc, char **argv)
   }
 
   swat3_audio_destroy(a.audio);
+  swat3_gpu_world_destroy(a.gpu_world);
+  swat3_canvas_free(&a.world_canvas);
   swat3_net_destroy(a.net);
   if (a.has_game) {
     swat3_tex_cache_free(&a.tc);
     swat3_sim_shutdown(&a.sim);
     swat3_canvas_free(&a.canvas);
     swat3_vfs_destroy(a.vfs);
+    swat3_mods_free(&a.mods);
   }
   struct swat3_renderer_present present = swat3_renderer_teardown(a.ren);
   /* Drop presentation/sim roots as well as freeing their ownership above. */
