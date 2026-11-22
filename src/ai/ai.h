@@ -14,6 +14,7 @@ void swat3_ai_step(struct swat3_sim *sim);
 void swat3_ai_notify_event(struct swat3_sim *sim,
                            enum swat3_sa_event_kind kind,
                            struct swat3_vec3 pos);
+void swat3_ai_notify_officer_shout(struct swat3_sim *sim, const struct swat3_npc *officer);
 void swat3_ai_notify_gunshot(struct swat3_sim *sim, const struct swat3_kit *kit,
                              struct swat3_vec3 pos);
 

@@ -102,6 +102,10 @@ int swat3_items_optiwand_camera(const struct swat3_sim *sim, int slot,
                                 struct swat3_vec3 *out_pos,
                                 float *out_yaw_rad);
 
+int swat3_items_is_toolkit_device(const struct swat3_scn *scn,
+                                    const struct swat3_scn_entity *ent);
+/* Legacy Trigger_Device ordinals lead the list. Toolkit switches follow. */
+unsigned swat3_items_list_toolkit_devices(const struct swat3_scn *scn, uint32_t *entities, unsigned limit);
 int swat3_items_resolve_device_ordinal(const struct swat3_sim *sim, int target_ord,
                                      uint32_t *out_ent_idx);
 struct swat3_vec3 swat3_items_clamp_los(const struct swat3_sim *sim,

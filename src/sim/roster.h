@@ -42,8 +42,10 @@ struct swat3_char_def {
   uint8_t aggression;
   uint8_t years;
   uint8_t hostile;
+  uint8_t is_mission;
   char    model[32];
   char    armor[24];
+  char    name_key[96];
   char    display_name[48];
 };
 
@@ -59,8 +61,9 @@ struct swat3_skin_def {
 struct swat3_camo_def {
   char    id[16];
   uint8_t goodguy;
+  uint8_t compat_untrimmed_literal;
   char    example_bmp[32];
-  char    name_key[24];
+  char    name_key[64];
   char    name[48];
 };
 
@@ -114,6 +117,8 @@ int swat3_roster_stage_mission_ex(struct swat3_roster_catalog *cat,
                                   struct swat3_roster_catalog *out_staged);
 void swat3_roster_commit_staged_mission(struct swat3_roster_catalog *cat,
                                         struct swat3_roster_catalog *staged);
+int swat3_roster_resolve_strings(struct swat3_roster_catalog *cat,
+                                 struct swat3_vfs *vfs);
 
 int swat3_roster_find_char(const struct swat3_roster_catalog *cat, const char *id);
 int swat3_roster_find_skin(const struct swat3_roster_catalog *cat, const char *id);

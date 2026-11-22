@@ -17,7 +17,7 @@ struct swat3_weapon;
 #define SWAT3_MAX_AMMO_TYPES  48
 #define SWAT3_BODY_ZONE_COUNT 21
 #define SWAT3_MAT_COUNT       12
-#define SWAT3_MAX_ARMOR_TYPES 24
+#define SWAT3_MAX_ARMOR_TYPES 32
 #define SWAT3_MAX_DECALS      128
 
 enum swat3_body_zone {
@@ -130,12 +130,16 @@ struct swat3_ballistics_config {
   float gas_damage;
 };
 
+struct swat3_roster_catalog;
+
 struct swat3_ballistics_catalog {
   uint64_t               signature;
+  uint64_t               overlay_signature;
   struct swat3_ammo_def  ammo[SWAT3_MAX_AMMO_TYPES];
   size_t                 nammo;
   struct swat3_armor_def armors[SWAT3_MAX_ARMOR_TYPES];
   size_t                 narmors;
+  size_t                 base_narmors;
   struct swat3_ballistics_config cfg;
   int                    armor_swt;
   int                    armor_default;
@@ -153,6 +157,25 @@ struct swat3_decal {
 };
 
 int swat3_ballistics_load(struct swat3_ballistics_catalog *cat, struct swat3_vfs *vfs);
+void swat3_ballistics_rewind_mission(struct swat3_ballistics_catalog *cat);
+int swat3_ballistics_load_mission_armor(struct swat3_ballistics_catalog *cat,
+                                        struct swat3_vfs *vfs,
+                                        const char *map_name,
+                                        const char *cls_key,
+                                        int allow_loose);
+int swat3_ballistics_stage_mission_armors(const struct swat3_ballistics_catalog *base_cat,
+                                          const struct swat3_roster_catalog *roster,
+                                          struct swat3_vfs *vfs,
+                                          const char *map_name,
+                                          int allow_loose,
+                                          struct swat3_armor_def *out_armors,
+                                          size_t out_cap,
+                                          size_t *out_narmors,
+                                          uint64_t *out_overlay_sig);
+void swat3_ballistics_commit_mission_armors(struct swat3_ballistics_catalog *cat,
+                                            const struct swat3_armor_def *armors,
+                                            size_t narmors,
+                                            uint64_t overlay_sig);
 int swat3_ballistics_find_ammo(const struct swat3_ballistics_catalog *cat, const char *key);
 int swat3_ballistics_find_armor(const struct swat3_ballistics_catalog *cat, const char *key);
 
@@ -176,6 +199,7 @@ void swat3_ballistics_apply_hit(struct swat3_sim *sim, int shooter_npc_idx,
                                 float energy_scale, struct swat3_vec3 hit_pos,
                                 struct swat3_vec3 normal);
 
+void swat3_ballistics_prepare_scene(struct swat3_sim *sim);
 void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
                            struct swat3_vec3 eye, float yaw_rad, float pitch_rad,
                            const struct swat3_weapon *gun, int ammo_slot,

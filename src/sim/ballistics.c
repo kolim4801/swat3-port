@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "sim/ballistics.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -228,32 +229,18 @@ static int load_ammo_cb(const char *data, size_t len, void *ctx)
   return rc;
 }
 
-static int load_one_armor(struct swat3_ballistics_catalog *cat, struct swat3_vfs *vfs,
-                          const char *cls_key)
+static int parse_armor_def(const char *cls_key,
+                           const uint8_t *buf, size_t len,
+                           struct swat3_armor_def *ad)
 {
-  char vpath[128];
-  snprintf(vpath, sizeof vpath, "swatdata/data/classes/%s_armor.dat", cls_key);
-  uint8_t *buf = NULL;
-  size_t len = 0;
-  if (swat3_vfs_slurp(vfs, vpath, &buf, &len) != 0)
-    return 0;
   struct swat3_mission_text doc;
-  int rc = swat3_fmt_parse_mission_text((const char *)buf, len, SWAT3_CLASS_ARMOR, &doc, NULL);
-  free(buf);
-  if (rc != 0) return -1;
+  if (swat3_fmt_parse_mission_text((const char *)buf, len, SWAT3_CLASS_ARMOR, &doc, NULL) != 0)
+    return -1;
 
-  int idx = swat3_ballistics_find_armor(cat, cls_key);
-  if (idx < 0) {
-    if (cat->narmors >= SWAT3_MAX_ARMOR_TYPES) {
-      swat3_fmt_free_mission_text(&doc);
-      return -1;
-    }
-    idx = (int)cat->narmors++;
-  }
-  struct swat3_armor_def *ad = &cat->armors[idx];
   memset(ad, 0, sizeof *ad);
   b_copy(ad->key, sizeof ad->key, cls_key);
 
+  int rc = 0;
   for (size_t i = 0; i < doc.nrows; i++) {
     const struct swat3_mission_row *row = &doc.rows[i];
     if (row->nfields != 8) { rc = -1; break; }
@@ -271,6 +258,41 @@ static int load_one_armor(struct swat3_ballistics_catalog *cat, struct swat3_vfs
     b_decal_copy(ad->zones[z].large_exit, sizeof ad->zones[z].large_exit, f[7]);
   }
   swat3_fmt_free_mission_text(&doc);
+  return rc;
+}
+
+static int parse_armor_buf(struct swat3_ballistics_catalog *cat,
+                           const char *cls_key,
+                           const uint8_t *buf, size_t len,
+                           int *out_idx)
+{
+  struct swat3_armor_def parsed;
+  if (parse_armor_def(cls_key, buf, len, &parsed) != 0)
+    return -1;
+
+  int idx = swat3_ballistics_find_armor(cat, cls_key);
+  if (idx < 0) {
+    if (cat->narmors >= SWAT3_MAX_ARMOR_TYPES)
+      return -1;
+    idx = (int)cat->narmors++;
+  }
+  cat->armors[idx] = parsed;
+  if (out_idx)
+    *out_idx = idx;
+  return 0;
+}
+
+static int load_one_armor(struct swat3_ballistics_catalog *cat, struct swat3_vfs *vfs,
+                          const char *cls_key)
+{
+  char vpath[128];
+  snprintf(vpath, sizeof vpath, "swatdata/data/classes/%s_armor.dat", cls_key);
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  if (swat3_vfs_slurp(vfs, vpath, &buf, &len) != 0)
+    return 0;
+  int rc = parse_armor_buf(cat, cls_key, buf, len, NULL);
+  free(buf);
   return rc;
 }
 
@@ -428,8 +450,9 @@ static uint64_t compute_ballistics_signature(const struct swat3_ballistics_catal
     for (int m = 0; m < SWAT3_MAT_COUNT; m++)
       swat3_replay_mix_u32(&r, 0x0e, a->mat[m].density_pct);
   }
-  swat3_replay_mix_u32(&r, 0x10, (uint32_t)cat->narmors);
-  for (size_t i = 0; i < cat->narmors; i++) {
+  size_t sig_armors = cat->base_narmors > 0 ? cat->base_narmors : cat->narmors;
+  swat3_replay_mix_u32(&r, 0x10, (uint32_t)sig_armors);
+  for (size_t i = 0; i < sig_armors; i++) {
     const struct swat3_armor_def *ad = &cat->armors[i];
     swat3_replay_mix_mem(&r, ad->key, strlen(ad->key) + 1);
     for (int z = 0; z < SWAT3_BODY_ZONE_COUNT; z++)
@@ -561,8 +584,185 @@ int swat3_ballistics_load(struct swat3_ballistics_catalog *cat, struct swat3_vfs
   cat->armor_swt = swat3_ballistics_find_armor(cat, "swt");
   if (cat->armor_default < 0) cat->armor_default = 0;
   if (cat->armor_swt < 0) cat->armor_swt = cat->armor_default;
+  cat->base_narmors = cat->narmors;
+  cat->overlay_signature = 0ULL;
   cat->signature = compute_ballistics_signature(cat);
   return 0;
+}
+
+static uint64_t compute_armor_overlay_signature(const struct swat3_armor_def *armors,
+                                                size_t count)
+{
+  if (!armors || count == 0)
+    return 0ULL;
+  struct swat3_replay r;
+  swat3_replay_init(&r);
+  swat3_replay_mix_u32(&r, 0x20, (uint32_t)count);
+  for (size_t i = 0; i < count; i++) {
+    const struct swat3_armor_def *ad = &armors[i];
+    swat3_replay_mix_mem(&r, ad->key, strlen(ad->key) + 1);
+    for (int z = 0; z < SWAT3_BODY_ZONE_COUNT; z++)
+      swat3_replay_mix_u8(&r, 0x21, ad->zones[z].armor_pct);
+  }
+  uint64_t sig = swat3_replay_digest(&r);
+  return sig ? sig : 1ULL;
+}
+
+void swat3_ballistics_rewind_mission(struct swat3_ballistics_catalog *cat)
+{
+  if (!cat)
+    return;
+  if (cat->narmors > cat->base_narmors)
+    cat->narmors = cat->base_narmors;
+  cat->overlay_signature = 0ULL;
+}
+
+static int valid_armor_key(const char *s)
+{
+  if (!s || !*s)
+    return 0;
+  size_t len = 0;
+  for (const char *p = s; *p; p++, len++) {
+    unsigned char c = (unsigned char)*p;
+    int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+             (c >= '0' && c <= '9') || c == '_' || c == '-';
+    if (!ok || len >= 31u)
+      return 0;
+  }
+  return len > 0u;
+}
+
+static int slurp_armor_data(struct swat3_vfs *vfs, const char *map_name,
+                            const char *cls_key, int allow_loose,
+                            uint8_t **out_buf, size_t *out_len)
+{
+  if (!valid_armor_key(cls_key))
+    return -1;
+  char rel[96], root_rel[96], global_rel[128];
+  int n1 = snprintf(rel, sizeof rel, "data/%s_armor.dat", cls_key);
+  int n2 = snprintf(root_rel, sizeof root_rel, "%s_armor.dat", cls_key);
+  int n3 = snprintf(global_rel, sizeof global_rel, "swatdata/data/classes/%s_armor.dat", cls_key);
+  if (n1 < 0 || (size_t)n1 >= sizeof rel ||
+      n2 < 0 || (size_t)n2 >= sizeof root_rel ||
+      n3 < 0 || (size_t)n3 >= sizeof global_rel)
+    return -1;
+  if (map_name && *map_name) {
+    if (!allow_loose) {
+      if (swat3_vfs_slurp_mission(vfs, map_name, rel, out_buf, out_len) == 0)
+        return 0;
+    } else {
+      if (swat3_vfs_slurp_mission_loose(vfs, map_name, rel, out_buf, out_len) == 0 ||
+          swat3_vfs_slurp_mission_loose(vfs, map_name, root_rel, out_buf, out_len) == 0)
+        return 0;
+    }
+  }
+  return swat3_vfs_slurp(vfs, global_rel, out_buf, out_len);
+}
+
+int swat3_ballistics_load_mission_armor(struct swat3_ballistics_catalog *cat,
+                                        struct swat3_vfs *vfs,
+                                        const char *map_name,
+                                        const char *cls_key,
+                                        int allow_loose)
+{
+  if (!cat || !valid_armor_key(cls_key))
+    return -1;
+  int existing = swat3_ballistics_find_armor(cat, cls_key);
+  if (existing >= 0)
+    return existing;
+  if (!vfs)
+    return -1;
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  if (slurp_armor_data(vfs, map_name, cls_key, allow_loose, &buf, &len) != 0)
+    return -1;
+  int idx = -1;
+  int rc = parse_armor_buf(cat, cls_key, buf, len, &idx);
+  free(buf);
+  if (rc == 0) {
+    size_t extra = cat->narmors > cat->base_narmors
+                 ? (cat->narmors - cat->base_narmors) : 0u;
+    cat->overlay_signature = compute_armor_overlay_signature(
+        cat->armors + cat->base_narmors, extra);
+  }
+  return rc == 0 ? idx : -1;
+}
+
+int swat3_ballistics_stage_mission_armors(const struct swat3_ballistics_catalog *base_cat,
+                                          const struct swat3_roster_catalog *roster,
+                                          struct swat3_vfs *vfs,
+                                          const char *map_name,
+                                          int allow_loose,
+                                          struct swat3_armor_def *out_armors,
+                                          size_t out_cap,
+                                          size_t *out_narmors,
+                                          uint64_t *out_overlay_sig)
+{
+  if (!base_cat || !out_narmors || !out_overlay_sig)
+    return -1;
+  *out_narmors = 0;
+  *out_overlay_sig = 0ULL;
+  if (!vfs || !roster || !roster->chars)
+    return 0;
+
+  size_t base_n = base_cat->base_narmors;
+  if (base_n > base_cat->narmors)
+    base_n = base_cat->narmors;
+
+  size_t count = 0;
+  for (uint32_t i = roster->base_nchars; i < roster->nchars; i++) {
+    const char *ak = roster->chars[i].armor;
+    if (!valid_armor_key(ak))
+      continue;
+    int seen = 0;
+    for (size_t b = 0; b < base_n; b++) {
+      if (b_ieq(base_cat->armors[b].key, ak)) {
+        seen = 1;
+        break;
+      }
+    }
+    for (size_t s = 0; s < count && !seen; s++) {
+      if (b_ieq(out_armors[s].key, ak)) {
+        seen = 1;
+        break;
+      }
+    }
+    if (seen)
+      continue;
+    if (!out_armors || count >= out_cap || base_n + count >= SWAT3_MAX_ARMOR_TYPES)
+      return -1;
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    if (slurp_armor_data(vfs, map_name, ak, allow_loose, &buf, &len) != 0)
+      continue;
+    int prc = parse_armor_def(ak, buf, len, &out_armors[count]);
+    free(buf);
+    if (prc == 0)
+      count++;
+  }
+  *out_narmors = count;
+  *out_overlay_sig = compute_armor_overlay_signature(out_armors, count);
+  return 0;
+}
+
+void swat3_ballistics_commit_mission_armors(struct swat3_ballistics_catalog *cat,
+                                            const struct swat3_armor_def *armors,
+                                            size_t narmors,
+                                            uint64_t overlay_sig)
+{
+  if (!cat)
+    return;
+  (void)overlay_sig;
+  cat->narmors = cat->base_narmors;
+  if (armors && narmors > 0) {
+    for (size_t i = 0; i < narmors && cat->narmors < SWAT3_MAX_ARMOR_TYPES; i++)
+      cat->armors[cat->narmors++] = armors[i];
+  }
+  size_t extra = cat->narmors > cat->base_narmors
+               ? (cat->narmors - cat->base_narmors) : 0u;
+  cat->overlay_signature = extra > 0
+                         ? compute_armor_overlay_signature(cat->armors + cat->base_narmors, extra)
+                         : 0ULL;
 }
 
 int swat3_ballistics_find_ammo(const struct swat3_ballistics_catalog *cat, const char *key)
@@ -695,21 +895,6 @@ void swat3_ballistics_push_decal(struct swat3_sim *sim, const char *sprite,
   b_copy(dc->sprite, sizeof dc->sprite, sprite);
 }
 
-static void drop_npc_weapon(struct swat3_sim *sim, struct swat3_npc *n)
-{
-  if (!sim || !n || !n->armed) return;
-  n->armed = 0;
-  if (n->role == SWAT3_ROLE_OFFICER) return;
-  if (sim->ndrops < SWAT3_MAX_DROPS) {
-    struct swat3_dropped_evidence *dr = &sim->drops[sim->ndrops++];
-    memset(dr, 0, sizeof *dr);
-    dr->active = 1;
-    dr->pos = n->pos;
-    dr->wpn = sim->weapons.suspect;
-    sim->score.evidence_total++;
-  }
-}
-
 static const char *wound_sprite(const struct swat3_armor_def *armor,
                                 enum swat3_body_zone zone, int wound_size)
 {
@@ -720,12 +905,17 @@ static const char *wound_sprite(const struct swat3_armor_def *armor,
   return az->small_entry;
 }
 
+struct roe_mask {
+  uint64_t npc_bits;
+  int player;
+};
+
 static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
                                int target_npc_idx, int ammo_idx,
                                enum swat3_body_zone zone, float dist,
                                float energy_scale, struct swat3_vec3 hit_pos,
                                struct swat3_vec3 normal,
-                               uint32_t *roe_charged_mask)
+                               struct roe_mask *roe_charged)
 {
   if (!sim || ammo_idx < 0 || (size_t)ammo_idx >= sim->ballistics.nammo)
     return;
@@ -749,8 +939,8 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
     int dmg = swat3_ballistics_armor_damage(ammo, armor, zone, dist, energy_scale,
                                             &eff_armor, &sk);
     if (is_swat_shooter && shooter_npc_idx >= 0 &&
-        (!roe_charged_mask || (*roe_charged_mask & (1u << 31)) == 0u)) {
-      if (roe_charged_mask) *roe_charged_mask |= (1u << 31);
+        (!roe_charged || !roe_charged->player)) {
+      if (roe_charged) roe_charged->player = 1;
       sim->score.roe_penalties += 25;
       swat3_sim_push_radio(sim, "TOC: Cease fire! Friendly fire on Element Lead!");
     }
@@ -811,10 +1001,10 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
                               SWAT3_MAT_DEFAULT, 0, hit_pos, normal);
 
   int can_charge = 1;
-  uint32_t target_bit = 0u;
-  if (target_npc_idx < 31) {
-    target_bit = 1u << (unsigned)target_npc_idx;
-    if (roe_charged_mask && (*roe_charged_mask & target_bit) != 0u)
+  uint64_t target_bit = 0ULL;
+  if (target_npc_idx >= 0 && target_npc_idx < 64) {
+    target_bit = 1ULL << (unsigned)target_npc_idx;
+    if (roe_charged && (roe_charged->npc_bits & target_bit) != 0ULL)
       can_charge = 0;
   }
 
@@ -823,7 +1013,7 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
   if (is_ltl) {
     if (is_swat_shooter && shooter_npc_idx != target_npc_idx && can_charge &&
         (t->role == SWAT3_ROLE_OFFICER || t->state == SWAT3_NPC_CUFFED)) {
-      if (roe_charged_mask) *roe_charged_mask |= target_bit;
+      if (roe_charged) roe_charged->npc_bits |= target_bit;
       sim->score.roe_penalties += 25;
       swat3_sim_push_radio(sim, "TOC: Cease fire! Unauthorized use of force!");
     }
@@ -834,15 +1024,16 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
         t->state != SWAT3_NPC_CUFFED &&
         t->morale < 0.45f) {
       t->state = SWAT3_NPC_SURRENDERING;
-      drop_npc_weapon(sim, t);
+      swat3_sim_drop_npc_weapons(sim, t);
     }
     if (cell->health_pct > 0 && dmg > 0 && zone <= SWAT3_ZONE_NECK)
       t->health -= dmg / 2;
   } else {
     if (is_swat_shooter && shooter_npc_idx != target_npc_idx && can_charge &&
-        (t->role == SWAT3_ROLE_HOSTAGE || t->role == SWAT3_ROLE_OFFICER ||
+        (swat3_role_is_noncombatant(t->role) || t->friendly ||
+         t->role == SWAT3_ROLE_OFFICER ||
          t->state == SWAT3_NPC_SURRENDERING || t->state == SWAT3_NPC_CUFFED)) {
-      if (roe_charged_mask) *roe_charged_mask |= target_bit;
+      if (roe_charged) roe_charged->npc_bits |= target_bit;
       sim->score.roe_penalties += 25;
       swat3_sim_push_radio(sim, "TOC: Cease fire! Unauthorized deadly force!");
     }
@@ -865,7 +1056,7 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
     if (t->morale < 0.0f) t->morale = 0.0f;
   }
 
-  if (t->role == SWAT3_ROLE_HOSTAGE && pre_hp >= 100 && t->health < 100)
+  if (swat3_role_is_noncombatant(t->role) && pre_hp >= 100 && t->health < 100)
     sim->score.hostages_injured++;
   else if (t->role == SWAT3_ROLE_OFFICER && pre_hp >= 100 && t->health < 100 && t->health > 0)
     sim->score.officers_injured++;
@@ -877,15 +1068,15 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
     t->health = 0;
     t->state = SWAT3_NPC_INCAPACITATED;
     t->inj.incap_lethal = (uint8_t)lethal;
-    drop_npc_weapon(sim, t);
-    if (t->role == SWAT3_ROLE_HOSTAGE) {
+    swat3_sim_drop_npc_weapons(sim, t);
+    if (swat3_role_is_noncombatant(t->role)) {
       if (lethal == 2) {
         sim->score.hostages_killed++;
         sim->score.mission_failed = 1;
       }
     } else if (t->role == SWAT3_ROLE_OFFICER) {
       sim->score.officers_down++;
-    } else if (lethal == 2) {
+    } else if (lethal == 2 && !t->friendly) {
       sim->score.suspects_killed++;
     }
   }
@@ -1064,6 +1255,124 @@ static int point_in_poly3d(struct swat3_vec3 hp, const struct swat3_plane *pl,
   return 1;
 }
 
+enum { TRACE_BLOCK_FACES = 16, TRACE_BLOCK_MIN_FACES = 128 };
+
+struct swat3_trace_block {
+  float lower[3], upper[3];
+};
+
+struct trace_window {
+  double origin[3], inverse[3], tolerance[3];
+};
+
+static int bounded_coordinate(float value)
+{
+  /* Keep the original float plane intersections finite. Extreme or
+   * non-finite scene data stays on the unfiltered query path. */
+  return fabsf(value) <= 0x1p35f;
+}
+
+void swat3_ballistics_prepare_scene(struct swat3_sim *sim)
+{
+  const struct swat3_scn *scene = &sim->scn;
+  if (sim->trace_blocks || scene->npolys < TRACE_BLOCK_MIN_FACES ||
+      !scene->polys || !scene->planes || !scene->verts || !scene->indices)
+    return;
+
+  const uint32_t count = (scene->npolys - 1) / TRACE_BLOCK_FACES + 1;
+  struct swat3_trace_block *blocks = malloc((size_t)count * sizeof *blocks);
+  if (!blocks)
+    return;
+
+  for (uint32_t group = 0; group < count; group++) {
+    struct swat3_trace_block *block = &blocks[group];
+    *block = (struct swat3_trace_block){{FLT_MAX, FLT_MAX, FLT_MAX},
+                                      {-FLT_MAX, -FLT_MAX, -FLT_MAX}};
+    const uint32_t first = group * TRACE_BLOCK_FACES;
+    const uint32_t limit = scene->npolys - first < TRACE_BLOCK_FACES ?
+                           scene->npolys : first + TRACE_BLOCK_FACES;
+    for (uint32_t i = first; i < limit; i++) {
+      const struct swat3_scn_poly *p = &scene->polys[i];
+      if (p->num_verts < 3 || p->plane_idx >= scene->nplanes)
+        continue;
+      const struct swat3_plane *plane = &scene->planes[p->plane_idx];
+      if (p->first_corner > scene->ncorners || p->num_verts > scene->ncorners - p->first_corner ||
+          !bounded_coordinate(plane->nx) || !bounded_coordinate(plane->ny) ||
+          !bounded_coordinate(plane->nz) || !bounded_coordinate(plane->dist))
+        goto fallback;
+      for (uint32_t j = 0; j < p->num_verts; j++) {
+        const uint32_t index = scene->indices[p->first_corner + j];
+        if (index >= scene->nverts)
+          goto fallback;
+        const struct swat3_vec3 vertex = scene->verts[index];
+        const float xyz[] = {vertex.x, vertex.y, vertex.z};
+        for (size_t axis = 0; axis < 3; axis++) {
+          if (!bounded_coordinate(xyz[axis]))
+            goto fallback;
+          if (xyz[axis] < block->lower[axis]) block->lower[axis] = xyz[axis];
+          if (xyz[axis] > block->upper[axis]) block->upper[axis] = xyz[axis];
+        }
+      }
+    }
+    /* Include the same face margin as point_in_poly3d below. */
+    for (size_t axis = 0; axis < 3; axis++) {
+      block->lower[axis] -= 0.25f;
+      block->upper[axis] += 0.25f;
+    }
+  }
+  sim->trace_blocks = blocks;
+  return;
+
+fallback:
+  free(blocks);
+}
+
+static int init_trace_window(struct trace_window *window, struct swat3_vec3 eye,
+                              struct swat3_vec3 direction, float minimum, float maximum)
+{
+  if (!bounded_coordinate(minimum) || !bounded_coordinate(maximum) || minimum > maximum)
+    return 0;
+  const float origin[] = {eye.x, eye.y, eye.z};
+  const float delta[] = {direction.x, direction.y, direction.z};
+  const double max_distance = fmax(fabs(minimum), fabs(maximum));
+  for (size_t axis = 0; axis < 3; axis++) {
+    if (!bounded_coordinate(origin[axis]) || !bounded_coordinate(delta[axis]))
+      return 0;
+    window->origin[axis] = origin[axis];
+    window->inverse[axis] = delta[axis] != 0.f ? 1.0 / delta[axis] : 0.0;
+    /* Cover rounding in the original eye + direction * distance evaluation,
+     * with or without a fused multiply-add. */
+    window->tolerance[axis] = 8.0 * FLT_EPSILON *
+        (fabs(origin[axis]) + fabs(delta[axis]) * max_distance + 1.0);
+  }
+  return 1;
+}
+
+static int trace_block_reachable(const struct swat3_trace_block *block,
+                                  const struct trace_window *window,
+                                  double start, double end)
+{
+  if (block->lower[0] > block->upper[0])
+    return 0;
+  for (size_t axis = 0; axis < 3; axis++) {
+    const double low = block->lower[axis] - window->origin[axis] - window->tolerance[axis];
+    const double high = block->upper[axis] - window->origin[axis] + window->tolerance[axis];
+    const double inverse = window->inverse[axis];
+    if (inverse == 0.0) {
+      if (low > 0.0 || high < 0.0)
+        return 0;
+      continue;
+    }
+    const double near = (inverse > 0 ? low : high) * inverse;
+    const double far = (inverse > 0 ? high : low) * inverse;
+    if (near > start) start = near;
+    if (far < end) end = far;
+    if (start > end)
+      return 0;
+  }
+  return 1;
+}
+
 static struct seg_hit trace_segment(const struct swat3_sim *sim, int shooter_npc_idx,
                                     struct swat3_vec3 eye, struct swat3_vec3 dir,
                                     float min_dist, float actor_min_dist, float max_dist,
@@ -1076,29 +1385,47 @@ static struct seg_hit trace_segment(const struct swat3_sim *sim, int shooter_npc
 
   if (sim->loaded == 1 && sim->scn.polys && sim->scn.planes &&
       sim->scn.verts && sim->scn.indices) {
-    for (uint32_t i = 0; i < sim->scn.npolys; i++) {
-      if ((ignore_kind[0] == SEG_WALL && (int)i == ignore_idx[0]) ||
-          (ignore_kind[1] == SEG_WALL && (int)i == ignore_idx[1]))
-        continue;
-      const struct swat3_scn_poly *p = &sim->scn.polys[i];
-      if (p->num_verts < 3 || p->plane_idx >= sim->scn.nplanes || b_nonblocking_poly(p, 1))
-        continue;
-      const struct swat3_plane *pl = &sim->scn.planes[p->plane_idx];
-      float denom = pl->nx * dir.x + pl->ny * dir.y + pl->nz * dir.z;
-      if (fabsf(denom) < 1e-4f) continue;
-      float num = pl->dist - (pl->nx * eye.x + pl->ny * eye.y + pl->nz * eye.z);
-      float t = num / denom;
-      if (t <= min_dist || t >= best.dist) continue;
-      struct swat3_vec3 hp = { eye.x + dir.x * t, eye.y + dir.y * t, eye.z + dir.z * t };
-      if (point_in_poly3d(hp, pl, p, sim->scn.verts, sim->scn.nverts,
-                          sim->scn.indices, sim->scn.ncorners, 0.25f)) {
-        best.kind = SEG_WALL;
-        best.dist = t;
-        best.idx = (int)i;
-        best.pos = hp;
-        float sgn = denom < 0.f ? 1.f : -1.f;
-        best.normal = (struct swat3_vec3){ pl->nx * sgn, pl->ny * sgn, pl->nz * sgn };
-        best.mat = swat3_ballistics_classify_texture(p->tex_name, &best.thickness);
+    struct trace_window window;
+    const struct swat3_trace_block *blocks = sim->trace_blocks;
+    if (blocks && !init_trace_window(&window, eye, dir, min_dist, max_dist))
+      blocks = NULL;
+    const uint32_t count = sim->scn.npolys;
+    for (uint32_t i = 0; i < count;) {
+      uint32_t end = count;
+      if (blocks) {
+        if (count - i > TRACE_BLOCK_FACES)
+          end = i + TRACE_BLOCK_FACES;
+        if (!trace_block_reachable(&blocks[i / TRACE_BLOCK_FACES], &window, min_dist, best.dist)) {
+          i = end;
+          continue;
+        }
+      }
+      /* Keep file order so equal-distance hits still select the same face. */
+      for (; i < end; i++) {
+        if ((ignore_kind[0] == SEG_WALL && (int)i == ignore_idx[0]) ||
+            (ignore_kind[1] == SEG_WALL && (int)i == ignore_idx[1]))
+          continue;
+        const struct swat3_scn_poly *p = &sim->scn.polys[i];
+        if (p->num_verts < 3 || p->plane_idx >= sim->scn.nplanes)
+          continue;
+        const struct swat3_plane *pl = &sim->scn.planes[p->plane_idx];
+        float denom = pl->nx * dir.x + pl->ny * dir.y + pl->nz * dir.z;
+        if (fabsf(denom) < 1e-4f) continue;
+        float num = pl->dist - (pl->nx * eye.x + pl->ny * eye.y + pl->nz * eye.z);
+        float t = num / denom;
+        if (t <= min_dist || t >= best.dist) continue;
+        struct swat3_vec3 hp = { eye.x + dir.x * t, eye.y + dir.y * t, eye.z + dir.z * t };
+        if (point_in_poly3d(hp, pl, p, sim->scn.verts, sim->scn.nverts,
+                            sim->scn.indices, sim->scn.ncorners, 0.25f) &&
+            !b_nonblocking_poly(p, 1)) {
+          best.kind = SEG_WALL;
+          best.dist = t;
+          best.idx = (int)i;
+          best.pos = hp;
+          float sgn = denom < 0.f ? 1.f : -1.f;
+          best.normal = (struct swat3_vec3){ pl->nx * sgn, pl->ny * sgn, pl->nz * sgn };
+          best.mat = swat3_ballistics_classify_texture(p->tex_name, &best.thickness);
+        }
       }
     }
   }
@@ -1183,7 +1510,8 @@ static struct seg_hit trace_segment(const struct swat3_sim *sim, int shooter_npc
       if (t < actor_min_dist || t >= best.dist) continue;
       struct swat3_vec3 hp = { eye.x + dir.x * t, eye.y + dir.y * t, eye.z + dir.z * t };
       float rx = hp.x - n->pos.x, rz = hp.z - n->pos.z;
-      float top = (n->state == SWAT3_NPC_SURRENDERING || n->state == SWAT3_NPC_CUFFED)
+      float top = n->crouched ? n->pos.y + 44.f :
+        (n->state == SWAT3_NPC_SURRENDERING || n->state == SWAT3_NPC_CUFFED)
                   ? (n->pos.y + 46.0f) : (n->pos.y + 70.0f);
       if (rx * rx + rz * rz <= 18.5f * 18.5f &&
           hp.y >= n->pos.y - 4.0f && hp.y <= top) {
@@ -1281,9 +1609,10 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
 
   int npellets = ammo->buckshot ? 8 : 1;
   float pellet_scale = ammo->buckshot ? (1.0f / 8.0f) : 1.0f;
-  float max_dist = 2400.0f;
+  float max_dist = (gun && (gun->zoom >= 2.0f || b_icontains(gun->key, "win70")))
+                 ? 3200.0f : 2400.0f;
   int recorded_first = 0;
-  uint32_t roe_charged_mask = 0u;
+  struct roe_mask roe_charged = { 0ULL, 0 };
   int breach_door_idx = -1;
 
   for (int pel = 0; pel < npellets; pel++) {
@@ -1328,7 +1657,7 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
           const struct swat3_npc *tn = &sim->npcs[hit.idx];
           tpos = tn->pos;
           foot_y = tn->pos.y;
-          top_h = (tn->state == SWAT3_NPC_SURRENDERING || tn->state == SWAT3_NPC_CUFFED)
+          top_h = (tn->crouched || tn->state == SWAT3_NPC_SURRENDERING || tn->state == SWAT3_NPC_CUFFED)
                   ? 44.f : 68.f;
           tyaw = tn->yaw_rad;
         }
@@ -1337,7 +1666,7 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
         enum swat3_body_zone zone = swat3_ballistics_hit_zone(hit.pos.y, foot_y, top_h, lat);
         apply_hit_internal(sim, shooter_npc_idx, hit.idx, ammo_idx, zone,
                            total_d, energy * pellet_scale, hit.pos, hit.normal,
-                           &roe_charged_mask);
+                           &roe_charged);
         break;
       }
 

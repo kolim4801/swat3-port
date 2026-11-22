@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #include "sa/audio.h"
+#include "core/scene_effects.h"
 
 #include <SDL2/SDL.h>
 #include <ctype.h>
@@ -12,6 +13,7 @@
 
 #include "core/log.h"
 #include "core/loop.h"
+#include "core/replay.h"
 #include "sa/dialog.h"
 #include "sa/music.h"
 #include "sim/items.h"
@@ -30,6 +32,8 @@ struct ambient_source {
   struct swat3_vec3 pos;
   float volume, min_range, max_range;
   int loop, voice, started;
+  int cell_slot; /* -1 for positional and global emitters. */
+  uint64_t silenced_by;
   uint64_t generation;
 };
 
@@ -44,7 +48,7 @@ struct dialog_trigger {
   uint32_t entity;
   int flags, state, inside, activation;
   uint64_t due, delay, reset;
-  int once;
+  int once, is_switch, switch_on;
 };
 
 struct dialog_entry {
@@ -57,10 +61,17 @@ struct dialog_entry {
 struct swat3_audio {
   struct swat3_vfs *vfs;
   SDL_AudioDeviceID device;
+  struct swat3_audio_callback_stats callback_stats;
+  uint64_t last_callback_start;
   int subsystem;
+  int paused;
   int virtual_clock; /* Failed device open; offline mixing otherwise stays manual. */
   struct swat3_sa_world mixer;
   struct swat3_music music;
+  struct swat3_music loading_music;
+  int loading;
+  SDL_Thread *loading_thread;
+  SDL_atomic_t stop_loading;
   struct music_route {
     char name[64],wave[64];
     float volume,fade_in,fade_out;
@@ -69,6 +80,8 @@ struct swat3_audio {
   size_t nmusic_routes;
   char cell_music[SWAT3_SA_MAX_CELLS][2][64],default_music[2][64];
   char failed_music[64];
+  struct swat3_dat_table mod_sounds;
+  int next_sound_variant;
   struct { char name[64]; struct swat3_pcm pcm; int pinned; } clips[CLIP_CAP];
   size_t nclips;
   size_t cached_samples;
@@ -82,9 +95,13 @@ struct swat3_audio {
    * with ambient/effect voices, and replaced only after its voice finishes. */
   struct swat3_pcm radio_pcm;
   int radio_overflow;
-  struct swat3_dialog dialog, mission_dialog;
+  struct swat3_dialog dialog, shared_dialog, mission_dialog;
   struct dialog_trigger *triggers;
   size_t ntriggers;
+  struct swat3_scene_sprite_state *sprite_states;
+  uint32_t nsprite_states;
+  uint64_t scene_signature;
+  int scene_signature_ready;
   struct { uint32_t entity; enum swat3_audio_activation cause; } activations[EVENT_CAP];
   size_t nactivations;
   struct swat3_audio_dialog_stats dialog_stats;
@@ -99,9 +116,10 @@ struct swat3_audio {
   uint64_t radio_generation;
   int playing;
   size_t mission;
+  uint64_t scene_generation;
   uint64_t tick;
-  struct ambient_source ambient[AMBIENT_CAP];
-  size_t nambient;
+  struct ambient_source ambient[SWAT3_SA_MAX_CELLS + AMBIENT_CAP];
+  size_t nambient, nroom_ambient;
 };
 
 static void lock(struct swat3_audio *a)
@@ -133,6 +151,41 @@ static void evict(struct swat3_audio *a,size_t slot)
   memset(&a->clips[slot],0,sizeof a->clips[slot]);
 }
 
+#define SHARED_AUDIO "shared/presentation/v1/audio/"
+
+enum sound_layer { MISSION_SOUND, SHARED_SOUND, LEGACY_SOUND };
+
+static int read_pcm(struct swat3_audio *a, const char *base, enum sound_layer layer,
+                    struct swat3_pcm *out)
+{
+  for (int wav = 0; wav < 2; wav++) {
+    char path[128];
+    const char *dir = layer == MISSION_SOUND ? "sound/" :
+                      layer == SHARED_SOUND ? SHARED_AUDIO : "";
+    int n = snprintf(path, sizeof path, "%s%s.%s", dir, base, wav ? "wav" : "cmp");
+    if (n < 0 || (size_t)n >= sizeof path)
+      return -1;
+    uint8_t *data = NULL;
+    size_t len = 0;
+    int result;
+    if (layer == MISSION_SOUND)
+      result = swat3_vfs_slurp_mission(a->vfs, a->map, path, &data, &len);
+    else if (layer == SHARED_SOUND)
+      result = swat3_vfs_slurp(a->vfs, path, &data, &len);
+    else
+      result = swat3_vfs_slurp_audio(a->vfs, a->map, path, &data, &len);
+    if (result != 0)
+      continue;
+    result = wav ? swat3_fmt_load_wav(data, len, out)
+                 : swat3_fmt_load_cmp(data, len, out);
+    free(data);
+    if (result == 0 && out->sample_rate && out->nsamples)
+      return 0;
+    swat3_fmt_free_pcm(out);
+  }
+  return -1;
+}
+
 /* Readers return mono S16. Resample once, outside the callback/device lock.
  * Long loops are allowed within a shared 16 MiB decoded-PCM budget. */
 static const struct swat3_pcm *clip(struct swat3_audio *a, const char *base)
@@ -147,44 +200,34 @@ static const struct swat3_pcm *clip(struct swat3_audio *a, const char *base)
   if (!a->vfs) return NULL;
   a->dialog_stats.clip_load_attempts++;
   struct swat3_pcm src = {0};
-  uint8_t *buf = NULL;
-  size_t len = 0;
-  char name[80];
-  snprintf(name, sizeof name, "%s.cmp", base);
-  int rc = -1;
-  if (swat3_vfs_slurp_audio(a->vfs,a->map,name,&buf,&len) == 0) {
-    rc = swat3_fmt_load_cmp(buf, len, &src);
-    free(buf);
-  }
-  if (rc != 0) {
-    snprintf(name, sizeof name, "%s.wav", base);
-    if (swat3_vfs_slurp_audio(a->vfs,a->map,name,&buf,&len) == 0) {
-      rc = swat3_fmt_load_wav(buf, len, &src);
-      free(buf);
-    }
-  }
-  if (rc != 0 || !src.sample_rate || !src.nsamples) {
-    swat3_fmt_free_pcm(&src);
+  int layered = a->shared_dialog.count > 0 && !strpbrk(base, "/\\");
+  enum sound_layer first = layered ? MISSION_SOUND : LEGACY_SOUND;
+  for (enum sound_layer layer = first; layer <= LEGACY_SOUND; layer++)
+    if (read_pcm(a, base, layer, &src) == 0)
+      break;
+  if (!src.samples)
     goto invalid;
-  }
   uint64_t count = (uint64_t)src.nsamples * SWAT3_AUDIO_RATE / src.sample_rate;
   if (!count || count > SWAT3_AUDIO_RATE * 120u) {
     swat3_fmt_free_pcm(&src);
     goto invalid;
   }
-  struct swat3_pcm decoded={SWAT3_AUDIO_RATE,(size_t)count,NULL};
-  decoded.samples = malloc((size_t)count * sizeof *decoded.samples);
-  if (decoded.samples) {
-    for (size_t i = 0; i < decoded.nsamples; i++) {
-      uint64_t phase = (uint64_t)i * src.sample_rate;
-      size_t at = (size_t)(phase / SWAT3_AUDIO_RATE);
-      size_t next = at + 1 < src.nsamples ? at + 1 : at;
-      int64_t frac = (int64_t)(phase % SWAT3_AUDIO_RATE);
-      decoded.samples[i] = (int16_t)((src.samples[at] * (SWAT3_AUDIO_RATE - frac) +
-                                  src.samples[next] * frac) / SWAT3_AUDIO_RATE);
+  struct swat3_pcm decoded = src;
+  if (src.sample_rate != SWAT3_AUDIO_RATE) {
+    decoded = (struct swat3_pcm){SWAT3_AUDIO_RATE, (size_t)count, NULL};
+    decoded.samples = malloc((size_t)count * sizeof *decoded.samples);
+    if (decoded.samples) {
+      for (size_t i = 0; i < decoded.nsamples; i++) {
+        uint64_t phase = (uint64_t)i * src.sample_rate;
+        size_t at = (size_t)(phase / SWAT3_AUDIO_RATE);
+        size_t next = at + 1 < src.nsamples ? at + 1 : at;
+        int64_t frac = (int64_t)(phase % SWAT3_AUDIO_RATE);
+        decoded.samples[i] = (int16_t)((src.samples[at] * (SWAT3_AUDIO_RATE - frac) +
+                                    src.samples[next] * frac) / SWAT3_AUDIO_RATE);
+      }
     }
+    swat3_fmt_free_pcm(&src);
   }
-  swat3_fmt_free_pcm(&src);
   a->clip_result=CLIP_RETRY;
   if(!decoded.samples)return NULL;
   lock(a);
@@ -221,14 +264,6 @@ invalid:
   return NULL;
 }
 
-static void load_table(struct swat3_audio *a, const char *map, const char *path,
-                       struct swat3_dat_table *table)
-{
-  uint8_t *buf = NULL; size_t len = 0;
-  int rc = map ? swat3_vfs_slurp_mission(a->vfs, map, path, &buf, &len)
-               : swat3_vfs_slurp(a->vfs, path, &buf, &len);
-  if (!rc) { (void)swat3_fmt_parse_dat((char *)buf, len, table); free(buf); }
-}
 
 /* Decode scene cues before locking the device. Tables are scoped to the
  * current mission archive: another mission's identically named DAT cannot win. */
@@ -255,8 +290,24 @@ static float asset_float(const char *text,float fallback)
   return *end?fallback:v;
 }
 
+static int music_route_from_row(const struct swat3_dat_row *row, struct music_route *route)
+{
+  if (strlen(row->cols[0]) >= sizeof route->name || strlen(row->cols[1]) >= sizeof route->wave)
+    return 0;
+  route->volume = asset_float(row->cols[2], -1) / 100;
+  route->loop = asset_int(row->cols[5], 0, 1, 0);
+  route->fade_in = row->ncols > 6 ? asset_float(row->cols[6], -1) : 0;
+  route->fade_out = row->ncols > 7 ? asset_float(row->cols[7], -1) : 0;
+  if (route->volume < 0 || route->volume > 1 || route->fade_in < 0 ||
+      route->fade_out < 0 || route->fade_in > 120 || route->fade_out > 120)
+    return 0;
+  snprintf(route->name, sizeof route->name, "%s", row->cols[0]);
+  snprintf(route->wave, sizeof route->wave, "%s", row->cols[1]);
+  return 1;
+}
+
 static void load_music_routes(struct swat3_audio *a,const struct swat3_sim *sim,
-                               const struct swat3_dat_table tables[2])
+                               const struct swat3_dat_table tables[SWAT3_SOUND_TABLE_COUNT])
 {
   a->nmusic_routes=0;a->failed_music[0]=0;
   memset(a->cell_music,0,sizeof a->cell_music);memset(a->default_music,0,sizeof a->default_music);
@@ -276,7 +327,7 @@ static void load_music_routes(struct swat3_audio *a,const struct swat3_sim *sim,
       if(key&&strlen(key)<64)snprintf(keys[mode],64,"%s",key);
     }
   }
-  for(int t=0;t<2;t++)for(size_t r=0;r<tables[t].nrows;r++) {
+  for(int t=0;t<SWAT3_SOUND_TABLE_COUNT;t++)for(size_t r=0;r<tables[t].nrows;r++) {
     const struct swat3_dat_row *row=&tables[t].rows[r];
     if(SDL_strcasecmp(row->block,"Sounds")||row->ncols<6||
        strlen(row->cols[0])>=64||strlen(row->cols[1])>=64)continue;
@@ -289,15 +340,9 @@ static void load_music_routes(struct swat3_audio *a,const struct swat3_sim *sim,
     size_t at=0;
     while(at<a->nmusic_routes&&SDL_strcasecmp(a->music_routes[at].name,row->cols[0]))at++;
     if(at==MUSIC_ROUTE_CAP)continue;
-    struct music_route route={0};
-    snprintf(route.name,sizeof route.name,"%s",row->cols[0]);
-    snprintf(route.wave,sizeof route.wave,"%s",row->cols[1]);
-    route.volume=asset_float(row->cols[2],-1)/100;
-    route.loop=asset_int(row->cols[5],0,1,0);
-    route.fade_in=row->ncols>6?asset_float(row->cols[6],-1):0;
-    route.fade_out=row->ncols>7?asset_float(row->cols[7],-1):0;
-    if(route.volume<0||route.volume>1||route.fade_in<0||route.fade_out<0||
-       route.fade_in>120||route.fade_out>120)continue;
+    struct music_route route = {0};
+    if (!music_route_from_row(row, &route))
+      continue;
     a->music_routes[at]=route;if(at==a->nmusic_routes)a->nmusic_routes++;
   }
 }
@@ -305,7 +350,8 @@ static void load_music_routes(struct swat3_audio *a,const struct swat3_sim *sim,
 static void update_music(struct swat3_audio *a,const struct swat3_sim *sim,struct swat3_vec3 ear)
 {
   if(a->virtual_clock)return;
-  int mode=sim->roe_mode==SWAT3_ROE_DYNAMIC,cell=swat3_sa_cell_at(&sim->sa,ear);
+  int mode=sim->roe_mode==SWAT3_ROE_DYNAMIC;
+  int cell=swat3_sa_perception_cell_at(&sim->sa,ear);
   const char *name=cell>=0?a->cell_music[cell][mode]:"";
   if(!*name)name=a->default_music[mode];
   if(!SDL_strcasecmp(name,"none")||!strcmp(name,"0"))name="";
@@ -326,44 +372,145 @@ static void update_music(struct swat3_audio *a,const struct swat3_sim *sim,struc
   swat3_music_pump(&a->music);
 }
 
+static const struct swat3_dat_row *find_sound_row(const struct swat3_dat_table tables[SWAT3_SOUND_TABLE_COUNT],
+                                                  const char *name, int allow_flat_legacy)
+{
+  if (!name || !*name) return NULL;
+  for (int t = SWAT3_SOUND_TABLE_COUNT - 1; t >= 0; t--) {
+    for (size_t r = tables[t].nrows; r > 0; r--) {
+      const struct swat3_dat_row *row = &tables[t].rows[r - 1];
+      const int flat = allow_flat_legacy && t == SWAT3_SOUND_TABLE_LEGACY && !row->block[0];
+      if (row->ncols >= 6 && (flat || !SDL_strcasecmp(row->block, "Sounds")) &&
+          !SDL_strcasecmp(row->cols[0], name))
+        return row;
+    }
+  }
+  return NULL;
+}
+
+static int pump_loading(void *opaque)
+{
+  struct swat3_audio *a = opaque;
+  while (!SDL_AtomicGet(&a->stop_loading)) {
+    swat3_music_pump(&a->loading_music);
+    SDL_Delay(8);
+  }
+  return 0;
+}
+
+void swat3_audio_end_loading(struct swat3_audio *a)
+{
+  if (!a || !a->loading)
+    return;
+  if (a->loading_thread) {
+    SDL_AtomicSet(&a->stop_loading, 1);
+    SDL_WaitThread(a->loading_thread, NULL);
+    a->loading_thread = NULL;
+  }
+  lock(a);
+  a->loading = 0;
+  swat3_music_reset(&a->loading_music);
+  unlock(a);
+}
+
+int swat3_audio_begin_loading(struct swat3_audio *a, const char *map, const char *cue)
+{
+  if (!a)
+    return 0;
+  swat3_audio_end_loading(a);
+
+  struct swat3_music_track *track = NULL;
+  if (!a->virtual_clock && a->vfs && map && *map && cue && *cue &&
+      SDL_strcasecmp(cue, "none") && strcmp(cue, "0")) {
+    struct swat3_dat_table tables[SWAT3_SOUND_TABLE_COUNT] = {{0}};
+    swat3_sim_read_sound_tables(a->vfs, map, tables);
+    const struct swat3_dat_row *row = find_sound_row(tables, cue, 1);
+    struct music_route route = {0};
+    if (row && music_route_from_row(row, &route))
+      track = swat3_music_load(a->vfs, map, route.wave, route.volume,
+                               route.loop, route.fade_in, route.fade_out);
+    else if (!row)
+      track = swat3_music_load(a->vfs, map, cue, 1, 0, 0, 0);
+    for (int i = 0; i < SWAT3_SOUND_TABLE_COUNT; i++)
+      swat3_fmt_free_dat(&tables[i]);
+  }
+
+  lock(a);
+  a->loading = 1;
+  if (track)
+    swat3_music_select(&a->loading_music, track, cue);
+  unlock(a);
+  if (track && a->device) {
+    SDL_AtomicSet(&a->stop_loading, 0);
+    a->loading_thread = SDL_CreateThread(pump_loading, "swat3-loading-audio", a);
+    if (!a->loading_thread)
+      swat3_log(SWAT3_LOG_WARN, "audio", "could not start loading cue producer");
+  }
+  if (track)
+    swat3_log(SWAT3_LOG_INFO, "audio", "loading cue %s", cue);
+  return track != NULL;
+}
+
+static int read_ambient_settings(struct ambient_source *b, const struct swat3_dat_row *row)
+{
+  b->volume = strtof(row->cols[2], NULL) / 100.f;
+  b->min_range = strtof(row->cols[3], NULL);
+  b->max_range = strtof(row->cols[4], NULL);
+  b->loop = asset_int(row->cols[5], 0, 1, 0);
+  b->voice = -1;
+  return isfinite(b->volume) && isfinite(b->min_range) && isfinite(b->max_range) &&
+         b->volume >= 0 && b->volume <= 1 && b->min_range >= 0 && b->max_range >= b->min_range;
+}
+
 static void load_ambient(struct swat3_audio *a, const struct swat3_sim *sim)
 {
   a->nambient = 0;
+  a->nroom_ambient = 0;
   a->nmusic_routes=0;a->failed_music[0]=0;
   memset(a->cell_music,0,sizeof a->cell_music);memset(a->default_music,0,sizeof a->default_music);
   if (!a->vfs || sim->loaded != 1 || sim->current_mission >= sim->nmissions) return;
-  struct swat3_dat_table tables[2] = {{0}};
-  load_table(a, NULL, "SWATDATA/Data/Global/SOUNDS.DAT", &tables[0]);
-  const char *map = sim->missions[sim->current_mission].map_name;
-  if (strlen(map) == 8 && !SDL_strncasecmp(map, "mission", 7)) {
-    char path[128];
-    snprintf(path, sizeof path, "SWATDATA/Data/Mission/Sound/%c_Sounds.dat", map[7]);
-    load_table(a, NULL, path, &tables[1]);
-  } else load_table(a, map, "data/missionsounds.dat", &tables[1]);
+  struct swat3_dat_table tables[SWAT3_SOUND_TABLE_COUNT] = {{0}};
+  swat3_sim_read_sound_tables(a->vfs, sim->missions[sim->current_mission].map_name, tables);
   load_music_routes(a,sim,tables);
-  for (uint32_t e = 0; e < sim->scn.nentities && a->nambient < AMBIENT_CAP; e++) {
+  for (int cell = 0; cell < sim->sa.ncells; cell++) {
+    const struct swat3_sa_cell *room = &sim->sa.cells[cell];
+    if (room->has_reverb_preset) continue;
+    const struct swat3_dat_row *row = find_sound_row(tables, room->sound_environment, 0);
+    struct ambient_source b = {.cell_slot = cell};
+    if (!row || !read_ambient_settings(&b, row) || b.volume == 0.0f) continue;
+    b.min_range = b.max_range = 0.0f;
+    b.pcm = clip(a, row->cols[1]);
+    if (b.pcm) a->ambient[a->nambient++] = b;
+  }
+  a->nroom_ambient = a->nambient;
+  const size_t limit = a->nroom_ambient + AMBIENT_CAP;
+  for (uint32_t e = 0; e < sim->scn.nentities && a->nambient < limit; e++) {
     const struct swat3_scn_entity *ent = &sim->scn.entities[e];
     const char *cls = swat3_scn_ent_get(ent, "classname");
     const char *flags = swat3_scn_ent_get(ent, "spawnflags");
     const char *name = swat3_scn_ent_get(ent, "SoundName");
     const char *origin = swat3_scn_ent_get(ent, "origin");
     if (!cls || SDL_strcasecmp(cls, "soundent") || !(asset_int(flags,0,INT_MAX,0) & 1) || !name || !origin) continue;
-    const struct swat3_dat_row *row = NULL;
-    for (int t = 0; t < 2; t++) for (size_t r = 0; r < tables[t].nrows; r++)
-      if (tables[t].rows[r].ncols >= 6 && !SDL_strcasecmp(tables[t].rows[r].cols[0], name)) row = &tables[t].rows[r];
-    if (!row) continue;
-    struct ambient_source b = {0}; b.voice = -1;
-    if (sscanf(origin, "%f %f %f", &b.pos.x, &b.pos.y, &b.pos.z) != 3) continue;
-    b.volume = strtof(row->cols[2], NULL) / 100.f;
-    b.min_range = strtof(row->cols[3], NULL); b.max_range = strtof(row->cols[4], NULL);
-    b.loop = asset_int(row->cols[5],0,1,0);
-    if (!isfinite(b.volume) || !isfinite(b.min_range) || !isfinite(b.max_range) ||
-        !isfinite(b.pos.x) || !isfinite(b.pos.y) || !isfinite(b.pos.z) ||
-        b.volume < 0 || b.volume > 1 || b.min_range < 0 || b.max_range < b.min_range) continue;
+    const struct swat3_dat_row *row = find_sound_row(tables, name, 0);
+    struct ambient_source b = {.cell_slot = -1};
+    if (!row || !read_ambient_settings(&b, row)) continue;
+    if (sscanf(origin, "%f %f %f", &b.pos.x, &b.pos.y, &b.pos.z) != 3 ||
+        !isfinite(b.pos.x) || !isfinite(b.pos.y) || !isfinite(b.pos.z)) continue;
+    const char *cell = swat3_scn_ent_get(ent, "SilencedWithCell");
+    if (cell && *cell) {
+      for (int k = 0; k < sim->sa.ncells; k++) {
+        if (SDL_strcasecmp(cell, sim->sa.cells[k].name)) continue;
+        b.silenced_by = sim->sa.cells[k].noise_disabled_by;
+        break;
+      }
+    }
     b.pcm = clip(a, row->cols[1]);
     if (b.pcm) a->ambient[a->nambient++] = b;
   }
-  for (int t = 0; t < 2; t++) swat3_fmt_free_dat(&tables[t]);
+  a->mod_sounds = tables[SWAT3_SOUND_TABLE_MODS];
+  for (int t = 0; t < SWAT3_SOUND_TABLE_COUNT; t++)
+    if (t != SWAT3_SOUND_TABLE_MODS)
+      swat3_fmt_free_dat(&tables[t]);
 }
 
 /* A slot number alone ceases to identify a source as soon as it is recycled.
@@ -376,12 +523,21 @@ static struct swat3_sa_voice *owned_voice(struct swat3_audio *a, int slot,
   return v->active && v->generation == generation ? v : NULL;
 }
 
-static void update_ambient(struct swat3_audio *a, struct swat3_vec3 ear, float yaw)
+static void update_ambient(struct swat3_audio *a, const struct swat3_sa_world *acoustics,
+                           struct swat3_vec3 ear, float yaw)
 {
+  const int listener_cell = a->nroom_ambient ? swat3_sa_perception_cell_at(acoustics, ear) : -1;
   unsigned active = 0;
   for (size_t i = 0; i < a->nambient; i++) {
     struct ambient_source *b = &a->ambient[i];
     struct swat3_sa_voice *v = owned_voice(a, b->voice, b->generation);
+    if ((b->cell_slot >= 0 && b->cell_slot != listener_cell) ||
+        (b->silenced_by & acoustics->disarmed_devices) != 0) {
+      if (v) v->active = 0;
+      b->voice = -1;
+      b->started = 0;
+      continue;
+    }
     float dx = b->pos.x-ear.x, dy = b->pos.y-ear.y, dz = b->pos.z-ear.z;
     float dist = sqrtf(dx*dx+dy*dy+dz*dz), gain = b->volume;
     if (b->max_range > 0 && dist > b->min_range)
@@ -398,44 +554,61 @@ static void update_ambient(struct swat3_audio *a, struct swat3_vec3 ear, float y
     }
     if (!v) continue;
     active++;
-    struct swat3_sa_hearing h;
-    swat3_sa_propagate(&a->mixer,SWAT3_SA_DOOR,b->pos,ear,0,&h);
-    if (b->max_range > 0) {
-      float direct_db = 68.f - 6.f*log2f(1.f+dist/56.f);
-      gain *= powf(10.f, fminf(0.f,h.perceived_db-direct_db)/20.f);
+    if (b->max_range == 0.f) {
+      v->gain_l = v->gain_r = .75f * gain;
+      v->lowpass_cutoff = 1.f;
+      v->reverb_send = 0.f;
+      v->echo = (struct swat3_sa_echo){0};
+      continue;
     }
-    float pan = b->max_range > 0 ? h.arrival_dir.x*sinf(yaw)-h.arrival_dir.z*cosf(yaw) : 0;
+    struct swat3_sa_hearing h;
+    swat3_sa_propagate(acoustics,SWAT3_SA_DOOR,b->pos,ear,0,&h);
+    float direct_db = 68.f - 6.f*log2f(1.f+dist/56.f);
+    gain *= powf(10.f, fminf(0.f,h.perceived_db-direct_db)/20.f);
+    float pan = h.arrival_dir.x*sinf(yaw)-h.arrival_dir.z*cosf(yaw);
     pan=fmaxf(-1,fminf(1,pan));
     v->gain_l=gain*(.75f-.5f*pan);v->gain_r=gain*(.75f+.5f*pan);
-    v->lowpass_cutoff=b->max_range>0?h.lowpass_cutoff:1;
-    v->reverb_send=b->max_range>0?h.reverb_mix*.35f:0;
+    v->lowpass_cutoff = h.lowpass_cutoff;
+    v->reverb_send = h.reverb_mix * .35f;
+    v->echo = h.echo;
   }
 }
 
-static size_t queue_dialog(struct swat3_audio *a,const char *noun,
-                            const char *verb,const char *variant,unsigned depth,
-                            int prepend)
+static size_t queue_variants(struct swat3_audio *a, const char *noun,
+                              const char *verb, const char *const *variants,
+                              size_t nvariants, unsigned depth, int prepend)
 {
-  if(!a)return 0;
-  struct swat3_dialog *tables[]={&a->mission_dialog,&a->dialog};
-  size_t queued=0;
-  for(size_t t=0;t<2;t++) {
-    size_t found=0;
-    for(size_t i=0;i<tables[t]->count;i++)
-      found+=swat3_dialog_matches(&tables[t]->cues[i],noun,verb,variant)!=0;
-    if(found>RADIO_CAP-a->nradio)return 0; /* Whole sequence, or no enqueue. */
-    if (prepend && found) memmove(a->radio+found,a->radio,a->nradio*sizeof a->radio[0]);
-    size_t at=prepend?0:a->nradio;
-    for(size_t i=0;i<tables[t]->count;i++) {
-      struct swat3_dialog_cue *cue=&tables[t]->cues[i];
-      if(!swat3_dialog_matches(cue,noun,verb,variant))continue;
-      a->radio[at++]=(struct dialog_entry){cue,tables[t],i,depth};
-      queued++;a->dialog_stats.queued++;
+  if (!a) return 0;
+  struct swat3_dialog *tables[] = {&a->mission_dialog, &a->shared_dialog, &a->dialog};
+  for (size_t t = 0; t < sizeof tables / sizeof tables[0]; t++) {
+    struct swat3_dialog *table = tables[t];
+    for (size_t v = 0; v < nvariants; v++) {
+      const char *variant = variants[v];
+      size_t found = 0;
+      for (size_t i = 0; i < table->count; i++)
+        found += swat3_dialog_matches(&table->cues[i], noun, verb, variant) != 0;
+      if (!found)
+        continue;
+      if (found > RADIO_CAP - a->nradio)
+        return 0;
+      if (prepend)
+        memmove(a->radio + found, a->radio, a->nradio * sizeof a->radio[0]);
+      size_t at = prepend ? 0 : a->nradio;
+      for (size_t i = 0; i < table->count; i++)
+        if (swat3_dialog_matches(&table->cues[i], noun, verb, variant))
+          a->radio[at++] = (struct dialog_entry){&table->cues[i], table, i, depth};
+      a->nradio += found;
+      a->dialog_stats.queued += found;
+      return found;
     }
-    a->nradio+=found;
-    if(found)break; /* Mission-specific sequences replace global ones. */
   }
-  return queued;
+  return 0;
+}
+
+static size_t queue_dialog(struct swat3_audio *a, const char *noun, const char *verb,
+                            const char *variant, unsigned depth, int prepend)
+{
+  return queue_variants(a, noun, verb, &variant, 1, depth, prepend);
 }
 
 size_t swat3_audio_dialog(struct swat3_audio *a,const char *noun,
@@ -534,9 +707,69 @@ static void trigger_dialog(struct swat3_audio *a,const struct swat3_scn_entity *
     (void)swat3_audio_dialog(a,noun,verb,variant);
 }
 
-static void load_mission_dialog(struct swat3_audio *a,const struct swat3_sim *sim)
+static void clear_scene_sprite_states(struct swat3_audio *a)
+{
+  free(a->sprite_states);
+  a->sprite_states = NULL;
+  a->nsprite_states = 0;
+}
+
+const struct swat3_scene_sprite_state *swat3_audio_sprite_state(
+    const struct swat3_audio *a, const struct swat3_sim *sim)
+{
+  if (!a || !sim || !a->playing || a->mission != sim->current_mission ||
+      a->scene_generation != sim->scene_generation || a->tick > sim->tick ||
+      a->nsprite_states != sim->scn.nentities)
+    return NULL;
+  return a->sprite_states;
+}
+
+static uint64_t checkpoint_scene_signature(const struct swat3_scn *scene)
+{
+  struct swat3_replay r;
+  swat3_replay_init(&r);
+  swat3_replay_mix_u32(&r, 1, scene->nentities);
+  swat3_replay_mix_u32(&r, 2, scene->nsubmodels);
+  for (uint32_t i = 0; i < scene->nentities; i++) {
+    const struct swat3_scn_entity *ent = &scene->entities[i];
+    swat3_replay_mix_i32(&r, 3, ent->model_idx);
+    swat3_replay_mix_u32(&r, 4, ent->nkv);
+    for (uint32_t j = 0; j < ent->nkv; j++) {
+      const char *key = ent->kv[j].key ? ent->kv[j].key : "";
+      const char *value = ent->kv[j].val ? ent->kv[j].val : "";
+      swat3_replay_mix_mem(&r, key, strlen(key) + 1);
+      swat3_replay_mix_mem(&r, value, strlen(value) + 1);
+    }
+  }
+  for (uint32_t i = 0; i < scene->nsubmodels; i++) {
+    const struct swat3_scn_submodel *m = &scene->submodels[i];
+    const float bounds[] = {m->bmin.x, m->bmin.y, m->bmin.z, m->bmax.x, m->bmax.y, m->bmax.z};
+    for (size_t j = 0; j < sizeof bounds / sizeof bounds[0]; j++)
+      swat3_replay_mix_f32(&r, 5, bounds[j]);
+  }
+  return swat3_replay_digest(&r);
+}
+
+enum checkpoint_entity { CHECKPOINT_NONE, CHECKPOINT_TRIGGER, CHECKPOINT_SWITCH, CHECKPOINT_SPRITE };
+
+static enum checkpoint_entity checkpoint_entity_kind(const struct swat3_scn_entity *ent)
+{
+  const char *classname = swat3_scn_ent_get(ent, "classname");
+  if (!classname) return CHECKPOINT_NONE;
+  if (!SDL_strcasecmp(classname, "Trigger_Switch")) return CHECKPOINT_SWITCH;
+  if (!SDL_strcasecmp(classname, "Trigger") || !SDL_strcasecmp(classname, "Info_Trigger") ||
+      !SDL_strcasecmp(classname, "Trigger_Device")) return CHECKPOINT_TRIGGER;
+  if (!SDL_strcasecmp(classname, "SpriteEnt")) {
+    const char *target = swat3_scn_ent_get(ent, "TargetName");
+    if (target && *target) return CHECKPOINT_SPRITE;
+  }
+  return CHECKPOINT_NONE;
+}
+
+static void load_mission_dialog(struct swat3_audio *a, const struct swat3_sim *sim, int restoring)
 {
   swat3_dialog_free(&a->mission_dialog);free(a->triggers);a->triggers=NULL;a->ntriggers=0;
+  clear_scene_sprite_states(a);
   a->nactivations=0;
   memset(&a->dialog_stats,0,sizeof a->dialog_stats);a->caption[0]=0;
   if(!a->vfs||sim->current_mission>=sim->nmissions)return;
@@ -550,14 +783,27 @@ static void load_mission_dialog(struct swat3_audio *a,const struct swat3_sim *si
   }
   if(!rc){(void)swat3_dialog_parse((char *)buf,len,&a->mission_dialog);free(buf);}
   a->dialog_stats.mission_cues=a->mission_dialog.count;
-  if(sim->scn.nentities&&sim->scn.nentities<=8192)
+  if (sim->scn.nentities && sim->scn.nentities <= SWAT3_SCENE_MAX_ENTITIES)
     a->triggers=calloc(sim->scn.nentities,sizeof *a->triggers);
   for(uint32_t i=0;a->triggers&&i<sim->scn.nentities;i++) {
     const struct swat3_scn_entity *e=&sim->scn.entities[i];
-    const char *cls=swat3_scn_ent_get(e,"classname");
-    if(!cls||(SDL_strcasecmp(cls,"Trigger")&&SDL_strcasecmp(cls,"Info_Trigger")&&
-              SDL_strcasecmp(cls,"Trigger_Device")))continue;
+    const enum checkpoint_entity kind = checkpoint_entity_kind(e);
+    if (kind == CHECKPOINT_NONE) continue;
+    if (kind == CHECKPOINT_SPRITE) {
+      if (!a->sprite_states)
+        a->sprite_states = calloc(sim->scn.nentities, sizeof *a->sprite_states);
+      if (a->sprite_states) {
+        const char *visible = swat3_scn_ent_get(e, "Visible");
+        a->nsprite_states = sim->scn.nentities;
+        a->sprite_states[i].target = swat3_scn_ent_get(e, "TargetName");
+        a->sprite_states[i].visible = !visible || strcmp(visible, "0");
+      }
+      continue;
+    }
+    const int is_switch = kind == CHECKPOINT_SWITCH;
     struct dialog_trigger *t=&a->triggers[a->ntriggers++];t->entity=i;
+    t->is_switch = is_switch;
+    t->switch_on = is_switch && asset_int(swat3_scn_ent_get(e, "Switch"), 0, 1, 0);
     t->flags=asset_int(swat3_scn_ent_get(e,"spawnflags"),0,INT_MAX,0);
     t->state=asset_int(swat3_scn_ent_get(e,"State"),0,3,0);
     t->delay=(uint64_t)ceil(fmax(0,asset_seconds(swat3_scn_ent_get(e,"TriggerDelay"),0))*SWAT3_TICK_RATE_HZ);
@@ -565,7 +811,8 @@ static void load_mission_dialog(struct swat3_audio *a,const struct swat3_sim *si
     t->once=reset<0;t->reset=(uint64_t)ceil(fmax(0,reset)*SWAT3_TICK_RATE_HZ);
     t->due=sim->tick+(t->state==2?t->reset:t->delay);
   }
-  for (int ord = 0; ord < 64 && sim->disarmed_devices != 0ULL; ord++) {
+  if (restoring && sim->tick) return;
+  for (int ord = 0; ord < 64 && !restoring && sim->disarmed_devices != 0ULL; ord++) {
     if ((sim->disarmed_devices & (1ULL << (unsigned)ord)) == 0ULL) continue;
     uint32_t ent_idx = 0;
     if (swat3_items_resolve_device_ordinal(sim, ord, &ent_idx) &&
@@ -592,6 +839,127 @@ static int touches(const struct swat3_scn_submodel *m,struct swat3_vec3 p)
   return p.x+16>=m->bmin.x&&p.x-16<=m->bmax.x&&
          p.y+64>=m->bmin.y&&p.y<=m->bmax.y&&
          p.z+16>=m->bmin.z&&p.z-16<=m->bmax.z;
+}
+
+static void trim_target(const char **start, const char **end)
+{
+  while (*start < *end && isspace((unsigned char)**start)) (*start)++;
+  while (*end > *start && isspace((unsigned char)(*end)[-1])) (*end)--;
+}
+
+static int target_matches(const char *name, const char *start, const char *end)
+{
+  return name && strlen(name) == (size_t)(end - start) &&
+         !SDL_strncasecmp(name, start, (size_t)(end - start));
+}
+
+enum sprite_command { SPRITE_IGNORE, SPRITE_TOGGLE, SPRITE_SHOW, SPRITE_HIDE, SPRITE_REPLACE };
+enum { SECOND_TARGET = 0x8000, SOURCE_ENTITY_MASK = 0x7fff };
+
+static int sprite_replacement_id(const char *id, size_t length)
+{
+  return length > 0 && length < 64 && strcspn(id, " \t\r\n(),=") >= length;
+}
+
+static void route_sprite_target(struct swat3_audio *a, const char *start, const char *end,
+                                const char *verb, const char *verb_end, uint64_t tick,
+                                uint16_t source, const char *command_base)
+{
+  if (!a->sprite_states)
+    return;
+  enum sprite_command command = SPRITE_IGNORE;
+  const char *replacement = NULL;
+  size_t replacement_len = 0;
+  if (!verb) {
+    command = SPRITE_TOGGLE;
+  } else if (target_matches("show", verb, verb_end)) {
+    command = SPRITE_SHOW;
+  } else if (target_matches("hide", verb, verb_end)) {
+    command = SPRITE_HIDE;
+  } else if (verb < verb_end && *verb == '(' && verb_end[-1] == ')') {
+    verb++;
+    verb_end--;
+    trim_target(&verb, &verb_end);
+    const char *word_end = verb;
+    while (word_end < verb_end && !isspace((unsigned char)*word_end)) word_end++;
+    if (target_matches("setsprite", verb, word_end)) {
+      replacement = word_end;
+      trim_target(&replacement, &verb_end);
+      replacement_len = (size_t)(verb_end - replacement);
+      if (sprite_replacement_id(replacement, replacement_len) &&
+          (size_t)(replacement - command_base) <= UINT16_MAX)
+        command = SPRITE_REPLACE;
+    }
+  }
+  if (command == SPRITE_IGNORE)
+    return;
+
+  for (uint32_t i = 0; i < a->nsprite_states; i++) {
+    struct swat3_scene_sprite_state *sprite = &a->sprite_states[i];
+    if (!target_matches(sprite->target, start, end)) continue;
+    switch (command) {
+      case SPRITE_TOGGLE: sprite->visible = !sprite->visible; break;
+      case SPRITE_SHOW: sprite->visible = 1; break;
+      case SPRITE_HIDE: sprite->visible = 0; break;
+      case SPRITE_REPLACE:
+        sprite->replacement = replacement;
+        sprite->replacement_len = (uint8_t)replacement_len;
+        sprite->replacement_source = source;
+        sprite->replacement_offset = (uint16_t)(replacement - command_base);
+        sprite->changed_tick = tick;
+        break;
+      case SPRITE_IGNORE: break;
+    }
+  }
+}
+
+static void route_dialog_targets(struct swat3_audio *a, const struct swat3_sim *sim,
+                                  const char *target, uint16_t source, size_t ready[EVENT_CAP], size_t *nready)
+{
+  const char *command_base = target;
+  for (unsigned command = 0; target && *target && command < EVENT_CAP; command++) {
+    const char *end = target;
+    const char *equals = NULL;
+    unsigned depth = 0;
+    for (; *end; end++) {
+      if (*end == ',' && !depth) break;
+      if (*end == '=' && !depth && !equals) equals = end;
+      if (*end == '(') depth++;
+      else if (*end == ')' && depth) depth--;
+    }
+    const char *start = target;
+    const char *name_end = equals ? equals : end;
+    trim_target(&start, &name_end);
+    target = *end ? end + 1 : end;
+    if (start == name_end) continue;
+
+    int enable = 0, disable = 0;
+    const char *verb = equals ? equals + 1 : NULL;
+    if (verb) trim_target(&verb, &end);
+    route_sprite_target(a, start, name_end, verb, end, sim->tick, source, command_base);
+    if (equals) {
+      enable = target_matches("enable", verb, end);
+      disable = target_matches("disable", verb, end);
+      if (!enable && !disable)
+        continue;
+    }
+    for (size_t j = 0; j < a->ntriggers; j++) {
+      struct dialog_trigger *next = &a->triggers[j];
+      const char *name = swat3_scn_ent_get(&sim->scn.entities[next->entity], "targetname");
+      if (!target_matches(name, start, name_end)) continue;
+      if (disable) {
+        next->state = 3;
+      } else if (enable) {
+        if (next->state == 3) next->state = 0;
+      } else if (next->state == 0) {
+        next->state = 1;
+        next->due = sim->tick + next->delay;
+        next->activation = 0;
+        if (next->due <= sim->tick && *nready < EVENT_CAP)
+          ready[(*nready)++] = j;
+      }
+    }
+  }
 }
 
 static void update_dialog_triggers(struct swat3_audio *a,const struct swat3_sim *sim,
@@ -637,16 +1005,14 @@ static void update_dialog_triggers(struct swat3_audio *a,const struct swat3_sim 
     trigger_dialog(a,e,sim->roe_mode==SWAT3_ROE_DYNAMIC);a->dialog_stats.triggers++;
     t->state=t->once?3:2;t->due=sim->tick+t->reset;
     const char *cls=swat3_scn_ent_get(e,"classname");
-    const char *target=swat3_scn_ent_get(e,cls&&!SDL_strcasecmp(cls,"Trigger_Device")&&
-                    t->activation==SWAT3_AUDIO_TOOLKIT?"Target2":"target");
-    if(!target||!*target)continue;
-    for(size_t j=0;j<a->ntriggers;j++) {
-      struct dialog_trigger *next=&a->triggers[j];
-      const char *name=swat3_scn_ent_get(&sim->scn.entities[next->entity],"targetname");
-      if(next->state||!name||SDL_strcasecmp(name,target))continue;
-      next->state=1;next->due=sim->tick+next->delay;next->activation=0;
-      if(next->due<=sim->tick&&nready<EVENT_CAP)ready[nready++]=j;
-    }
+    const int toolkit = cls && !SDL_strcasecmp(cls, "Trigger_Device") &&
+                        t->activation == SWAT3_AUDIO_TOOLKIT;
+    if (t->is_switch)
+      t->switch_on = !t->switch_on;
+    const int second_target = toolkit || (t->is_switch && !t->switch_on);
+    const char *target = swat3_scn_ent_get(e, second_target ? "Target2" : "Target");
+    const uint16_t source = (uint16_t)(t->entity | (second_target ? SECOND_TARGET : 0));
+    route_dialog_targets(a, sim, target, source, ready, &nready);
   }
 }
 
@@ -655,8 +1021,8 @@ static void update_dialog_triggers(struct swat3_audio *a,const struct swat3_sim 
 static const struct swat3_pcm *dialog(struct swat3_audio *a, const char *actor,
                                      const char *event, int stealth)
 {
-  const struct swat3_dialog *tables[]={&a->mission_dialog,&a->dialog};
-  for(size_t t=0;t<2;t++)for(size_t i=0;i<tables[t]->count;i++) {
+  const struct swat3_dialog *tables[]={&a->mission_dialog,&a->shared_dialog,&a->dialog};
+  for(size_t t=0;t<sizeof tables/sizeof tables[0];t++)for(size_t i=0;i<tables[t]->count;i++) {
     const struct swat3_dialog_cue *cue=&tables[t]->cues[i];
     if(swat3_dialog_matches(cue,actor,event,stealth?"STEALTH":"DYNAMIC")||
        swat3_dialog_matches(cue,actor,event,"ALL")||swat3_dialog_matches(cue,actor,event,"ARMED")) {
@@ -677,6 +1043,11 @@ struct swat3_audio *swat3_audio_create(struct swat3_vfs *vfs)
   if (vfs && swat3_vfs_slurp(vfs, "SWATDATA/Data/Global/dialog.dat", &buf, &len) == 0) {
     (void)swat3_dialog_parse((char *)buf,len,&a->dialog);free(buf);
   }
+  if (vfs && swat3_vfs_slurp(vfs, SHARED_AUDIO "dialog.dat", &buf, &len) == 0) {
+    if (swat3_dialog_parse((char *)buf, len, &a->shared_dialog) != 0)
+      swat3_log(SWAT3_LOG_WARN, "audio", "invalid shared dialogue table");
+    free(buf);
+  }
   return a;
 }
 
@@ -684,16 +1055,49 @@ void swat3_audio_mix(struct swat3_audio *a, int16_t *lr, size_t frames)
 {
   if (!lr) return;
   memset(lr, 0, frames * 2 * sizeof *lr);
-  if (a) {
+  if (a && a->loading) {
+    swat3_music_mix(&a->loading_music, lr, frames);
+  } else if (a && !a->paused) {
     swat3_sa_mix_stereo(&a->mixer, lr, frames);
     swat3_music_mix(&a->music,lr,frames);
   }
 }
 
+void swat3_audio_enable_callback_stats(struct swat3_audio *a)
+{
+  if (a && !a->device)
+    a->callback_stats.frequency = SDL_GetPerformanceFrequency();
+}
+
+struct swat3_audio_callback_stats swat3_audio_get_callback_stats(struct swat3_audio *a)
+{
+  if (!a) return (struct swat3_audio_callback_stats){0};
+  lock(a);
+  const struct swat3_audio_callback_stats stats = a->callback_stats;
+  unlock(a);
+  return stats;
+}
+
 static void callback(void *ctx, Uint8 *stream, int bytes)
 {
+  struct swat3_audio *a = ctx;
+  struct swat3_audio_callback_stats *stats = &a->callback_stats;
+  const uint64_t start = stats->frequency ? SDL_GetPerformanceCounter() : 0;
+  const size_t frames = (size_t)bytes / (2 * sizeof(int16_t));
   memset(stream, 0, (size_t)bytes);
-  swat3_audio_mix(ctx, (int16_t *)stream, (size_t)bytes / (2 * sizeof(int16_t)));
+  swat3_audio_mix(a, (int16_t *)stream, frames);
+  if (!stats->frequency)
+    return;
+  const uint64_t budget = stats->frequency * frames / SWAT3_AUDIO_RATE;
+  if (a->last_callback_start) {
+    const uint64_t gap = start - a->last_callback_start;
+    if (gap > stats->max_gap) stats->max_gap = gap;
+    if (gap > 2 * budget) stats->late_starts++;
+  }
+  if (SDL_GetPerformanceCounter() - start > budget) stats->mix_over_budget++;
+  a->last_callback_start = start;
+  stats->callbacks++;
+  stats->frames += frames;
 }
 
 int swat3_audio_open(struct swat3_audio *a)
@@ -728,13 +1132,17 @@ fail:
 void swat3_audio_destroy(struct swat3_audio *a)
 {
   if (!a) return;
+  swat3_audio_end_loading(a);
   /* Join callback before freeing any voice or PCM storage. */
   if (a->device) SDL_CloseAudioDevice(a->device);
   if (a->subsystem) SDL_QuitSubSystem(SDL_INIT_AUDIO);
   swat3_music_reset(&a->music);
   for (size_t i = 0; i < a->nclips; i++) swat3_fmt_free_pcm(&a->clips[i].pcm);
   swat3_fmt_free_pcm(&a->radio_pcm);
-  swat3_dialog_free(&a->dialog);swat3_dialog_free(&a->mission_dialog);free(a->triggers);
+  swat3_dialog_free(&a->dialog);swat3_dialog_free(&a->shared_dialog);
+  swat3_dialog_free(&a->mission_dialog);free(a->triggers);
+  clear_scene_sprite_states(a);
+  swat3_fmt_free_dat(&a->mod_sounds);
   free(a);
 }
 
@@ -748,12 +1156,65 @@ void swat3_audio_event(void *ctx, enum swat3_sa_event_kind kind,
   snprintf(e->message, sizeof e->message, "%s", message ? message : "");
 }
 
+static const struct swat3_dat_row *find_mod_event_row(struct swat3_audio *a, const char *name)
+{
+  const size_t len = strlen(name);
+  if (!len)
+    return NULL;
+  const int wildcard = len > 1 && name[len - 1] == '*';
+  const size_t prefix = len - 1;
+  const struct swat3_dat_row *first = NULL, *next = NULL;
+  int first_number = 0, next_number = 0;
+
+  /* Visit newer definitions first so duplicate IDs keep their load priority. */
+  for (size_t i = a->mod_sounds.nrows; i > 0; i--) {
+    const struct swat3_dat_row *row = &a->mod_sounds.rows[i - 1];
+    if (row->ncols < 6 || SDL_strcasecmp(row->block, "Sounds"))
+      continue;
+    const char *key = row->cols[0];
+    if (!SDL_strcasecmp(key, name))
+      return row;
+    if (!wildcard || SDL_strncasecmp(key, name, prefix) ||
+        !isdigit((unsigned char)key[prefix]))
+      continue;
+    const int number = asset_int(key + prefix, 0, INT_MAX, -1);
+    if (number < 0)
+      continue;
+    if (!first || number < first_number) {
+      first = row;
+      first_number = number;
+    }
+    if (number >= a->next_sound_variant && (!next || number < next_number)) {
+      next = row;
+      next_number = number;
+    }
+  }
+  if (!first)
+    return NULL;
+  const int chosen = next ? next_number : first_number;
+  a->next_sound_variant = chosen == INT_MAX ? 0 : chosen + 1;
+  return next ? next : first;
+}
+
 static const struct swat3_pcm *event_clip(struct swat3_audio *a,
-                                         const struct audio_event *e, int stealth)
+                                         const struct audio_event *e, int stealth, float *gain)
 {
   switch (e->kind) {
   case SWAT3_SA_GUNSHOT_UNSUPPRESSED:
   case SWAT3_SA_GUNSHOT_SUPPRESSED: {
+    const struct swat3_dat_row *row = find_mod_event_row(a, e->message);
+    if (row) {
+      const float volume = asset_float(row->cols[2], -1);
+      if (volume == 0)
+        return NULL;
+      if (volume > 0 && volume <= 100) {
+        const struct swat3_pcm *alias = clip(a, row->cols[1]);
+        if (alias) {
+          *gain = volume / 100;
+          return alias;
+        }
+      }
+    }
     const struct swat3_pcm *shot = e->message[0] ? clip(a, e->message) : NULL;
     return shot ? shot : clip(a, e->kind == SWAT3_SA_GUNSHOT_SUPPRESSED
                               ? "Gunshot_MP5_SUP" : "Gunshot_AR15");
@@ -779,13 +1240,176 @@ static const struct swat3_pcm *event_clip(struct swat3_audio *a,
     else if (strstr(m, "Civilian safe")) key = "CIVI_SECURED";
     else if (strstr(m, "10-David is down")) key = "OFFICER_DOWN";
     else if (strstr(m, "stacked and ready")) key = "FALL_IN_REPLY";
-    if(key&&!swat3_audio_dialog(a,actor,key,stealth?"STEALTH":"DYNAMIC")&&
-       !swat3_audio_dialog(a,actor,key,"ALL"))
-      (void)swat3_audio_dialog(a,actor,key,"ARMED");
+    if (key) {
+      const char *const variants[] = {stealth ? "STEALTH" : "DYNAMIC", "ALL", "ARMED"};
+      if (a->shared_dialog.count)
+        (void)queue_variants(a, actor, key, variants, 3, 0, 0);
+      else
+        for (size_t v = 0; v < 3; v++)
+          if (swat3_audio_dialog(a, actor, key, variants[v]))
+            break;
+    }
     return NULL;
   }
   }
   return NULL;
+}
+
+static void reset_audio_scene(struct swat3_audio *a, const struct swat3_sim *sim,
+                              int playing, int restoring)
+{
+  for(size_t i=0;i<a->dialog.count;i++)a->dialog.cues[i].failed=0;
+  for(size_t i=0;i<a->shared_dialog.count;i++)a->shared_dialog.cues[i].failed=0;
+  lock(a);
+  swat3_music_reset(&a->music);
+  swat3_sa_init(&a->mixer); a->nradio = 0; a->radio_voice = -1;
+  a->has_completed=0;memset(&a->completed,0,sizeof a->completed);
+  unlock(a);
+  for (size_t i = 0; i < a->nclips; i++) swat3_fmt_free_pcm(&a->clips[i].pcm);
+  swat3_fmt_free_pcm(&a->radio_pcm);
+  a->nclips = 0; a->cached_samples = 0; a->nambient = 0;
+  swat3_fmt_free_dat(&a->mod_sounds);
+  a->next_sound_variant = 0;
+  a->nnegative=0;a->negative_next=0;a->radio_retry=0;a->radio_attempts=0;
+  snprintf(a->map,sizeof a->map,"%s",sim->current_mission<sim->nmissions?sim->missions[sim->current_mission].map_name:"");
+  if (playing) {load_mission_dialog(a, sim, restoring);load_ambient(a, sim);}
+  else {
+    swat3_dialog_free(&a->mission_dialog);free(a->triggers);a->triggers=NULL;a->ntriggers=0;
+    clear_scene_sprite_states(a);
+    memset(&a->dialog_stats,0,sizeof a->dialog_stats);a->caption[0]=0;
+  }
+  a->scene_signature_ready = 0;
+  a->playing = playing;
+  a->mission = sim->current_mission;
+  a->scene_generation = sim->scene_generation;
+  a->tick = sim->tick;
+}
+
+static size_t checkpoint_size(uint32_t count)
+{
+  return offsetof(struct swat3_scene_checkpoint, entries) +
+         (size_t)count * sizeof(struct swat3_scene_checkpoint_entry);
+}
+
+size_t swat3_audio_export_scene(struct swat3_audio *a, const struct swat3_sim *sim,
+                                struct swat3_scene_checkpoint *out)
+{
+  if (!a || !sim || !out) return 0;
+  if (!a->playing || a->mission != sim->current_mission || a->tick != sim->tick ||
+      a->scene_generation != sim->scene_generation)
+    reset_audio_scene(a, sim, 1, 0);
+
+  if (!a->scene_signature_ready) {
+    a->scene_signature = checkpoint_scene_signature(&sim->scn);
+    a->scene_signature_ready = 1;
+  }
+  out->scene_signature = a->scene_signature;
+  out->tick = sim->tick;
+  out->ntriggers = (uint32_t)a->ntriggers;
+  uint32_t count = 0;
+  for (size_t i = 0; i < a->ntriggers; i++) {
+    const struct dialog_trigger *t = &a->triggers[i];
+    out->entries[count++] = (struct swat3_scene_checkpoint_entry){
+      .tick = t->due, .entity = (uint16_t)t->entity, .source = (uint16_t)t->activation,
+      .state = (uint8_t)(t->state | (t->inside << 2) | (t->switch_on << 3))
+    };
+  }
+  for (uint32_t i = 0; i < a->nsprite_states; i++) {
+    const struct swat3_scene_sprite_state *s = &a->sprite_states[i];
+    if (!s->target) continue;
+    out->entries[count++] = (struct swat3_scene_checkpoint_entry){
+      .tick = s->changed_tick, .entity = (uint16_t)i, .source = s->replacement_source,
+      .offset = s->replacement_offset, .length = s->replacement_len, .state = s->visible
+    };
+  }
+  out->nsprites = count - out->ntriggers;
+  return checkpoint_size(count);
+}
+
+static const char *checkpoint_sprite_id(const struct swat3_scn *scene,
+                                         const struct swat3_scene_checkpoint_entry *entry)
+{
+  const uint32_t entity = entry->source & SOURCE_ENTITY_MASK;
+  if (entity >= scene->nentities) return NULL;
+  const char *key = entry->source & SECOND_TARGET ? "Target2" : "Target";
+  const char *base = swat3_scn_ent_get(&scene->entities[entity], key);
+  if (!base) return NULL;
+  const size_t size = strlen(base);
+  if (entry->offset > size || entry->length > size - entry->offset)
+    return NULL;
+  const char *id = base + entry->offset;
+  return sprite_replacement_id(id, entry->length) ? id : NULL;
+}
+
+static int checkpoint_entries_valid(const struct swat3_audio *a, const struct swat3_sim *sim,
+                                     const struct swat3_scene_checkpoint *in)
+{
+  const uint32_t nentities = a->vfs && sim->current_mission < sim->nmissions &&
+                             sim->scn.nentities <= SWAT3_SCENE_MAX_ENTITIES
+                             ? sim->scn.nentities : 0;
+  uint32_t triggers = 0, sprites = 0;
+  for (uint32_t i = 0; i < nentities; i++) {
+    const enum checkpoint_entity kind = checkpoint_entity_kind(&sim->scn.entities[i]);
+    if (kind == CHECKPOINT_NONE) continue;
+    if (kind == CHECKPOINT_SPRITE) {
+      if (sprites >= in->nsprites) return 0;
+      const struct swat3_scene_checkpoint_entry *e = &in->entries[in->ntriggers + sprites++];
+      if (e->entity != i || e->state > 1 || e->tick > sim->tick)
+        return 0;
+      if (e->length ? !checkpoint_sprite_id(&sim->scn, e) : (e->source || e->offset || e->tick))
+        return 0;
+    } else {
+      if (triggers >= in->ntriggers) return 0;
+      const struct swat3_scene_checkpoint_entry *e = &in->entries[triggers++];
+      if (e->entity != i || e->length || e->offset || e->state > 15 ||
+          (kind != CHECKPOINT_SWITCH && (e->state & 8)) ||
+          (e->source && e->source != SWAT3_AUDIO_SHOT && e->source != SWAT3_AUDIO_USE &&
+           e->source != SWAT3_AUDIO_TOOLKIT))
+        return 0;
+    }
+  }
+  return triggers == in->ntriggers && sprites == in->nsprites;
+}
+
+int swat3_audio_import_scene(struct swat3_audio *a, const struct swat3_sim *sim,
+                             const struct swat3_scene_checkpoint *in, size_t length)
+{
+  if (!a || !sim || !in || length < checkpoint_size(0) ||
+      in->ntriggers > SWAT3_SCENE_MAX_ENTITIES ||
+      in->nsprites > SWAT3_SCENE_MAX_ENTITIES - in->ntriggers ||
+      length != checkpoint_size(in->ntriggers + in->nsprites) ||
+      in->tick != sim->tick || in->scene_signature != checkpoint_scene_signature(&sim->scn) ||
+      !checkpoint_entries_valid(a, sim, in))
+    return -1;
+
+  /* Clear events queued by the previous local session or by simulation
+   * import. Pending trigger firings are restored from the host below. */
+  a->nevents = 0;
+  reset_audio_scene(a, sim, 1, 1);
+  if (a->ntriggers != in->ntriggers || (in->nsprites && !a->sprite_states))
+    return -1;
+  a->scene_signature = in->scene_signature;
+  a->scene_signature_ready = 1;
+  for (uint32_t i = 0; i < in->ntriggers; i++) {
+    struct dialog_trigger *t = &a->triggers[i];
+    const struct swat3_scene_checkpoint_entry *e = &in->entries[i];
+    t->due = e->tick;
+    t->activation = e->source;
+    t->state = e->state & 3;
+    t->inside = (e->state >> 2) & 1;
+    t->switch_on = (e->state >> 3) & 1;
+  }
+  for (uint32_t i = 0; i < in->nsprites; i++) {
+    const struct swat3_scene_checkpoint_entry *e = &in->entries[in->ntriggers + i];
+    struct swat3_scene_sprite_state *s = &a->sprite_states[e->entity];
+    s->visible = e->state;
+    s->changed_tick = e->tick;
+    s->replacement_source = e->source;
+    s->replacement_offset = e->offset;
+    s->replacement_len = e->length;
+    if (e->length) s->replacement = checkpoint_sprite_id(&sim->scn, e);
+  }
+  return 0;
 }
 
 void swat3_audio_update(struct swat3_audio *a, const struct swat3_sim *sim,
@@ -804,7 +1428,8 @@ void swat3_audio_update(struct swat3_audio *a, const struct swat3_sim *sim,
     }
   }
   /* Decode/cache on the main thread, before taking the device lock. */
-  int changed = playing != a->playing || sim->current_mission != a->mission || sim->tick < a->tick;
+  int changed = playing != a->playing || sim->current_mission != a->mission ||
+                sim->scene_generation != a->scene_generation || sim->tick < a->tick;
   if(a->virtual_clock&&!changed&&playing&&sim->tick>a->tick) {
     /* No callback exists. Advance silent voices arithmetically in O(voices),
      * including long tick gaps, without decoding or mixing discarded PCM. */
@@ -820,24 +1445,7 @@ void swat3_audio_update(struct swat3_audio *a, const struct swat3_sim *sim,
       else v->cursor+=(size_t)frames;
     }
   }
-  if (changed) {
-    for(size_t i=0;i<a->dialog.count;i++)a->dialog.cues[i].failed=0;
-    lock(a);
-    swat3_music_reset(&a->music);
-    swat3_sa_init(&a->mixer); a->nradio = 0; a->radio_voice = -1;
-    a->has_completed=0;memset(&a->completed,0,sizeof a->completed);
-    unlock(a);
-    for (size_t i = 0; i < a->nclips; i++) swat3_fmt_free_pcm(&a->clips[i].pcm);
-    swat3_fmt_free_pcm(&a->radio_pcm);
-    a->nclips = 0; a->cached_samples = 0; a->nambient = 0;
-    a->nnegative=0;a->negative_next=0;a->radio_retry=0;a->radio_attempts=0;
-    snprintf(a->map,sizeof a->map,"%s",sim->current_mission<sim->nmissions?sim->missions[sim->current_mission].map_name:"");
-    if (playing) {load_mission_dialog(a,sim);load_ambient(a, sim);}
-    else {
-      swat3_dialog_free(&a->mission_dialog);free(a->triggers);a->triggers=NULL;a->ntriggers=0;
-      memset(&a->dialog_stats,0,sizeof a->dialog_stats);a->caption[0]=0;
-    }
-  }
+  if (changed) reset_audio_scene(a, sim, playing, 0);
   if(playing){update_music(a,sim,ear);update_dialog_triggers(a,sim,local_slot);}
   a->nactivations=0;
   lock(a);
@@ -845,8 +1453,11 @@ void swat3_audio_update(struct swat3_audio *a, const struct swat3_sim *sim,
   unlock(a);
   if (playing && finished) finish_dialog(a);
   const struct swat3_pcm *ready[EVENT_CAP];
-  for (size_t i = 0; i < a->nevents; i++)
-    ready[i] = playing ? event_clip(a, &a->events[i], sim->roe_mode == SWAT3_ROE_STEALTH) : NULL;
+  float gains[EVENT_CAP];
+  for (size_t i = 0; i < a->nevents; i++) {
+    gains[i] = 1.f;
+    ready[i] = playing ? event_clip(a, &a->events[i], sim->roe_mode == SWAT3_ROE_STEALTH, &gains[i]) : NULL;
+  }
   /* Loading the next line is main-thread work. The callback only reads PCM. */
   const struct swat3_pcm *next_radio=NULL;
   lock(a);
@@ -874,27 +1485,25 @@ void swat3_audio_update(struct swat3_audio *a, const struct swat3_sim *sim,
     }
   }
   lock(a);
-  a->playing = playing; a->mission = sim->current_mission; a->tick = sim->tick;
+  a->tick = sim->tick;
   if (playing) {
-    a->mixer.ncells = sim->sa.ncells;
-    a->mixer.nportals = sim->sa.nportals;
-    memcpy(a->mixer.cells, sim->sa.cells, sizeof a->mixer.cells);
-    memcpy(a->mixer.portals, sim->sa.portals, sizeof a->mixer.portals);
-    memcpy(a->mixer.door_tracked, sim->sa.door_tracked, sizeof a->mixer.door_tracked);
-    memcpy(a->mixer.door_open, sim->sa.door_open, sizeof a->mixer.door_open);
-    update_ambient(a, ear, yaw);
+    update_ambient(a, &sim->sa, ear, yaw);
     for (size_t i = 0; i < a->nevents; i++) {
       if (a->events[i].kind != SWAT3_SA_RADIO) {
-        swat3_sa_trigger_voice(&a->mixer, ready[i], a->events[i].kind,
-                                a->events[i].pos, ear, yaw);
+        const int voice = swat3_sa_trigger_voice_in_world(&a->mixer, &sim->sa, ready[i],
+            a->events[i].kind, a->events[i].pos, ear, yaw);
+        if (voice >= 0) {
+          a->mixer.voices[voice].gain_l *= gains[i];
+          a->mixer.voices[voice].gain_r *= gains[i];
+        }
       }
     }
     if (radio_ready && !owned_voice(a, a->radio_voice, a->radio_generation)) {
       struct swat3_vec3 source=ear;
       int actor=dialog_actor(a->radio[0].cue,sim,&source);
-      a->radio_voice = swat3_sa_trigger_voice(&a->mixer, next_radio,
-                                              actor?SWAT3_SA_SHOUT:SWAT3_SA_RADIO,
-                                              source, ear, yaw);
+      a->radio_voice = swat3_sa_trigger_voice_in_world(&a->mixer, &sim->sa, next_radio,
+                                                       actor ? SWAT3_SA_SHOUT : SWAT3_SA_RADIO,
+                                                       source, ear, yaw);
       if (a->radio_voice >= 0) {
         a->radio_generation = a->mixer.voices[a->radio_voice].generation;
         a->dialog_stats.started++;
@@ -912,9 +1521,17 @@ void swat3_audio_update(struct swat3_audio *a, const struct swat3_sim *sim,
   a->nevents = 0;
 }
 
+void swat3_audio_set_paused(struct swat3_audio *a, int paused)
+{
+  if (!a || a->paused == !!paused) return;
+  lock(a);
+  a->paused = !!paused;
+  unlock(a);
+}
+
 void swat3_audio_menu(struct swat3_audio *a, int activate)
 {
-  if (!a) return;
+  if (!a || a->paused) return;
   const struct swat3_pcm *pcm = clip(a, activate ? "Click" : "Rollover");
   struct swat3_vec3 zero = {0};
   lock(a);

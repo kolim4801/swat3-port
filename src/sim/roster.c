@@ -524,11 +524,21 @@ static int parse_chars_buf(const char *data, size_t len, void *ctx,
     c->marksmanship = (uint8_t)parse_u_clamp(f[2], 0, 255, 0);
     c->aggression = (uint8_t)parse_u_clamp(f[3], 0, 255, 0);
     c->years = (uint8_t)parse_u_clamp(f[4], 0, 255, 0);
-    c->hostile = (uint8_t)parse_u_clamp(f[5], 0, 1, 0);
+    c->hostile = (uint8_t)parse_u_clamp(f[5], 0, 255, 0);
+    c->is_mission = (uint8_t)(fmt == SWAT3_MISSION_CHARACTERS);
     r_copy(c->model, sizeof c->model, f[6]);
     r_copy(c->armor, sizeof c->armor, f[7]);
-    if (row->nfields >= 9)
-      r_trim_copy(c->display_name, sizeof c->display_name, f[8]);
+    if (row->nfields >= 9) {
+      char raw_dn[128];
+      r_trim_copy(raw_dn, sizeof raw_dn, f[8]);
+      if (raw_dn[0] == '$' && raw_dn[1] != '\0') {
+        r_copy(c->name_key, sizeof c->name_key, raw_dn + 1);
+        r_copy(c->display_name, sizeof c->display_name, raw_dn + 1);
+      } else {
+        c->name_key[0] = '\0';
+        r_copy(c->display_name, sizeof c->display_name, raw_dn);
+      }
+    }
   }
   swat3_fmt_free_mission_text(&doc);
   return rc;
@@ -611,13 +621,16 @@ static int parse_camo_cb(const char *data, size_t len, void *ctx)
         r_copy(cm->id, sizeof cm->id, f[0]);
         cm->goodguy = (uint8_t)parse_u_clamp(f[1], 0, 1, 0);
         r_copy(cm->example_bmp, sizeof cm->example_bmp, f[2]);
-        if (f[3][0] == '$') {
-          const char *nk = f[3] + 1;
+        char raw_cn[128];
+        r_trim_copy(raw_cn, sizeof raw_cn, f[3]);
+        cm->compat_untrimmed_literal = (uint8_t)(f[3][0] != '$');
+        if (raw_cn[0] == '$' && raw_cn[1] != '\0') {
+          const char *nk = raw_cn + 1;
           r_copy(cm->name_key, sizeof cm->name_key, nk);
           r_copy(cm->name, sizeof cm->name, nk);
         } else {
           cm->name_key[0] = '\0';
-          r_trim_copy(cm->name, sizeof cm->name, f[3]);
+          r_copy(cm->name, sizeof cm->name, raw_cn);
         }
       }
     } else if (blk->section == SWAT3_SECTION_CAMO_TEXTURES) {
@@ -645,27 +658,80 @@ static int parse_camo_cb(const char *data, size_t len, void *ctx)
   return rc;
 }
 
-static int resolve_camo_strings_cb(const char *data, size_t len, void *ctx)
+static int has_nonws(const char *s)
 {
-  struct swat3_roster_catalog *cat = ctx;
+  if (!s)
+    return 0;
+  while (*s) {
+    if (*s != ' ' && *s != '\t' && *s != '\r' && *s != '\n')
+      return 1;
+    s++;
+  }
+  return 0;
+}
+
+static const char *lookup_last_string(const struct swat3_shell_strings *strings,
+                                      const char *key)
+{
+  if (!strings || !key || !*key)
+    return NULL;
+  for (size_t e = strings->nentries; e > 0; e--) {
+    if (r_ieq(strings->entries[e - 1].key, key))
+      return has_nonws(strings->entries[e - 1].value)
+                 ? strings->entries[e - 1].value
+                 : NULL;
+  }
+  return NULL;
+}
+
+static int resolve_strings_range(struct swat3_roster_catalog *cat,
+                                 const char *data, size_t len,
+                                 int want_mission, int include_camos)
+{
   struct swat3_shell_strings strings;
   if (swat3_fmt_parse_shell_strings(data, len, &strings, NULL) != 0)
     return -1;
-  for (uint32_t i = 0; i < cat->ncamos; i++) {
-    struct swat3_camo_def *cm = &cat->camos[i];
-    if (!cm->name_key[0])
-      continue;
-    for (size_t e = strings.nentries; e > 0; e--) {
-      if (r_ieq(strings.entries[e - 1].key, cm->name_key)) {
+  if (include_camos) {
+    for (uint32_t i = 0; i < cat->ncamos; i++) {
+      struct swat3_camo_def *cm = &cat->camos[i];
+      const char *raw = lookup_last_string(&strings, cm->name_key);
+      if (raw) {
         char val[sizeof cm->name];
-        r_trim_copy(val, sizeof val, strings.entries[e - 1].value);
+        r_trim_copy(val, sizeof val, raw);
         if (val[0])
           r_copy(cm->name, sizeof cm->name, val);
-        break;
       }
     }
   }
+  for (uint32_t i = 0; i < cat->nchars; i++) {
+    struct swat3_char_def *c = &cat->chars[i];
+    if ((c->is_mission != 0) != (want_mission != 0))
+      continue;
+    const char *raw = lookup_last_string(&strings, c->name_key);
+    if (raw) {
+      char val[sizeof c->display_name];
+      r_trim_copy(val, sizeof val, raw);
+      if (val[0])
+        r_copy(c->display_name, sizeof c->display_name, val);
+    }
+  }
   swat3_fmt_free_shell_strings(&strings);
+  return 0;
+}
+
+static int resolve_camo_strings_cb(const char *data, size_t len, void *ctx)
+{
+  return resolve_strings_range(ctx, data, len, 0, 1);
+}
+
+static int resolve_mission_strings_cb(const char *data, size_t len, void *ctx)
+{
+  return resolve_strings_range(ctx, data, len, 1, 0);
+}
+
+static int resolve_mission_strings_best_effort_cb(const char *data, size_t len, void *ctx)
+{
+  (void)resolve_strings_range(ctx, data, len, 1, 0);
   return 0;
 }
 
@@ -764,6 +830,21 @@ static void merge_chars_into_officers(struct swat3_roster_catalog *cat,
   }
 }
 
+static void mix_compat_char_name(struct swat3_replay *r,
+                                 const struct swat3_char_def *c)
+{
+  if (c->name_key[0]) {
+    char compat[sizeof c->display_name];
+    char raw[sizeof c->name_key + 2];
+    raw[0] = '$';
+    r_copy(raw + 1, sizeof raw - 1, c->name_key);
+    r_trim_copy(compat, sizeof compat, raw);
+    swat3_replay_mix_mem(r, compat, strlen(compat) + 1);
+  } else {
+    swat3_replay_mix_mem(r, c->display_name, strlen(c->display_name) + 1);
+  }
+}
+
 static void compute_signature(struct swat3_roster_catalog *cat)
 {
   struct swat3_replay r;
@@ -779,7 +860,7 @@ static void compute_signature(struct swat3_roster_catalog *cat)
     swat3_replay_mix_u8(&r, 0x06, c->hostile);
     swat3_replay_mix_mem(&r, c->model, strlen(c->model) + 1);
     swat3_replay_mix_mem(&r, c->armor, strlen(c->armor) + 1);
-    swat3_replay_mix_mem(&r, c->display_name, strlen(c->display_name) + 1);
+    mix_compat_char_name(&r, c);
   }
   swat3_replay_mix_u32(&r, 0x07, cat->base_nskins);
   for (uint32_t i = 0; i < cat->base_nskins; i++) {
@@ -798,7 +879,12 @@ static void compute_signature(struct swat3_roster_catalog *cat)
     swat3_replay_mix_mem(&r, cm->id, strlen(cm->id) + 1);
     swat3_replay_mix_u8(&r, 0x0a, cm->goodguy);
     swat3_replay_mix_mem(&r, cm->example_bmp, strlen(cm->example_bmp) + 1);
-    swat3_replay_mix_mem(&r, cm->name_key, strlen(cm->name_key) + 1);
+    char compat_ck[24];
+    if (cm->compat_untrimmed_literal)
+      compat_ck[0] = '\0';
+    else
+      r_copy(compat_ck, sizeof compat_ck, cm->name_key);
+    swat3_replay_mix_mem(&r, compat_ck, strlen(compat_ck) + 1);
   }
   swat3_replay_mix_u32(&r, 0x0b, cat->noverrides);
   for (uint32_t i = 0; i < cat->noverrides; i++) {
@@ -853,7 +939,7 @@ static void compute_mission_signature(struct swat3_roster_catalog *cat)
     swat3_replay_mix_u8(&r, 0x26, c->hostile);
     swat3_replay_mix_mem(&r, c->model, strlen(c->model) + 1);
     swat3_replay_mix_mem(&r, c->armor, strlen(c->armor) + 1);
-    swat3_replay_mix_mem(&r, c->display_name, strlen(c->display_name) + 1);
+    mix_compat_char_name(&r, c);
   }
   uint32_t mskins = (cat->nskins > cat->base_nskins) ? (cat->nskins - cat->base_nskins) : 0u;
   swat3_replay_mix_u32(&r, 0x27, mskins);
@@ -869,6 +955,33 @@ static void compute_mission_signature(struct swat3_roster_catalog *cat)
   }
   uint64_t sig = swat3_replay_digest(&r);
   cat->mission_signature = sig ? sig : 1ULL;
+}
+
+int swat3_roster_resolve_strings(struct swat3_roster_catalog *cat,
+                                 struct swat3_vfs *vfs)
+{
+  if (!cat)
+    return -1;
+  for (uint32_t i = 0; i < cat->ncamos; i++) {
+    if (cat->camos[i].name_key[0])
+      r_copy(cat->camos[i].name, sizeof cat->camos[i].name, cat->camos[i].name_key);
+  }
+  for (uint32_t i = 0; i < cat->nchars; i++) {
+    if (!cat->chars[i].is_mission && cat->chars[i].name_key[0])
+      r_copy(cat->chars[i].display_name, sizeof cat->chars[i].display_name,
+             cat->chars[i].name_key);
+  }
+  if (!vfs)
+    return 0;
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  if (swat3_vfs_slurp(vfs, "strings.dat", &buf, &len) == 0) {
+    int rc = resolve_camo_strings_cb((const char *)buf, len, cat);
+    free(buf);
+    if (rc != 0)
+      return -1;
+  }
+  return swat3_vfs_visit_basename(vfs, "modstrings.dat", resolve_camo_strings_cb, cat);
 }
 
 int swat3_roster_load(struct swat3_roster_catalog *cat, struct swat3_vfs *vfs)
@@ -936,18 +1049,9 @@ int swat3_roster_load(struct swat3_roster_catalog *cat, struct swat3_vfs *vfs)
     populate_synthetic_chars_skins_camos(cat, 1, 1, 1);
   }
 
-  if (vfs) {
-    uint8_t *buf = NULL;
-    size_t len = 0;
-    if (swat3_vfs_slurp(vfs, "strings.dat", &buf, &len) == 0) {
-      int rc = resolve_camo_strings_cb((const char *)buf, len, cat);
-      free(buf);
-      if (rc != 0) { swat3_roster_free(cat); return -1; }
-    }
-    if (swat3_vfs_visit_basename(vfs, "modstrings.dat", resolve_camo_strings_cb, cat) != 0) {
-      swat3_roster_free(cat);
-      return -1;
-    }
+  if (vfs && swat3_roster_resolve_strings(cat, vfs) != 0) {
+    swat3_roster_free(cat);
+    return -1;
   }
 
   merge_chars_into_officers(cat, 0, 1, 0);
@@ -1032,6 +1136,60 @@ static int roster_load_mission_impl(struct swat3_roster_catalog *cat,
     if (rc != 0) {
       swat3_roster_rewind_mission(cat);
       return -1;
+    }
+  }
+  int need_strings = 0;
+  for (uint32_t i = cat->base_nchars; i < cat->nchars; i++) {
+    if (cat->chars[i].is_mission && cat->chars[i].name_key[0]) {
+      need_strings = 1;
+      break;
+    }
+  }
+  if (need_strings) {
+    uint8_t *mbuf = NULL;
+    size_t mlen = 0;
+    struct swat3_shell_strings mstr = {0};
+    int have_mstr = 0;
+    if (slurp_mission_companion(vfs, map_name, "data/strings.dat",
+                                "strings.dat", allow_loose, &mbuf, &mlen) == 0) {
+      int prc = swat3_fmt_parse_shell_strings((const char *)mbuf, mlen, &mstr, NULL);
+      free(mbuf);
+      if (prc == 0)
+        have_mstr = 1;
+    }
+    int need_global = 0;
+    for (uint32_t i = cat->base_nchars; i < cat->nchars; i++) {
+      const struct swat3_char_def *c = &cat->chars[i];
+      if (!c->is_mission || !c->name_key[0])
+        continue;
+      const char *mval = have_mstr ? lookup_last_string(&mstr, c->name_key) : NULL;
+      if (!mval || !*mval) {
+        need_global = 1;
+        break;
+      }
+    }
+    if (need_global) {
+      if (swat3_vfs_slurp(vfs, "strings.dat", &buf, &len) == 0) {
+        (void)resolve_mission_strings_cb((const char *)buf, len, cat);
+        free(buf);
+      }
+      (void)swat3_vfs_visit_basename(vfs, "modstrings.dat",
+                                     resolve_mission_strings_best_effort_cb, cat);
+    }
+    if (have_mstr) {
+      for (uint32_t i = cat->base_nchars; i < cat->nchars; i++) {
+        struct swat3_char_def *c = &cat->chars[i];
+        if (!c->is_mission || !c->name_key[0])
+          continue;
+        const char *raw = lookup_last_string(&mstr, c->name_key);
+        if (raw) {
+          char val[sizeof c->display_name];
+          r_trim_copy(val, sizeof val, raw);
+          if (val[0])
+            r_copy(c->display_name, sizeof c->display_name, val);
+        }
+      }
+      swat3_fmt_free_shell_strings(&mstr);
     }
   }
   merge_chars_into_officers(cat, cat->base_nchars, 0, 0);

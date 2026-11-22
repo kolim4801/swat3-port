@@ -39,6 +39,9 @@ swat3_weapon_id swat3_weapon_find(const struct swat3_weapon_catalog *catalog, co
   if (id != SWAT3_NO_WEAPON) return id;
   if (same_key(key, "m4a1")) return find_key(catalog, "m4");
   if (same_key(key, "mp5sd")) return find_key(catalog, "mp5s");
+  if (same_key(key, "winchester70")) return find_key(catalog, "win70");
+  if (same_key(key, "steyr_aug")) return find_key(catalog, "aug");
+  if (same_key(key, "1187_shotgun")) return find_key(catalog, "1187");
   return SWAT3_NO_WEAPON;
 }
 

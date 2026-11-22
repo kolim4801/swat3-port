@@ -5,20 +5,35 @@
 
 #include "sim/sim.h"
 
-#define SWAT3_AUDIO_RATE 22050
+#define SWAT3_AUDIO_RATE SWAT3_SA_SAMPLE_RATE
 struct swat3_audio;
+struct swat3_scene_sprite_state;
+struct swat3_scene_checkpoint;
 
 struct swat3_audio *swat3_audio_create(struct swat3_vfs *vfs);
 /* Failure enables a silent tick clock so radio/captions continue to finish.
  * Instances never opened retain explicit offline mixing for tests/tools. */
 int swat3_audio_open(struct swat3_audio *a);
 void swat3_audio_destroy(struct swat3_audio *a);
+struct swat3_audio_callback_stats {
+  uint64_t callbacks, frames, late_starts, mix_over_budget, max_gap;
+  uint64_t frequency;
+};
+/* Optional callback timing. Enable before opening the device. */
+void swat3_audio_enable_callback_stats(struct swat3_audio *a);
+struct swat3_audio_callback_stats swat3_audio_get_callback_stats(struct swat3_audio *a);
 /* Main thread only. Compatible with sim.sound_sink; never mutates sim. */
 void swat3_audio_event(void *ctx, enum swat3_sa_event_kind kind,
                       struct swat3_vec3 pos, int weapon, const char *message);
 void swat3_audio_update(struct swat3_audio *a, const struct swat3_sim *sim,
                        int playing, int local_slot);
+/* Main thread only. Silence the mixer without consuming voice or music samples. */
+void swat3_audio_set_paused(struct swat3_audio *a, int paused);
 void swat3_audio_menu(struct swat3_audio *a, int activate);
+/* Loading audio runs independently while the main thread prepares a mission.
+ * An absent cue gives a silent loading interval. Returns 1 if a cue opens. */
+int swat3_audio_begin_loading(struct swat3_audio *a, const char *map, const char *cue);
+void swat3_audio_end_loading(struct swat3_audio *a);
 /* Main-thread presentation requests use the asset's noun/verb/case identifiers. */
 size_t swat3_audio_dialog(struct swat3_audio *a, const char *noun,
                            const char *verb, const char *variant);
@@ -40,6 +55,15 @@ struct swat3_audio_dialog_stats {
   size_t script_requests, script_dropped, actor_lines;
 };
 struct swat3_audio_dialog_stats swat3_audio_dialog_stats(const struct swat3_audio *a);
+/* Optional per-entity presentation state, valid until the next update. */
+const struct swat3_scene_sprite_state *swat3_audio_sprite_state(
+    const struct swat3_audio *a, const struct swat3_sim *sim);
+/* Capture the scheduler at a tick boundary for a co-op welcome. The return
+ * value is the populated byte length. Restore before applying new input. */
+size_t swat3_audio_export_scene(struct swat3_audio *a, const struct swat3_sim *sim,
+                                struct swat3_scene_checkpoint *out);
+int swat3_audio_import_scene(struct swat3_audio *a, const struct swat3_sim *sim,
+                             const struct swat3_scene_checkpoint *checkpoint, size_t length);
 /* Current spoken radio subtitle, valid until the next update. */
 const char *swat3_audio_caption(const struct swat3_audio *a);
 /* Device callback/offline renderer. Do not call concurrently with an open device. */

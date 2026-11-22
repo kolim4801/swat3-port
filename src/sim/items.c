@@ -162,21 +162,6 @@ const struct swat3_item_def *swat3_items_find(const struct swat3_item_catalog *c
   return NULL;
 }
 
-static void drop_weapon_evidence(struct swat3_sim *sim, struct swat3_npc *n)
-{
-  if (!sim || !n || !n->armed) return;
-  n->armed = 0;
-  if (n->role == SWAT3_ROLE_OFFICER) return;
-  if (sim->ndrops < SWAT3_MAX_DROPS) {
-    struct swat3_dropped_evidence *dr = &sim->drops[sim->ndrops++];
-    memset(dr, 0, sizeof *dr);
-    dr->active = 1;
-    dr->pos = n->pos;
-    dr->wpn = sim->weapons.suspect;
-    sim->score.evidence_total++;
-  }
-}
-
 static int i_nonblocking_poly(const struct swat3_scn_poly *p)
 {
   if (!p) return 1;
@@ -368,7 +353,7 @@ void swat3_items_detonate_flashbang(struct swat3_sim *sim, struct swat3_vec3 pos
       if (n->morale < 0.f) n->morale = 0.f;
       if (n->morale < 0.35f) {
         n->state = SWAT3_NPC_SURRENDERING;
-        drop_weapon_evidence(sim, n);
+        swat3_sim_drop_npc_weapons(sim, n);
       }
     }
   }
@@ -426,13 +411,14 @@ static void drop_chemlite(struct swat3_sim *sim, struct swat3_vec3 pos)
 }
 
 static int resolve_actor(struct swat3_sim *sim, int owner_slot,
-                         struct swat3_kit **out_kit,
+                         struct swat3_kit **out_kit, struct swat3_officer_report **out_report,
                          struct swat3_vec3 *out_pos,
                          float *out_yaw, float *out_pitch,
                          struct swat3_vec3 *out_eye)
 {
   if (owner_slot == 0) {
     if (out_kit) *out_kit = &sim->player.kit;
+    if (out_report) *out_report = &sim->player.report;
     if (out_pos) *out_pos = sim->player.pos;
     if (out_yaw) *out_yaw = sim->player.yaw_rad;
     if (out_pitch) *out_pitch = sim->player.pitch_rad;
@@ -454,10 +440,11 @@ static int resolve_actor(struct swat3_sim *sim, int owner_slot,
     off_seen++;
     if (off_seen == owner_slot) {
       if (out_kit) *out_kit = &n->kit;
+      if (out_report) *out_report = &n->report;
       if (out_pos) *out_pos = n->pos;
       if (out_yaw) *out_yaw = n->yaw_rad;
       if (out_pitch) *out_pitch = n->pitch_rad;
-      if (out_eye) *out_eye = (struct swat3_vec3){ n->pos.x, n->pos.y + 58.f, n->pos.z };
+      if (out_eye) *out_eye = swat3_sim_officer_eye(n);
       return n->health > 0 && n->state != SWAT3_NPC_INCAPACITATED;
     }
   }
@@ -496,36 +483,51 @@ static int find_nearest_door(const struct swat3_sim *sim, struct swat3_vec3 pos,
   return best;
 }
 
-static int is_toolkit_device_ent(const struct swat3_sim *sim,
+int swat3_items_is_toolkit_device(const struct swat3_scn *scn,
                                  const struct swat3_scn_entity *e)
 {
-  if (!sim || !e) return 0;
+  if (!scn || !e) return 0;
   const char *cls = swat3_scn_ent_get(e, "classname");
   if (!i_ieq(cls, "Trigger_Device")) return 0;
-  if (e->model_idx <= 0 || (uint32_t)e->model_idx > sim->scn.nsubmodels) return 0;
+  if (e->model_idx <= 0 || (uint32_t)e->model_idx > scn->nsubmodels) return 0;
   const char *sf = swat3_scn_ent_get(e, "spawnflags");
   if (sf && *sf && (strtoul(sf, NULL, 10) & 32ul) == 0ul)
     return 0;
   return 1;
 }
 
+unsigned swat3_items_list_toolkit_devices(const struct swat3_scn *scn, uint32_t *entities, unsigned limit)
+{
+  if (!scn || !scn->entities || !scn->submodels)
+    return 0;
+  unsigned count = 0;
+  for (uint32_t i = 0; i < scn->nentities && count < limit; i++) {
+    if (swat3_items_is_toolkit_device(scn, &scn->entities[i]))
+      entities[count++] = i;
+  }
+  for (uint32_t i = 0; i < scn->nentities && count < limit; i++) {
+    const struct swat3_scn_entity *ent = &scn->entities[i];
+    if (ent->model_idx <= 0 || (uint32_t)ent->model_idx > scn->nsubmodels ||
+        !i_ieq(swat3_scn_ent_get(ent, "classname"), "Trigger"))
+      continue;
+    const char *flags = swat3_scn_ent_get(ent, "spawnflags");
+    if (flags && (strtoul(flags, NULL, 10) & 32ul))
+      entities[count++] = i;
+  }
+  return count;
+}
+
 int swat3_items_resolve_device_ordinal(const struct swat3_sim *sim, int target_ord,
                                      uint32_t *out_ent_idx)
 {
-  if (!sim || sim->loaded != 1 || !sim->scn.entities || !sim->scn.submodels ||
-      target_ord < 0 || target_ord >= 64)
+  if (!sim || sim->loaded != 1 || target_ord < 0 || target_ord >= 64)
     return 0;
-  int ord = 0;
-  for (uint32_t i = 0; i < sim->scn.nentities && ord < 64; i++) {
-    if (!is_toolkit_device_ent(sim, &sim->scn.entities[i]))
-      continue;
-    if (ord == target_ord) {
-      if (out_ent_idx) *out_ent_idx = i;
-      return 1;
-    }
-    ord++;
-  }
-  return 0;
+  uint32_t entities[64];
+  if ((unsigned)target_ord >= swat3_items_list_toolkit_devices(&sim->scn, entities, (unsigned)target_ord + 1))
+    return 0;
+  if (out_ent_idx)
+    *out_ent_idx = entities[target_ord];
+  return 1;
 }
 
 static int find_nearest_device(const struct swat3_sim *sim, struct swat3_vec3 pos,
@@ -535,12 +537,11 @@ static int find_nearest_device(const struct swat3_sim *sim, struct swat3_vec3 po
     return -1;
   int best_ord = -1;
   float best_d2 = max_dist * max_dist;
-  int ord = 0;
-  for (uint32_t i = 0; i < sim->scn.nentities && ord < 64; i++) {
-    const struct swat3_scn_entity *e = &sim->scn.entities[i];
-    if (!is_toolkit_device_ent(sim, e)) continue;
-    int cur_ord = ord++;
-    if ((sim->disarmed_devices & (1ULL << (unsigned)cur_ord)) != 0ULL) continue;
+  uint32_t entities[64];
+  const unsigned count = swat3_items_list_toolkit_devices(&sim->scn, entities, 64);
+  for (unsigned cur_ord = 0; cur_ord < count; cur_ord++) {
+    const struct swat3_scn_entity *e = &sim->scn.entities[entities[cur_ord]];
+    if ((sim->disarmed_devices & (1ULL << cur_ord)) != 0ULL) continue;
     const struct swat3_scn_submodel *m = &sim->scn.submodels[e->model_idx - 1];
     struct swat3_vec3 c = {
       0.5f * (m->bmin.x + m->bmax.x),
@@ -580,28 +581,29 @@ static void detonate_c2_door(struct swat3_sim *sim, int door_idx)
         items_has_los(sim, b_src, ntgt, door_idx)) {
       if (n->role != SWAT3_ROLE_OFFICER) {
         int pre_hp = n->health;
-        if (n->role == SWAT3_ROLE_HOSTAGE ||
+        if (swat3_role_is_noncombatant(n->role) || n->friendly ||
             n->state == SWAT3_NPC_SURRENDERING ||
             n->state == SWAT3_NPC_CUFFED)
           roe_hit = 1;
         n->health -= 45;
         n->stun_sec = fmaxf(n->stun_sec, 4.5f);
         n->morale = 0.0f;
-        if (n->role == SWAT3_ROLE_HOSTAGE && pre_hp >= 100 && n->health < 100)
+        if (swat3_role_is_noncombatant(n->role) && pre_hp >= 100 && n->health < 100)
           sim->score.hostages_injured++;
         if (n->health <= 0) {
           n->health = 0;
           n->state = SWAT3_NPC_INCAPACITATED;
           n->inj.incap_lethal = 2;
-          drop_weapon_evidence(sim, n);
-          if (n->role == SWAT3_ROLE_SUSPECT) sim->score.suspects_killed++;
-          else if (n->role == SWAT3_ROLE_HOSTAGE) {
+          swat3_sim_drop_npc_weapons(sim, n);
+          if (n->role == SWAT3_ROLE_SUSPECT && !n->friendly)
+            sim->score.suspects_killed++;
+          else if (swat3_role_is_noncombatant(n->role)) {
             sim->score.hostages_killed++;
             sim->score.mission_failed = 1;
           }
         } else if (n->state != SWAT3_NPC_CUFFED) {
           n->state = SWAT3_NPC_SURRENDERING;
-          drop_weapon_evidence(sim, n);
+          swat3_sim_drop_npc_weapons(sim, n);
         }
       }
     }
@@ -671,7 +673,7 @@ int swat3_items_optiwand_camera(const struct swat3_sim *sim, int slot,
   if (!sim || !out_pos || !out_yaw_rad) return 0;
   struct swat3_kit *kit = NULL;
   struct swat3_vec3 apos = {0};
-  if (!resolve_actor((struct swat3_sim *)sim, slot, &kit, &apos, NULL, NULL, NULL) ||
+  if (!resolve_actor((struct swat3_sim *)sim, slot, &kit, NULL, &apos, NULL, NULL, NULL) ||
       !kit || !kit->optiwand_active)
     return 0;
 
@@ -732,7 +734,8 @@ void swat3_items_step_actor(struct swat3_sim *sim, int owner_slot,
   struct swat3_kit *kit = NULL;
   struct swat3_vec3 pos = {0}, eye = {0};
   float yaw = 0.f, pitch = 0.f;
-  int alive = resolve_actor(sim, owner_slot, &kit, &pos, &yaw, &pitch, &eye);
+  struct swat3_officer_report *report = NULL;
+  int alive = resolve_actor(sim, owner_slot, &kit, &report, &pos, &yaw, &pitch, &eye);
   if (!kit) return;
   if (!alive) {
     kit->channel_kind = SWAT3_CHAN_NONE;
@@ -821,9 +824,12 @@ void swat3_items_step_actor(struct swat3_sim *sim, int owner_slot,
           if (owner_slot == 0) swat3_sim_push_radio(sim, "10-David: Door unlocked quietly.");
         } else if (ckind == SWAT3_CHAN_TOOLKIT_DEVICE && tgt >= 0 && tgt < 64) {
           uint32_t ent_idx = 0;
-          if (swat3_items_resolve_device_ordinal(sim, tgt, &ent_idx)) {
+          if (!(sim->disarmed_devices & (1ULL << (unsigned)tgt)) &&
+              swat3_items_resolve_device_ordinal(sim, tgt, &ent_idx)) {
             if (!sim->scene_ready || sim->scene_ready(sim->scene_ctx, ent_idx, 32u, sim->tick)) {
               sim->disarmed_devices |= (1ULL << (unsigned)tgt);
+              report->devices++;
+              sim->sa.disarmed_devices = sim->disarmed_devices;
               if (sim->scene_sink)
                 sim->scene_sink(sim->scene_ctx, ent_idx, 32u);
               if (owner_slot == 0) swat3_sim_push_radio(sim, "10-David: Device disarmed.");
@@ -936,9 +942,7 @@ void swat3_items_step_actor(struct swat3_sim *sim, int owner_slot,
       float dx = n->pos.x - pos.x, dy = n->pos.y - pos.y, dz = n->pos.z - pos.z;
       if (fabsf(dy) <= 72.f && dx * dx + dz * dz <= 92.f * 92.f &&
           items_has_los(sim, eye, (struct swat3_vec3){ n->pos.x, n->pos.y + 44.f, n->pos.z }, -1)) {
-        n->state = SWAT3_NPC_CUFFED;
-        n->reported_toc = 1;
-        sim->score.toc_reports++;
+        swat3_sim_restrain_contact(sim, n, report);
         if (kit->util_counts[SWAT3_UTIL_HANDCUFFS] > 0)
           kit->util_counts[SWAT3_UTIL_HANDCUFFS]--;
         if (owner_slot == 0)
@@ -1176,7 +1180,7 @@ void swat3_items_step_world(struct swat3_sim *sim)
     struct swat3_vec3 g_src = { gc->pos.x, gc->pos.y + 24.f, gc->pos.z };
     for (size_t i = 0; i < sim->nnpcs; i++) {
       struct swat3_npc *n = &sim->npcs[i];
-      if (!n->active || n->role == SWAT3_ROLE_OFFICER ||
+      if (!n->active || n->role == SWAT3_ROLE_OFFICER || n->gas_immune ||
           n->state == SWAT3_NPC_CUFFED || n->state == SWAT3_NPC_INCAPACITATED)
         continue;
       struct swat3_vec3 ntgt = { n->pos.x, n->pos.y + 44.f, n->pos.z };
@@ -1189,7 +1193,7 @@ void swat3_items_step_world(struct swat3_sim *sim)
         if (n->morale < 0.f) n->morale = 0.f;
         if (n->morale < 0.35f && n->state != SWAT3_NPC_SURRENDERING) {
           n->state = SWAT3_NPC_SURRENDERING;
-          drop_weapon_evidence(sim, n);
+          swat3_sim_drop_npc_weapons(sim, n);
         }
       }
     }

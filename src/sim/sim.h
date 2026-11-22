@@ -13,18 +13,21 @@
 #include "sa/sa.h"
 #include "sim/ballistics.h"
 #include "sim/items.h"
+#include "sim/objectives.h"
 #include "sim/roster.h"
 #include "sim/weapons.h"
 #include "vfs/vfs.h"
 
 const char *swat3_sim_component(void);
 
-#define SWAT3_MAX_DOORS    64
-#define SWAT3_MAX_NPCS     24
-#define SWAT3_MAX_DROPS    24
+#define SWAT3_MAX_DOORS       SWAT3_SA_MAX_DOORS
+#define SWAT3_MAX_NPCS        64
+#define SWAT3_MAX_DROPS       64
+#define SWAT3_MAX_ENTRYPOINTS 8
+#define SWAT3_MAX_SKIN_GSMS   96u
 
 /* Extended deterministic lockstep action bits (bits 16..31 of in->actions) */
-#define SWAT3_ACT_EXT_CMD_BASE   16
+#define SWAT3_ACT_EXT_CMD_BASE   SWAT3_DIRECT_ACTION_BITS
 #define SWAT3_ACT_EXT_CMD_BIT(c) (1u << (SWAT3_ACT_EXT_CMD_BASE + (c))) /* 16..21 */
 #define SWAT3_ACT_EXT_ROE        (1u << 22)
 #define SWAT3_ACT_EXT_FLASHLIGHT (1u << 23)
@@ -56,8 +59,14 @@ struct swat3_kit {
 enum swat3_npc_role {
   SWAT3_ROLE_OFFICER = 0,
   SWAT3_ROLE_SUSPECT,
-  SWAT3_ROLE_HOSTAGE
+  SWAT3_ROLE_HOSTAGE,
+  SWAT3_ROLE_CIVILIAN
 };
+
+static inline int swat3_role_is_noncombatant(enum swat3_npc_role r)
+{
+  return r == SWAT3_ROLE_HOSTAGE || r == SWAT3_ROLE_CIVILIAN;
+}
 
 enum swat3_npc_state {
   SWAT3_NPC_IDLE = 0,
@@ -90,6 +99,23 @@ enum swat3_roe_mode {
   SWAT3_ROE_DYNAMIC = 1
 };
 
+struct swat3_entrypoint_def {
+  uint8_t port;
+  uint8_t training;
+  char    label[64];
+  char    short_label[32];
+  char    estab_bmp[48];
+  char    estab_txt[48];
+  char    stealth_music[32];
+  char    dynamic_music[32];
+  char    first_slide[48];
+};
+
+struct swat3_campaign_chapter {
+  char title[64];
+  size_t first;
+};
+
 struct swat3_mission_entry {
   char map_name[32];
   char scn_file[64];
@@ -98,6 +124,19 @@ struct swat3_mission_entry {
   char title[96];
   char *briefing; /* owned by the catalog; NULL if no description is available */
   int training;
+  uint8_t has_explicit_entrypoints;
+  uint8_t nentrypoints;
+  struct swat3_entrypoint_def entrypoints[SWAT3_MAX_ENTRYPOINTS];
+};
+
+struct swat3_scenario_entry {
+  char    vpath[96];
+  char    name[64];
+  char    map_name[32];
+  char    loading_text[96];
+  char   *briefing;
+  uint8_t nstarts;
+  char    start_labels[SWAT3_MAX_ENTRYPOINTS][64];
 };
 
 struct swat3_door {
@@ -117,6 +156,12 @@ struct swat3_door {
   uint8_t door_pad[2];
 };
 
+struct swat3_officer_report {
+  uint8_t custody;
+  uint8_t evidence;
+  uint8_t devices;
+};
+
 struct swat3_npc {
   int active;
   enum swat3_npc_role role;
@@ -125,6 +170,7 @@ struct swat3_npc {
   struct swat3_vec3 pos;
   float yaw_rad;
   float pitch_rad;
+  float lean;
   int health;
   float morale;
   float stun_sec;
@@ -132,12 +178,23 @@ struct swat3_npc {
   int reported_toc;
   int fire_cooldown;
   int human_controlled;
+  struct swat3_officer_report report;
   /* Each co-op officer owns its kit; lead inventory is never used for HUD. */
   struct swat3_kit kit;
   struct swat3_injury_state inj;
   uint8_t officer_id;
-  uint8_t off_pad;
+  uint8_t friendly;
+  uint8_t gas_immune;
+  uint8_t starting_mode;
+  uint8_t spawn_flags;
+  uint8_t flashlight_on;
+  uint8_t crouched;
   int16_t skin_idx;
+  swat3_weapon_id primary_wpn;
+  swat3_weapon_id secondary_wpn;
+  uint16_t primary_ammo;
+  uint16_t secondary_ammo;
+  char char_id[32];
 };
 
 struct swat3_dropped_evidence {
@@ -155,6 +212,7 @@ struct swat3_player {
   int crouched;
   int flashlight_on;
   int health;
+  struct swat3_officer_report report;
   struct swat3_kit kit;
   float walk_phase;
   struct swat3_injury_state inj;
@@ -173,6 +231,7 @@ struct swat3_score_report {
   int total_score;
   int mission_complete;
   int officers_injured, suspects_killed, hostages_killed, mission_failed;
+  int civilians_total, civilians_rescued;
 };
 
 /* POD state snapshot for late-join lockstep synchronization */
@@ -200,8 +259,11 @@ struct swat3_sim_snapshot {
   uint8_t squad_id;
   uint8_t squad_slots[5];
   uint8_t active_camo;
-  uint8_t roster_pad;
+  uint8_t selected_entry;
+  uint32_t spawn_seed;
   uint64_t mission_signature;
+  uint64_t mission_armor_signature;
+  char scenario_path[96];
   struct swat3_slot_profile officer_profiles[SWAT3_ROSTER_COUNT];
   struct swat3_thrown_item thrown[SWAT3_MAX_THROWN];
   struct swat3_gas_cloud gas_clouds[SWAT3_MAX_GAS_CLOUDS];
@@ -214,8 +276,21 @@ struct swat3_skin_gsm_entry {
   struct swat3_gsm gsm;
 };
 
+#define SWAT3_SHARED_GEAR_MODELS 5
+#define SWAT3_MAX_SQUAD_WAYPOINTS 16
+
+struct swat3_squad_waypoint {
+  struct swat3_vec3 pos;
+  float distance;
+};
+
+struct swat3_floor_surface;
+struct swat3_wall_surface;
+struct swat3_move_grid;
+struct swat3_trace_block;
+
 struct swat3_sim {
-  /* One-way presentation events: excluded from snapshots and replay hashes.
+  /* One-way presentation events: excluded from world snapshots and replay hashes.
    * The sink must never modify simulation state. */
   void (*sound_sink)(void *ctx, enum swat3_sa_event_kind kind,
                      struct swat3_vec3 pos, int weapon, const char *radio);
@@ -234,23 +309,52 @@ struct swat3_sim {
   struct swat3_roster_catalog roster;
   size_t nmissions;
   struct swat3_mission_entry *missions;
+  struct swat3_campaign_chapter *chapters;
+  size_t career_missions, nchapters, career_prelude_missions;
+  size_t nscenario_defs;
+  struct swat3_scenario_entry *scenario_defs;
   struct swat3_vfs_listing scenarios, campaigns, mods;
   size_t current_mission;
   char loaded_map[64];
+  char scenario_path[96];
+  uint8_t selected_entry;
+  uint8_t nterr_starts;
+  uint8_t start_pad[2];
+  uint32_t configured_spawn_seed;
+  uint32_t spawn_seed;
+  struct swat3_vec3 terr_starts[5];
 
   int loaded;
+  int evidence_required; /* Mission rule read from worldspawn. */
+  int mission_exit_cell; /* Acoustic cell slot plus one, or zero for no exit objective. */
+  uint64_t required_devices; /* Toolkit devices flagged by the mission. */
+  uint64_t device_objective_mask; /* Devices that signal DefusedBomb. */
+  unsigned device_objective_required;
+  struct swat3_arrest_objective arrest_objectives[SWAT3_MAX_ARREST_OBJECTIVES];
+  unsigned narrest_objectives;
+  int has_arrest_selectors; /* A different spawn seed can change their bindings. */
+  size_t squad_waypoint_count;
+  struct swat3_squad_waypoint squad_waypoints[SWAT3_MAX_SQUAD_WAYPOINTS];
   struct swat3_scn scn;
+  struct swat3_floor_surface *floor_surfaces;
+  uint32_t nfloor_surfaces;
+  struct swat3_wall_surface *wall_surfaces;
+  uint32_t nwall_surfaces;
+  struct swat3_move_grid *floor_grid, *wall_grid;
+  struct swat3_trace_block *trace_blocks;
+  uint64_t scene_generation;
   struct swat3_sa_world sa;
 
   size_t ndoors;
   struct swat3_door doors[SWAT3_MAX_DOORS];
-  struct swat3_submodel_xfm_sim {
-    struct swat3_vec3 hinge;
-    float yaw_deg;
-  } sub_xfms[256];
+  struct swat3_submodel_xfm *sub_xfms;
 
   struct swat3_player player;
   enum swat3_roe_mode roe_mode;
+  /* Starting options for a local retry. They are outside lockstep state. */
+  enum swat3_roe_mode deployment_roe;
+  swat3_weapon_id deployment_weapon;
+  uint8_t deployment_flashlight;
   enum swat3_elem_cmd active_cmd;
   struct swat3_vec3 cmd_target;
   uint8_t squad_id;
@@ -285,9 +389,12 @@ struct swat3_sim {
   struct swat3_gsm gsm_suspect;
   struct swat3_gsm gsm_hostage;
   struct swat3_gsm gsm_wpns[SWAT3_MAX_WEAPONS];
+  struct swat3_gsm shared_gear[SWAT3_SHARED_GEAR_MODELS];
+  int has_shared_equipment;
   struct swat3_skin_gsm_entry *skin_gsms;
   uint32_t nskin_gsms, cap_skin_gsms, skin_gsm_cursor;
   int has_gsm_officer, has_gsm_suspect, has_gsm_hostage;
+  int has_shared_characters;
   int has_gsm_wpn[SWAT3_MAX_WEAPONS];
   /* Read-only presentation assets, excluded from canonical replay state. */
   struct swat3_gsa character_anims[3][SWAT3_CHAR_ANIM_COUNT];
@@ -297,12 +404,44 @@ struct swat3_sim {
 void swat3_sim_emit_sound(struct swat3_sim *sim, enum swat3_sa_event_kind kind,
                            struct swat3_vec3 pos, int weapon, const char *radio);
 
+int swat3_sim_load_campaign(struct swat3_sim *sim);
+/* Before deployment, place the unlisted catalog before the explicit chapters. */
+int swat3_sim_prepend_campaign(struct swat3_sim *sim, const char *title);
+size_t swat3_sim_career_count(const struct swat3_sim *sim);
+const struct swat3_campaign_chapter *swat3_sim_career_chapter(const struct swat3_sim *sim,
+                                                               size_t assignment);
 int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs);
 void swat3_sim_shutdown(struct swat3_sim *sim);
 
+/* Read sound definitions in increasing priority into zero-initialized tables.
+ * The caller frees each parsed table. */
+enum {
+  SWAT3_SOUND_TABLE_GLOBAL,
+  SWAT3_SOUND_TABLE_SHARED,
+  SWAT3_SOUND_TABLE_MODS,
+  SWAT3_SOUND_TABLE_LEGACY,
+  SWAT3_SOUND_TABLE_MISSION,
+  SWAT3_SOUND_TABLE_COUNT
+};
+void swat3_sim_read_sound_tables(struct swat3_vfs *vfs, const char *map,
+                                  struct swat3_dat_table tables[SWAT3_SOUND_TABLE_COUNT]);
 int swat3_sim_load_mission(struct swat3_sim *sim, const char *map_or_idx);
+int swat3_sim_load_mission_ex(struct swat3_sim *sim, const char *map_or_idx,
+                              int entry_idx, uint32_t spawn_seed);
+int swat3_sim_load_scenario(struct swat3_sim *sim, const char *sse_vpath_or_name,
+                            int entry_idx, uint32_t spawn_seed);
+swat3_weapon_id swat3_npc_active_weapon(const struct swat3_sim *sim,
+                                        const struct swat3_npc *n);
+void swat3_sim_drop_npc_weapons(struct swat3_sim *sim, struct swat3_npc *npc);
+int swat3_sim_can_reach(const struct swat3_sim *sim, struct swat3_vec3 from,
+                        struct swat3_vec3 to, float range);
+int swat3_sim_walk(const struct swat3_sim *sim, struct swat3_vec3 *pos,
+                    float delta_x, float delta_z);
 void swat3_sim_sync_roster_selection(struct swat3_sim *sim);
+struct swat3_vec3 swat3_sim_officer_eye(const struct swat3_npc *officer);
 void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in);
+/* Set up a ten-player deployment from five reserve or nine complete coop_start positions. */
+int swat3_sim_prepare_ten_player_coop(struct swat3_sim *sim);
 void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
                          const struct swat3_input_state *slots, size_t nslots);
 
@@ -317,16 +456,27 @@ int swat3_sim_raycast_pose(const struct swat3_sim *sim,
 
 void swat3_sim_shout_compliance(struct swat3_sim *sim);
 void swat3_sim_use_interact(struct swat3_sim *sim);
+void swat3_sim_restrain_contact(struct swat3_sim *sim, struct swat3_npc *contact,
+                                 struct swat3_officer_report *report);
+void swat3_sim_secure_drop(struct swat3_sim *sim, struct swat3_dropped_evidence *drop,
+                           struct swat3_officer_report *report);
 void swat3_sim_deploy_flashbang(struct swat3_sim *sim);
 void swat3_sim_issue_command(struct swat3_sim *sim, enum swat3_elem_cmd cmd);
 void swat3_sim_toggle_flashlight(struct swat3_sim *sim);
 void swat3_sim_select_weapon(struct swat3_sim *sim, swat3_weapon_id wpn);
+void swat3_sim_set_deployment_view(struct swat3_sim *sim, swat3_weapon_id wpn, int flashlight);
+/* Reload the current map/scenario and entry. A zero seed keeps its variant. */
+int swat3_sim_restart_mission(struct swat3_sim *sim, uint32_t spawn_seed);
 void swat3_sim_push_radio(struct swat3_sim *sim, const char *msg);
 void swat3_sim_compute_score(struct swat3_sim *sim);
+int swat3_sim_empty_training_complete(const struct swat3_sim *sim);
 void swat3_sim_mix_replay(const struct swat3_sim *sim, struct swat3_replay *r);
+void swat3_sim_mix_coop_replay(const struct swat3_sim *sim, struct swat3_replay *r);
 
 const char *swat3_cmd_name(enum swat3_elem_cmd c);
 
+const struct swat3_gsm *swat3_sim_weapon_mesh(const struct swat3_sim *sim,
+                                               swat3_weapon_id weapon);
 const struct swat3_gsm *swat3_sim_player_mesh(const struct swat3_sim *sim);
 const struct swat3_gsm *swat3_sim_npc_mesh(const struct swat3_sim *sim,
                                            const struct swat3_npc *n);
