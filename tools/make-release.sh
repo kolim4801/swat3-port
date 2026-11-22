@@ -106,17 +106,37 @@ fi
 if [ "$ARCH" = "arm64" ]; then
   cat > "$P/bin/swat3port-vim1s" << 'VIM_EOF'
 #!/bin/sh
-# Khadas VIM1S KMSDRM + Mali-G31 Panfrost GLES2 launcher
+# Khadas VIM1S Wayland or KMSDRM + Mali-G31 Panfrost GLES2 launcher
 set -eu
 SELF_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
-LD_SO=/mnt/programs/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1
-LIB_PATH=/mnt/programs/usr/lib/aarch64-linux-gnu:/mnt/programs/lib/aarch64-linux-gnu:/usr/lib
+programs=${SWAT3_VIM1S_PROGRAMS:-/mnt/programs}
+LD_SO="$programs/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
+LIB_PATH="$programs/usr/lib/aarch64-linux-gnu:$programs/usr/lib/aarch64-linux-gnu/pulseaudio:$programs/lib/aarch64-linux-gnu:/usr/lib"
 if [ -x "$LD_SO" ]; then
+  if [ "$programs" != /mnt/programs ]; then
+    export LIBGL_DRIVERS_PATH="${LIBGL_DRIVERS_PATH:-$programs/usr/lib/aarch64-linux-gnu/dri}"
+    export __EGL_VENDOR_LIBRARY_DIRS="${__EGL_VENDOR_LIBRARY_DIRS:-$programs/usr/share/glvnd/egl_vendor.d}"
+    export XKB_CONFIG_ROOT="${XKB_CONFIG_ROOT:-$programs/usr/share/X11/xkb}"
+    export ALSA_CONFIG_DIR="${ALSA_CONFIG_DIR:-$programs/usr/share/alsa}"
+    export ALSA_PLUGIN_DIR="${ALSA_PLUGIN_DIR:-$programs/usr/lib/aarch64-linux-gnu/alsa-lib}"
+  fi
+  if [ -z "${SDL_VIDEODRIVER:-}" ]; then
+    runtime=${XDG_RUNTIME_DIR:-/run}
+    display=${WAYLAND_DISPLAY:-wayland-0}
+    case "$display" in
+      /*) socket=$display ;;
+      *) socket=$runtime/$display ;;
+    esac
+    if [ -S "$socket" ]; then
+      export XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY="$display"
+      export SDL_VIDEODRIVER=wayland
+    fi
+  fi
   exec env SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-kmsdrm}" \
            SDL_KMSDRM_DEVICE_INDEX="${SDL_KMSDRM_DEVICE_INDEX:-1}" \
-           "$LD_SO" --library-path "$LIB_PATH" "$SELF_DIR/swat3port" --render gles2 "$@"
+           "$LD_SO" --library-path "$LIB_PATH" "$SELF_DIR/swat3port" --render gles2 --world-percent 40 --gpu-world "$@"
 fi
-exec "$SELF_DIR/swat3port" "$@"
+exec "$SELF_DIR/swat3port" --world-percent 40 --gpu-world "$@"
 VIM_EOF
   chmod 755 "$P/bin/swat3port-vim1s"
 fi

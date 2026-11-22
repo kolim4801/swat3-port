@@ -37,11 +37,20 @@ add_test(NAME render COMMAND test_render)
 # check before destroying ANY SDL renderer/window. Only the SDL/Mesa present
 # layer survives that check. ASAN_OPTIONS=detect_leaks=0 disables explicit
 # checks too, so use LSAN_OPTIONS=leak_check_at_exit=0 for the exit exemption.
-set_tests_properties(render PROPERTIES
-  ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIODRIVER=dummy;$<$<BOOL:${SWAT3_SANITIZE}>:ASAN_OPTIONS=detect_leaks=1;LSAN_OPTIONS=leak_check_at_exit=0>")
-add_test(NAME render_e2e_gles2 COMMAND swat3port --ticks 2 --render gles2 --lsan-check --settings ${CMAKE_SOURCE_DIR}/config/defaults/settings.ini)
-set_tests_properties(render_e2e_gles2 PROPERTIES
-  ENVIRONMENT "SDL_VIDEODRIVER=offscreen;SDL_AUDIODRIVER=dummy;$<$<BOOL:${SWAT3_SANITIZE}>:ASAN_OPTIONS=detect_leaks=1;LSAN_OPTIONS=leak_check_at_exit=0>")
+if(APPLE)
+  set(SWAT3_TEST_VIDEO cocoa)
+  set(SWAT3_TEST_RENDERER auto)
+  set(SWAT3_RENDER_E2E_TEST render_e2e_metal)
+else()
+  set(SWAT3_TEST_VIDEO offscreen)
+  set(SWAT3_TEST_RENDERER gles2)
+  set(SWAT3_RENDER_E2E_TEST render_e2e_gles2)
+endif()
+add_test(NAME ${SWAT3_RENDER_E2E_TEST}
+  COMMAND swat3port --ticks 2 --render ${SWAT3_TEST_RENDERER} --lsan-check
+          --settings ${CMAKE_SOURCE_DIR}/config/defaults/settings.ini)
+set_tests_properties(render ${SWAT3_RENDER_E2E_TEST} PROPERTIES
+  ENVIRONMENT "SDL_VIDEODRIVER=${SWAT3_TEST_VIDEO};SDL_AUDIODRIVER=dummy;$<$<BOOL:${SWAT3_SANITIZE}>:ASAN_OPTIONS=detect_leaks=1;LSAN_OPTIONS=leak_check_at_exit=0>")
 
 # L0-4 gate (MASTER-PLAN §4.1): input mapping tables (every gameplay action
 # reachable on the pad), mouse/KB + controller paths, and the aim-assist
@@ -125,7 +134,7 @@ add_test(NAME install COMMAND test_install)
 
 add_executable(test_gameplay test_gameplay.c)
 target_include_directories(test_gameplay PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(test_gameplay PRIVATE swat3_ui swat3_sim swat3_ai swat3_sa swat3_net swat3_render swat3_fmt swat3_vfs swat3_input swat3_core PkgConfig::SDL2 m)
+target_link_libraries(test_gameplay PRIVATE swat3_ui swat3_sim swat3_ai swat3_sa swat3_audio swat3_net swat3_render swat3_fmt swat3_vfs swat3_input swat3_core PkgConfig::SDL2 m)
 add_test(NAME gameplay COMMAND test_gameplay)
 set_tests_properties(gameplay PROPERTIES LABELS "perf")
 add_test(NAME gameplay_net COMMAND test_gameplay --net)
@@ -182,6 +191,15 @@ set_tests_properties(roster_camo PROPERTIES ENVIRONMENT "TMPDIR=${CMAKE_BINARY_D
 add_test(NAME roster_camo_owner COMMAND test_roster_camo --owner)
 set_tests_properties(roster_camo_owner PROPERTIES SKIP_RETURN_CODE 77)
 
+add_executable(test_spawning_special test_spawning_special.c)
+target_include_directories(test_spawning_special PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_spawning_special PRIVATE
+  swat3_ui swat3_sim swat3_ai swat3_sa swat3_render swat3_fmt swat3_vfs swat3_input swat3_core PkgConfig::SDL2 m)
+add_test(NAME spawning_special COMMAND test_spawning_special)
+set_tests_properties(spawning_special PROPERTIES ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+add_test(NAME spawning_special_owner COMMAND test_spawning_special --owner)
+set_tests_properties(spawning_special_owner PROPERTIES SKIP_RETURN_CODE 77)
+
 # Detect the developer's private install; CI without assets still reports skips.
 set(SWAT3_TEST_GAMEDATA "$ENV{SWAT3_TEST_GAMEDATA}" CACHE PATH "Private GOG install for integration tests")
 if(NOT SWAT3_TEST_GAMEDATA AND EXISTS "$ENV{HOME}/.local/share/swat3port/gamedata/Swatdata.res")
@@ -190,6 +208,57 @@ endif()
 if(SWAT3_TEST_GAMEDATA)
   set_tests_properties(audio PROPERTIES
     ENVIRONMENT "SDL_AUDIODRIVER=dummy;SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
-  set_tests_properties(raster_missions characters mission_fmt_owner shell_fmt_owner tactical_fmt_owner weapons_owner ballistics_items_owner roster_camo_owner PROPERTIES
+  set_tests_properties(raster_missions characters mission_fmt_owner shell_fmt_owner tactical_fmt_owner weapons_owner ballistics_items_owner roster_camo_owner spawning_special_owner PROPERTIES
     ENVIRONMENT "SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
 endif()
+
+# Synthetic Spatial Awareness regression tests run without installed game data.
+add_executable(test_spatial_awareness test_spatial_awareness.c)
+target_link_libraries(test_spatial_awareness PRIVATE swat3_sim)
+add_test(NAME spatial_awareness COMMAND test_spatial_awareness)
+
+add_executable(test_spatial_missions test_spatial_missions.c)
+target_link_libraries(test_spatial_missions PRIVATE swat3_sim swat3_audio)
+add_test(NAME spatial_missions_owner COMMAND test_spatial_missions)
+set_tests_properties(spatial_missions_owner PROPERTIES SKIP_RETURN_CODE 77
+  ENVIRONMENT "SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA}")
+
+add_executable(test_relay_annex test_relay_annex.c)
+target_link_libraries(test_relay_annex PRIVATE swat3_ui swat3_audio PkgConfig::SDL2)
+add_dependencies(test_relay_annex field_packs)
+add_test(NAME relay_annex_playthrough COMMAND test_relay_annex "${RELAY_ANNEX_DATA}")
+add_test(NAME field_packs_playthrough
+         COMMAND test_relay_annex "${FIELD_PACKS}/RelayRecovery" "${FIELD_PACKS}/ServiceCorridor")
+
+add_dependencies(test_relay_annex sa_bench)
+add_test(NAME field_packs_benchmark
+  COMMAND "${CMAKE_COMMAND}" "-DBENCH=$<TARGET_FILE:sa_bench>"
+          "-DEMULATOR=${CMAKE_CROSSCOMPILING_EMULATOR}"
+          "-DBASE=${FIELD_PACKS}/RelayRecovery" "-DPACK=${FIELD_PACKS}/ServiceCorridor"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/field_packs_benchmark.cmake")
+
+add_executable(test_career test_career.c)
+target_link_libraries(test_career PRIVATE swat3_ui)
+add_test(NAME career_progress COMMAND test_career)
+
+add_test(NAME profile_e2e
+  COMMAND "${CMAKE_COMMAND}" "-DENGINE=$<TARGET_FILE:swat3port>" "-DEMULATOR=${CMAKE_CROSSCOMPILING_EMULATOR}" "-DDATA=${RELAY_ANNEX_DATA}"
+          "-DSETTINGS=${CMAKE_CURRENT_BINARY_DIR}/profile-settings.ini"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/profile_e2e.cmake")
+set_tests_properties(profile_e2e PROPERTIES
+  ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
+
+# Optional ES3 world target, including CPU overlays and scene replacement.
+add_executable(test_gpu_world test_gpu_world.c)
+target_include_directories(test_gpu_world PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_gpu_world PRIVATE swat3_render swat3_core)
+add_test(NAME gpu_world COMMAND test_gpu_world)
+set_tests_properties(gpu_world PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(test_combined_career test_combined_career.c)
+target_link_libraries(test_combined_career PRIVATE swat3_ui PkgConfig::SDL2)
+add_dependencies(test_combined_career field_packs)
+add_test(NAME combined_career_owner COMMAND test_combined_career
+  "${FIELD_PACKS}/RelayRecovery" "${FIELD_PACKS}/ServiceCorridor")
+set_tests_properties(combined_career_owner PROPERTIES SKIP_RETURN_CODE 77
+  ENVIRONMENT "SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA}" TIMEOUT 600)

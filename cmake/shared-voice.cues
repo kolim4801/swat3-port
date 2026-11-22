@@ -1,0 +1,13 @@
+ELEMENT|ALL|FALL_IN|SP1FALLI|slt|Team, regroup on me.
+ELEMENT|ALL|FALL_IN_REPLY|SP1READY|awb|Pair in position.
+ELEMENT|ALL|CLR|SP1CLEAR|slt|Move forward and check the next room.
+ELEMENT|ALL|STK_INT_TRY_DOR|SP1OPENR|slt|Check the doorway and report.
+ELEMENT|ALL|BANG_CLR|SP1ENTRY|slt|Stand by for entry.
+ELEMENT|ALL|COVER|SP1COVER|slt|Hold your position.
+ELEMENT|ALL|RESTRAIN|SP1SECUR|slt|Secure and report the contact.
+ELEMENT|ALL|SUSPECT_DOWN|SP1SDOWN|awb|Contact is down.
+ELEMENT|ALL|SUS_COMPLIED|SP1AGREE|awb|Contact has complied.
+ELEMENT|ALL|SUS_SECURED|SP1CUSTO|awb|Contact is in custody.
+ELEMENT|ALL|CIVI_SECURED|SP1CSAFE|awb|Civilian is safe.
+ELEMENT|ALL|OFFICER_DOWN|SP1ODOWN|awb|Team lead is down.
+PLAYER|ALL|SUS_COMPLY_1|SP1SHOUT|slt|Stay where you are. Show me your hands.

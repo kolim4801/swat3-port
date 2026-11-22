@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+SoundEnvironments
+{
+  field_dry     0 0 0 0
+  field_office  1 1 2 0.025
+  field_service 2 2 2 0.065
+  field_hall    3 3 2 0.105
+}
