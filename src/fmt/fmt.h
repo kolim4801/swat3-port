@@ -116,7 +116,9 @@ struct swat3_scn_poly {
 /* Rigid scene brush transform around a world-space hinge. */
 struct swat3_submodel_xfm {
   struct swat3_vec3 hinge;
+  struct swat3_vec3 offset;
   float yaw_deg;
+  uint8_t hidden;
 };
 
 struct swat3_scn_submodel {

@@ -139,6 +139,12 @@ struct swat3_scenario_entry {
   char    start_labels[SWAT3_MAX_ENTRYPOINTS][64];
 };
 
+#define SWAT3_DOOR_TARGET   1u
+#define SWAT3_DOOR_NOSHOOT  2u
+#define SWAT3_DOOR_DELETED  4u
+#define SWAT3_DOOR_SCORED   8u
+#define SWAT3_DOOR_SLIDING  16u
+
 struct swat3_door {
   int submodel_idx;
   struct swat3_vec3 hinge;
@@ -153,7 +159,8 @@ struct swat3_door {
   uint8_t c2_planted;
   uint8_t material;
   uint8_t bang_pending;
-  uint8_t door_pad[2];
+  uint8_t door_flags;
+  uint8_t speed_scale;
 };
 
 struct swat3_officer_report {
@@ -234,6 +241,21 @@ struct swat3_score_report {
   int civilians_total, civilians_rescued;
 };
 
+#define SWAT3_MAX_SIM_TRIGGERS 192
+#define SWAT3_MAX_TRIG_SCHED    24
+
+enum {
+  SWAT3_TRIG_STATE_MASK  = 0x03u,
+  SWAT3_TRIG_FLAG_INSIDE = 0x04u,
+  SWAT3_TRIG_FLAG_SWITCH = 0x08u
+};
+
+struct swat3_trig_sched {
+  uint8_t trig_idx;
+  uint8_t state_hi; /* bit 0: next_state; bit 1: cause == 32u; bits 2..7: rem_ticks[21:16] */
+  uint16_t rem_lo;  /* rem_ticks[15:0] */
+};
+
 /* POD state snapshot for late-join lockstep synchronization */
 struct swat3_sim_snapshot {
   char map_name[64];
@@ -273,6 +295,14 @@ struct swat3_sim_snapshot {
   struct swat3_gas_cloud gas_clouds[SWAT3_MAX_GAS_CLOUDS];
   struct swat3_chemlite chemlites[SWAT3_MAX_CHEMLITES];
   struct swat3_score_report score;
+  struct swat3_trig_sched trig_sched[SWAT3_MAX_TRIG_SCHED];
+  char tutorial_key[32];
+  uint8_t exit_triggered;
+  uint8_t targets_hit;
+  uint8_t noshoots_hit;
+  uint8_t sim_trig_pad;
+  uint8_t trig_state[SWAT3_MAX_SIM_TRIGGERS];
+  uint8_t sub_hidden_bits[32];
 };
 
 struct swat3_skin_gsm_entry {
@@ -292,6 +322,26 @@ struct swat3_floor_surface;
 struct swat3_wall_surface;
 struct swat3_move_grid;
 struct swat3_trace_block;
+
+struct swat3_sim_trigger_def {
+  uint32_t entity;
+  uint32_t spawnflags;
+  uint32_t delay_ticks;
+  uint32_t reset_ticks;
+  int16_t once;
+  uint8_t init_state;
+  uint8_t init_switch;
+  uint8_t kind;
+  uint8_t chance;
+  uint8_t pad[2];
+  uint32_t freq_ticks;
+  uint32_t rand_add_ticks;
+};
+
+struct swat3_tutorial_entry {
+  char key[32];
+  char text[512];
+};
 
 struct swat3_sim {
   /* One-way presentation events: excluded from world snapshots and replay hashes.
@@ -395,6 +445,20 @@ struct swat3_sim {
   uint16_t officer_ff_mask;
   char radio_log[4][96];
   struct swat3_score_report score;
+  struct swat3_trig_sched trig_sched[SWAT3_MAX_TRIG_SCHED];
+  char tutorial_key[32];
+  uint8_t exit_triggered;
+  uint8_t targets_hit;
+  uint8_t noshoots_hit;
+  uint8_t sim_trig_pad;
+  uint8_t trig_state[SWAT3_MAX_SIM_TRIGGERS];
+
+  int32_t door_ent_idx[SWAT3_MAX_DOORS];
+  struct swat3_sim_trigger_def *sim_triggers;
+  size_t nsim_triggers;
+  struct swat3_tutorial_entry *tutorial_strings;
+  size_t ntutorial_strings;
+  char tutorial_text[512];
 
   struct swat3_gsm gsm_officer;
   struct swat3_gsm gsm_suspect;
@@ -479,6 +543,7 @@ void swat3_sim_set_deployment_view(struct swat3_sim *sim, swat3_weapon_id wpn, i
 /* Reload the current map/scenario and entry. A zero seed keeps its variant. */
 int swat3_sim_restart_mission(struct swat3_sim *sim, uint32_t spawn_seed);
 void swat3_sim_push_radio(struct swat3_sim *sim, const char *msg);
+void swat3_sim_notify_trigger_entity(struct swat3_sim *sim, uint32_t ent_idx, unsigned cause);
 int swat3_sim_officer_elem_role(const struct swat3_sim *sim, int officer_slot);
 int swat3_sim_officer_slot_of_npc(const struct swat3_sim *sim, size_t npc_idx);
 void swat3_sim_note_officer_ff(struct swat3_sim *sim, int target_slot, struct swat3_vec3 pos);
@@ -492,6 +557,16 @@ void swat3_sim_compute_score(struct swat3_sim *sim);
 int swat3_sim_empty_training_complete(const struct swat3_sim *sim);
 void swat3_sim_mix_replay(const struct swat3_sim *sim, struct swat3_replay *r);
 void swat3_sim_mix_coop_replay(const struct swat3_sim *sim, struct swat3_replay *r);
+int swat3_door_is_deleted(const struct swat3_door *d);
+int swat3_door_is_trigger_only(const struct swat3_door *d);
+struct swat3_vec3 swat3_door_offset(const struct swat3_door *d);
+struct swat3_vec3 swat3_door_midpoint(const struct swat3_sim *sim,
+                                      const struct swat3_door *d);
+int swat3_door_sliding_segment_hit(const struct swat3_sim *sim,
+                                   const struct swat3_door *d,
+                                   struct swat3_vec3 a, struct swat3_vec3 b,
+                                   float *out_t, struct swat3_vec3 *out_nrm);
+void swat3_sim_trigger_door_close_target(struct swat3_sim *sim, size_t door_idx);
 
 const char *swat3_cmd_name(enum swat3_elem_cmd c);
 

@@ -923,6 +923,21 @@ void swat3_sa_build_from_scn(struct swat3_sa_world *sa, const struct swat3_scn *
     door_idx++;
   }
 
+  for (uint32_t e = 0; e < scn->nentities && door_idx < SWAT3_SA_MAX_DOORS; e++) {
+    const struct swat3_scn_entity *ent = &scn->entities[e];
+    if (!sa_ieq(swat3_scn_ent_get(ent, "classname"), "SlidingDoor"))
+      continue;
+    if (ent->model_idx < 1 || (uint32_t)ent->model_idx > scn->nsubmodels)
+      continue;
+    sa->door_tracked[door_idx] = 1;
+    sa->door_open[door_idx] = 0.0f;
+    struct swat3_sa_door_panel *panel = &sa->door_panels[door_idx];
+    panel->model = (uint32_t)ent->model_idx - 1;
+    if (scn->submodels)
+      prepare_door_panel(panel, &scn->submodels[panel->model]);
+    door_idx++;
+  }
+
   sa->nscene_doors = door_idx;
 
   /* Link AssociatedCell pairs (open archways). */

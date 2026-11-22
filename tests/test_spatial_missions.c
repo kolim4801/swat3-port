@@ -495,7 +495,8 @@ static int check_mission(struct swat3_sim *sim, const struct swat3_mission_entry
     if (!kind)
       continue;
     authored_cells += strcasecmp(kind, "cell") == 0;
-    if (strcasecmp(kind, "door") == 0 && entity->model_idx > 0 &&
+    if ((strcasecmp(kind, "door") == 0 || strcasecmp(kind, "slidingdoor") == 0) &&
+        entity->model_idx > 0 &&
         (uint32_t)entity->model_idx <= sim->scn.nsubmodels)
       authored_doors++;
   }
@@ -597,9 +598,18 @@ static int check_mission(struct swat3_sim *sim, const struct swat3_mission_entry
   CHECK(probe && check_portal_probe(sim, map, probe) == 0);
 
   if (authored_doors > 64) {
-    CHECK(check_extended_door(sim, map, 64) == 0);
-    if (authored_doors > 96)
-      CHECK(check_extended_door(sim, map, authored_doors - 1) == 0);
+    size_t first_ext = 64;
+    while (first_ext < sim->ndoors && (sim->doors[first_ext].door_flags & SWAT3_DOOR_DELETED))
+      first_ext++;
+    CHECK(first_ext < sim->ndoors);
+    CHECK(check_extended_door(sim, map, first_ext) == 0);
+    if (authored_doors > 96) {
+      size_t last_ext = authored_doors - 1;
+      while (last_ext > first_ext && (sim->doors[last_ext].door_flags & SWAT3_DOOR_DELETED))
+        last_ext--;
+      CHECK(last_ext > first_ext);
+      CHECK(check_extended_door(sim, map, last_ext) == 0);
+    }
     (*extended)++;
   }
   CHECK(check_device_objective(sim, map) == 0);

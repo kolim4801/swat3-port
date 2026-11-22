@@ -907,16 +907,28 @@ static void load_brush_materials(struct swat3_tex_cache *tc, const struct swat3_
 
 struct brush_rotation {
   struct swat3_vec3 hinge;
+  struct swat3_vec3 offset;
   float cosine, sine;
   int active;
+  int has_offset;
 };
 
 static struct brush_rotation brush_rotation(const struct swat3_submodel_xfm *xfm)
 {
   struct brush_rotation rotation = {0};
-  if (xfm && fabsf(xfm->yaw_deg) > 0.05f) {
+  if (!xfm)
+    return rotation;
+  if (fabsf(xfm->yaw_deg) > 0.05f) {
     const float radians = xfm->yaw_deg * (3.14159265f / 180.f);
-    rotation = (struct brush_rotation){xfm->hinge, cosf(radians), sinf(radians), 1};
+    rotation.hinge = xfm->hinge;
+    rotation.cosine = cosf(radians);
+    rotation.sine = sinf(radians);
+    rotation.active = 1;
+  }
+  if (fabsf(xfm->offset.x) > 0.05f || fabsf(xfm->offset.y) > 0.05f ||
+      fabsf(xfm->offset.z) > 0.05f) {
+    rotation.offset = xfm->offset;
+    rotation.has_offset = 1;
   }
   return rotation;
 }
@@ -928,6 +940,11 @@ static struct swat3_vec3 rotate_brush_point(struct swat3_vec3 point,
     const float x = point.x - rotation->hinge.x, z = point.z - rotation->hinge.z;
     point.x = rotation->hinge.x + x * rotation->cosine - z * rotation->sine;
     point.z = rotation->hinge.z + x * rotation->sine + z * rotation->cosine;
+  }
+  if (rotation->has_offset) {
+    point.x += rotation->offset.x;
+    point.y += rotation->offset.y;
+    point.z += rotation->offset.z;
   }
   return point;
 }
@@ -1031,7 +1048,7 @@ static void draw_bsp_polys(struct swat3_canvas *c, const struct swat3_camera_bas
       for (uint16_t k = 0; k < p->num_verts; k++) {
         uint32_t ix = model->indices[p->first_corner + k];
         if (ix >= model->nverts) ix = 0;
-        struct swat3_vec3 v = model->verts[ix];
+        struct swat3_vec3 v = rotate_brush_point(model->verts[ix], &rotation);
         float depth = (v.x - cb->pos.x) * cb->fwd.x +
                       (v.y - cb->pos.y) * cb->fwd.y +
                       (v.z - cb->pos.z) * cb->fwd.z;
@@ -1098,9 +1115,13 @@ static int brush_outside(const struct swat3_scn_submodel *brush,
 {
   if (xf && fabsf(xf->yaw_deg) > 0.05f)
     return 0;
-  const struct swat3_vec3 lower = brush->bmin, upper = brush->bmax;
   if (!brush_has_bounds(brush))
     return 0;
+  struct swat3_vec3 lower = brush->bmin, upper = brush->bmax;
+  if (xf) {
+    lower.x += xf->offset.x; lower.y += xf->offset.y; lower.z += xf->offset.z;
+    upper.x += xf->offset.x; upper.y += xf->offset.y; upper.z += xf->offset.z;
+  }
   const double min_x = (double)lower.x - camera->pos.x;
   const double min_y = (double)lower.y - camera->pos.y;
   const double min_z = (double)lower.z - camera->pos.z;
@@ -1149,7 +1170,8 @@ static int brush_behind_world(const struct swat3_canvas *canvas,
                                const struct swat3_submodel_xfm *xf,
                                const struct depth_tiles *tiles)
 {
-  if (xf && fabsf(xf->yaw_deg) > 0.05f)
+  if (xf && (fabsf(xf->yaw_deg) > 0.05f || fabsf(xf->offset.x) > 0.05f ||
+             fabsf(xf->offset.y) > 0.05f || fabsf(xf->offset.z) > 0.05f))
     return 0;
   if (!brush_has_bounds(brush))
     return 0;
@@ -1237,7 +1259,7 @@ static void draw_brushes(struct opaque_brush_pass *pass, int static_gpu)
     if (materials)
       materials += sm->npolys;
     const struct swat3_submodel_xfm *xf = sub_xfms && s < nsub_xfms ? &sub_xfms[s] : NULL;
-    const int hidden = brush_outside(sm, xf, &cb, planes) ||
+    const int hidden = (xf && xf->hidden) || brush_outside(sm, xf, &cb, planes) ||
                         (brush_tiles.min_z && brush_behind_world(c, &cb, sm, xf, &brush_tiles));
     /* The first pass resolves all materials in file order. Later passes can
      * skip a hidden brush because the texture cache never evicts. */
@@ -1437,7 +1459,10 @@ static int draw_translucent_faces(struct swat3_canvas *canvas, const struct swat
   size_t count = 0;
   for (size_t i = 0; i < cache->count; i++) {
     const struct translucent_face *face = &cache->faces[i];
-    const struct brush_rotation rotation = brush_rotation(face_transform(face, transforms, transform_count));
+    const struct swat3_submodel_xfm *xf = face_transform(face, transforms, transform_count);
+    if (xf && xf->hidden)
+      continue;
+    const struct brush_rotation rotation = brush_rotation(xf);
     const struct swat3_vec3 center = rotate_brush_point(face->center, &rotation);
     const float x = center.x - camera->pos.x, y = center.y - camera->pos.y, z = center.z - camera->pos.z;
     const float depth = x * camera->fwd.x + y * camera->fwd.y + z * camera->fwd.z;

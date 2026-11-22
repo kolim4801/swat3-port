@@ -109,17 +109,26 @@ struct scn_ent_spec {
   struct scn_kv props[16];
 };
 
+struct scn_submodel_spec {
+  float verts[4][3];
+  float nx, ny, nz, dist;
+  const char *tex_name;
+};
+
 /* Builds a minimal NCSM 0x10d SCN with a single BSP leaf floor quad
- * (-300..800 in X/Z at Y=0, leaf cell_idx = leaf_cell_idx) plus entities. */
-static size_t build_test_scn(uint8_t *out, size_t cap, uint16_t leaf_cell_idx,
-                             const struct scn_ent_spec *ents, uint32_t nents)
+ * (-300..800 in X/Z at Y=0, leaf cell_idx = leaf_cell_idx), optional
+ * 232-byte brush submodels, plus entities. */
+static size_t build_test_scn_submodels(uint8_t *out, size_t cap, uint16_t leaf_cell_idx,
+                                       const struct scn_submodel_spec *subs, uint32_t nsub,
+                                       const struct scn_ent_spec *ents, uint32_t nents)
 {
-  if (cap < 4096u || nents == 0)
+  const uint32_t bsp_off = 0x98u;
+  const uint32_t bsp_len = 232u;
+  const uint32_t sub_len = nsub * 232u;
+  if (cap < 4096u + sub_len + (1u + nsub) * 28u || nents == 0)
     return 0;
   memset(out, 0, cap);
 
-  const uint32_t bsp_off = 0x98u;
-  const uint32_t bsp_len = 40u + 72u + 16u + 16u + 48u + 8u + 32u; /* 232 */
   size_t at = bsp_off;
 
   memcpy(out, "NCSM", 4);
@@ -128,7 +137,7 @@ static size_t build_test_scn(uint8_t *out, size_t cap, uint16_t leaf_cell_idx,
   put_le32(out + 0x14, bsp_off);
   put_le32(out + 0x18, bsp_len);
   put_le32(out + 0x1c, bsp_off + bsp_len);
-  put_le32(out + 0x20, 0u);
+  put_le32(out + 0x20, sub_len);
 
   /* World BSP submodel header */
   put_le32(out + at + 0x04, 4u);  /* nverts */
@@ -185,6 +194,57 @@ static size_t build_test_scn(uint8_t *out, size_t cap, uint16_t leaf_cell_idx,
   }
   at += 16u;
 
+  /* Brush submodels (each 232 bytes, matching fmt.c parse_bsp_model) */
+  for (uint32_t s = 0; s < nsub; s++) {
+    const struct scn_submodel_spec *sm = &subs[s];
+    const char *tn = (sm->tex_name && *sm->tex_name) ? sm->tex_name : "wall_test";
+    size_t tnlen = strlen(tn);
+    if (tnlen > 31u) tnlen = 31u;
+    put_le32(out + at + 0x04, 4u);
+    put_le32(out + at + 0x08, 1u);
+    put_le32(out + at + 0x0c, 4u);
+    put_le32(out + at + 0x10, 1u);
+    put_le32(out + at + 0x14, 1u);
+    put_le32(out + at + 0x18, 1u);
+    put_le32(out + at + 0x24, 232u);
+    at += 40u;
+
+    memcpy(out + at, tn, tnlen);
+    put_le32(out + at + 0x34, 0u);
+    put_le16(out + at + 0x38, 0u);
+    put_le16(out + at + 0x3a, 4u);
+    put_le32(out + at + 0x3c, 0u);
+    put_le32(out + at + 0x40, UINT32_MAX);
+    at += 72u;
+
+    put_le16(out + at + 0x00, 0xffffu);
+    put_le16(out + at + 0x04, 1u);
+    put_le16(out + at + 0x06, 0u);
+    put_le16(out + at + 0x08, 0xffffu);
+    put_le16(out + at + 0x0a, leaf_cell_idx);
+    at += 16u;
+
+    put_f32(out + at + 0x00, sm->nx);
+    put_f32(out + at + 0x04, sm->ny);
+    put_f32(out + at + 0x08, sm->nz);
+    put_f32(out + at + 0x0c, sm->dist);
+    at += 16u;
+
+    for (int i = 0; i < 4; i++) {
+      put_f32(out + at + 0, sm->verts[i][0]);
+      put_f32(out + at + 4, sm->verts[i][1]);
+      put_f32(out + at + 8, sm->verts[i][2]);
+      at += 12u;
+    }
+
+    at += 8u;
+    for (uint32_t i = 0; i < 4; i++) {
+      put_le32(out + at, i);
+      at += 4u;
+    }
+    at += 16u;
+  }
+
   /* Entities section */
   put_le32(out + 0x28, (uint32_t)at);
   for (uint32_t e = 0; e < nents; e++) {
@@ -197,9 +257,15 @@ static size_t build_test_scn(uint8_t *out, size_t cap, uint16_t leaf_cell_idx,
       at += put_scn_prop(out + at, ents[e].props[p].k, ents[e].props[p].v);
   }
   put_le32(out + 0x40, (uint32_t)at);
-  /* 1 lightmap poly record (28 zero bytes for world poly 0) */
-  at += 28u;
+  /* Lightmap poly records (28 zero bytes per world + submodel poly) */
+  at += (size_t)(1u + nsub) * 28u;
   return at;
+}
+
+static size_t build_test_scn(uint8_t *out, size_t cap, uint16_t leaf_cell_idx,
+                             const struct scn_ent_spec *ents, uint32_t nents)
+{
+  return build_test_scn_submodels(out, cap, leaf_cell_idx, NULL, 0u, ents, nents);
 }
 
 static uint64_t digest_sim_state(const struct swat3_sim *sim)
@@ -1411,6 +1477,318 @@ static int test_asset_free_spawning_and_specials(void)
   return 0;
 }
 
+static int find_door_by_target(const struct swat3_sim *sim, const char *tn)
+{
+  for (size_t di = 0; di < sim->ndoors; di++) {
+    int ei = sim->door_ent_idx[di];
+    if (ei < 0 || (uint32_t)ei >= sim->scn.nentities)
+      continue;
+    const char *v = swat3_scn_ent_get(&sim->scn.entities[ei], "TargetName");
+    if (v && sp_ieq(v, tn))
+      return (int)di;
+  }
+  return -1;
+}
+
+static int test_shoothouse_synthetic(void)
+{
+  char root[256], d_swat[300], d_dat[320], d_glob[340];
+  snprintf(root, sizeof root, "%s/swat3-sh-XXXXXX", get_tmp_root());
+  CHECK(mkdtemp(root) != NULL);
+  snprintf(d_swat, sizeof d_swat, "%s/swatdata", root);
+  snprintf(d_dat, sizeof d_dat, "%s/data", d_swat);
+  snprintf(d_glob, sizeof d_glob, "%s/global", d_dat);
+  CHECK(mkdir(d_swat, 0700) == 0 && mkdir(d_dat, 0700) == 0 && mkdir(d_glob, 0700) == 0);
+
+  char p_maps[384], p_str[384], p_scn[384];
+  snprintf(p_maps, sizeof p_maps, "%s/maps.dat", d_glob);
+  snprintf(p_str, sizeof p_str, "%s/strings.dat", d_swat);
+  snprintf(p_scn, sizeof p_scn, "%s/missionw.scn", root);
+
+  const char *maps_txt =
+      "Maps\n{\n"
+      "MissionW 0 1 0 missionw.scn 0 0 0 0 ShootHouse Training\n"
+      "}\n"
+      "MapLoadData\n{\n"
+      "MissionW 0 0 0 0 0 0 0\n"
+      "}\n";
+  const char *str_txt =
+      "Strings\n{\n"
+      "W_TRIG_TEST Stealth Hint Text\n"
+      "W_TRIG_DYN Dynamic Hint Text\n"
+      "}\n";
+  CHECK(write_str_excl(p_maps, maps_txt) == 0);
+  CHECK(write_str_excl(p_str, str_txt) == 0);
+
+  struct scn_submodel_spec subs[9] = {
+    /* 1: SlidingDoor X=100, Z=-50..50 */
+    { { {100.f, 0.f, -50.f}, {100.f, 100.f, -50.f}, {100.f, 100.f, 50.f}, {100.f, 0.f, 50.f} },
+      1.f, 0.f, 0.f, 100.f, "wall_test" },
+    /* 2: USE button Trigger X=35..55, Z=-20..20 */
+    { { {35.f, 0.f, -20.f}, {55.f, 0.f, 20.f}, {35.f, 80.f, -20.f}, {55.f, 80.f, 20.f} },
+      1.f, 0.f, 0.f, 35.f, "trigger" },
+    /* 3: Loser Door d_lose at X=250, Z=-180..-130 */
+    { { {250.f, 0.f, -180.f}, {250.f, 90.f, -180.f}, {250.f, 90.f, -130.f}, {250.f, 0.f, -130.f} },
+      1.f, 0.f, 0.f, 250.f, "wall_test" },
+    /* 4: Loser func_solidref f_lose at X=260, Z=-180..-130 */
+    { { {260.f, 0.f, -180.f}, {260.f, 90.f, -180.f}, {260.f, 90.f, -130.f}, {260.f, 0.f, -130.f} },
+      1.f, 0.f, 0.f, 260.f, "wall_test" },
+    /* 5: Hostile popup target e1 at X=160, Z=-20..20 */
+    { { {160.f, 0.f, -20.f}, {160.f, 90.f, -20.f}, {160.f, 90.f, 20.f}, {160.f, 0.f, 20.f} },
+      1.f, 0.f, 0.f, 160.f, "sh_target_bad" },
+    /* 6: Shot Trigger enclosing e1 X=156..164, Z=-22..22 */
+    { { {156.f, 0.f, -22.f}, {164.f, 0.f, 22.f}, {156.f, 90.f, -22.f}, {164.f, 90.f, 22.f} },
+      1.f, 0.f, 0.f, 156.f, "trigger" },
+    /* 7: Friendly no-shoot target n1 at X=160, Z=30..70 */
+    { { {160.f, 0.f, 30.f}, {160.f, 90.f, 30.f}, {160.f, 90.f, 70.f}, {160.f, 0.f, 70.f} },
+      1.f, 0.f, 0.f, 160.f, "sh_target_good" },
+    /* 8: TutorialMsg touch trigger X=190..230, Z=-20..20 */
+    { { {190.f, 0.f, -20.f}, {230.f, 0.f, 20.f}, {190.f, 80.f, -20.f}, {230.f, 80.f, 20.f} },
+      1.f, 0.f, 0.f, 190.f, "trigger" },
+    /* 9: Exit trigger X=270..310, Z=-20..20 */
+    { { {270.f, 0.f, -20.f}, {310.f, 0.f, 20.f}, {270.f, 80.f, -20.f}, {310.f, 80.f, 20.f} },
+      1.f, 0.f, 0.f, 270.f, "trigger" }
+  };
+  struct scn_ent_spec ents[] = {
+    { 0, 1, { {"classname", "worldspawn"} } },
+    { -1, 5, { {"classname", "swt_start"}, {"Origin", "10 0 0"}, {"angle", "0"}, {"EntryPort", "0"}, {"Position", "0"} } },
+    { 1, 6, { {"classname", "SlidingDoor"}, {"TargetName", "slide1"}, {"Origin", "100 0 0"},
+              {"Origin2", "100 0 200"}, {"CloseSpeed", "300"}, {"spawnflags", "64"} } },
+    { 2, 3, { {"classname", "Trigger"}, {"spawnflags", "16"}, {"Target", "slide1=open"} } },
+    { 3, 5, { {"classname", "Door"}, {"TargetName", "d_lose"}, {"Origin", "250 0 -180"},
+              {"Origin2", "250 0 -130"}, {"MaxAngle", "90"} } },
+    { 4, 2, { {"classname", "func_solidref"}, {"TargetName", "f_lose"} } },
+    { 5, 7, { {"classname", "Door"}, {"TargetName", "e1"}, {"SoundType", "target"},
+              {"Origin", "160 0 0"}, {"Origin2", "160 0 1"}, {"MaxAngle", "90"},
+              {"CloseSpeed", "360"} } },
+    { 6, 3, { {"classname", "Trigger"}, {"spawnflags", "72"}, {"Target", "e1=open"} } },
+    { 7, 7, { {"classname", "Door"}, {"TargetName", "n1"}, {"SoundType", "target"},
+              {"Origin", "160 0 50"}, {"Origin2", "160 0 51"}, {"MaxAngle", "90"},
+              {"CloseSpeed", "360"} } },
+    { 8, 4, { {"classname", "Trigger"}, {"spawnflags", "1"},
+              {"TutorialMsg", "W_TRIG_TEST"}, {"TutorialMsgDynamic", "W_TRIG_DYN"} } },
+    { 9, 2, { {"classname", "Trigger"}, {"spawnflags", "2064"} } },
+    { -1, 5, { {"classname", "Trigger_Random"}, {"State", "1"}, {"TriggerDelay", "0"},
+               {"Group", "grp_a"}, {"Target", "d_lose=delete,f_lose=delete"} } }
+  };
+  uint8_t *scn_buf = calloc(1, 65536u);
+  CHECK(scn_buf != NULL);
+  size_t scn_len = build_test_scn_submodels(scn_buf, 65536u, 0xffffu,
+                                            subs, 9u, ents,
+                                            (uint32_t)(sizeof ents / sizeof ents[0]));
+  CHECK(scn_len > 0 && write_bytes_excl(p_scn, scn_buf, scn_len) == 0);
+  free(scn_buf);
+
+  struct swat3_vfs *v = swat3_vfs_create();
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  struct swat3_sim *sim2 = calloc(1, sizeof *sim2);
+  struct swat3_sim_snapshot *snap = calloc(1, sizeof *snap);
+  CHECK(v && sim && sim2 && snap && swat3_vfs_mount_dir(v, root) == 0);
+  CHECK(swat3_sim_init(sim, v) == 0 && swat3_sim_init(sim2, v) == 0);
+  CHECK(swat3_sim_load_mission_ex(sim, "MissionW", 0, 42u) == 0);
+
+  /* Startup Trigger_Random deleted Door d_lose and func_solidref f_lose */
+  int slide_idx = find_door_by_target(sim, "slide1");
+  int dlose_idx = find_door_by_target(sim, "d_lose");
+  int e1_idx = find_door_by_target(sim, "e1");
+  int n1_idx = find_door_by_target(sim, "n1");
+  CHECK(slide_idx >= 0 && dlose_idx >= 0 && e1_idx >= 0 && n1_idx >= 0);
+  CHECK(swat3_door_is_deleted(&sim->doors[dlose_idx]));
+  CHECK(sim->sub_xfms[2].hidden == 1u && sim->sub_xfms[3].hidden == 1u);
+
+  /* Snapshot preserves hidden func_solidref on both fresh import and same_map fast path */
+  swat3_sim_export_snapshot(sim, snap);
+  sim->sub_xfms[3].hidden = 0u;
+  CHECK(swat3_sim_import_snapshot(sim, snap) == 0 && sim->sub_xfms[3].hidden == 1u);
+  CHECK(swat3_sim_import_snapshot(sim2, snap) == 0 && sim2->sub_xfms[3].hidden == 1u);
+  CHECK(digest_sim_state(sim) == digest_sim_state(sim2));
+
+  /* SlidingDoor (spawnflags=64) refuses manual USE, blocks walk, then opens via Trigger USE */
+  sim->player.pos = (struct swat3_vec3){ 85.f, 0.f, 0.f };
+  sim->player.yaw_rad = 0.0f;
+  swat3_sim_use_interact(sim);
+  CHECK(sim->doors[slide_idx].target_deg == 0.0f);
+  CHECK(swat3_sim_walk(sim, &(struct swat3_vec3){ 96.f, 0.f, 0.f }, 12.f, 0.f) == 0);
+
+  sim->player.pos = (struct swat3_vec3){ 10.f, 0.f, 0.f };
+  swat3_sim_step(sim, &(struct swat3_input_state){ .actions = SWAT3_ACTION_BIT(SWAT3_ACTION_USE) });
+  CHECK(sim->doors[slide_idx].target_deg > 50.0f);
+  for (int t = 0; t < 30; t++)
+    swat3_sim_step(sim, &(struct swat3_input_state){0});
+  CHECK(sim->sub_xfms[0].offset.z > 150.f);
+  struct swat3_vec3 pass_pos = { 96.f, 0.f, 0.f };
+  CHECK(swat3_sim_walk(sim, &pass_pos, 12.f, 0.f) != 0 && pass_pos.x > 102.f);
+
+  /* Hostile popup target e1: shot sets targets_hit==1 and spawnflags=72 opens e1 */
+  sim->player.pos = (struct swat3_vec3){ 110.f, 0.f, 0.f };
+  sim->player.yaw_rad = 0.0f;
+  sim->player.pitch_rad = 0.0f;
+  sim->player.kit.fire_cooldown = 0;
+  swat3_sim_step(sim, &(struct swat3_input_state){ .actions = SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE) });
+  CHECK(sim->targets_hit == 1u && sim->noshoots_hit == 0u && sim->score.roe_penalties == 0);
+  CHECK(sim->doors[e1_idx].target_deg > 45.0f);
+
+  /* Friendly no-shoot target n1: shot sets noshoots_hit==1 & +25 RoE once */
+  sim->player.pos = (struct swat3_vec3){ 110.f, 0.f, 50.f };
+  for (int s = 0; s < 2; s++) {
+    for (int w = 0; w < 6; w++)
+      swat3_sim_step(sim, &(struct swat3_input_state){0});
+    swat3_sim_step(sim, &(struct swat3_input_state){ .actions = SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE) });
+  }
+  CHECK(sim->noshoots_hit == 1u && sim->score.roe_penalties == 25);
+
+  /* TutorialMsg / TutorialMsgDynamic switch between Stealth and Dynamic & render in IN_GAME */
+  sim->roe_mode = SWAT3_ROE_STEALTH;
+  sim->player.pos = (struct swat3_vec3){ 210.f, 0.f, 0.f };
+  swat3_sim_step(sim, &(struct swat3_input_state){0});
+  CHECK(strcmp(sim->tutorial_text, "Stealth Hint Text") == 0);
+
+  sim->player.pos = (struct swat3_vec3){ 110.f, 0.f, 0.f };
+  swat3_sim_step(sim, &(struct swat3_input_state){ .actions = SWAT3_ACT_EXT_ROE });
+  CHECK(sim->roe_mode == SWAT3_ROE_DYNAMIC);
+  sim->player.pos = (struct swat3_vec3){ 210.f, 0.f, 0.f };
+  swat3_sim_step(sim, &(struct swat3_input_state){0});
+  CHECK(strcmp(sim->tutorial_text, "Dynamic Hint Text") == 0);
+
+  /* Exit trigger completes MissionW -> DEBRIEF -> MISSION_SELECT + replay determinism */
+  struct swat3_ui ui;
+  swat3_ui_init(&ui);
+  ui.screen = SWAT3_UI_IN_GAME;
+  struct swat3_canvas cv;
+  struct swat3_tex_cache tc;
+  CHECK(swat3_canvas_init(&cv, 640, 480) == 0);
+  swat3_tex_cache_init(&tc, v);
+  swat3_ui_render(&ui, sim, NULL, &cv, &tc);
+
+  sim->player.pos = (struct swat3_vec3){ 260.f, 0.f, 0.f };
+  sim->player.yaw_rad = 0.0f;
+  swat3_sim_step(sim, &(struct swat3_input_state){ .actions = SWAT3_ACTION_BIT(SWAT3_ACTION_USE) });
+  CHECK(sim->exit_triggered == 1u && sim->score.mission_complete == 1 &&
+        sim->score.mission_failed == 0);
+
+  swat3_sim_export_snapshot(sim, snap);
+  CHECK(swat3_sim_import_snapshot(sim2, snap) == 0);
+  CHECK(digest_sim_state(sim) == digest_sim_state(sim2));
+
+  swat3_ui_show_debrief(&ui, sim);
+  CHECK(ui.screen == SWAT3_UI_DEBRIEF);
+  swat3_ui_render(&ui, sim, NULL, &cv, &tc);
+  ui.selected_idx = 0;
+  (void)swat3_ui_key_nav(&ui, sim, NULL, SDL_SCANCODE_RETURN);
+  CHECK(ui.screen == SWAT3_UI_MISSION_SELECT);
+
+  swat3_tex_cache_free(&tc);
+  swat3_canvas_free(&cv);
+  free(snap);
+  swat3_sim_shutdown(sim);
+  swat3_sim_shutdown(sim2);
+  free(sim);
+  free(sim2);
+  swat3_vfs_destroy(v);
+  unlink(p_maps); unlink(p_str); unlink(p_scn);
+  rmdir(d_glob); rmdir(d_dat); rmdir(d_swat); rmdir(root);
+  return 0;
+}
+
+static int test_trigger_cause_and_sched_synthetic(void)
+{
+  char root[256], d_swat[300], d_dat[320], d_glob[340];
+  snprintf(root, sizeof root, "%s/swat3-tr-XXXXXX", get_tmp_root());
+  CHECK(mkdtemp(root) != NULL);
+  snprintf(d_swat, sizeof d_swat, "%s/swatdata", root);
+  snprintf(d_dat, sizeof d_dat, "%s/data", d_swat);
+  snprintf(d_glob, sizeof d_glob, "%s/global", d_dat);
+  CHECK(mkdir(d_swat, 0700) == 0 && mkdir(d_dat, 0700) == 0 && mkdir(d_glob, 0700) == 0);
+
+  char p_maps[384], p_scn[384];
+  snprintf(p_maps, sizeof p_maps, "%s/maps.dat", d_glob);
+  snprintf(p_scn, sizeof p_scn, "%s/missiontr.scn", root);
+  CHECK(write_str_excl(p_maps,
+        "Maps\n{\nMissionTR 0 1 0 missiontr.scn 0 0 0 0 TrigTest TrigTest\n}\n"
+        "MapLoadData\n{\nMissionTR 0 0 0 0 0 0 0\n}\n") == 0);
+
+  /* 4 doors: d_wrong, d_right, d_r0, d_r100 */
+  struct scn_submodel_spec subs[4];
+  for (int i = 0; i < 4; i++) {
+    float x = 120.f + (float)i * 40.f;
+    subs[i] = (struct scn_submodel_spec){
+      { {x, 0.f, -20.f}, {x, 90.f, -20.f}, {x, 90.f, 20.f}, {x, 0.f, 20.f} },
+      1.f, 0.f, 0.f, x, "wall_test"
+    };
+  }
+  struct scn_ent_spec ents[42];
+  size_t ne = 0;
+  ents[ne++] = (struct scn_ent_spec){ 0, 1, { {"classname", "worldspawn"} } };
+  ents[ne++] = (struct scn_ent_spec){ -1, 4, { {"classname", "swt_start"}, {"Origin", "0 0 0"}, {"EntryPort", "0"}, {"Position", "0"} } };
+  ents[ne++] = (struct scn_ent_spec){ 1, 5, { {"classname", "Door"}, {"TargetName", "d_wrong"}, {"Origin", "120 0 -20"}, {"Origin2", "120 0 20"}, {"MaxAngle", "90"} } };
+  ents[ne++] = (struct scn_ent_spec){ 2, 5, { {"classname", "Door"}, {"TargetName", "d_right"}, {"Origin", "160 0 -20"}, {"Origin2", "160 0 20"}, {"MaxAngle", "90"} } };
+  ents[ne++] = (struct scn_ent_spec){ 3, 5, { {"classname", "Door"}, {"TargetName", "d_r0"}, {"Origin", "200 0 -20"}, {"Origin2", "200 0 20"}, {"MaxAngle", "90"} } };
+  ents[ne++] = (struct scn_ent_spec){ 4, 5, { {"classname", "Door"}, {"TargetName", "d_r100"}, {"Origin", "240 0 -20"}, {"Origin2", "240 0 20"}, {"MaxAngle", "90"} } };
+  ents[ne++] = (struct scn_ent_spec){ -1, 7, {
+    {"classname", "Trigger_Device"}, {"TargetName", "dev_del"}, {"spawnflags", "32"},
+    {"TriggerDelay", "0.2"}, {"ResetDelay", "-1"}, {"Target", "d_wrong=open"}, {"Target2", "d_right=open"}
+  } };
+  ents[ne++] = (struct scn_ent_spec){ -1, 7, {
+    {"classname", "Trigger_Random"}, {"TargetName", "rnd0"}, {"State", "0"},
+    {"ResetDelay", "-1"}, {"Chance", "0"}, {"Target", "d_wrong=open"}, {"Target2", "d_r0=open"}
+  } };
+  ents[ne++] = (struct scn_ent_spec){ -1, 7, {
+    {"classname", "Trigger_Random"}, {"TargetName", "rnd100"}, {"State", "0"},
+    {"ResetDelay", "-1"}, {"Chance", "100"}, {"Target", "d_r100=open"}, {"Target2", "d_wrong=open"}
+  } };
+  static char sat_names[30][12];
+  for (int s = 0; s < 30; s++) {
+    snprintf(sat_names[s], sizeof sat_names[s], "sat_%d", s);
+    ents[ne++] = (struct scn_ent_spec){ -1, 5, {
+      {"classname", "Info_Trigger"}, {"TargetName", sat_names[s]},
+      {"TriggerDelay", "0.2"}, {"ResetDelay", "0.2"}, {"Target", "d_right=open"}
+    } };
+  }
+  uint8_t *scn_buf = calloc(1, 65536u);
+  CHECK(scn_buf != NULL);
+  size_t scn_len = build_test_scn_submodels(scn_buf, 65536u, 0xffffu, subs, 4u, ents, (uint32_t)ne);
+  CHECK(scn_len > 0 && write_bytes_excl(p_scn, scn_buf, scn_len) == 0);
+  free(scn_buf);
+
+  struct swat3_vfs *v = swat3_vfs_create();
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(v && sim && swat3_vfs_mount_dir(v, root) == 0 && swat3_sim_init(sim, v) == 0);
+  CHECK(swat3_sim_load_mission_ex(sim, "MissionTR", 0, 1u) == 0);
+
+  uint32_t dev_ent = 6u;
+  swat3_sim_notify_trigger_entity(sim, dev_ent, 32u);
+  for (int t = 0; t < 8; t++)
+    swat3_sim_step(sim, &(struct swat3_input_state){0});
+  int w_idx = find_door_by_target(sim, "d_wrong");
+  int r_idx = find_door_by_target(sim, "d_right");
+  int r0_idx = find_door_by_target(sim, "d_r0");
+  int r100_idx = find_door_by_target(sim, "d_r100");
+  CHECK(w_idx >= 0 && r_idx >= 0 && r0_idx >= 0 && r100_idx >= 0);
+  CHECK(sim->doors[w_idx].target_deg == 0.0f && sim->doors[r_idx].target_deg > 50.0f);
+
+  swat3_sim_notify_trigger_entity(sim, 7u, 0u);
+  swat3_sim_notify_trigger_entity(sim, 8u, 0u);
+  CHECK(sim->doors[w_idx].target_deg == 0.0f);
+  CHECK(sim->doors[r0_idx].target_deg > 50.0f && sim->doors[r100_idx].target_deg > 50.0f);
+
+  /* Saturate scheduler (>24 simultaneous triggers): no entry stays stuck in pending(1)/cooldown(2) */
+  for (uint32_t ei = 9u; ei < 39u; ei++)
+    swat3_sim_notify_trigger_entity(sim, ei, 0u);
+  for (int t = 0; t < 20; t++)
+    swat3_sim_step(sim, &(struct swat3_input_state){0});
+  for (size_t ti = 0; ti < sim->nsim_triggers; ti++) {
+    uint8_t st = sim->trig_state[ti] & SWAT3_TRIG_STATE_MASK;
+    CHECK(st == 0u || st == 3u);
+  }
+
+  swat3_sim_shutdown(sim);
+  free(sim);
+  swat3_vfs_destroy(v);
+  unlink(p_maps); unlink(p_scn);
+  rmdir(d_glob); rmdir(d_dat); rmdir(d_swat); rmdir(root);
+  return 0;
+}
+
 /* 2. Full 28-map / 8-scenario GOTY corpus tests (--owner) */
 static int test_owner_corpus(const char *gd)
 {
@@ -1474,10 +1852,98 @@ static int test_owner_corpus(const char *gd)
     CHECK(saw_win70);
   }
 
-  /* 3. MissionW has 0 contacts (no invented SA-cell spawns) */
-  CHECK(swat3_sim_load_mission_ex(sim, "MissionW", 0, 111u) == 0);
-  CHECK(sim->nnpcs == 4 && sim->score.suspects_total == 0 &&
-        sim->score.hostages_total == 0 && sim->score.civilians_total == 0);
+  /* 3. MissionW has 0 contacts, 3 working entrypoints, SlidingDoor, targets & Exit */
+  {
+    struct swat3_vec3 w_pos[3];
+    for (int ep = 0; ep < 3; ep++) {
+      CHECK(swat3_sim_load_mission_ex(sim, "MissionW", ep, 111u) == 0);
+      w_pos[ep] = sim->player.pos;
+      CHECK(sim->nnpcs == 4 && sim->score.suspects_total == 0 &&
+            sim->score.hostages_total == 0 && sim->score.civilians_total == 0);
+      CHECK(!sim->score.mission_complete);
+      CHECK(swat3_sim_empty_training_complete(sim) == 1);
+      for (int prev = 0; prev < ep; prev++)
+        CHECK(hypotf(w_pos[ep].x - w_pos[prev].x, w_pos[ep].z - w_pos[prev].z) > 50.f);
+    }
+    /* Entrypoint 1 and Entrypoint 2 keep ALL 5 officers at that entrypoint */
+    CHECK(swat3_sim_load_mission_ex(sim, "MissionW", 1, 111u) == 0);
+    CHECK(sim->player.pos.y > 200.f);
+    for (size_t i = 0; i < sim->nnpcs; i++)
+      CHECK(sim->npcs[i].role == SWAT3_ROLE_OFFICER && sim->npcs[i].pos.y > 200.f);
+
+    CHECK(swat3_sim_load_mission_ex(sim, "MissionW", 2, 111u) == 0);
+    CHECK(sim->player.pos.x > 1350.f && sim->player.pos.y < -150.f);
+    for (size_t i = 0; i < sim->nnpcs; i++)
+      CHECK(sim->npcs[i].role == SWAT3_ROLE_OFFICER &&
+            sim->npcs[i].pos.x > 1350.f && sim->npcs[i].pos.y < -150.f);
+
+    /* Verify SlidingDoor, shoot/no-shoot targets & startup random deletes */
+    int saw_slide = 0, saw_target = 0, saw_noshot = 0, saw_deleted = 0;
+    for (size_t di = 0; di < sim->ndoors; di++) {
+      const struct swat3_door *d = &sim->doors[di];
+      if (d->door_flags & SWAT3_DOOR_SLIDING) saw_slide = 1;
+      if (d->door_flags & SWAT3_DOOR_TARGET) saw_target = 1;
+      if (d->door_flags & SWAT3_DOOR_NOSHOOT) saw_noshot = 1;
+      if (d->door_flags & SWAT3_DOOR_DELETED) saw_deleted = 1;
+    }
+    CHECK(saw_slide && saw_target && saw_noshot && saw_deleted);
+
+    /* Verify TutorialMsg resolves from GOTY strings.dat on player trigger touch */
+    int tut_tested = 0;
+    for (size_t ti = 0; ti < sim->nsim_triggers; ti++) {
+      const struct swat3_sim_trigger_def *t = &sim->sim_triggers[ti];
+      const struct swat3_scn_entity *e = &sim->scn.entities[t->entity];
+      const char *tmsg = swat3_scn_ent_get(e, "TutorialMsg");
+      if ((sim->trig_state[ti] & SWAT3_TRIG_STATE_MASK) == 0u &&
+          (t->spawnflags & 1u) && t->delay_ticks == 0u &&
+          tmsg && *tmsg && e->model_idx > 0 &&
+          (uint32_t)e->model_idx <= sim->scn.nsubmodels) {
+        const struct swat3_scn_submodel *m = &sim->scn.submodels[e->model_idx - 1];
+        sim->player.pos.x = 0.5f * (m->bmin.x + m->bmax.x);
+        sim->player.pos.y = m->bmin.y;
+        sim->player.pos.z = 0.5f * (m->bmin.z + m->bmax.z);
+        swat3_sim_step(sim, &(struct swat3_input_state){0});
+        if (sim->tutorial_text[0] != '\0') {
+          CHECK(strcmp(sim->tutorial_text, sim->tutorial_key) != 0);
+          tut_tested = 1;
+          break;
+        }
+      }
+    }
+    CHECK(tut_tested);
+
+    /* Verify Exit trigger (spawnflags & 2064) USE completes MissionW -> Debrief */
+    int exit_tested = 0;
+    for (size_t ti = 0; ti < sim->nsim_triggers; ti++) {
+      const struct swat3_sim_trigger_def *t = &sim->sim_triggers[ti];
+      const struct swat3_scn_entity *e = &sim->scn.entities[t->entity];
+      if ((t->spawnflags & 2048u) && (t->spawnflags & 16u) &&
+          e->model_idx > 0 && (uint32_t)e->model_idx <= sim->scn.nsubmodels) {
+        const struct swat3_scn_submodel *m = &sim->scn.submodels[e->model_idx - 1];
+        float cx = 0.5f * (m->bmin.x + m->bmax.x);
+        float cy = 0.5f * (m->bmin.y + m->bmax.y);
+        float cz = 0.5f * (m->bmin.z + m->bmax.z);
+        sim->player.pos = (struct swat3_vec3){ cx, cy - 60.f, cz };
+        sim->player.yaw_rad = 0.0f;
+        sim->player.pitch_rad = 0.0f;
+        sim->trig_state[ti] &= (uint8_t)~SWAT3_TRIG_STATE_MASK;
+        swat3_sim_step(sim, &(struct swat3_input_state){
+          .actions = SWAT3_ACTION_BIT(SWAT3_ACTION_USE)
+        });
+        exit_tested = 1;
+        break;
+      }
+    }
+    CHECK(exit_tested && sim->exit_triggered == 1 && sim->score.mission_complete == 1);
+    struct swat3_ui wui;
+    swat3_ui_init(&wui);
+    wui.screen = SWAT3_UI_IN_GAME;
+    swat3_ui_show_debrief(&wui, sim);
+    CHECK(wui.screen == SWAT3_UI_DEBRIEF);
+    wui.selected_idx = 0;
+    (void)swat3_ui_key_nav(&wui, sim, NULL, SDL_SCANCODE_RETURN);
+    CHECK(wui.screen == SWAT3_UI_MISSION_SELECT);
+  }
 
   /* 4. MissionY spawns all 58 unique TargetName groups cleanly (nnpcs == 62) & varies with seed */
   CHECK(swat3_sim_load_mission_ex(sim, "MissionY", 0, 1001u) == 0);
@@ -1595,5 +2061,7 @@ int main(int argc, char **argv)
     return test_owner_corpus(gd);
   }
   CHECK(test_asset_free_spawning_and_specials() == 0);
+  CHECK(test_shoothouse_synthetic() == 0);
+  CHECK(test_trigger_cause_and_sched_synthetic() == 0);
   return 0;
 }

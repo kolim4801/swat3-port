@@ -2881,6 +2881,7 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
   const int objective_rows = (sim->device_objective_required > 0) +
                              (sim->narrest_objectives > 0) +
                              (sim->nrescue_objectives > 0) +
+                             ((sim->targets_hit > 0 || sim->noshoots_hit > 0) ? 1 : 0) +
                              (downed_npc != NULL);
   const int status_height = (64 + 12 * objective_rows) * sc;
   swat3_canvas_fill_rect(c, pad, pad, 316 * sc, status_height, 0x081322c8u);
@@ -2927,6 +2928,13 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
     swat3_canvas_draw_text(c, pad + 6 * sc, objective_y, sc, color, hdr);
     objective_y += 12 * sc;
   }
+  if (sim->targets_hit || sim->noshoots_hit) {
+    snprintf(hdr, sizeof hdr, "TARGETS HIT %u   NO-SHOOT %u",
+             (unsigned)sim->targets_hit, (unsigned)sim->noshoots_hit);
+    const uint32_t color = sim->noshoots_hit ? 0xff6b6bffu : 0x6fcf97ffu;
+    swat3_canvas_draw_text(c, pad + 6 * sc, objective_y, sc, color, hdr);
+    objective_y += 12 * sc;
+  }
   if (downed_npc) {
     swat3_objectives_format_rescue_officer(sim, downed_npc->name, hdr, sizeof hdr);
     draw_text_clipped(c, pad + 6 * sc, objective_y, sc, 0xff9f43ffu,
@@ -2951,6 +2959,18 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
           ry += 14 * sc;
         }
       }
+    }
+  }
+  if (!asset_hud && sim->tutorial_text[0]) {
+    const int have_right = (rx0 > pad + 320 * sc);
+    const int tw = have_right ? rw : (((int)c->w - pad * 2 >= 320 * sc) ? 316 * sc : ((int)c->w - pad * 2));
+    const int tx = have_right ? rx0 : pad;
+    const int ty = have_right ? (pad + 62 * sc) : (pad + status_height + 6 * sc);
+    if ((have_right || !ui->cmd_menu_open) && tw >= 120 && ty + 68 * sc < (int)c->h - 54 * sc) {
+      swat3_canvas_fill_rect(c, tx, ty, tw, 64 * sc, 0x081322d8u);
+      swat3_canvas_stroke_rect(c, tx, ty, tw, 64 * sc, 0xf2c94cffu);
+      draw_wrapped_text(c, tx + 6 * sc, ty + 6 * sc, tw - 12 * sc, sc, 0xf2e8cfffu,
+                        sim->tutorial_text, 0, 5);
     }
   }
 
@@ -3867,6 +3887,13 @@ void swat3_ui_render_world(struct swat3_ui *ui, const struct swat3_sim *sim,
         draw_text_clipped(c, pad + 16, ly, 1,
                           sim->score.officers_down ? 0xff6b6bffu : 0xf2c94cffu,
                           (int)c->w - pad * 2 - 32, ln);
+        ly += 18;
+      }
+      if (sim->targets_hit || sim->noshoots_hit) {
+        snprintf(ln, sizeof ln, "Shoot-House Targets Hit     : %u   No-Shoot Hits: %u",
+                 (unsigned)sim->targets_hit, (unsigned)sim->noshoots_hit);
+        swat3_canvas_draw_text(c, pad + 16, ly, 1,
+                               sim->noshoots_hit ? 0xff6b6bffu : 0x6fcf97ffu, ln);
         ly += 18;
       }
       snprintf(ln, sizeof ln, "Rules of Engagement Penalty : -%d pts",

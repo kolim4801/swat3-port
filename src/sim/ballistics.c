@@ -1454,10 +1454,11 @@ static struct seg_hit trace_segment(const struct swat3_sim *sim, int shooter_npc
         (ignore_kind[1] == SEG_DOOR && (int)di == ignore_idx[1]))
       continue;
     const struct swat3_door *d = &sim->doors[di];
+    if (swat3_door_is_deleted(d)) continue;
     if (d->breached && fabsf(d->target_deg) > 25.f) continue;
     float vx0 = d->latch.x - d->hinge.x;
     float vz0 = d->latch.z - d->hinge.z;
-    if (vx0 * vx0 + vz0 * vz0 > 1.0f) {
+    if (!(d->door_flags & SWAT3_DOOR_SLIDING) && vx0 * vx0 + vz0 * vz0 > 1.0f) {
       float rad = d->open_deg * (3.14159265f / 180.0f);
       float ca = cosf(rad), sa_a = sinf(rad);
       float vx = vx0 * ca - vz0 * sa_a;
@@ -1485,11 +1486,14 @@ static struct seg_hit trace_segment(const struct swat3_sim *sim, int shooter_npc
         }
       }
     }
-    if (sim->loaded == 1 && sim->scn.submodels && fabsf(d->open_deg) < 1.0f &&
+    if (sim->loaded == 1 && sim->scn.submodels &&
+        ((d->door_flags & SWAT3_DOOR_SLIDING) || fabsf(d->open_deg) < 1.0f) &&
         d->submodel_idx >= 0 && (uint32_t)d->submodel_idx < sim->scn.nsubmodels) {
       const struct swat3_scn_submodel *sm = &sim->scn.submodels[d->submodel_idx];
       if (!sm->polys || !sm->planes || !sm->verts || !sm->indices)
         continue;
+      struct swat3_vec3 ofs = swat3_door_offset(d);
+      struct swat3_vec3 rel_eye = { eye.x - ofs.x, eye.y - ofs.y, eye.z - ofs.z };
       for (uint32_t i = 0; i < sm->npolys; i++) {
         const struct swat3_scn_poly *p = &sm->polys[i];
         if (p->num_verts < 3 || p->plane_idx >= sm->nplanes || b_nonblocking_poly(p, 1))
@@ -1497,16 +1501,18 @@ static struct seg_hit trace_segment(const struct swat3_sim *sim, int shooter_npc
         const struct swat3_plane *pl = &sm->planes[p->plane_idx];
         float denom = pl->nx * dir.x + pl->ny * dir.y + pl->nz * dir.z;
         if (fabsf(denom) < 1e-4f) continue;
-        float num = pl->dist - (pl->nx * eye.x + pl->ny * eye.y + pl->nz * eye.z);
+        float num = pl->dist - (pl->nx * rel_eye.x + pl->ny * rel_eye.y + pl->nz * rel_eye.z);
         float t = num / denom;
         if (t <= min_dist || t >= best.dist) continue;
-        struct swat3_vec3 hp = { eye.x + dir.x * t, eye.y + dir.y * t, eye.z + dir.z * t };
+        struct swat3_vec3 hp = {
+          rel_eye.x + dir.x * t, rel_eye.y + dir.y * t, rel_eye.z + dir.z * t
+        };
         if (point_in_poly3d(hp, pl, p, sm->verts, sm->nverts,
                             sm->indices, sm->ncorners, 0.25f)) {
           best.kind = SEG_DOOR;
           best.dist = t;
           best.idx = (int)di;
-          best.pos = hp;
+          best.pos = (struct swat3_vec3){ hp.x + ofs.x, hp.y + ofs.y, hp.z + ofs.z };
           float sgn = denom < 0.f ? 1.f : -1.f;
           best.normal = (struct swat3_vec3){ pl->nx * sgn, pl->ny * sgn, pl->nz * sgn };
           best.mat = (enum swat3_mat_class)d->material;
@@ -1693,7 +1699,21 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
         struct swat3_door *d = &sim->doors[hit.idx];
         swat3_ballistics_push_decal(sim, ammo->mat[hit.mat].entry_decal,
                                     hit.mat, 0, hit.pos, hit.normal);
-        if (!d->breached && fabsf(d->open_deg) < 20.0f &&
+        if ((d->door_flags & SWAT3_DOOR_TARGET) && !(d->door_flags & SWAT3_DOOR_SCORED)) {
+          d->door_flags |= SWAT3_DOOR_SCORED;
+          if (d->door_flags & SWAT3_DOOR_NOSHOOT) {
+            if (sim->noshoots_hit < UINT8_MAX)
+              sim->noshoots_hit++;
+            sim->score.roe_penalties += 25;
+            if (shooter_npc_idx < 0)
+              swat3_sim_push_radio(sim, "TOC: Cease fire! No-shoot target hit!");
+          } else if (sim->targets_hit < UINT8_MAX) {
+            sim->targets_hit++;
+          }
+        }
+        if (!d->breached && !swat3_door_is_trigger_only(d) &&
+            !(d->door_flags & SWAT3_DOOR_SLIDING) &&
+            fabsf(d->open_deg) < 20.0f &&
             (ammo->breaching || (gun && gun->gun_class == SWAT3_GUN_LOOSE_ROUNDS)) &&
             total_d <= sim->ballistics.cfg.max_door_breach_dist) {
           breach_door_idx = hit.idx;

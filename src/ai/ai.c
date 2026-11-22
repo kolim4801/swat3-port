@@ -188,6 +188,13 @@ static int ai_door_los(const struct swat3_sim *sim, struct swat3_vec3 a,
     if ((int)di == ignore_door)
       continue;
     const struct swat3_door *d = &sim->doors[di];
+    if (swat3_door_is_deleted(d))
+      continue;
+    if (d->door_flags & SWAT3_DOOR_SLIDING) {
+      if (swat3_door_sliding_segment_hit(sim, d, a, b, NULL, NULL))
+        return 0;
+      continue;
+    }
     if (d->breached && fabsf(d->target_deg) > 25.f)
       continue;
     float rad = d->open_deg * (3.14159265f / 180.0f);
@@ -543,15 +550,11 @@ void swat3_ai_step(struct swat3_sim *sim)
       struct swat3_vec3 o_eye_d = { off->pos.x, off->pos.y + 58.f, off->pos.z };
       for (size_t di = 0; di < sim->ndoors; di++) {
         struct swat3_door *d_door = &sim->doors[di];
-        if (d_door->locked) {
+        if (d_door->locked || swat3_door_is_trigger_only(d_door)) {
           d_door->bang_pending = 0;
           continue;
         }
-        struct swat3_vec3 dmid = {
-          0.5f * (d_door->hinge.x + d_door->latch.x),
-          d_door->hinge.y,
-          0.5f * (d_door->hinge.z + d_door->latch.z)
-        };
+        struct swat3_vec3 dmid = swat3_door_midpoint(sim, d_door);
         struct swat3_vec3 d_tgt = { dmid.x, dmid.y + 40.f, dmid.z };
         if (fabsf(off->pos.y - d_door->hinge.y) > 72.0f ||
             dist_xz(off->pos, d_door->hinge) >= 96.0f ||
