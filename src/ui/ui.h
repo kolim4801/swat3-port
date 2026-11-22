@@ -67,6 +67,9 @@ struct swat3_ui {
   size_t mod_page;
   enum swat3_ui_screen mod_return;
   char mod_status[96];
+  int mod_apply_requested;
+  uint8_t mod_launch_requested;
+  int mod_focus_row;
   struct swat3_net *net;
   size_t mission_cursor;
   int entry_cursor;
@@ -98,7 +101,7 @@ struct swat3_ui {
   int last_w, last_h;
   int nbtns;
   enum swat3_ui_screen btns_screen;
-  struct swat3_ui_btn btns[16];
+  struct swat3_ui_btn btns[24];
   enum swat3_ui_screen roster_return;
   int preparing_squad;
   int roster_slot; /* 0..4: Lead, Red 1, Red 2, Blue 1, Blue 2 */
@@ -128,6 +131,8 @@ struct swat3_ui {
 
 void swat3_ui_init(struct swat3_ui *ui);
 void swat3_ui_open_mods(struct swat3_ui *ui, enum swat3_ui_screen return_to);
+int swat3_ui_consume_mod_apply(struct swat3_ui *ui);
+void swat3_ui_finish_mod_apply(struct swat3_ui *ui, const char *error);
 const struct swat3_settings *swat3_ui_pending_options(const struct swat3_ui *ui);
 void swat3_ui_finish_options(struct swat3_ui *ui, const char *error);
 int swat3_ui_load_career(struct swat3_ui *ui, struct swat3_sim *sim, const char *path);

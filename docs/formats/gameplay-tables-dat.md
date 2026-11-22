@@ -99,3 +99,21 @@ preserved. Interpretation belongs to PAR-R3/H11.
 `tactical_fmt_owner` verifies section counts against the private GOG files.
 `mission_fmt_owner` verifies the four overlays and distinguishes the two
 source records on CivilUnrest line 8.
+
+## Entity templates and mod merge semantics (`PAR-D21`)
+
+Mod archives (`Mods/*.zip`) mount after core archives and mission packs
+so basename/VFS lookups prefer the last enabled mod archive. Table loaders
+apply uniform override/extend semantics in mount order:
+
+- `EntTemplates.dat` and overlaid `modEntTemplates.dat` parse `Entities` rows
+  `(instance_name, class, (key=val, ...))` (`fuse`, `gravity`, `elasticity`,
+  `skin`, `bouncesound`, `flysound`, `flyeffect`, `effectdist`, `linktype`,
+  `dropped`). Matching `instance_name` updates in place; new names append.
+  Launcher ammo `_throw_<template>` resolves class (`Flashbang`/`CSGrenade`/
+  `Chemlite`), `flysound`, and optional timed `fuse` + `gravity` scale.
+- `SWATDATA/Data/Classes/swt_data.dat` and `modswt_data.dat` merge `InventoryItems`
+  rows (`12` or `13` fields; optional trailing speed reload defaults to reload).
+- `Modshell/*.bmp` textures (`modscreenbackground.bmp` `332x507`, action buttons
+  `121x25`, arrows `21x18`, `checkboxswatch.bmp` `11x11`) drive the graphical
+  selector when available, falling back to vector layout otherwise.

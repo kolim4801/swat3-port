@@ -68,6 +68,27 @@ struct swat3_item_catalog {
   int util_idx[SWAT3_UTIL_COUNT]; /* index in defs[] or -1 */
 };
 
+struct swat3_ent_template {
+  char name[32];
+  char cls[24];
+  char skin[32];
+  char bouncesound[32];
+  char flysound[32];
+  char flyeffect[32];
+  float fuse;
+  float gravity;
+  float elasticity;
+  float effectdist;
+  uint8_t linktype;
+  uint8_t dropped;
+};
+
+struct swat3_ent_template_catalog {
+  struct swat3_ent_template *entries;
+  size_t count;
+  size_t cap;
+};
+
 /* Explicitly-aligned POD world utility state inside swat3_sim_snapshot. */
 struct swat3_thrown_item {
   uint8_t active;
@@ -100,6 +121,13 @@ int swat3_items_load_with_text(struct swat3_item_catalog *cat, struct swat3_vfs 
                                const struct swat3_text_catalog *text);
 const struct swat3_item_def *swat3_items_find(const struct swat3_item_catalog *cat,
                                               const char *key);
+int swat3_ent_templates_load(struct swat3_ent_template_catalog *cat, struct swat3_vfs *vfs);
+void swat3_ent_templates_free(struct swat3_ent_template_catalog *cat);
+const struct swat3_ent_template *swat3_ent_templates_find(const struct swat3_ent_template_catalog *cat,
+                                                          const char *name);
+int swat3_items_spawn_thrown_ex(struct swat3_sim *sim, int kind, int owner_slot,
+                                struct swat3_vec3 pos, struct swat3_vec3 dir,
+                                float speed, float gravity_scale, uint16_t fuse_ticks);
 const char *swat3_util_name(enum swat3_util_id id);
 const char *swat3_items_util_display_name(const struct swat3_item_catalog *cat,
                                           enum swat3_util_id id);

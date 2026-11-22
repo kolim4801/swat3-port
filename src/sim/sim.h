@@ -531,7 +531,22 @@ struct swat3_sim {
   struct swat3_vec3 sniper_pos;
   int32_t sniper_sighted_idx;
   uint8_t swat4_owned_cats;
+  /* Mod-aware EntityTemplates & InventoryItems animation tables (PAR-D21). */
+  struct swat3_ent_template_catalog ent_templates;
+  struct swat3_inv_anim {
+    char item[32];
+    char take_out[32];
+    char put_away[32];
+    char aim_low[32];
+    char aim_high[32];
+    char reload[32];
+    char speed_reload[32];
+  } *inv_anims;
+  size_t ninv_anims, cap_inv_anims;
 };
+
+const struct swat3_inv_anim *swat3_sim_find_inv_anim(const struct swat3_sim *sim,
+                                                     const char *item_key);
 
 void swat3_sim_emit_sound(struct swat3_sim *sim, enum swat3_sa_event_kind kind,
                            struct swat3_vec3 pos, int weapon, const char *radio);

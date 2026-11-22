@@ -1256,6 +1256,86 @@ static uint8_t resolve_officer_armor(const struct swat3_sim *sim, uint8_t oid)
   return (uint8_t)(pa >= 0 ? pa : sim->ballistics.armor_swt);
 }
 
+static void sm_copy_str(char *dst, size_t cap, const char *src)
+{
+  if (!dst || cap == 0u) return;
+  if (!src) { dst[0] = '\0'; return; }
+  size_t n = strlen(src);
+  if (n >= cap) n = cap - 1u;
+  if (n > 0u) memcpy(dst, src, n);
+  dst[n] = '\0';
+}
+
+static int parse_inv_items_cb(const char *data, size_t len, void *ctx)
+{
+  struct swat3_sim *sim = ctx;
+  struct swat3_mission_text doc;
+  size_t line = 0;
+  if (swat3_fmt_parse_mission_text(data, len, SWAT3_CLASS_DATA, &doc, &line) != 0) {
+    swat3_log(SWAT3_LOG_WARN, "sim", "ignoring invalid swt_data at line %zu", line);
+    return 0;
+  }
+  for (size_t bi = 0; bi < doc.nblocks; bi++) {
+    if (doc.blocks[bi].section != SWAT3_SECTION_INVENTORY_ITEMS) continue;
+    const size_t r0 = doc.blocks[bi].first_row;
+    const size_t r1 = r0 + doc.blocks[bi].nrows;
+    for (size_t r = r0; r < r1 && r < doc.nrows; r++) {
+      const struct swat3_mission_row *row = &doc.rows[r];
+      if (row->nfields < 12) continue;
+      const char *const *f = doc.fields + row->first_field;
+      size_t idx = sim->ninv_anims;
+      for (size_t k = 0; k < sim->ninv_anims; k++) {
+        if (sm_ieq(sim->inv_anims[k].item, f[0])) { idx = k; break; }
+      }
+      if (idx == sim->ninv_anims) {
+        if (sim->ninv_anims == sim->cap_inv_anims) {
+          size_t nc = sim->cap_inv_anims ? sim->cap_inv_anims * 2u : 64u;
+          struct swat3_inv_anim *grown = realloc(sim->inv_anims, nc * sizeof *grown);
+          if (!grown) break;
+          sim->inv_anims = grown;
+          sim->cap_inv_anims = nc;
+        }
+        memset(&sim->inv_anims[sim->ninv_anims], 0, sizeof sim->inv_anims[0]);
+        sim->ninv_anims++;
+      }
+      struct swat3_inv_anim *ia = &sim->inv_anims[idx];
+      sm_copy_str(ia->item, sizeof ia->item, f[0]);
+      sm_copy_str(ia->take_out, sizeof ia->take_out, f[1]);
+      sm_copy_str(ia->put_away, sizeof ia->put_away, f[2]);
+      sm_copy_str(ia->aim_low, sizeof ia->aim_low, f[3]);
+      sm_copy_str(ia->aim_high, sizeof ia->aim_high, f[4]);
+      sm_copy_str(ia->reload, sizeof ia->reload, f[11]);
+      sm_copy_str(ia->speed_reload, sizeof ia->speed_reload,
+                  row->nfields >= 13 ? f[12] : f[11]);
+    }
+  }
+  swat3_fmt_free_mission_text(&doc);
+  return 0;
+}
+
+static void load_inventory_anims(struct swat3_sim *sim, struct swat3_vfs *vfs)
+{
+  if (!sim || !vfs) return;
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  if (swat3_vfs_slurp(vfs, "swatdata/data/classes/swt_data.dat", &buf, &len) == 0) {
+    (void)parse_inv_items_cb((const char *)buf, len, sim);
+    free(buf);
+  }
+  (void)swat3_vfs_visit_basename(vfs, "modswt_data.dat", parse_inv_items_cb, sim);
+}
+
+const struct swat3_inv_anim *swat3_sim_find_inv_anim(const struct swat3_sim *sim,
+                                                     const char *item_key)
+{
+  if (!sim || !sim->inv_anims || !item_key || !*item_key) return NULL;
+  for (size_t i = 0; i < sim->ninv_anims; i++) {
+    if (sm_ieq(sim->inv_anims[i].item, item_key))
+      return &sim->inv_anims[i];
+  }
+  return NULL;
+}
+
 int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs)
 {
   if (!sim)
@@ -1274,10 +1354,12 @@ int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs)
   if (swat3_weapons_load_with_text(&sim->weapons, vfs, sim->text) != 0 ||
       swat3_ballistics_load(&sim->ballistics, vfs) != 0 ||
       swat3_items_load_with_text(&sim->items, vfs, sim->text) != 0 ||
+      swat3_ent_templates_load(&sim->ent_templates, vfs) != 0 ||
       swat3_roster_load(&sim->roster, vfs) != 0) {
     swat3_sim_shutdown(sim);
     return -1;
   }
+  load_inventory_anims(sim, vfs);
   sim->squad_id = 1;
   swat3_roster_select_squad(&sim->roster, 1, sim->squad_slots);
   sim->active_camo = sanitize_swat_camo(&sim->roster, 0);
@@ -2250,6 +2332,10 @@ void swat3_sim_shutdown(struct swat3_sim *sim)
   swat3_vfs_free_listing(&sim->campaigns);
   swat3_vfs_free_listing(&sim->mods);
   swat3_roster_free(&sim->roster);
+  swat3_ent_templates_free(&sim->ent_templates);
+  free(sim->inv_anims);
+  sim->inv_anims = NULL;
+  sim->ninv_anims = sim->cap_inv_anims = 0;
   if (sim->text) {
     swat3_text_free(sim->text);
     free(sim->text);

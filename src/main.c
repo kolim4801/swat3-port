@@ -48,6 +48,11 @@ struct app {
   struct swat3_scene scene;
 
   int has_game;
+  const char *gamedata_dir;
+  const char *swat4_dir;
+  const char *career_prelude;
+  const char *const *pack_paths;
+  size_t pack_count;
   struct swat3_vfs *vfs;
   struct swat3_mods mods;
   struct swat3_sim sim;
@@ -205,6 +210,79 @@ static void apply_pending_options(struct app *a)
   swat3_ui_finish_options(&a->ui, NULL);
 }
 
+static int mount_base_game(struct app *a, const char *root, const char *const *packs, size_t count);
+
+static void apply_pending_mods(struct app *a)
+{
+  if (!swat3_ui_consume_mod_apply(&a->ui))
+    return;
+  if (!a->has_game || !a->gamedata_dir || !a->gamedata_dir[0]) {
+    swat3_ui_finish_mod_apply(&a->ui, "Saved. Restart to apply.");
+    return;
+  }
+  swat3_audio_destroy(a->audio);
+  a->audio = NULL;
+  swat3_tex_cache_free(&a->tc);
+  swat3_sim_shutdown(&a->sim);
+  swat3_vfs_destroy(a->vfs);
+  a->vfs = NULL;
+
+  int ok = (mount_base_game(a, a->gamedata_dir, a->pack_paths, a->pack_count) == 0);
+  if (ok) {
+    swat3_mods_mount(&a->mods, a->vfs, a->gamedata_dir);
+    ok = (swat3_sim_init(&a->sim, a->vfs) == 0);
+  }
+  if (!ok) {
+    swat3_log(SWAT3_LOG_WARN, "mods", "applied mods failed to load; restoring base data");
+    a->mods.active.count = 0;
+    swat3_sim_shutdown(&a->sim);
+    swat3_vfs_destroy(a->vfs);
+    a->vfs = NULL;
+    ok = (mount_base_game(a, a->gamedata_dir, a->pack_paths, a->pack_count) == 0 &&
+          swat3_sim_init(&a->sim, a->vfs) == 0);
+    if (ok && a->swat4_dir && a->swat4_dir[0])
+      (void)swat3_sim_mount_swat4(&a->sim, a->swat4_dir);
+    if (ok && a->career_prelude && a->career_prelude[0])
+      (void)swat3_sim_prepend_campaign(&a->sim, a->career_prelude);
+    if (ok) {
+      swat3_tex_cache_init(&a->tc, a->vfs);
+      if (a->swat4_dir && a->swat4_dir[0])
+        swat3_tex_cache_set_swat4(&a->tc, a->swat4_dir);
+      a->audio = swat3_audio_create(a->vfs);
+      if (a->swat4_dir && a->swat4_dir[0])
+        (void)swat3_audio_mount_swat4(a->audio, a->swat4_dir);
+      (void)swat3_audio_open(a->audio);
+      a->sim.sound_sink = swat3_audio_event;
+      a->sim.sound_ctx = a->audio;
+      a->sim.scene_sink = swat3_audio_scene_event;
+      a->sim.scene_ready = swat3_audio_scene_ready;
+      a->sim.scene_ctx = a->audio;
+    }
+    swat3_ui_finish_mod_apply(&a->ui, "Saved mods failed to load; kept base assets.");
+    return;
+  }
+
+  if (a->swat4_dir && a->swat4_dir[0])
+    (void)swat3_sim_mount_swat4(&a->sim, a->swat4_dir);
+  if (a->career_prelude && a->career_prelude[0])
+    (void)swat3_sim_prepend_campaign(&a->sim, a->career_prelude);
+  swat3_tex_cache_init(&a->tc, a->vfs);
+  if (a->swat4_dir && a->swat4_dir[0])
+    swat3_tex_cache_set_swat4(&a->tc, a->swat4_dir);
+  a->audio = swat3_audio_create(a->vfs);
+  if (a->swat4_dir && a->swat4_dir[0])
+    (void)swat3_audio_mount_swat4(a->audio, a->swat4_dir);
+  if (a->profile.frequency)
+    swat3_audio_enable_callback_stats(a->audio);
+  (void)swat3_audio_open(a->audio);
+  a->sim.sound_sink = swat3_audio_event;
+  a->sim.sound_ctx = a->audio;
+  a->sim.scene_sink = swat3_audio_scene_event;
+  a->sim.scene_ready = swat3_audio_scene_ready;
+  a->sim.scene_ctx = a->audio;
+  swat3_ui_finish_mod_apply(&a->ui, NULL);
+}
+
 static int app_network_active(const struct app *a)
 {
   return a->net && swat3_net_mode(a->net) != SWAT3_NET_OFF;
@@ -282,6 +360,7 @@ static void on_sdl_event(void *ctx, const void *sdl_ev)
       e->type == SDL_CONTROLLERBUTTONUP || e->type == SDL_MOUSEBUTTONUP)
     swat3_input_sdl_event(NULL, sdl_ev);
   apply_pending_options(a);
+  apply_pending_mods(a);
   if (swat3_ui_in_mission_menu(&a->ui) && !app_network_active(a))
     swat3_audio_set_paused(a->audio, 1);
   if (shell && (activate || before != a->ui.screen || selected != a->ui.selected_idx))
@@ -1140,6 +1219,11 @@ int main(int argc, char **argv)
       swat3_ui_set_net(&a.ui, a.net);
       if (a.mods.files.count)
         a.ui.mods = &a.mods;
+      a.gamedata_dir = gamedata_dir;
+      a.swat4_dir = swat4_dir;
+      a.career_prelude = career_prelude;
+      a.pack_paths = pack_paths;
+      a.pack_count = pack_count;
       a.has_game = 1;
       if (a.sim.nmissions && !replay_ticks && !max_ticks) {
         char default_save[SWAT3_CAREER_PATH_SIZE];

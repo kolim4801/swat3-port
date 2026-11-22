@@ -473,7 +473,7 @@ int swat3_ui_in_mission_menu(const struct swat3_ui *ui)
 static void add_btn(struct swat3_ui *ui, int id, int x, int y, int w, int h,
                     const char *label)
 {
-  if (ui->nbtns >= 16)
+  if (ui->nbtns >= 24)
     return;
   struct swat3_ui_btn *b = &ui->btns[ui->nbtns++];
   b->id = id;
@@ -873,7 +873,19 @@ static int option_count(const struct swat3_ui *ui)
   return OPTION_COUNT - !(ui->mods && ui->options_return == SWAT3_UI_MAIN_MENU);
 }
 
-enum { MOD_ROWS_PER_PAGE = 6, MOD_PREV = MOD_ROWS_PER_PAGE, MOD_NEXT, MOD_SAVE, MOD_BACK };
+enum {
+  MOD_ROWS_PER_PAGE = 6,
+  MOD_PREV = MOD_ROWS_PER_PAGE,
+  MOD_NEXT,
+  MOD_SAVE,
+  MOD_BACK,
+  MOD_MOVE_UP,
+  MOD_MOVE_DOWN,
+  MOD_CLEAR,
+  MOD_DISABLE,
+  MOD_REFRESH,
+  MOD_LAUNCH
+};
 
 static size_t mods_on_page(const struct swat3_ui *ui)
 {
@@ -883,7 +895,7 @@ static size_t mods_on_page(const struct swat3_ui *ui)
   return remaining < MOD_ROWS_PER_PAGE ? remaining : MOD_ROWS_PER_PAGE;
 }
 
-static int mod_button_ids(const struct swat3_ui *ui, int ids[MOD_BACK + 1])
+static int mod_button_ids(const struct swat3_ui *ui, int ids[MOD_LAUNCH + 1])
 {
   const int rows = (int)mods_on_page(ui);
   int count = 0;
@@ -909,6 +921,9 @@ static void select_mod_screen(struct swat3_ui *ui, enum swat3_ui_screen screen, 
 void swat3_ui_open_mods(struct swat3_ui *ui, enum swat3_ui_screen return_to)
 {
   ui->mod_page = 0;
+  ui->mod_focus_row = 0;
+  ui->mod_apply_requested = 0;
+  ui->mod_launch_requested = 0;
   ui->mod_return = return_to;
   ui->mod_status[0] = '\0';
   if (ui->mods)
@@ -916,48 +931,163 @@ void swat3_ui_open_mods(struct swat3_ui *ui, enum swat3_ui_screen return_to)
   select_mod_screen(ui, SWAT3_UI_MODS, 0);
 }
 
-static void mod_action(struct swat3_ui *ui, int id)
+int swat3_ui_consume_mod_apply(struct swat3_ui *ui)
 {
-  if (id == MOD_BACK) {
-    select_mod_screen(ui, ui->mod_return, ui->mod_return == SWAT3_UI_OPTIONS ? OPTION_MODS : 0);
-  } else if (id == MOD_PREV || id == MOD_NEXT) {
-    if (id == MOD_PREV)
-      ui->mod_page--;
-    else
-      ui->mod_page++;
-    select_mod_screen(ui, SWAT3_UI_MODS, 0);
-  } else if (id == MOD_SAVE) {
-    const int failed = swat3_mods_save(ui->mods, &ui->mod_draft);
-    snprintf(ui->mod_status, sizeof ui->mod_status, "%s",
-             failed ? "Could not save your mod order." : "Saved. Restart to apply.");
-  } else {
-    const size_t index = ui->mod_page * MOD_ROWS_PER_PAGE + (size_t)id;
-    if (swat3_mods_toggle(&ui->mod_draft, index) == 0)
-      snprintf(ui->mod_status, sizeof ui->mod_status, "Unsaved changes.");
-    else
-      snprintf(ui->mod_status, sizeof ui->mod_status, "Up to %d mods can be enabled.", SWAT3_MOD_ORDER_MAX);
+  if (!ui || !ui->mod_apply_requested)
+    return 0;
+  ui->mod_apply_requested = 0;
+  return 1;
+}
+
+void swat3_ui_finish_mod_apply(struct swat3_ui *ui, const char *error)
+{
+  if (!ui)
+    return;
+  if (error && *error) {
+    snprintf(ui->mod_status, sizeof ui->mod_status, "%s", error);
+    ui->mod_launch_requested = 0;
+    return;
+  }
+  snprintf(ui->mod_status, sizeof ui->mod_status, "Applied %zu active mod(s).",
+           ui->mods ? ui->mods->active.count : 0u);
+  if (ui->mod_launch_requested) {
+    ui->mod_launch_requested = 0;
+    if (ui->screen == SWAT3_UI_MODS)
+      select_mod_screen(ui, ui->mod_return,
+                        ui->mod_return == SWAT3_UI_OPTIONS ? OPTION_MODS : 0);
   }
 }
 
-static void mod_key(struct swat3_ui *ui, int scancode)
+static void sanitize_mod_draft(struct swat3_ui *ui)
 {
-  int ids[MOD_BACK + 1];
-  const int count = mod_button_ids(ui, ids);
+  if (!ui || !ui->mods)
+    return;
+  struct swat3_mod_order cleaned = {0};
+  for (size_t i = 0; i < ui->mod_draft.count; i++) {
+    size_t idx = ui->mod_draft.indices[i];
+    if (idx < ui->mods->files.count && !swat3_mods_rank(&cleaned, idx) &&
+        cleaned.count < SWAT3_MOD_ORDER_MAX)
+      cleaned.indices[cleaned.count++] = idx;
+  }
+  ui->mod_draft = cleaned;
+  size_t pages = (ui->mods->files.count + MOD_ROWS_PER_PAGE - 1u) / MOD_ROWS_PER_PAGE;
+  if (pages == 0u) ui->mod_page = 0u;
+  else if (ui->mod_page >= pages) ui->mod_page = pages - 1u;
+  int rows = (int)mods_on_page(ui);
+  if (rows <= 0) ui->mod_focus_row = 0;
+  else if (ui->mod_focus_row >= rows) ui->mod_focus_row = rows - 1;
+}
+
+static size_t mod_target_index(const struct swat3_ui *ui)
+{
+  int row = ui->mod_focus_row;
+  if (row < 0) row = 0;
+  return ui->mod_page * MOD_ROWS_PER_PAGE + (size_t)row;
+}
+
+static void mod_action(struct swat3_ui *ui, const struct swat3_sim *sim, int id)
+{
+  if (id == MOD_BACK) {
+    ui->mod_launch_requested = 0;
+    select_mod_screen(ui, ui->mod_return, ui->mod_return == SWAT3_UI_OPTIONS ? OPTION_MODS : 0);
+  } else if (id == MOD_PREV || id == MOD_NEXT) {
+    if (id == MOD_PREV && ui->mod_page > 0)
+      ui->mod_page--;
+    else if (id == MOD_NEXT)
+      ui->mod_page++;
+    ui->mod_focus_row = 0;
+    select_mod_screen(ui, SWAT3_UI_MODS, 0);
+  } else if (id == MOD_SAVE || id == MOD_LAUNCH) {
+    const int failed = !ui->mods || swat3_mods_save(ui->mods, &ui->mod_draft) != 0;
+    if (failed) {
+      snprintf(ui->mod_status, sizeof ui->mod_status, "Could not save your mod order.");
+    } else {
+      ui->mod_apply_requested = 1;
+      ui->mod_launch_requested = (uint8_t)(id == MOD_LAUNCH);
+      snprintf(ui->mod_status, sizeof ui->mod_status, "Saved. Restart to apply.");
+    }
+  } else if (id == MOD_CLEAR) {
+    swat3_mods_clear(&ui->mod_draft);
+    snprintf(ui->mod_status, sizeof ui->mod_status, "Cleared draft mod selection.");
+  } else if (id == MOD_DISABLE) {
+    if (ui->mods && mod_target_index(ui) < ui->mods->files.count) {
+      (void)swat3_mods_disable(&ui->mod_draft, mod_target_index(ui));
+      snprintf(ui->mod_status, sizeof ui->mod_status, "Unsaved changes.");
+    }
+  } else if (id == MOD_MOVE_UP || id == MOD_MOVE_DOWN) {
+    if (ui->mods && mod_target_index(ui) < ui->mods->files.count) {
+      const size_t index = mod_target_index(ui);
+      const size_t rank = swat3_mods_rank(&ui->mod_draft, index);
+      swat3_mods_move(&ui->mod_draft, index, id == MOD_MOVE_UP);
+      if (rank != swat3_mods_rank(&ui->mod_draft, index))
+        snprintf(ui->mod_status, sizeof ui->mod_status, "Unsaved changes.");
+    }
+  } else if (id == MOD_REFRESH) {
+    if (ui->mods && sim && sim->vfs && swat3_mods_refresh(ui->mods, sim->vfs) == 0) {
+      ui->mod_draft = ui->mods->saved;
+      sanitize_mod_draft(ui);
+      select_mod_screen(ui, SWAT3_UI_MODS, 0);
+    } else {
+      snprintf(ui->mod_status, sizeof ui->mod_status, "Could not refresh Mods folder.");
+    }
+  } else if (id >= 0 && id < MOD_ROWS_PER_PAGE) {
+    ui->mod_focus_row = id;
+    const size_t index = ui->mod_page * MOD_ROWS_PER_PAGE + (size_t)id;
+    if (ui->mods && index < ui->mods->files.count) {
+      if (swat3_mods_toggle(&ui->mod_draft, index) == 0)
+        snprintf(ui->mod_status, sizeof ui->mod_status, "Unsaved changes.");
+      else
+        snprintf(ui->mod_status, sizeof ui->mod_status, "Up to %d mods can be enabled.", SWAT3_MOD_ORDER_MAX);
+    }
+  }
+}
+
+static void mod_key(struct swat3_ui *ui, const struct swat3_sim *sim, int scancode)
+{
+  int ids[MOD_LAUNCH + 1];
+  int count = 0;
+  if (ui->btns_screen == SWAT3_UI_MODS && ui->nbtns > 0 && ui->nbtns <= (int)(sizeof ids / sizeof ids[0])) {
+    count = ui->nbtns;
+    for (int i = 0; i < count; i++)
+      ids[i] = ui->btns[i].id;
+  } else {
+    count = mod_button_ids(ui, ids);
+  }
+  if (count <= 0)
+    return;
   if (ui->selected_idx < 0 || ui->selected_idx >= count)
     ui->selected_idx = 0;
   const int id = ids[ui->selected_idx];
+  if (id >= 0 && id < MOD_ROWS_PER_PAGE)
+    ui->mod_focus_row = id;
   switch (scancode) {
   case SDL_SCANCODE_ESCAPE:
-    mod_action(ui, MOD_BACK);
+    mod_action(ui, sim, MOD_BACK);
     break;
   case SDL_SCANCODE_UP:
     ui->selected_idx = (ui->selected_idx + count - 1) % count;
+    if (ids[ui->selected_idx] >= 0 && ids[ui->selected_idx] < MOD_ROWS_PER_PAGE)
+      ui->mod_focus_row = ids[ui->selected_idx];
     break;
   case SDL_SCANCODE_DOWN:
     ui->selected_idx = (ui->selected_idx + 1) % count;
+    if (ids[ui->selected_idx] >= 0 && ids[ui->selected_idx] < MOD_ROWS_PER_PAGE)
+      ui->mod_focus_row = ids[ui->selected_idx];
     break;
   case SDL_SCANCODE_RETURN:
-    mod_action(ui, id);
+    mod_action(ui, sim, id);
+    break;
+  case SDL_SCANCODE_C:
+    mod_action(ui, sim, MOD_CLEAR);
+    break;
+  case SDL_SCANCODE_D:
+  case SDL_SCANCODE_DELETE:
+  case SDL_SCANCODE_BACKSPACE:
+    mod_action(ui, sim, MOD_DISABLE);
+    break;
+  case SDL_SCANCODE_R:
+  case SDL_SCANCODE_F5:
+    mod_action(ui, sim, MOD_REFRESH);
     break;
   case SDL_SCANCODE_LEFT:
   case SDL_SCANCODE_RIGHT:
@@ -1492,7 +1622,7 @@ static void activate_btn(struct swat3_ui *ui, struct swat3_sim *sim,
     break;
 
   case SWAT3_UI_MODS:
-    mod_action(ui, btn_id);
+    mod_action(ui, sim, btn_id);
     return;
 
   case SWAT3_UI_KEY_BINDINGS:
@@ -1682,7 +1812,7 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
   if (ui->screen == SWAT3_UI_LOADING_MISSION)
     return 0;
   if (ui->screen == SWAT3_UI_MODS) {
-    mod_key(ui, scancode);
+    mod_key(ui, sim, scancode);
     return 0;
   }
   if (network_keypad(ui)) {
@@ -2128,6 +2258,100 @@ static int shell_buttons(struct swat3_ui *ui, struct swat3_canvas *c,
     add_btn(ui,buttons[i].id,x,y,w,h,"");
     swat3_canvas_blit_region_scaled(c,im,sx,0,fw,im->h,x,y,w,h,1);
   }
+  return 1;
+}
+
+static void draw_modshell_btn(struct swat3_ui *ui, struct swat3_canvas *c,
+                              struct swat3_tex_cache *tc, int id,
+                              int x, int y, int w, int h,
+                              const char *tex_base, const char *fallback)
+{
+  const int sel = (ui->nbtns == ui->selected_idx);
+  char path[128];
+  snprintf(path, sizeof path, "Modshell/%s_%s.bmp", tex_base, sel ? "flyby" : "up");
+  const struct swat3_image *im = tc ? swat3_tex_cache_get(tc, path, 1) : NULL;
+  if (!im) {
+    snprintf(path, sizeof path, "Modshell/%s_up.bmp", tex_base);
+    im = tc ? swat3_tex_cache_get(tc, path, 1) : NULL;
+  }
+  add_btn(ui, id, x, y, w, h, fallback);
+  if (im) {
+    swat3_canvas_blit_scaled(c, im, x, y, w, h, 1);
+    if (sel)
+      swat3_canvas_stroke_rect(c, x, y, w, h, 0xf2c94cffu);
+  } else {
+    draw_btn_range(ui, c, 1, ui->nbtns - 1);
+  }
+}
+
+static int render_asset_modshell(struct swat3_ui *ui, struct swat3_canvas *c,
+                                 struct swat3_tex_cache *tc)
+{
+  if (!tc || !tc->vfs)
+    return 0;
+  const struct swat3_image *bg = swat3_tex_cache_get(tc, "Modshell/modscreenbackground.bmp", 0);
+  if (!bg)
+    return 0;
+
+  swat3_canvas_clear(c, 0x081322ffu);
+  const int dw = (int)c->w >= 640 ? 332 : ((int)c->w * 332) / 640;
+  const int dh = (int)c->h >= 520 ? 507 : ((int)c->h - 12);
+  const int dx = ((int)c->w - dw) / 2;
+  const int dy = ((int)c->h - dh) / 2;
+  swat3_canvas_blit_scaled(c, bg, dx, dy, dw, dh, 0);
+
+  const int sx = (20 * dw) / 332;
+  const int lw = (264 * dw) / 332;
+  const int rh = (24 * dh) / 507;
+  const int y_list = dy + (56 * dh) / 507;
+  swat3_canvas_draw_text(c, dx + sx, dy + (16 * dh) / 507, 1, 0xf2c94cffu, "MODS");
+  const char *status = ui->mod_status[0] ? ui->mod_status : ui->mods ? ui->mods->notice : "";
+  if (*status)
+    draw_text_clipped(c, dx + sx, dy + (34 * dh) / 507, 1, 0xdde8f5ffu, dw - 2 * sx, status);
+
+  const int rows = (int)mods_on_page(ui);
+  const struct swat3_image *chk = swat3_tex_cache_get(tc, "Modshell/checkboxswatch.bmp", 1);
+  for (int i = 0; i < rows; i++) {
+    const size_t index = ui->mod_page * MOD_ROWS_PER_PAGE + (size_t)i;
+    const size_t rank = swat3_mods_rank(&ui->mod_draft, index);
+    const char *name = ui->mods->files.paths[index] + 5;
+    const int ry = y_list + i * (rh + 3);
+    char label[112];
+    if (rank)
+      snprintf(label, sizeof label, "%2zu  %.78s", rank, name);
+    else
+      snprintf(label, sizeof label, "Off %.78s", name);
+    add_btn(ui, i, dx + sx, ry, lw, rh, label);
+    draw_btn_range(ui, c, 1, ui->nbtns - 1);
+    if (rank && chk)
+      swat3_canvas_blit_scaled(c, chk, dx + sx + 4, ry + (rh - 11) / 2, 11, 11, 1);
+  }
+
+  const int ax = dx + sx + lw + 6;
+  const int aw = (21 * dw) / 332;
+  const int ah = (18 * dh) / 507;
+  draw_modshell_btn(ui, c, tc, MOD_MOVE_UP, ax, y_list + 4, aw, ah, "Up_Arrow", "UP");
+  draw_modshell_btn(ui, c, tc, MOD_MOVE_DOWN, ax, y_list + ah + 12, aw, ah, "Down_Arrow", "DN");
+
+  if (ui->mod_page)
+    draw_modshell_btn(ui, c, tc, MOD_PREV, dx + sx, dy + (254 * dh) / 507, 70, 20, "Prev", "PREV");
+  if (ui->mods && (ui->mod_page + 1) * MOD_ROWS_PER_PAGE < ui->mods->files.count)
+    draw_modshell_btn(ui, c, tc, MOD_NEXT, dx + sx + 80, dy + (254 * dh) / 507, 70, 20, "Next", "NEXT");
+
+  const int bw = (121 * dw) / 332;
+  const int bh = (25 * dh) / 507;
+  const int col1 = dx + (34 * dw) / 332;
+  const int col2 = dx + (177 * dw) / 332;
+  const int row1 = dy + (330 * dh) / 507;
+  const int row2 = dy + (370 * dh) / 507;
+  const int row3 = dy + (414 * dh) / 507;
+  draw_modshell_btn(ui, c, tc, MOD_CLEAR,   col1, row1, bw, bh, "Clear_Button",   "Clear");
+  draw_modshell_btn(ui, c, tc, MOD_DISABLE, col2, row1, bw, bh, "Disable_Button", "Disable");
+  draw_modshell_btn(ui, c, tc, MOD_REFRESH, col1, row2, bw, bh, "Refresh_Button", "Refresh");
+  draw_modshell_btn(ui, c, tc, MOD_SAVE,    col2, row2, bw, bh, "Save_Button",    "Save");
+  draw_modshell_btn(ui, c, tc, MOD_LAUNCH,  col1, row3, bw, bh, "Launch_Button",  "Launch");
+  add_btn(ui, MOD_BACK, col2, row3, bw, bh, "Back");
+  draw_btn_range(ui, c, 1, ui->nbtns - 1);
   return 1;
 }
 
@@ -3788,11 +4012,13 @@ void swat3_ui_render_world(struct swat3_ui *ui, const struct swat3_sim *sim,
     }
     draw_btns(ui, c, 1);
   } else if (ui->screen == SWAT3_UI_MODS) {
+    if (render_asset_modshell(ui, c, tc))
+      return;
     swat3_canvas_clear(c, 0x081322ffu);
     const int pad = c->w >= 640 ? 24 : 12;
     const int width = (int)c->w - 2 * pad;
     const int y0 = pad + 58;
-    int ids[MOD_BACK + 1];
+    int ids[MOD_LAUNCH + 1];
     const int count = mod_button_ids(ui, ids);
     const int available = ((int)c->h - y0 - 12) / count;
     const int row = available > 31 ? 31 : available;

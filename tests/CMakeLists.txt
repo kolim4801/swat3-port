@@ -305,3 +305,13 @@ add_test(NAME swat4_sim_owner COMMAND test_swat4_sim --owner
   "${FIELD_PACKS}/RelayRecovery" "${FIELD_PACKS}/ServiceCorridor")
 set_tests_properties(swat4_sim_owner PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
   ENVIRONMENT "SDL_AUDIODRIVER=dummy;SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};SWAT4_TEST_GAMEDATA=${SWAT4_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+
+add_executable(test_mods test_mods.c)
+target_include_directories(test_mods PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_mods PRIVATE swat3_ui swat3_audio PkgConfig::SDL2 m)
+add_test(NAME mods COMMAND test_mods)
+set_tests_properties(mods PROPERTIES
+  ENVIRONMENT "SDL_AUDIODRIVER=dummy;TMPDIR=${CMAKE_BINARY_DIR}/test-tmp;HOME=${CMAKE_BINARY_DIR}/test-tmp")
+add_test(NAME mods_owner COMMAND test_mods --owner)
+set_tests_properties(mods_owner PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+  ENVIRONMENT "SDL_AUDIODRIVER=dummy;SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp;HOME=${CMAKE_BINARY_DIR}/test-tmp")

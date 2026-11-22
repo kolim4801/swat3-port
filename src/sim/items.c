@@ -36,7 +36,10 @@ static void i_copy(char *dst, size_t cap, const char *src)
 {
   if (!dst || !cap) return;
   if (!src) { dst[0] = '\0'; return; }
-  snprintf(dst, cap, "%s", src);
+  size_t n = strlen(src);
+  if (n >= cap) n = cap - 1u;
+  if (n > 0u) memcpy(dst, src, n);
+  dst[n] = '\0';
 }
 
 static const char *const util_keys[SWAT3_UTIL_COUNT] = {
@@ -212,6 +215,152 @@ const struct swat3_item_def *swat3_items_find(const struct swat3_item_catalog *c
   if (!cat || !key || !*key) return NULL;
   for (size_t i = 0; i < cat->count; i++)
     if (i_ieq(cat->defs[i].key, key)) return &cat->defs[i];
+  return NULL;
+}
+
+static void trim_span(const char **p, size_t *len)
+{
+  while (*len > 0 && (*p[0] == ' ' || *p[0] == '\t' || *p[0] == '\r' || *p[0] == '\n')) {
+    (*p)++;
+    (*len)--;
+  }
+  while (*len > 0) {
+    char ch = (*p)[*len - 1u];
+    if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') break;
+    (*len)--;
+  }
+}
+
+static void parse_ent_parms(struct swat3_ent_template *tpl, const char *parms)
+{
+  if (!tpl || !parms || !*parms) return;
+  size_t plen = strlen(parms);
+  trim_span(&parms, &plen);
+  if (plen >= 2u && parms[0] == '(' && parms[plen - 1u] == ')') {
+    parms++;
+    plen -= 2u;
+  }
+  size_t pos = 0;
+  while (pos < plen) {
+    size_t seg_end = pos;
+    while (seg_end < plen && parms[seg_end] != ',') seg_end++;
+    const char *seg = parms + pos;
+    size_t slen = seg_end - pos;
+    trim_span(&seg, &slen);
+    const char *eq = slen ? memchr(seg, '=', slen) : NULL;
+    if (eq) {
+      const char *k = seg;
+      size_t klen = (size_t)(eq - seg);
+      const char *v = eq + 1;
+      size_t vlen = slen - klen - 1u;
+      trim_span(&k, &klen);
+      trim_span(&v, &vlen);
+      char kbuf[32], vbuf[64];
+      if (klen >= sizeof kbuf) klen = sizeof kbuf - 1u;
+      if (vlen >= sizeof vbuf) vlen = sizeof vbuf - 1u;
+      memcpy(kbuf, k, klen); kbuf[klen] = '\0';
+      memcpy(vbuf, v, vlen); vbuf[vlen] = '\0';
+      if (i_ieq(kbuf, "skin")) i_copy(tpl->skin, sizeof tpl->skin, vbuf);
+      else if (i_ieq(kbuf, "bouncesound")) i_copy(tpl->bouncesound, sizeof tpl->bouncesound, vbuf);
+      else if (i_ieq(kbuf, "flysound")) i_copy(tpl->flysound, sizeof tpl->flysound, vbuf);
+      else if (i_ieq(kbuf, "flyeffect")) i_copy(tpl->flyeffect, sizeof tpl->flyeffect, vbuf);
+      else if (i_ieq(kbuf, "fuse")) {
+        char *ep = NULL;
+        float fv = strtof(vbuf, &ep);
+        if (ep != vbuf && isfinite(fv) && fv >= 0.0f) tpl->fuse = fv;
+      } else if (i_ieq(kbuf, "gravity")) {
+        char *ep = NULL;
+        float gv = strtof(vbuf, &ep);
+        if (ep != vbuf && isfinite(gv) && gv > 0.0f) tpl->gravity = gv;
+      } else if (i_ieq(kbuf, "elasticity")) {
+        char *ep = NULL;
+        float ev = strtof(vbuf, &ep);
+        if (ep != vbuf && isfinite(ev) && ev >= 0.0f) tpl->elasticity = ev;
+      } else if (i_ieq(kbuf, "effectdist")) {
+        char *ep = NULL;
+        float dv = strtof(vbuf, &ep);
+        if (ep != vbuf && isfinite(dv) && dv >= 0.0f) tpl->effectdist = dv;
+      } else if (i_ieq(kbuf, "linktype")) {
+        tpl->linktype = (uint8_t)strtoul(vbuf, NULL, 10);
+      } else if (i_ieq(kbuf, "dropped")) {
+        tpl->dropped = (uint8_t)(strtoul(vbuf, NULL, 10) != 0);
+      }
+    }
+    pos = seg_end + 1u;
+  }
+}
+
+static int parse_ent_templates_cb(const char *data, size_t len, void *ctx)
+{
+  struct swat3_ent_template_catalog *cat = ctx;
+  struct swat3_mission_text doc;
+  size_t line = 0;
+  if (swat3_fmt_parse_mission_text(data, len, SWAT3_ENTITY_TEMPLATES, &doc, &line) != 0) {
+    swat3_log(SWAT3_LOG_WARN, "items", "ignoring invalid EntTemplates at line %zu", line);
+    return 0;
+  }
+  for (size_t i = 0; i < doc.nrows; i++) {
+    const struct swat3_mission_row *row = &doc.rows[i];
+    if (row->nfields < 2) continue;
+    const char *const *f = doc.fields + row->first_field;
+    size_t idx = cat->count;
+    for (size_t k = 0; k < cat->count; k++) {
+      if (i_ieq(cat->entries[k].name, f[0])) { idx = k; break; }
+    }
+    if (idx == cat->count) {
+      if (cat->count == cat->cap) {
+        size_t nc = cat->cap ? cat->cap * 2u : 48u;
+        struct swat3_ent_template *grown = realloc(cat->entries, nc * sizeof *grown);
+        if (!grown) break;
+        cat->entries = grown;
+        cat->cap = nc;
+      }
+      struct swat3_ent_template *e = &cat->entries[cat->count++];
+      memset(e, 0, sizeof *e);
+      e->fuse = -1.0f;
+      e->gravity = 1.0f;
+      e->elasticity = 0.3f;
+    }
+    struct swat3_ent_template *dst = &cat->entries[idx];
+    i_copy(dst->name, sizeof dst->name, f[0]);
+    i_copy(dst->cls, sizeof dst->cls, f[1]);
+    if (row->nfields >= 3)
+      parse_ent_parms(dst, f[2]);
+  }
+  swat3_fmt_free_mission_text(&doc);
+  return 0;
+}
+
+int swat3_ent_templates_load(struct swat3_ent_template_catalog *cat, struct swat3_vfs *vfs)
+{
+  if (!cat) return -1;
+  swat3_ent_templates_free(cat);
+  if (!vfs) return 0;
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  if (swat3_vfs_slurp(vfs, "swatdata/data/global/enttemplates.dat", &buf, &len) == 0) {
+    (void)parse_ent_templates_cb((const char *)buf, len, cat);
+    free(buf);
+  }
+  (void)swat3_vfs_visit_basename(vfs, "modenttemplates.dat", parse_ent_templates_cb, cat);
+  return 0;
+}
+
+void swat3_ent_templates_free(struct swat3_ent_template_catalog *cat)
+{
+  if (!cat) return;
+  free(cat->entries);
+  memset(cat, 0, sizeof *cat);
+}
+
+const struct swat3_ent_template *swat3_ent_templates_find(const struct swat3_ent_template_catalog *cat,
+                                                          const char *name)
+{
+  if (!cat || !cat->entries || !name || !*name) return NULL;
+  for (size_t i = 0; i < cat->count; i++) {
+    if (i_ieq(cat->entries[i].name, name))
+      return &cat->entries[i];
+  }
   return NULL;
 }
 
@@ -753,16 +902,44 @@ static uint16_t clamp_ticks_u16(double raw_ticks, uint16_t min_ticks,
   return (uint16_t)lround(raw_ticks);
 }
 
-static int spawn_thrown_item(struct swat3_sim *sim, int kind,
-                             int owner_slot, struct swat3_vec3 eye,
-                             float yaw_rad, float pitch_rad)
+int swat3_items_spawn_thrown_ex(struct swat3_sim *sim, int kind, int owner_slot,
+                                struct swat3_vec3 pos, struct swat3_vec3 dir,
+                                float speed, float gravity_scale, uint16_t fuse_ticks)
 {
+  if (!sim) return -1;
   size_t slot = SWAT3_MAX_THROWN;
   for (size_t i = 0; i < SWAT3_MAX_THROWN; i++) {
     if (!sim->thrown[i].active) { slot = i; break; }
   }
   if (slot >= SWAT3_MAX_THROWN)
     return -1;
+  struct swat3_vec3 spawn_pos = { pos.x + dir.x * 14.f, pos.y, pos.z + dir.z * 14.f };
+  if (!items_has_los(sim, pos, spawn_pos, -1)) {
+    struct swat3_vec3 near_pos = { pos.x + dir.x * 2.f, pos.y, pos.z + dir.z * 2.f };
+    spawn_pos = items_has_los(sim, pos, near_pos, -1) ? near_pos : pos;
+  }
+  struct swat3_thrown_item *ti = &sim->thrown[slot];
+  memset(ti, 0, sizeof *ti);
+  ti->active = 1;
+  ti->kind = (uint8_t)kind;
+  ti->owner_slot = (uint8_t)(owner_slot >= 0 ? owner_slot : 0);
+  if (isfinite(gravity_scale) && gravity_scale > 0.0f && fabsf(gravity_scale - 1.0f) > 0.01f) {
+    long pct = lroundf(gravity_scale * 100.0f);
+    if (pct < 1) pct = 1;
+    else if (pct > 255) pct = 255;
+    ti->pad0 = (uint8_t)pct;
+  }
+  ti->pos = spawn_pos;
+  ti->vel = (struct swat3_vec3){ dir.x * speed, dir.y * speed + 3.0f, dir.z * speed };
+  ti->fuse_ticks = fuse_ticks ? fuse_ticks : 1u;
+  if (sim->nthrown <= slot) sim->nthrown = slot + 1;
+  return 0;
+}
+
+static int spawn_thrown_item(struct swat3_sim *sim, int kind,
+                             int owner_slot, struct swat3_vec3 eye,
+                             float yaw_rad, float pitch_rad)
+{
   float cp = cosf(pitch_rad), sp = sinf(pitch_rad);
   struct swat3_vec3 dir = { cosf(yaw_rad) * cp, sp, sinf(yaw_rad) * cp };
   float throw_dist = (isfinite(sim->ballistics.cfg.throw_distance) &&
@@ -774,23 +951,7 @@ static int spawn_thrown_item(struct swat3_sim *sim, int kind,
   uint16_t fb_fuse = (kind == SWAT3_UTIL_CSGAS) ? 60u : 15u;
   uint16_t fuse = clamp_ticks_u16(((double)delay_ms / 1000.0) * (double)SWAT3_TICK_RATE_HZ,
                                   5u, 1800u, fb_fuse);
-
-  struct swat3_vec3 spawn_pos = { eye.x + dir.x * 14.f, eye.y, eye.z + dir.z * 14.f };
-  if (!items_has_los(sim, eye, spawn_pos, -1)) {
-    struct swat3_vec3 near_pos = { eye.x + dir.x * 2.f, eye.y, eye.z + dir.z * 2.f };
-    spawn_pos = items_has_los(sim, eye, near_pos, -1) ? near_pos : eye;
-  }
-
-  struct swat3_thrown_item *ti = &sim->thrown[slot];
-  memset(ti, 0, sizeof *ti);
-  ti->active = 1;
-  ti->kind = (uint8_t)kind;
-  ti->owner_slot = (uint8_t)owner_slot;
-  ti->pos = spawn_pos;
-  ti->vel = (struct swat3_vec3){ dir.x * speed, dir.y * speed + 3.0f, dir.z * speed };
-  ti->fuse_ticks = fuse;
-  if (sim->nthrown <= slot) sim->nthrown = slot + 1;
-  return 0;
+  return swat3_items_spawn_thrown_ex(sim, kind, owner_slot, eye, dir, speed, 1.0f, fuse);
 }
 
 int swat3_items_optiwand_camera(const struct swat3_sim *sim, int slot,
@@ -1307,7 +1468,8 @@ void swat3_items_step_world(struct swat3_sim *sim)
       ti->pos.y + ti->vel.y,
       ti->pos.z + ti->vel.z
     };
-    ti->vel.y -= 0.45f;
+    float gscale = ti->pad0 ? ((float)ti->pad0 / 100.0f) : 1.0f;
+    ti->vel.y -= 0.45f * gscale;
 
     /* Bounce off blocking SCN walls/ceilings before advancing */
     struct swat3_vec3 wnrm = {0};

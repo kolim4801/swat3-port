@@ -45,6 +45,8 @@ static int read_order(struct swat3_mods *mods, size_t *missing)
 
 int swat3_mods_open(struct swat3_mods *mods, const struct swat3_vfs *vfs)
 {
+  if (!mods || !vfs)
+    return -1;
   if (swat3_vfs_list(vfs, "mods", ".zip", &mods->files) != 0)
     return -1;
   size_t kept = 0;
@@ -62,6 +64,57 @@ int swat3_mods_open(struct swat3_mods *mods, const struct swat3_vfs *vfs)
     snprintf(mods->notice, sizeof mods->notice, "Could not read the saved mod list.");
   else if (missing)
     snprintf(mods->notice, sizeof mods->notice, "%zu saved mod archive(s) are missing.", missing);
+  return 0;
+}
+
+static void remap_order_by_paths(const struct swat3_vfs_listing *old_files,
+                                 const struct swat3_mod_order *old_order,
+                                 const struct swat3_vfs_listing *new_files,
+                                 struct swat3_mod_order *out_order)
+{
+  *out_order = (struct swat3_mod_order){0};
+  if (!old_files || !old_order || !new_files)
+    return;
+  for (size_t i = 0; i < old_order->count; i++) {
+    size_t old_idx = old_order->indices[i];
+    if (old_idx >= old_files->count)
+      continue;
+    const char *path = old_files->paths[old_idx];
+    for (size_t j = 0; j < new_files->count; j++) {
+      if (!strcmp(path, new_files->paths[j]) && !swat3_mods_rank(out_order, j) &&
+          out_order->count < SWAT3_MOD_ORDER_MAX) {
+        out_order->indices[out_order->count++] = j;
+        break;
+      }
+    }
+  }
+}
+
+int swat3_mods_refresh(struct swat3_mods *mods, const struct swat3_vfs *vfs)
+{
+  if (!mods || !vfs)
+    return -1;
+  struct swat3_vfs_listing next_files = {0};
+  if (swat3_vfs_list(vfs, "mods", ".zip", &next_files) != 0)
+    return -1;
+  size_t kept = 0;
+  for (size_t i = 0; i < next_files.count; i++) {
+    char *entry = next_files.paths[i];
+    if (strpbrk(entry, "\r\n"))
+      free(entry);
+    else
+      next_files.paths[kept++] = entry;
+  }
+  next_files.count = kept;
+
+  struct swat3_mod_order next_saved = {0}, next_active = {0};
+  remap_order_by_paths(&mods->files, &mods->saved, &next_files, &next_saved);
+  remap_order_by_paths(&mods->files, &mods->active, &next_files, &next_active);
+  swat3_vfs_free_listing(&mods->files);
+  mods->files = next_files;
+  mods->saved = next_saved;
+  mods->active = next_active;
+  snprintf(mods->notice, sizeof mods->notice, "Found %zu mod archive(s).", mods->files.count);
   return 0;
 }
 
@@ -124,6 +177,25 @@ size_t swat3_mods_rank(const struct swat3_mod_order *order, size_t index)
   for (size_t i = 0; i < order->count; i++)
     if (order->indices[i] == index)
       return i + 1;
+  return 0;
+}
+
+void swat3_mods_clear(struct swat3_mod_order *order)
+{
+  if (order)
+    order->count = 0;
+}
+
+int swat3_mods_disable(struct swat3_mod_order *order, size_t index)
+{
+  if (!order)
+    return -1;
+  const size_t rank = swat3_mods_rank(order, index);
+  if (!rank)
+    return 0;
+  memmove(order->indices + rank - 1, order->indices + rank,
+          (order->count - rank) * sizeof order->indices[0]);
+  order->count--;
   return 0;
 }
 

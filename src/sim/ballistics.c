@@ -9,6 +9,7 @@
 
 #include "ai/ai.h"
 #include "core/log.h"
+#include "core/loop.h"
 #include "core/replay.h"
 #include "fmt/mission.h"
 #include "sim/items.h"
@@ -1622,6 +1623,18 @@ static struct seg_hit trace_segment(const struct swat3_sim *sim, int shooter_npc
   return best;
 }
 
+static const char *throw_template_name(const char *s)
+{
+  if (!s || strlen(s) <= 7u) return NULL;
+  static const char pfx[7] = "_throw_";
+  for (int i = 0; i < 7; i++) {
+    char c = s[i];
+    if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+    if (c != pfx[i]) return NULL;
+  }
+  return s + 7;
+}
+
 void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
                            struct swat3_vec3 eye, float yaw_rad, float pitch_rad,
                            const struct swat3_weapon *gun, int ammo_slot,
@@ -1638,22 +1651,30 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
 
   const char *raw_ammo = (gun && ammo_slot >= 0 && ammo_slot < 2)
                          ? gun->ammo[ammo_slot].type : "";
+  const char *throw_name = throw_template_name(raw_ammo);
+  if (!throw_name && raw_def)
+    throw_name = throw_template_name(raw_def->key);
+  const struct swat3_ent_template *tpl =
+    throw_name ? swat3_ent_templates_find(&sim->ent_templates, throw_name) : NULL;
+
   int is_launcher_stinger = (raw_def && b_icontains(raw_def->key, "HK69GL_Stinger")) ||
                             b_icontains(raw_ammo, "HK69GL_Stinger");
-  int is_launcher_cs = (raw_def && (b_ieq(raw_def->key, "_throw_40cs") || b_ieq(raw_def->key, "_throw_cs") ||
-                                    b_icontains(raw_def->key, "HK69GL_CSGas"))) ||
-                       b_ieq(raw_ammo, "_throw_40cs") || b_ieq(raw_ammo, "_throw_cs") ||
-                       b_icontains(raw_ammo, "40cs") || b_icontains(raw_ammo, "HK69GL_CSGas");
-  int is_launcher_fb = (raw_def && (b_ieq(raw_def->key, "_throw_40flash") || b_ieq(raw_def->key, "_throw_fb") ||
-                                    b_icontains(raw_def->key, "HK69GL_Flashbang"))) ||
-                       b_ieq(raw_ammo, "_throw_40flash") || b_ieq(raw_ammo, "_throw_fb") ||
-                       b_icontains(raw_ammo, "40flash") || b_icontains(raw_ammo, "HK69GL_Flashbang");
-  if (!is_launcher_cs && !is_launcher_fb && !is_launcher_stinger &&
+  int is_launcher_cs = (tpl && b_ieq(tpl->cls, "CSGrenade")) ||
+                       (!tpl && ((raw_def && (b_ieq(raw_def->key, "_throw_40cs") || b_ieq(raw_def->key, "_throw_cs") ||
+                                              b_icontains(raw_def->key, "HK69GL_CSGas"))) ||
+                                 b_ieq(raw_ammo, "_throw_40cs") || b_ieq(raw_ammo, "_throw_cs") ||
+                                 b_icontains(raw_ammo, "40cs") || b_icontains(raw_ammo, "HK69GL_CSGas")));
+  int is_launcher_fb = (tpl && b_ieq(tpl->cls, "Flashbang")) ||
+                       (!tpl && ((raw_def && (b_ieq(raw_def->key, "_throw_40flash") || b_ieq(raw_def->key, "_throw_fb") ||
+                                              b_icontains(raw_def->key, "HK69GL_Flashbang"))) ||
+                                 b_ieq(raw_ammo, "_throw_40flash") || b_ieq(raw_ammo, "_throw_fb") ||
+                                 b_icontains(raw_ammo, "40flash") || b_icontains(raw_ammo, "HK69GL_Flashbang")));
+  if (!tpl && !is_launcher_cs && !is_launcher_fb && !is_launcher_stinger &&
       gun && b_icontains(gun->key, "m79")) {
     is_launcher_cs = (ammo_slot == 1);
     is_launcher_fb = (ammo_slot != 1);
   }
-  if (!is_launcher_cs && !is_launcher_fb && !is_launcher_stinger && raw_def && !raw_def->has_body &&
+  if (!tpl && !is_launcher_cs && !is_launcher_fb && !is_launcher_stinger && raw_def && !raw_def->has_body &&
       gun && (b_icontains(gun->key, "m79") || b_icontains(raw_ammo, "40") ||
               b_icontains(raw_ammo, "_throw_")) &&
       (b_ieq(raw_def->key, "m79") || b_icontains(raw_def->name_key, "40mm") ||
@@ -1662,15 +1683,28 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
     is_launcher_fb = !is_launcher_cs;
   }
 
-  /* Launcher / grenade rounds detonate on first impact. */
+  /* Launcher / grenade rounds detonate on impact or use EntTemplates fuse+gravity when timed. */
   if (is_launcher_cs || is_launcher_fb || is_launcher_stinger) {
     float cp = cosf(pitch_rad), sp = sinf(pitch_rad);
     struct swat3_vec3 dir = { cosf(yaw_rad) * cp, sp, sinf(yaw_rad) * cp };
+    if (tpl && tpl->flysound[0])
+      swat3_sim_emit_sound(sim, SWAT3_SA_GUNSHOT_UNSUPPRESSED, eye, -1, tpl->flysound);
     struct seg_hit hit = trace_segment(sim, shooter_npc_idx, eye, dir,
                                        0.01f, 0.0f, 1800.f,
                                        (const int[2]){ SEG_NONE, SEG_NONE },
                                        (const int[2]){ -1, -1 });
     if (out_first_block_dist) *out_first_block_dist = hit.dist;
+    if (tpl && tpl->fuse > 0.0f && sim->vfs != NULL) {
+      long raw_ticks = lroundf(tpl->fuse * (float)SWAT3_TICK_RATE_HZ);
+      if (raw_ticks < 1) raw_ticks = 1;
+      if (raw_ticks > 1800) raw_ticks = 1800;
+      int owner_slot = shooter_npc_idx < 0 ? 0 : swat3_sim_officer_slot_of_npc(sim, (size_t)shooter_npc_idx);
+      int kind = is_launcher_cs ? SWAT3_UTIL_CSGAS : SWAT3_UTIL_FLASHBANG;
+      if (swat3_items_spawn_thrown_ex(sim, kind, owner_slot, eye, dir, 18.0f,
+                                      tpl->gravity > 0.0f ? tpl->gravity : 1.0f,
+                                      (uint16_t)raw_ticks) == 0)
+        return;
+    }
     float back = fminf(6.0f, hit.dist * 0.5f);
     struct swat3_vec3 bpos = hit.kind != SEG_NONE
       ? (struct swat3_vec3){ hit.pos.x - dir.x * back, hit.pos.y - dir.y * back, hit.pos.z - dir.z * back }

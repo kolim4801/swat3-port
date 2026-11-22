@@ -21,10 +21,13 @@ struct swat3_mods {
 };
 
 int swat3_mods_open(struct swat3_mods *mods, const struct swat3_vfs *vfs);
+int swat3_mods_refresh(struct swat3_mods *mods, const struct swat3_vfs *vfs);
 void swat3_mods_free(struct swat3_mods *mods);
 void swat3_mods_mount(struct swat3_mods *mods, struct swat3_vfs *vfs, const char *root);
 int swat3_mods_save(struct swat3_mods *mods, const struct swat3_mod_order *order);
 size_t swat3_mods_rank(const struct swat3_mod_order *order, size_t index);
+void swat3_mods_clear(struct swat3_mod_order *order);
+int swat3_mods_disable(struct swat3_mod_order *order, size_t index);
 int swat3_mods_toggle(struct swat3_mod_order *order, size_t index);
 void swat3_mods_move(struct swat3_mod_order *order, size_t index, int earlier);
 
