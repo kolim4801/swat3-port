@@ -207,6 +207,7 @@ static void apply_pending_options(struct app *a)
     return;
   }
   a->st = *draft;
+  swat3_audio_set_volumes(a->audio, a->st.sound_volume, a->st.music_volume, a->st.dialog_volume);
   swat3_ui_finish_options(&a->ui, NULL);
 }
 
@@ -274,6 +275,7 @@ static void apply_pending_mods(struct app *a)
     (void)swat3_audio_mount_swat4(a->audio, a->swat4_dir);
   if (a->profile.frequency)
     swat3_audio_enable_callback_stats(a->audio);
+  swat3_audio_set_volumes(a->audio, a->st.sound_volume, a->st.music_volume, a->st.dialog_volume);
   (void)swat3_audio_open(a->audio);
   a->sim.sound_sink = swat3_audio_event;
   a->sim.sound_ctx = a->audio;
@@ -1407,6 +1409,7 @@ int main(int argc, char **argv)
       (void)swat3_audio_mount_swat4(a.audio, swat4_dir);
     if (profile)
       swat3_audio_enable_callback_stats(a.audio);
+    swat3_audio_set_volumes(a.audio, a.st.sound_volume, a.st.music_volume, a.st.dialog_volume);
     /* Failed open selects audio_update's silent tick clock for captions. */
     (void)swat3_audio_open(a.audio);
     a.sim.sound_sink = swat3_audio_event;

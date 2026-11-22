@@ -32,6 +32,8 @@ void swat3_audio_update(struct swat3_audio *a, const struct swat3_sim *sim,
                        int playing, int local_slot);
 /* Main thread only. Silence the mixer without consuming voice or music samples. */
 void swat3_audio_set_paused(struct swat3_audio *a, int paused);
+/* Scale sound effects (0..100), music (0..100), and radio/dialog (0..100). */
+void swat3_audio_set_volumes(struct swat3_audio *a, int sound_vol, int music_vol, int dialog_vol);
 void swat3_audio_menu(struct swat3_audio *a, int activate);
 /* Loading audio runs independently while the main thread prepares a mission.
  * An absent cue gives a silent loading interval. Returns 1 if a cue opens. */

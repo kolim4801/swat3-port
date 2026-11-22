@@ -93,11 +93,34 @@ int swat3_aim_assist_parse(const char *s, enum swat3_aim_assist *out)
   return -1;
 }
 
+static int parse_int_clamped(const char *val, int lo, int hi, int *dst, const char *key)
+{
+  long l = 0;
+  if (parse_long(val, &l) != 0) {
+    swat3_log(SWAT3_LOG_WARN, "settings", "%s='%s' invalid — kept %d", key, val, *dst);
+    return -1;
+  }
+  *dst = l < (long)lo ? lo : (l > (long)hi ? hi : (int)l);
+  return 0;
+}
+
 void swat3_settings_defaults(struct swat3_settings *s)
 {
   s->window_w = 800;
   s->window_h = 600;
   s->fullscreen = 0;
+  s->detail_level = 2;
+  s->lightmaps = 1;
+  s->brightness = 0;
+  s->sound_volume = 100;
+  s->music_volume = 100;
+  s->dialog_volume = 100;
+  s->blood = 1;
+  s->shoot_good_guys = 1;
+  s->difficulty = 1;
+  s->officer_ai = 1;
+  s->suspect_ai = 1;
+  s->invert_mouse = 0;
   s->aim_assist = SWAT3_AIM_ASSIST_AUTO;
   s->sensitivity_x = 1.0f;
   s->sensitivity_y = 1.0f;
@@ -143,30 +166,64 @@ static void apply_kv(struct swat3_settings *s, const char *section,
   }
   if (!strcasecmp(section, "video")) {
     if (!strcasecmp(key, "width")) {
-      if (parse_long(val, &l) == 0)
-        s->window_w = (int)clampf((float)l, (float)WIN_MIN, (float)WIN_MAX);
-      else
-        swat3_log(SWAT3_LOG_WARN, "settings", "width='%s' invalid — kept %d",
-                  val, s->window_w);
+      (void)parse_int_clamped(val, WIN_MIN, WIN_MAX, &s->window_w, "width");
     } else if (!strcasecmp(key, "height")) {
-      if (parse_long(val, &l) == 0)
-        s->window_h = (int)clampf((float)l, (float)WIN_MIN, (float)WIN_MAX);
-      else
-        swat3_log(SWAT3_LOG_WARN, "settings", "height='%s' invalid — kept %d",
-                  val, s->window_h);
+      (void)parse_int_clamped(val, WIN_MIN, WIN_MAX, &s->window_h, "height");
     } else if (!strcasecmp(key, "fullscreen")) {
       if (parse_long(val, &l) == 0)
         s->fullscreen = l ? 1 : 0;
       else
         swat3_log(SWAT3_LOG_WARN, "settings",
                   "fullscreen='%s' invalid — kept %d", val, s->fullscreen);
+    } else if (!strcasecmp(key, "detail_level")) {
+      (void)parse_int_clamped(val, 0, 2, &s->detail_level, "detail_level");
+    } else if (!strcasecmp(key, "lightmaps")) {
+      if (parse_long(val, &l) == 0)
+        s->lightmaps = l ? 1 : 0;
+      else
+        swat3_log(SWAT3_LOG_WARN, "settings", "lightmaps='%s' invalid — kept %d", val, s->lightmaps);
+    } else if (!strcasecmp(key, "brightness")) {
+      (void)parse_int_clamped(val, -50, 50, &s->brightness, "brightness");
     } else {
       swat3_log(SWAT3_LOG_DEBUG, "settings", "ignored [video] %s", key);
     }
     return;
   }
+  if (!strcasecmp(section, "audio")) {
+    if (!strcasecmp(key, "sound_volume"))
+      (void)parse_int_clamped(val, 0, 100, &s->sound_volume, "sound_volume");
+    else if (!strcasecmp(key, "music_volume"))
+      (void)parse_int_clamped(val, 0, 100, &s->music_volume, "music_volume");
+    else if (!strcasecmp(key, "dialog_volume"))
+      (void)parse_int_clamped(val, 0, 100, &s->dialog_volume, "dialog_volume");
+    else
+      swat3_log(SWAT3_LOG_DEBUG, "settings", "ignored [audio] %s", key);
+    return;
+  }
+  if (!strcasecmp(section, "gameplay")) {
+    if (!strcasecmp(key, "blood")) {
+      if (parse_long(val, &l) == 0) s->blood = l ? 1 : 0;
+    } else if (!strcasecmp(key, "shoot_good_guys")) {
+      if (parse_long(val, &l) == 0) s->shoot_good_guys = l ? 1 : 0;
+    } else if (!strcasecmp(key, "difficulty")) {
+      (void)parse_int_clamped(val, 0, 2, &s->difficulty, "difficulty");
+    } else if (!strcasecmp(key, "officer_ai")) {
+      (void)parse_int_clamped(val, 0, 2, &s->officer_ai, "officer_ai");
+    } else if (!strcasecmp(key, "suspect_ai")) {
+      (void)parse_int_clamped(val, 0, 2, &s->suspect_ai, "suspect_ai");
+    } else {
+      swat3_log(SWAT3_LOG_DEBUG, "settings", "ignored [gameplay] %s", key);
+    }
+    return;
+  }
   if (!strcasecmp(section, "input")) {
-    if (!strcasecmp(key, "aim_assist")) {
+    if (!strcasecmp(key, "invert_mouse")) {
+      if (parse_long(val, &l) == 0)
+        s->invert_mouse = l ? 1 : 0;
+      else
+        swat3_log(SWAT3_LOG_WARN, "settings", "invert_mouse='%s' invalid — kept %d",
+                  val, s->invert_mouse);
+    } else if (!strcasecmp(key, "aim_assist")) {
       enum swat3_aim_assist a;
       if (swat3_aim_assist_parse(val, &a) == 0)
         s->aim_assist = a;
@@ -268,7 +325,10 @@ static int load_ini(struct swat3_settings *s, const char *path, int preferences)
     char *val = trim(eq + 1);
     if (*key && *val && (!preferences || !strcasecmp(section, "input") ||
         !strcasecmp(section, "keys") || !strcasecmp(section, "controller") ||
-        (!strcasecmp(section, "video") && !strcasecmp(key, "fullscreen"))))
+        !strcasecmp(section, "audio") || !strcasecmp(section, "gameplay") ||
+        (!strcasecmp(section, "video") &&
+         (!strcasecmp(key, "fullscreen") || !strcasecmp(key, "detail_level") ||
+          !strcasecmp(key, "lightmaps") || !strcasecmp(key, "brightness")))))
       apply_kv(&loaded, section, key, val);
   }
   const int read_ok = !ferror(f);
@@ -359,13 +419,21 @@ int swat3_settings_write_atomic(const char *path, int (*write)(FILE *, const voi
 static int write_preferences(FILE *f, const void *data)
 {
   const struct swat3_settings *s = data;
-  int ok = fprintf(f, "[video]\nfullscreen=%d\n\n[input]\naim_assist=%s\n"
-                  "sensitivity_x=%.9g\nsensitivity_y=%.9g\n"
-                  "deadzone_left=%.9g\ndeadzone_right=%.9g\n",
-               !!s->fullscreen, swat3_aim_assist_name(s->aim_assist),
-               (double)s->sensitivity_x, (double)s->sensitivity_y,
-               (double)s->deadzone_left, (double)s->deadzone_right) >= 0 &&
-            fputs("\n[keys]\n", f) >= 0;
+  int ok = fprintf(f, "[video]\nfullscreen=%d\ndetail_level=%d\nlightmaps=%d\nbrightness=%d\n"
+                   "\n[audio]\nsound_volume=%d\nmusic_volume=%d\ndialog_volume=%d\n"
+                   "\n[gameplay]\nblood=%d\nshoot_good_guys=%d\ndifficulty=%d\n"
+                   "officer_ai=%d\nsuspect_ai=%d\n"
+                   "\n[input]\ninvert_mouse=%d\naim_assist=%s\n"
+                   "sensitivity_x=%.9g\nsensitivity_y=%.9g\n"
+                   "deadzone_left=%.9g\ndeadzone_right=%.9g\n",
+                !!s->fullscreen, s->detail_level, !!s->lightmaps, s->brightness,
+                s->sound_volume, s->music_volume, s->dialog_volume,
+                !!s->blood, !!s->shoot_good_guys, s->difficulty,
+                s->officer_ai, s->suspect_ai,
+                !!s->invert_mouse, swat3_aim_assist_name(s->aim_assist),
+                (double)s->sensitivity_x, (double)s->sensitivity_y,
+                (double)s->deadzone_left, (double)s->deadzone_right) >= 0 &&
+             fputs("\n[keys]\n", f) >= 0;
   for (int i = 0; ok && i < SWAT3_KEY_COUNT; i++)
     ok = fprintf(f, "%s=%d\n", key_names[i], s->key_override[i]) >= 0;
   ok = ok && fputs("\n[controller]\n", f) >= 0;
@@ -377,4 +445,89 @@ static int write_preferences(FILE *f, const void *data)
 int swat3_settings_save_preferences(const struct swat3_settings *s, const char *path)
 {
   return s ? swat3_settings_write_atomic(path, write_preferences, s) : -1;
+}
+
+int swat3_settings_load_swat_cfg_buf(struct swat3_settings *s, const char *buf, size_t len)
+{
+  if (!s || !buf)
+    return -1;
+  struct swat3_settings loaded = *s;
+  size_t pos = 0;
+  while (pos < len) {
+    size_t nl = pos;
+    while (nl < len && buf[nl] != '\n' && buf[nl] != '\r')
+      nl++;
+    size_t line_len = nl - pos;
+    if (line_len < SETTINGS_MAX_LINE) {
+      char line[SETTINGS_MAX_LINE];
+      memcpy(line, buf + pos, line_len);
+      line[line_len] = '\0';
+      char *p = trim(line);
+      if (*p && *p != ';' && *p != '#' && !(p[0] == '/' && p[1] == '/')) {
+        char *eq = strchr(p, '=');
+        if (eq) {
+          *eq = '\0';
+          char *k = trim(p);
+          char *v = trim(eq + 1);
+          if (!strcasecmp(k, "res")) {
+            char *sp = v;
+            while (*sp && !isspace((unsigned char)*sp))
+              sp++;
+            if (*sp) {
+              *sp++ = '\0';
+              sp = trim(sp);
+              (void)parse_int_clamped(v, WIN_MIN, WIN_MAX, &loaded.window_w, "res.w");
+              (void)parse_int_clamped(sp, WIN_MIN, WIN_MAX, &loaded.window_h, "res.h");
+            }
+          } else if (!strcasecmp(k, "blood")) {
+            apply_kv(&loaded, "gameplay", "blood", v);
+          } else if (!strcasecmp(k, "lightmaps")) {
+            apply_kv(&loaded, "video", "lightmaps", v);
+          } else if (!strcasecmp(k, "sound")) {
+            apply_kv(&loaded, "audio", "sound_volume", v);
+          } else if (!strcasecmp(k, "music")) {
+            apply_kv(&loaded, "audio", "music_volume", v);
+          } else if (!strcasecmp(k, "dialog")) {
+            apply_kv(&loaded, "audio", "dialog_volume", v);
+          } else if (!strcasecmp(k, "shootgoodguys")) {
+            apply_kv(&loaded, "gameplay", "shoot_good_guys", v);
+          } else if (!strcasecmp(k, "difficulty")) {
+            apply_kv(&loaded, "gameplay", "difficulty", v);
+          } else if (!strcasecmp(k, "invertmouse")) {
+            apply_kv(&loaded, "input", "invert_mouse", v);
+          } else if (!strcasecmp(k, "brightness")) {
+            apply_kv(&loaded, "video", "brightness", v);
+          }
+        }
+      }
+    }
+    pos = nl;
+    while (pos < len && (buf[pos] == '\r' || buf[pos] == '\n'))
+      pos++;
+  }
+  *s = loaded;
+  return 0;
+}
+
+int swat3_settings_load_swat_cfg(struct swat3_settings *s, const char *path)
+{
+  if (!s || !path || !*path)
+    return -1;
+  FILE *f = fopen(path, "rb");
+  if (!f)
+    return -1;
+  if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+  long sz = ftell(f);
+  if (sz < 0 || sz > 65536L || fseek(f, 0, SEEK_SET) != 0) {
+    fclose(f);
+    return -1;
+  }
+  char *buf = malloc((size_t)sz + 1u);
+  if (!buf) { fclose(f); return -1; }
+  size_t nr = sz ? fread(buf, 1, (size_t)sz, f) : 0u;
+  fclose(f);
+  buf[nr] = '\0';
+  int rc = swat3_settings_load_swat_cfg_buf(s, buf, nr);
+  free(buf);
+  return rc;
 }

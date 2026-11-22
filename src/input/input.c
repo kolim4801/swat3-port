@@ -9,7 +9,10 @@
 #include "input/input.h"
 
 #include <SDL2/SDL.h>
+#include <ctype.h>
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "core/log.h"
@@ -629,7 +632,8 @@ int swat3_input_tick(struct swat3_input_state *out)
    * scale, then the assist stage (mapping layer only). Fixed summation
    * order keeps the result deterministic. */
   float mdx, mdy;
-  swat3_input_map_look(g.mouse_dx, g.mouse_dy, g.cfg.sensitivity_x,
+  const float raw_my = g.cfg.invert_mouse ? -g.mouse_dy : g.mouse_dy;
+  swat3_input_map_look(g.mouse_dx, raw_my, g.cfg.sensitivity_x,
                        g.cfg.sensitivity_y, &mdx, &mdy);
   g.mouse_dx = 0.0f;
   g.mouse_dy = 0.0f;
@@ -648,4 +652,376 @@ int swat3_input_tick(struct swat3_input_state *out)
     out->look_dy += ady;
   }
   return 0;
+}
+
+static char con_lo(char ch)
+{
+  return (ch >= 'A' && ch <= 'Z') ? (char)(ch + ('a' - 'A')) : ch;
+}
+
+static int con_ieq(const char *a, const char *b)
+{
+  if (!a || !b) return 0;
+  while (*a && *b) {
+    if (con_lo(*a) != con_lo(*b)) return 0;
+    a++; b++;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
+static void con_copy_cstr(char *dst, size_t cap, const char *src, size_t n)
+{
+  if (!dst || cap == 0) return;
+  if (!src) { dst[0] = '\0'; return; }
+  if (n >= cap) n = cap - 1u;
+  memcpy(dst, src, n);
+  dst[n] = '\0';
+}
+
+int swat3_input_scancode_from_con_key(const char *token, int *out_mouse_btn)
+{
+  if (out_mouse_btn)
+    *out_mouse_btn = 0;
+  if (!token || !*token)
+    return SDL_SCANCODE_UNKNOWN;
+  const char *k = (token[0] == '+' || token[0] == '-') ? token + 1 : token;
+  if (!*k && (token[0] == '+' || token[0] == '-') && token[1] == '\0')
+    k = token; /* "+-" or "--" where key itself was '+' or '-' stripped above -> handle "+-" below */
+  if ((token[0] == '+' || token[0] == '-') && (token[1] == '+' || token[1] == '-') && !token[2])
+    k = token + 1;
+
+  if (k[0] && !k[1]) {
+    unsigned char ch = (unsigned char)k[0];
+    if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - ('a' - 'A'));
+    if (ch >= 'A' && ch <= 'Z') return SDL_SCANCODE_A + (int)(ch - 'A');
+    if (ch >= '1' && ch <= '9') return SDL_SCANCODE_1 + (int)(ch - '1');
+    if (ch == '0') return SDL_SCANCODE_0;
+    if (ch == '~' || ch == '`') return SDL_SCANCODE_GRAVE;
+    if (ch == ']') return SDL_SCANCODE_RIGHTBRACKET;
+    if (ch == '[') return SDL_SCANCODE_LEFTBRACKET;
+    if (ch == '+') return SDL_SCANCODE_EQUALS;
+    if (ch == '-') return SDL_SCANCODE_MINUS;
+    if (ch == '*') return SDL_SCANCODE_KP_MULTIPLY;
+    if (ch == '/') return SDL_SCANCODE_SLASH;
+    if (ch == '\'') return SDL_SCANCODE_APOSTROPHE;
+  }
+  if ((k[0] == 'F' || k[0] == 'f') && isdigit((unsigned char)k[1])) {
+    long fn = strtol(k + 1, NULL, 10);
+    if (fn >= 1 && fn <= 12) return SDL_SCANCODE_F1 + (int)(fn - 1);
+  }
+  static const struct { const char *tok; int sc; } map[] = {
+    {"PRTSCN", SDL_SCANCODE_PRINTSCREEN},
+    {"TAB", SDL_SCANCODE_TAB},
+    {"ESC", SDL_SCANCODE_ESCAPE},
+    {"UP", SDL_SCANCODE_UP},
+    {"DOWN", SDL_SCANCODE_DOWN},
+    {"LEFT", SDL_SCANCODE_LEFT},
+    {"RIGHT", SDL_SCANCODE_RIGHT},
+    {"NEXT", SDL_SCANCODE_PAGEDOWN},
+    {"PRIOR", SDL_SCANCODE_PAGEUP},
+    {"INS", SDL_SCANCODE_INSERT},
+    {"HOME", SDL_SCANCODE_HOME},
+    {"DEL", SDL_SCANCODE_DELETE},
+    {"END", SDL_SCANCODE_END},
+    {"BSLASH", SDL_SCANCODE_BACKSLASH},
+    {"SPACE", SDL_SCANCODE_SPACE},
+    {"DIVIDE", SDL_SCANCODE_KP_DIVIDE},
+    {"MINUS", SDL_SCANCODE_KP_MINUS},
+    {"RETURN", SDL_SCANCODE_RETURN},
+    {"SHIFT", SDL_SCANCODE_LSHIFT},
+    {"CTRL", SDL_SCANCODE_LCTRL},
+    {"CAPSLOCK", SDL_SCANCODE_CAPSLOCK},
+    {"PAUSE", SDL_SCANCODE_PAUSE}
+  };
+  for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
+    if (con_ieq(k, map[i].tok)) return map[i].sc;
+
+  if (out_mouse_btn) {
+    if (con_ieq(k, "LMOUSE")) *out_mouse_btn = SDL_BUTTON_LEFT;
+    else if (con_ieq(k, "RMOUSE")) *out_mouse_btn = SDL_BUTTON_RIGHT;
+    else if (con_ieq(k, "MMOUSE")) *out_mouse_btn = SDL_BUTTON_MIDDLE;
+  }
+  return SDL_SCANCODE_UNKNOWN;
+}
+
+static size_t next_con_line(const char *text, size_t len, size_t *pos, char *out, size_t cap)
+{
+  size_t p = *pos;
+  if (p >= len) return 0u;
+  size_t e = p;
+  while (e < len && text[e] != '\r' && text[e] != '\n') e++;
+  size_t n = e - p;
+  if (n >= cap) n = cap - 1u;
+  memcpy(out, text + p, n);
+  out[n] = '\0';
+  while (e < len && (text[e] == '\r' || text[e] == '\n')) e++;
+  *pos = e;
+  return 1u;
+}
+
+int swat3_input_parse_console_con(const char *text, size_t len, char run_out[64])
+{
+  if (run_out) run_out[0] = '\0';
+  if (!text) return -1;
+  size_t pos = 0;
+  char line[256];
+  while (next_con_line(text, len, &pos, line, sizeof line)) {
+    char *p = line;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (!*p || *p == '#' || (p[0] == '/' && p[1] == '/')) continue;
+    if (SDL_strncasecmp(p, "run", 3) == 0 && isspace((unsigned char)p[3])) {
+      p += 3;
+      while (*p && isspace((unsigned char)*p)) p++;
+      char *q = p;
+      while (*q && !isspace((unsigned char)*q) && *q != ';') q++;
+      if (q > p) {
+        con_copy_cstr(run_out, 64u, p, (size_t)(q - p));
+        return 0;
+      }
+    }
+  }
+  return -1;
+}
+
+int swat3_input_parse_pcontrol_con(const char *text, size_t len,
+                                   struct swat3_pcontrol_table *out)
+{
+  if (!out) return -1;
+  memset(out, 0, sizeof *out);
+  if (!text) return -1;
+  size_t pos = 0;
+  uint8_t modifiable = 0;
+  char line[512];
+  while (next_con_line(text, len, &pos, line, sizeof line)) {
+    char *p = line;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (!*p) continue;
+    if (*p == '#' || (p[0] == '/' && p[1] == '/')) {
+      if (strstr(p, "modifiable") == NULL && strstr(p, "set by player") != NULL)
+        modifiable = 1;
+      continue;
+    }
+    if (SDL_strncasecmp(p, "mapkey", 6) != 0 || !isspace((unsigned char)p[6]))
+      continue;
+    if (out->count >= SWAT3_PCONTROL_MAX)
+      break;
+    p += 6;
+    while (*p && isspace((unsigned char)*p)) p++;
+    char *ks = p;
+    while (*p && !isspace((unsigned char)*p)) p++;
+    if (p == ks) continue;
+    size_t kslen = (size_t)(p - ks);
+    while (*p && isspace((unsigned char)*p)) p++;
+    char *cmd = p;
+    size_t cmdlen = 0;
+    if (*cmd == '"') {
+      cmd++;
+      char *close = strchr(cmd, '"');
+      cmdlen = close ? (size_t)(close - cmd) : strlen(cmd);
+    } else {
+      char *end = cmd + strlen(cmd);
+      while (end > cmd && (isspace((unsigned char)end[-1]) || end[-1] == ';')) end--;
+      cmdlen = (size_t)(end - cmd);
+    }
+    struct swat3_pcontrol_entry *e = &out->entries[out->count++];
+    con_copy_cstr(e->key_spec, sizeof e->key_spec, ks, kslen);
+    e->is_release = (uint8_t)(e->key_spec[0] == '-');
+    e->modifiable = modifiable;
+    e->sdl_scancode = swat3_input_scancode_from_con_key(e->key_spec, &e->sdl_mouse_btn);
+    con_copy_cstr(e->command, sizeof e->command, cmd, cmdlen);
+  }
+  return out->count > 0 ? 0 : -1;
+}
+
+static int map_action_token_to_binding(const char *tok)
+{
+  static const struct {
+    const char *token;
+    enum swat3_key_binding binding;
+  } tbl[] = {
+    {"up", SWAT3_KEY_MOVE_FORWARD},
+    {"down", SWAT3_KEY_MOVE_BACK},
+    {"left", SWAT3_KEY_MOVE_LEFT},
+    {"right", SWAT3_KEY_MOVE_RIGHT},
+    {"movefast", SWAT3_KEY_RUN},
+    {"crouch", SWAT3_KEY_CROUCH},
+    {"crsttoggle", SWAT3_KEY_CROUCH},
+    {"llean", SWAT3_KEY_LEAN_LEFT},
+    {"templeanleft", SWAT3_KEY_LEAN_LEFT},
+    {"rlean", SWAT3_KEY_LEAN_RIGHT},
+    {"templeanright", SWAT3_KEY_LEAN_RIGHT},
+    {"usegeneric", SWAT3_KEY_USE},
+    {"flashlight", SWAT3_KEY_FLASHLIGHT},
+    {"fire", SWAT3_KEY_FIRE},
+    {"zoom", SWAT3_KEY_ZOOM},
+    {"reload", SWAT3_KEY_RELOAD},
+    {"ammo1", SWAT3_KEY_AMMO1},
+    {"ammo2", SWAT3_KEY_AMMO2},
+    {"comply", SWAT3_KEY_SHOUT},
+    {"cmdmenu", SWAT3_KEY_COMMANDS},
+    {"collapsecmdmenu", SWAT3_KEY_COMMANDS},
+    {"flashbang", SWAT3_KEY_UTIL_FLASHBANG},
+    {"csgas", SWAT3_KEY_UTIL_GAS},
+    {"chemlite", SWAT3_KEY_UTIL_LIGHT},
+    {"semtex", SWAT3_KEY_UTIL_CHARGE},
+    {"toolkit", SWAT3_KEY_UTIL_TOOLKIT},
+    {"handcuffs", SWAT3_KEY_UTIL_HANDCUFFS},
+    {"optiwand", SWAT3_KEY_UTIL_OPTIWAND},
+    {"uicommand0", SWAT3_KEY_FALL_IN},
+    {"uicommand1", SWAT3_KEY_MOVE_CLEAR},
+    {"uicommand2", SWAT3_KEY_OPEN_CLEAR},
+    {"uicommand3", SWAT3_KEY_BANG_CLEAR},
+    {"uicommand4", SWAT3_KEY_COVER_HOLD},
+    {"uicommand5", SWAT3_KEY_RESTRAIN_SECURE}
+  };
+  for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++)
+    if (con_ieq(tok, tbl[i].token)) return (int)tbl[i].binding;
+  return -1;
+}
+
+void swat3_input_apply_pcontrol_defaults(struct swat3_settings *s,
+                                         const struct swat3_pcontrol_table *pc)
+{
+  if (!s || !pc) return;
+  static const struct {
+    const char *cmd;
+    enum swat3_key_binding binding;
+  } map[] = {
+    {"btn +up", SWAT3_KEY_MOVE_FORWARD},
+    {"btn +down", SWAT3_KEY_MOVE_BACK},
+    {"btn +left", SWAT3_KEY_MOVE_LEFT},
+    {"btn +right", SWAT3_KEY_MOVE_RIGHT},
+    {"btn +crouch", SWAT3_KEY_CROUCH},
+    {"btn +llean", SWAT3_KEY_LEAN_LEFT},
+    {"btn +rlean", SWAT3_KEY_LEAN_RIGHT},
+    {"btn +usegeneric", SWAT3_KEY_USE},
+    {"btn +flashlight", SWAT3_KEY_FLASHLIGHT},
+    {"btn +reload", SWAT3_KEY_RELOAD},
+    {"btn +zoom", SWAT3_KEY_ZOOM},
+    {"btn +ammo1", SWAT3_KEY_AMMO1},
+    {"btn +ammo2", SWAT3_KEY_AMMO2},
+    {"btn +cmdmenu", SWAT3_KEY_COMMANDS},
+    {"btn +flashbang", SWAT3_KEY_UTIL_FLASHBANG},
+    {"btn +csgas", SWAT3_KEY_UTIL_GAS},
+    {"btn +chemlite", SWAT3_KEY_UTIL_LIGHT},
+    {"btn +semtex", SWAT3_KEY_UTIL_CHARGE},
+    {"btn +toolkit", SWAT3_KEY_UTIL_TOOLKIT},
+    {"btn +handcuffs", SWAT3_KEY_UTIL_HANDCUFFS},
+    {"btn +optiwand", SWAT3_KEY_UTIL_OPTIWAND},
+    {"btn +uicommand0", SWAT3_KEY_FALL_IN},
+    {"btn +uicommand1", SWAT3_KEY_MOVE_CLEAR},
+    {"btn +uicommand2", SWAT3_KEY_OPEN_CLEAR},
+    {"btn +uicommand3", SWAT3_KEY_BANG_CLEAR},
+    {"btn +uicommand4", SWAT3_KEY_COVER_HOLD},
+    {"btn +uicommand5", SWAT3_KEY_RESTRAIN_SECURE}
+  };
+  for (size_t i = 0; i < pc->count; i++) {
+    const struct swat3_pcontrol_entry *e = &pc->entries[i];
+    if (e->sdl_scancode <= SDL_SCANCODE_UNKNOWN || e->sdl_scancode >= SDL_NUM_SCANCODES ||
+        e->sdl_scancode == SDL_SCANCODE_ESCAPE)
+      continue;
+    for (size_t m = 0; m < sizeof map / sizeof map[0]; m++) {
+      if (con_ieq(e->command, map[m].cmd)) {
+        s->key_override[map[m].binding] = e->sdl_scancode;
+        break;
+      }
+    }
+  }
+}
+
+size_t swat3_input_count_con_controls(const char *text, size_t len)
+{
+  if (!text) return 0u;
+  size_t pos = 0, n = 0;
+  char line[1024];
+  while (next_con_line(text, len, &pos, line, sizeof line)) {
+    char *p = line;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (SDL_strncasecmp(p, "promptctrl", 10) == 0 && isspace((unsigned char)p[10]))
+      n++;
+  }
+  return n;
+}
+
+int swat3_input_parse_keymap_con(const char *text, size_t len,
+                                 struct swat3_keymap_prompt *out)
+{
+  if (!out) return -1;
+  memset(out, 0, sizeof *out);
+  if (!text) return -1;
+  size_t pos = 0;
+  char line[1024];
+  while (next_con_line(text, len, &pos, line, sizeof line)) {
+    char *p = line;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (!*p || *p == '#' || (p[0] == '/' && p[1] == '/')) continue;
+    if (SDL_strncasecmp(p, "prompt", 6) == 0 && isspace((unsigned char)p[6])) {
+      p += 6;
+      while (*p && isspace((unsigned char)*p)) p++;
+      while (*p && !isspace((unsigned char)*p)) p++; /* class name */
+      while (*p && isspace((unsigned char)*p)) p++;
+      char *id = p;
+      while (*p && !isspace((unsigned char)*p)) p++;
+      if (p > id) con_copy_cstr(out->prompt_id, sizeof out->prompt_id, id, (size_t)(p - id));
+      continue;
+    }
+    if (SDL_strncasecmp(p, "promptctrl", 10) != 0 || !isspace((unsigned char)p[10]))
+      continue;
+    out->total_controls++;
+    char *btn = strstr(p, "keymap_btn_key_");
+    if (!btn || out->nrows >= SWAT3_KEYMAP_MAX_ROWS)
+      continue;
+    btn += 15;
+    char *btn_end = btn;
+    while (*btn_end && !isspace((unsigned char)*btn_end) && *btn_end != ')') btn_end++;
+    struct swat3_keymap_row *r = &out->rows[out->nrows++];
+    char tok_tmp[32];
+    con_copy_cstr(tok_tmp, sizeof tok_tmp, btn, (size_t)(btn_end - btn));
+    con_copy_cstr(r->action_token, sizeof r->action_token, tok_tmp, sizeof tok_tmp);
+    r->port_binding = map_action_token_to_binding(tok_tmp);
+    char *par = strchr(btn_end, ')');
+    r->cmd_id = par ? (int)strtol(par + 1, NULL, 10) : 0;
+    char *lbl = strstr(p, "#keymap_btn_name_");
+    if (lbl) {
+      char *le = lbl;
+      while (*le && !isspace((unsigned char)*le) && *le != ')') le++;
+      con_copy_cstr(r->label_key, sizeof r->label_key, lbl, (size_t)(le - lbl));
+    } else {
+      snprintf(r->label_key, sizeof r->label_key, "btn_%s", tok_tmp);
+    }
+  }
+  return out->total_controls > 0 ? 0 : -1;
+}
+
+size_t swat3_input_key_cat_bindings(enum swat3_keymap_cat_id cat,
+                                    enum swat3_key_binding *out, size_t cap)
+{
+  static const enum swat3_key_binding k_move[] = {
+    SWAT3_KEY_MOVE_FORWARD, SWAT3_KEY_MOVE_BACK, SWAT3_KEY_MOVE_LEFT, SWAT3_KEY_MOVE_RIGHT,
+    SWAT3_KEY_RUN, SWAT3_KEY_CROUCH, SWAT3_KEY_LEAN_LEFT, SWAT3_KEY_LEAN_RIGHT
+  };
+  static const enum swat3_key_binding k_weapons[] = {
+    SWAT3_KEY_FIRE, SWAT3_KEY_AIM_STEP, SWAT3_KEY_ZOOM, SWAT3_KEY_RELOAD,
+    SWAT3_KEY_SWAP_WEAPON, SWAT3_KEY_AMMO1, SWAT3_KEY_AMMO2, SWAT3_KEY_FLASHLIGHT,
+    SWAT3_KEY_FLASHBANG, SWAT3_KEY_UTIL_FLASHBANG, SWAT3_KEY_UTIL_GAS, SWAT3_KEY_UTIL_LIGHT,
+    SWAT3_KEY_UTIL_CHARGE, SWAT3_KEY_UTIL_TOOLKIT, SWAT3_KEY_UTIL_HANDCUFFS, SWAT3_KEY_UTIL_OPTIWAND
+  };
+  static const enum swat3_key_binding k_misc[] = {
+    SWAT3_KEY_USE, SWAT3_KEY_SHOUT, SWAT3_KEY_COMMANDS, SWAT3_KEY_ORDER_WHEEL,
+    SWAT3_KEY_CMD_UP, SWAT3_KEY_CMD_DOWN, SWAT3_KEY_CMD_LEFT, SWAT3_KEY_CMD_RIGHT,
+    SWAT3_KEY_FALL_IN, SWAT3_KEY_MOVE_CLEAR, SWAT3_KEY_OPEN_CLEAR, SWAT3_KEY_BANG_CLEAR,
+    SWAT3_KEY_COVER_HOLD, SWAT3_KEY_RESTRAIN_SECURE, SWAT3_KEY_ROE,
+    SWAT3_KEY_UTIL_NEXT, SWAT3_KEY_UTIL_USE
+  };
+  const enum swat3_key_binding *src = NULL;
+  size_t n = 0;
+  if (cat == SWAT3_KMCAT_MOVE) { src = k_move; n = sizeof k_move / sizeof k_move[0]; }
+  else if (cat == SWAT3_KMCAT_WEAPONS) { src = k_weapons; n = sizeof k_weapons / sizeof k_weapons[0]; }
+  else if (cat == SWAT3_KMCAT_MISC) { src = k_misc; n = sizeof k_misc / sizeof k_misc[0]; }
+  if (!src) return 0u;
+  if (out && cap > 0) {
+    size_t w = n < cap ? n : cap;
+    memcpy(out, src, w * sizeof *out);
+  }
+  return n;
 }

@@ -193,4 +193,56 @@ void swat3_input_assist_apply(int enabled, const float *target_xy,
                               float in_dx, float in_dy,
                               float *out_dx, float *out_dy);
 
+/* ---- Retail CON keymaps: Console.con -> Pcontrol.con & Keymap_*.con ------- */
+
+#define SWAT3_PCONTROL_MAX 96
+#define SWAT3_KEYMAP_MAX_ROWS 32
+
+struct swat3_pcontrol_entry {
+  char key_spec[16];    /* signed token, e.g. "+UP", "-PRTSCN", "+LMOUSE" */
+  uint8_t is_release;   /* '-' prefix = 1, '+' prefix = 0 */
+  uint8_t modifiable;   /* 0 for fixed header group, 1 for player group */
+  int sdl_scancode;     /* SDL_Scancode or 0 when mouse-only/unknown */
+  int sdl_mouse_btn;    /* SDL_BUTTON_LEFT/RIGHT/MIDDLE or 0 */
+  char command[48];     /* unquoted action string, e.g. "btn +up" */
+};
+
+struct swat3_pcontrol_table {
+  struct swat3_pcontrol_entry entries[SWAT3_PCONTROL_MAX];
+  size_t count;
+};
+
+enum swat3_keymap_cat_id {
+  SWAT3_KMCAT_MOVE = 0,
+  SWAT3_KMCAT_WEAPONS = 1,
+  SWAT3_KMCAT_MISC = 2,
+  SWAT3_KMCAT_COUNT = 3
+};
+
+struct swat3_keymap_row {
+  char action_token[32]; /* suffix after keymap_btn_key_, e.g. "movefast" */
+  char label_key[48];    /* e.g. "#keymap_btn_name_movefast" */
+  int cmd_id;            /* numeric CON button ID (21005..21056) */
+  int port_binding;      /* enum swat3_key_binding or -1 if unmapped */
+};
+
+struct swat3_keymap_prompt {
+  char prompt_id[32];
+  size_t total_controls; /* total promptctrl directives in the .con file */
+  struct swat3_keymap_row rows[SWAT3_KEYMAP_MAX_ROWS];
+  size_t nrows;
+};
+
+int swat3_input_scancode_from_con_key(const char *token, int *out_mouse_btn);
+int swat3_input_parse_console_con(const char *text, size_t len, char run_out[64]);
+int swat3_input_parse_pcontrol_con(const char *text, size_t len,
+                                   struct swat3_pcontrol_table *out);
+void swat3_input_apply_pcontrol_defaults(struct swat3_settings *s,
+                                         const struct swat3_pcontrol_table *pc);
+int swat3_input_parse_keymap_con(const char *text, size_t len,
+                                 struct swat3_keymap_prompt *out);
+size_t swat3_input_count_con_controls(const char *text, size_t len);
+size_t swat3_input_key_cat_bindings(enum swat3_keymap_cat_id cat,
+                                    enum swat3_key_binding *out, size_t cap);
+
 #endif

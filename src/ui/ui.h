@@ -59,6 +59,8 @@ struct swat3_ui {
   int options_editing;
   enum swat3_ui_screen options_return;
   int options_save_requested;
+  uint8_t options_tab; /* 0 = Display & Controls, 1 = Audio & Gameplay */
+  uint8_t keymap_cat;  /* 0 = All, 1 = Move, 2 = Weapons, 3 = Misc */
   int key_page;
   int key_capture; /* Binding ID plus one while waiting for a key. */
   char options_error[80];

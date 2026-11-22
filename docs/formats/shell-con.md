@@ -32,5 +32,22 @@ data only.
 The owner test checks all 86 members against PAR-R4, including the
 `Console.con` reference to `pcontrol.con`, 81 active Pcontrol bindings,
 and 34, 44 and 46 controls in the move, weapons and miscellaneous Keymap
-prompts respectively. The three prompts have zero mappings. Input binding
-and the rebinding UI are PAR-D17/D18; the Last Man Standing debrief is PAR-M6.
+prompts respectively. The three prompts have zero mappings.
+
+## Options, `Swat.cfg`, and Input Binding Mapping (`PAR-D17/D18`)
+
+- **`Swat.cfg` -> `settings.ini` (`src/core/settings.{h,c}`):**
+  `res=<w> <h>`, `blood`, `lightmaps`, `sound`, `music`, `dialog`,
+  `shootgoodguys`, `difficulty`, `invertmouse`, and `brightness` map into
+  `[video]`, `[audio]`, `[gameplay]`, and `[input]`, alongside `Options.con`
+  controls (`46` `promptctrl` entries, including `officer_ai` and `suspect_ai`).
+- **`Console.con` -> `Pcontrol.con` (`81` `mapkey`s, `src/input/input.{h,c}`):**
+  `12` unmodifiable header bindings (`1..0`, `~` `showconsole`, `-PRTSCN`
+  `screenshot`) precede `# These can be set by player`, followed by `69`
+  player-modifiable bindings covering mouse buttons (`LMOUSE`/`RMOUSE`/`MMOUSE`),
+  navigation (`UP/DOWN/LEFT/RIGHT`), mode keys (`NEXT`/`PRIOR`), team viewports
+  (`INS`/`HOME`/`DEL`/`END`/`BSLASH`/`]`), and utilities (`F3..F9`).
+- **`Keymap_{move,weapons,misc}.con` (`src/ui/ui.c`):**
+  `TAB` in `SWAT3_UI_OPTIONS` toggles between Display/Controls and
+  Audio/Gameplay; `TAB` in `SWAT3_UI_KEY_BINDINGS` filters by Move / Weapons /
+  Misc categories, and `F10` applies retail `Pcontrol.con` key defaults.

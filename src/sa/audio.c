@@ -68,6 +68,7 @@ struct swat3_audio {
   int subsystem;
   int paused;
   int virtual_clock; /* Failed device open; offline mixing otherwise stays manual. */
+  float sfx_gain, music_gain, dialog_gain;
   struct swat3_sa_world mixer;
   struct swat3_music music;
   struct swat3_music loading_music;
@@ -1023,6 +1024,7 @@ static void update_ambient(struct swat3_audio *a, const struct swat3_sa_world *a
     }
     if (!v) continue;
     active++;
+    gain *= a->sfx_gain;
     if (b->max_range == 0.f) {
       v->gain_l = v->gain_r = .75f * gain;
       v->lowpass_cutoff = 1.f;
@@ -1507,6 +1509,9 @@ struct swat3_audio *swat3_audio_create(struct swat3_vfs *vfs)
   if (!a) return NULL;
   a->vfs = vfs;
   a->radio_voice = -1;
+  a->sfx_gain = 1.0f;
+  a->music_gain = 1.0f;
+  a->dialog_gain = 1.0f;
   uint8_t *buf = NULL;
   size_t len = 0;
   if (vfs && swat3_vfs_slurp(vfs, "SWATDATA/Data/Global/dialog.dat", &buf, &len) == 0) {
@@ -1520,15 +1525,41 @@ struct swat3_audio *swat3_audio_create(struct swat3_vfs *vfs)
   return a;
 }
 
+static void mix_music_scaled(struct swat3_music *m, int16_t *lr, size_t frames, float gain)
+{
+  if (gain >= 0.999f) {
+    swat3_music_mix(m, lr, frames);
+    return;
+  }
+  size_t done = 0;
+  int16_t tmp[512];
+  while (done < frames) {
+    size_t chunk = frames - done;
+    if (chunk > 256u)
+      chunk = 256u;
+    memset(tmp, 0, chunk * 2u * sizeof tmp[0]);
+    swat3_music_mix(m, tmp, chunk);
+    if (gain > 0.001f) {
+      for (size_t i = 0; i < chunk * 2u; i++) {
+        float scaled = (float)lr[(done * 2u) + i] + (float)tmp[i] * gain;
+        if (scaled > 32767.0f) scaled = 32767.0f;
+        else if (scaled < -32768.0f) scaled = -32768.0f;
+        lr[(done * 2u) + i] = (int16_t)scaled;
+      }
+    }
+    done += chunk;
+  }
+}
+
 void swat3_audio_mix(struct swat3_audio *a, int16_t *lr, size_t frames)
 {
   if (!lr) return;
   memset(lr, 0, frames * 2 * sizeof *lr);
   if (a && a->loading) {
-    swat3_music_mix(&a->loading_music, lr, frames);
+    mix_music_scaled(&a->loading_music, lr, frames, a->music_gain);
   } else if (a && !a->paused) {
     swat3_sa_mix_stereo(&a->mixer, lr, frames);
-    swat3_music_mix(&a->music,lr,frames);
+    mix_music_scaled(&a->music, lr, frames, a->music_gain);
   }
 }
 
@@ -1986,8 +2017,8 @@ void swat3_audio_update(struct swat3_audio *a, const struct swat3_sim *sim,
         const int voice = swat3_sa_trigger_voice_in_world(&a->mixer, &sim->sa, ready[i],
             a->events[i].kind, a->events[i].pos, ear, yaw);
         if (voice >= 0) {
-          a->mixer.voices[voice].gain_l *= gains[i];
-          a->mixer.voices[voice].gain_r *= gains[i];
+          a->mixer.voices[voice].gain_l *= gains[i] * a->sfx_gain;
+          a->mixer.voices[voice].gain_r *= gains[i] * a->sfx_gain;
         }
       }
     }
@@ -1998,6 +2029,8 @@ void swat3_audio_update(struct swat3_audio *a, const struct swat3_sim *sim,
                                                        actor ? SWAT3_SA_SHOUT : SWAT3_SA_RADIO,
                                                        source, ear, yaw);
       if (a->radio_voice >= 0) {
+        a->mixer.voices[a->radio_voice].gain_l *= a->dialog_gain;
+        a->mixer.voices[a->radio_voice].gain_r *= a->dialog_gain;
         a->radio_generation = a->mixer.voices[a->radio_voice].generation;
         a->dialog_stats.started++;
         if (actor) a->dialog_stats.actor_lines++;
@@ -2022,12 +2055,33 @@ void swat3_audio_set_paused(struct swat3_audio *a, int paused)
   unlock(a);
 }
 
+static float clamp_vol_gain(int vol)
+{
+  if (vol <= 0) return 0.0f;
+  if (vol >= 100) return 1.0f;
+  return (float)vol / 100.0f;
+}
+
+void swat3_audio_set_volumes(struct swat3_audio *a, int sound_vol, int music_vol, int dialog_vol)
+{
+  if (!a) return;
+  lock(a);
+  a->sfx_gain = clamp_vol_gain(sound_vol);
+  a->music_gain = clamp_vol_gain(music_vol);
+  a->dialog_gain = clamp_vol_gain(dialog_vol);
+  unlock(a);
+}
+
 void swat3_audio_menu(struct swat3_audio *a, int activate)
 {
   if (!a || a->paused) return;
   const struct swat3_pcm *pcm = clip(a, activate ? "Click" : "Rollover");
   struct swat3_vec3 zero = {0};
   lock(a);
-  swat3_sa_trigger_voice(&a->mixer, pcm, SWAT3_SA_RADIO, zero, zero, 0.0f);
+  int v = swat3_sa_trigger_voice(&a->mixer, pcm, SWAT3_SA_RADIO, zero, zero, 0.0f);
+  if (v >= 0) {
+    a->mixer.voices[v].gain_l *= a->sfx_gain;
+    a->mixer.voices[v].gain_r *= a->sfx_gain;
+  }
   unlock(a);
 }

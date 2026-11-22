@@ -23,7 +23,21 @@ struct swat3_settings {
   /* [video] */
   int window_w, window_h;
   int fullscreen;
+  int detail_level;    /* 0=low, 1=med, 2=high */
+  int lightmaps;       /* 0..1 */
+  int brightness;      /* -50..50 */
+  /* [audio] */
+  int sound_volume;    /* 0..100 */
+  int music_volume;    /* 0..100 */
+  int dialog_volume;   /* 0..100 */
+  /* [gameplay] */
+  int blood;           /* 0..1 */
+  int shoot_good_guys; /* 0..1 (friendly fire) */
+  int difficulty;      /* 0=easy, 1=normal, 2=hard */
+  int officer_ai;      /* 0=low, 1=med, 2=high */
+  int suspect_ai;      /* 0=low, 1=med, 2=high */
   /* [input] */
+  int invert_mouse;    /* 0..1 */
   enum swat3_aim_assist aim_assist;
   float sensitivity_x, sensitivity_y;   /* per-axis multipliers (MASTER-PLAN §4.1) */
   float deadzone_left, deadzone_right;  /* radial stick deadzones, 0..0.5 */
@@ -48,6 +62,10 @@ void swat3_settings_defaults(struct swat3_settings *s);
  * sections are ignored for forward compat; out-of-range values are clamped,
  * unparsable values keep the previous setting), -1 if it cannot be opened. */
 int swat3_settings_load_ini(struct swat3_settings *s, const char *path);
+
+/* Parse retail SWAT 3 Swat.cfg flat key=value options over *s. */
+int swat3_settings_load_swat_cfg_buf(struct swat3_settings *s, const char *buf, size_t len);
+int swat3_settings_load_swat_cfg(struct swat3_settings *s, const char *path);
 
 /* "off" / "on" / "auto" <-> enum; parse returns 0 on match, -1 otherwise. */
 const char *swat3_aim_assist_name(enum swat3_aim_assist v);

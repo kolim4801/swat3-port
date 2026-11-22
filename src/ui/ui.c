@@ -865,12 +865,52 @@ enum option_button {
   OPTION_KEYS,
   OPTION_PAD,
   OPTION_MODS,
-  OPTION_COUNT
+  OPTION_COUNT,
+  OPTION_TAB1_SOUND_VOL,
+  OPTION_TAB1_DIALOG_VOL,
+  OPTION_TAB1_MUSIC_VOL,
+  OPTION_TAB1_DIFFICULTY,
+  OPTION_TAB1_INVERT_MOUSE,
+  OPTION_TAB1_BLOOD,
+  OPTION_TAB1_BRIGHTNESS,
+  OPTION_TAB1_DETAIL,
+  OPTION_TAB1_LIGHTMAPS,
+  OPTION_TAB1_SHOOT_GG,
+  OPTION_TAB1_OFFICER_AI,
+  OPTION_TAB1_SUSPECT_AI
+};
+
+static const int k_tab1_option_ids[] = {
+  OPTION_TAB1_SOUND_VOL,
+  OPTION_TAB1_DIALOG_VOL,
+  OPTION_TAB1_MUSIC_VOL,
+  OPTION_TAB1_DIFFICULTY,
+  OPTION_TAB1_INVERT_MOUSE,
+  OPTION_TAB1_BLOOD,
+  OPTION_TAB1_BRIGHTNESS,
+  OPTION_TAB1_DETAIL,
+  OPTION_TAB1_LIGHTMAPS,
+  OPTION_TAB1_SHOOT_GG,
+  OPTION_TAB1_OFFICER_AI,
+  OPTION_TAB1_SUSPECT_AI,
+  OPTION_APPLY,
+  OPTION_DISCARD
 };
 
 static int option_count(const struct swat3_ui *ui)
 {
+  if (ui->options_tab)
+    return (int)(sizeof k_tab1_option_ids / sizeof k_tab1_option_ids[0]);
   return OPTION_COUNT - !(ui->mods && ui->options_return == SWAT3_UI_MAIN_MENU);
+}
+
+static int option_id_at(const struct swat3_ui *ui, int idx)
+{
+  if (ui->options_tab) {
+    int n = option_count(ui);
+    return (idx >= 0 && idx < n) ? k_tab1_option_ids[idx] : OPTION_APPLY;
+  }
+  return idx;
 }
 
 enum {
@@ -1142,6 +1182,8 @@ static void begin_options(struct swat3_ui *ui, const struct swat3_settings *sett
   else
     swat3_settings_defaults(&ui->options_draft);
   ui->options_editing = 1;
+  ui->options_tab = 0;
+  ui->keymap_cat = 0;
   ui->key_page = ui->key_capture = 0;
   ui->options_save_requested = 0;
   ui->options_error[0] = '\0';
@@ -1185,6 +1227,14 @@ static float step_option(float value, float step, float low, float high)
   return next;
 }
 
+static int step_int_opt(int value, int step, int low, int high)
+{
+  int next = value + step;
+  if (next < low) return low;
+  if (next > high) return high;
+  return next;
+}
+
 static void adjust_option(struct swat3_ui *ui, int id, int direction)
 {
   struct swat3_settings *draft = &ui->options_draft;
@@ -1207,6 +1257,42 @@ static void adjust_option(struct swat3_ui *ui, int id, int direction)
   case OPTION_DEADZONE_RIGHT:
     draft->deadzone_right = step_option(draft->deadzone_right, direction * .05f, 0.f, .5f);
     break;
+  case OPTION_TAB1_SOUND_VOL:
+    draft->sound_volume = step_int_opt(draft->sound_volume, direction * 5, 0, 100);
+    break;
+  case OPTION_TAB1_DIALOG_VOL:
+    draft->dialog_volume = step_int_opt(draft->dialog_volume, direction * 5, 0, 100);
+    break;
+  case OPTION_TAB1_MUSIC_VOL:
+    draft->music_volume = step_int_opt(draft->music_volume, direction * 5, 0, 100);
+    break;
+  case OPTION_TAB1_DIFFICULTY:
+    draft->difficulty = (draft->difficulty + 3 + direction) % 3;
+    break;
+  case OPTION_TAB1_INVERT_MOUSE:
+    draft->invert_mouse = !draft->invert_mouse;
+    break;
+  case OPTION_TAB1_BLOOD:
+    draft->blood = !draft->blood;
+    break;
+  case OPTION_TAB1_BRIGHTNESS:
+    draft->brightness = step_int_opt(draft->brightness, direction * 5, -50, 50);
+    break;
+  case OPTION_TAB1_DETAIL:
+    draft->detail_level = (draft->detail_level + 3 + direction) % 3;
+    break;
+  case OPTION_TAB1_LIGHTMAPS:
+    draft->lightmaps = !draft->lightmaps;
+    break;
+  case OPTION_TAB1_SHOOT_GG:
+    draft->shoot_good_guys = !draft->shoot_good_guys;
+    break;
+  case OPTION_TAB1_OFFICER_AI:
+    draft->officer_ai = (draft->officer_ai + 3 + direction) % 3;
+    break;
+  case OPTION_TAB1_SUSPECT_AI:
+    draft->suspect_ai = (draft->suspect_ai + 3 + direction) % 3;
+    break;
   default:
     return;
   }
@@ -1221,9 +1307,70 @@ enum {
   KEY_BACK
 };
 
+static const char *key_con_btn_token(enum swat3_key_binding b)
+{
+  static const char *const map[SWAT3_KEY_COUNT] = {
+    [SWAT3_KEY_MOVE_FORWARD] = "btn_up",
+    [SWAT3_KEY_MOVE_BACK] = "btn_down",
+    [SWAT3_KEY_MOVE_LEFT] = "btn_left",
+    [SWAT3_KEY_MOVE_RIGHT] = "btn_right",
+    [SWAT3_KEY_RUN] = "btn_movefast",
+    [SWAT3_KEY_CROUCH] = "btn_crouch",
+    [SWAT3_KEY_LEAN_LEFT] = "btn_llean",
+    [SWAT3_KEY_LEAN_RIGHT] = "btn_rlean",
+    [SWAT3_KEY_USE] = "btn_usegeneric",
+    [SWAT3_KEY_FLASHLIGHT] = "btn_flashlight",
+    [SWAT3_KEY_FIRE] = "btn_fire",
+    [SWAT3_KEY_ZOOM] = "btn_zoom",
+    [SWAT3_KEY_RELOAD] = "btn_reload",
+    [SWAT3_KEY_AMMO1] = "btn_ammo1",
+    [SWAT3_KEY_AMMO2] = "btn_ammo2",
+    [SWAT3_KEY_SHOUT] = "btn_comply",
+    [SWAT3_KEY_COMMANDS] = "btn_cmdmenu",
+    [SWAT3_KEY_FALL_IN] = "btn_uicommand0",
+    [SWAT3_KEY_MOVE_CLEAR] = "btn_uicommand1",
+    [SWAT3_KEY_OPEN_CLEAR] = "btn_uicommand2",
+    [SWAT3_KEY_BANG_CLEAR] = "btn_uicommand3",
+    [SWAT3_KEY_COVER_HOLD] = "btn_uicommand4",
+    [SWAT3_KEY_RESTRAIN_SECURE] = "btn_uicommand5",
+    [SWAT3_KEY_FLASHBANG] = "btn_flashbang",
+    [SWAT3_KEY_UTIL_FLASHBANG] = "btn_flashbang",
+    [SWAT3_KEY_UTIL_GAS] = "btn_csgas",
+    [SWAT3_KEY_UTIL_LIGHT] = "btn_chemlite",
+    [SWAT3_KEY_UTIL_CHARGE] = "btn_semtex",
+    [SWAT3_KEY_UTIL_TOOLKIT] = "btn_toolkit",
+    [SWAT3_KEY_UTIL_HANDCUFFS] = "btn_handcuffs",
+    [SWAT3_KEY_UTIL_OPTIWAND] = "btn_optiwand"
+  };
+  return (unsigned)b < SWAT3_KEY_COUNT ? map[b] : NULL;
+}
+
+static int active_key_bindings(const struct swat3_ui *ui, enum swat3_key_binding out[SWAT3_KEY_COUNT])
+{
+  if (ui->keymap_cat >= 1 && ui->keymap_cat <= SWAT3_KMCAT_COUNT) {
+    return (int)swat3_input_key_cat_bindings(
+        (enum swat3_keymap_cat_id)(ui->keymap_cat - 1u), out, SWAT3_KEY_COUNT);
+  }
+  for (int i = 0; i < SWAT3_KEY_COUNT; i++)
+    out[i] = (enum swat3_key_binding)i;
+  return SWAT3_KEY_COUNT;
+}
+
 static int binding_count(const struct swat3_ui *ui)
 {
-  return ui->screen == SWAT3_UI_PAD_BINDINGS ? (int)SWAT3_PAD_COUNT : (int)SWAT3_KEY_COUNT;
+  if (ui->screen == SWAT3_UI_PAD_BINDINGS)
+    return (int)SWAT3_PAD_COUNT;
+  enum swat3_key_binding list[SWAT3_KEY_COUNT];
+  return active_key_bindings(ui, list);
+}
+
+static int binding_id_at(const struct swat3_ui *ui, int slot)
+{
+  if (ui->screen == SWAT3_UI_PAD_BINDINGS)
+    return slot;
+  enum swat3_key_binding list[SWAT3_KEY_COUNT];
+  const int count = active_key_bindings(ui, list);
+  return (slot >= 0 && slot < count) ? (int)list[slot] : 0;
 }
 
 static int binding_pages(const struct swat3_ui *ui)
@@ -1249,8 +1396,9 @@ static int keys_on_page(const struct swat3_ui *ui)
 
 static void key_page_action(struct swat3_ui *ui, int id)
 {
+  const int limit = ui->screen == SWAT3_UI_PAD_BINDINGS ? (int)SWAT3_PAD_COUNT : (int)SWAT3_KEY_COUNT;
   ui->options_error[0] = '\0';
-  if (id >= 0 && id < binding_count(ui)) {
+  if (id >= 0 && id < limit) {
     ui->key_capture = id + 1;
   } else {
     ui->key_capture = 0;
@@ -1923,6 +2071,35 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
         capture_pad(ui, SDL_CONTROLLER_BUTTON_START);
     } else if (scancode == SDL_SCANCODE_ESCAPE) {
       back_to_options(ui);
+    } else if (ui->screen == SWAT3_UI_KEY_BINDINGS && scancode == SDL_SCANCODE_TAB) {
+      ui->keymap_cat = (uint8_t)((ui->keymap_cat + 1u) & 3u);
+      ui->key_page = 0;
+      ui->selected_idx = 0;
+      ui->nbtns = 0;
+      ui->options_error[0] = '\0';
+    } else if (ui->screen == SWAT3_UI_KEY_BINDINGS && scancode == SDL_SCANCODE_F10) {
+      if (sim && sim->vfs) {
+        uint8_t *cbuf = NULL;
+        size_t clen = 0;
+        char run_script[64] = "pcontrol.con";
+        if (swat3_vfs_slurp(sim->vfs, "SWATDATA/ConFiles/Console.con", &cbuf, &clen) == 0) {
+          (void)swat3_input_parse_console_con((const char *)cbuf, clen, run_script);
+          free(cbuf);
+        }
+        char pc_path[128];
+        snprintf(pc_path, sizeof pc_path, "SWATDATA/ConFiles/%.64s", run_script);
+        uint8_t *pbuf = NULL;
+        size_t plen = 0;
+        if (swat3_vfs_slurp(sim->vfs, pc_path, &pbuf, &plen) == 0) {
+          struct swat3_pcontrol_table pc;
+          if (swat3_input_parse_pcontrol_con((const char *)pbuf, plen, &pc) == 0) {
+            swat3_input_apply_pcontrol_defaults(&ui->options_draft, &pc);
+            snprintf(ui->options_error, sizeof ui->options_error,
+                     "Applied %s (%zu binds)", run_script, pc.count);
+          }
+          free(pbuf);
+        }
+      }
     } else if (scancode == SDL_SCANCODE_LEFT || scancode == SDL_SCANCODE_RIGHT) {
       key_page_action(ui, scancode == SDL_SCANCODE_LEFT ? KEY_PREVIOUS : KEY_NEXT);
     } else {
@@ -1933,8 +2110,9 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
       else if (scancode == SDL_SCANCODE_DOWN)
         ui->selected_idx = (ui->selected_idx + 1) % count;
       else if (scancode == SDL_SCANCODE_RETURN) {
-        const int id = ui->selected_idx < page_size ? ui->key_page * KEYS_PER_PAGE + ui->selected_idx
-                                                   : KEY_PREVIOUS + ui->selected_idx - page_size;
+        const int id = ui->selected_idx < page_size
+                         ? binding_id_at(ui, ui->key_page * KEYS_PER_PAGE + ui->selected_idx)
+                         : KEY_PREVIOUS + ui->selected_idx - page_size;
         key_page_action(ui, id);
       }
     }
@@ -1945,11 +2123,20 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
       leave_options(ui);
       return 0;
     }
+    if (scancode == SDL_SCANCODE_TAB) {
+      if (!ui->options_editing)
+        begin_options(ui, settings);
+      ui->options_tab = !ui->options_tab;
+      ui->selected_idx = 0;
+      ui->nbtns = 0;
+      ui->options_error[0] = '\0';
+      return 0;
+    }
     if (scancode == SDL_SCANCODE_LEFT || scancode == SDL_SCANCODE_RIGHT) {
       if (!ui->options_editing)
         begin_options(ui, settings);
       const int id = active_btns && ui->selected_idx >= 0 && ui->selected_idx < active_btns
-                   ? ui->btns[ui->selected_idx].id : ui->selected_idx;
+                   ? ui->btns[ui->selected_idx].id : option_id_at(ui, ui->selected_idx);
       adjust_option(ui, id, scancode == SDL_SCANCODE_LEFT ? -1 : 1);
       return 0;
     }
@@ -2006,6 +2193,8 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
     }
   } else if (scancode == 40) {
     int id = active_btns > 0 ? ui->btns[ui->selected_idx].id : ui->selected_idx;
+    if (!active_btns && ui->screen == SWAT3_UI_OPTIONS)
+      id = option_id_at(ui, ui->selected_idx);
     if (!active_btns && coop_count)
       id = coop_ids[id];
     if (!active_btns && host_count)
@@ -4064,26 +4253,64 @@ void swat3_ui_render_world(struct swat3_ui *ui, const struct swat3_sim *sim,
       swat3_settings_defaults(&defaults);
       options = &defaults;
     }
-    swat3_canvas_draw_text(c, pad, pad, sc, 0xf2c94cffu, count == OPTION_COUNT ? "OPTIONS" : "DISPLAY AND CONTROLS");
-    char label[OPTION_COUNT][72];
-    snprintf(label[OPTION_ASSIST], sizeof label[0], "Controller aim assist  %s",
-             swat3_aim_assist_name(options->aim_assist));
-    snprintf(label[OPTION_FULLSCREEN], sizeof label[0], "Fullscreen  %s", options->fullscreen ? "on" : "off");
-    snprintf(label[OPTION_SENSITIVITY_X], sizeof label[0], "Horizontal sensitivity  %.2f", (double)options->sensitivity_x);
-    snprintf(label[OPTION_SENSITIVITY_Y], sizeof label[0], "Vertical sensitivity  %.2f", (double)options->sensitivity_y);
-    snprintf(label[OPTION_DEADZONE_LEFT], sizeof label[0], "Left stick deadzone  %.2f", (double)options->deadzone_left);
-    snprintf(label[OPTION_DEADZONE_RIGHT], sizeof label[0], "Right stick deadzone  %.2f", (double)options->deadzone_right);
-    snprintf(label[OPTION_APPLY], sizeof label[0], "Apply and return");
-    snprintf(label[OPTION_DISCARD], sizeof label[0], "Discard changes");
-    snprintf(label[OPTION_KEYS], sizeof label[0], "Keyboard bindings");
-    snprintf(label[OPTION_PAD], sizeof label[0], "Controller bindings");
-    snprintf(label[OPTION_MODS], sizeof label[0], "Mods");
-    for (int id = 0; id < count; id++)
-      add_btn(ui, id, pad, y0 + row * id, width, row - 5, label[id]);
+    if (ui->options_tab == 0) {
+      swat3_canvas_draw_text(c, pad, pad, sc, 0xf2c94cffu, count == OPTION_COUNT ? "OPTIONS" : "DISPLAY AND CONTROLS");
+      char label[OPTION_COUNT][72];
+      snprintf(label[OPTION_ASSIST], sizeof label[0], "Controller aim assist  %s",
+               swat3_aim_assist_name(options->aim_assist));
+      snprintf(label[OPTION_FULLSCREEN], sizeof label[0], "Fullscreen  %s", options->fullscreen ? "on" : "off");
+      snprintf(label[OPTION_SENSITIVITY_X], sizeof label[0], "Horizontal sensitivity  %.2f", (double)options->sensitivity_x);
+      snprintf(label[OPTION_SENSITIVITY_Y], sizeof label[0], "Vertical sensitivity  %.2f", (double)options->sensitivity_y);
+      snprintf(label[OPTION_DEADZONE_LEFT], sizeof label[0], "Left stick deadzone  %.2f", (double)options->deadzone_left);
+      snprintf(label[OPTION_DEADZONE_RIGHT], sizeof label[0], "Right stick deadzone  %.2f", (double)options->deadzone_right);
+      snprintf(label[OPTION_APPLY], sizeof label[0], "Apply and return");
+      snprintf(label[OPTION_DISCARD], sizeof label[0], "Discard changes");
+      snprintf(label[OPTION_KEYS], sizeof label[0], "Keyboard bindings");
+      snprintf(label[OPTION_PAD], sizeof label[0], "Controller bindings");
+      snprintf(label[OPTION_MODS], sizeof label[0], "Mods");
+      for (int id = 0; id < count; id++)
+        add_btn(ui, id, pad, y0 + row * id, width, row - 5, label[id]);
+    } else {
+      char scratch[4][64];
+      const char *const det_keys[3] = {"pref_detail_low", "pref_detail_med", "pref_detail_high"};
+      const char *const det_def[3] = {"LOW", "MEDIUM", "HIGH"};
+      const char *const dif_keys[3] = {"pref_diff_easy", "pref_diff_med", "pref_diff_hard"};
+      const char *const dif_def[3] = {"EASY", "MEDIUM", "HARD"};
+      const char *detail_lbl = ui_con_label(sim, det_keys[options->detail_level % 3],
+                                            det_def[options->detail_level % 3], scratch[0], sizeof scratch[0]);
+      const char *diff_lbl = ui_con_label(sim, dif_keys[options->difficulty % 3],
+                                          dif_def[options->difficulty % 3], scratch[1], sizeof scratch[1]);
+      const char *inv_lbl = ui_con_label(sim, options->invert_mouse ? "pref_inv_mouse_on" : "pref_inv_mouse_off",
+                                         options->invert_mouse ? "ON" : "OFF", scratch[2], sizeof scratch[2]);
+      const char *blood_lbl = ui_con_label(sim, options->blood ? "pref_blood_on" : "pref_blood_off",
+                                           options->blood ? "ON" : "OFF", scratch[3], sizeof scratch[3]);
+      swat3_canvas_draw_text(c, pad, pad, sc, 0xf2c94cffu, "AUDIO AND GAMEPLAY [TAB]");
+      for (int i = 0; i < count; i++) {
+        const int id = k_tab1_option_ids[i];
+        char label[72];
+        switch (id) {
+        case OPTION_TAB1_SOUND_VOL:   snprintf(label, sizeof label, "Sound volume  %d%%", options->sound_volume); break;
+        case OPTION_TAB1_DIALOG_VOL:  snprintf(label, sizeof label, "Dialog volume  %d%%", options->dialog_volume); break;
+        case OPTION_TAB1_MUSIC_VOL:   snprintf(label, sizeof label, "Music volume  %d%%", options->music_volume); break;
+        case OPTION_TAB1_DIFFICULTY:  snprintf(label, sizeof label, "Difficulty  %.24s", diff_lbl); break;
+        case OPTION_TAB1_INVERT_MOUSE:snprintf(label, sizeof label, "Invert mouse  %.16s", inv_lbl); break;
+        case OPTION_TAB1_BLOOD:       snprintf(label, sizeof label, "Blood  %.16s", blood_lbl); break;
+        case OPTION_TAB1_BRIGHTNESS:  snprintf(label, sizeof label, "Brightness  %d", options->brightness); break;
+        case OPTION_TAB1_DETAIL:      snprintf(label, sizeof label, "Detail level  %.24s", detail_lbl); break;
+        case OPTION_TAB1_LIGHTMAPS:   snprintf(label, sizeof label, "Lightmaps  %s", options->lightmaps ? "on" : "off"); break;
+        case OPTION_TAB1_SHOOT_GG:    snprintf(label, sizeof label, "Friendly fire  %s", options->shoot_good_guys ? "on" : "off"); break;
+        case OPTION_TAB1_OFFICER_AI:  snprintf(label, sizeof label, "Officer AI  %s", det_def[options->officer_ai % 3]); break;
+        case OPTION_TAB1_SUSPECT_AI:  snprintf(label, sizeof label, "Suspect AI  %s", det_def[options->suspect_ai % 3]); break;
+        case OPTION_APPLY:            snprintf(label, sizeof label, "Apply and return"); break;
+        default:                      snprintf(label, sizeof label, "Discard changes"); break;
+        }
+        add_btn(ui, id, pad, y0 + row * i, width, row - 5, label);
+      }
+    }
     draw_btns(ui, c, 1);
     draw_text_clipped(c, pad, y0 + row * count + 6, 1,
                       ui->options_error[0] ? 0xf2c94cffu : 0xdde8f5ffu, width,
-                      ui->options_error[0] ? ui->options_error : "Left or right to adjust");
+                      ui->options_error[0] ? ui->options_error : "Left or right to adjust  |  Tab switches page");
   } else if (binding_screen(ui->screen)) {
     const int pad_bindings = ui->screen == SWAT3_UI_PAD_BINDINGS;
     swat3_canvas_clear(c, 0x081322ffu);
@@ -4091,15 +4318,28 @@ void swat3_ui_render_world(struct swat3_ui *ui, const struct swat3_sim *sim,
     const int width = (int)c->w - 2 * pad;
     const int row = c->h >= 400 ? 30 : 23;
     const int y0 = pad + 38;
+    static const char *const km_cat_names[] = {"ALL", "MOVE", "WEAPONS", "MISC"};
     char title[48];
-    snprintf(title, sizeof title, "%s  %d/%d", pad_bindings ? "CONTROLLER" : "KEYBOARD",
-             ui->key_page + 1, binding_pages(ui));
+    if (pad_bindings)
+      snprintf(title, sizeof title, "CONTROLLER  %d/%d", ui->key_page + 1, binding_pages(ui));
+    else if (ui->keymap_cat == 0)
+      snprintf(title, sizeof title, "KEYBOARD  %d/%d", ui->key_page + 1, binding_pages(ui));
+    else
+      snprintf(title, sizeof title, "KEYBOARD %s  %d/%d",
+               km_cat_names[ui->keymap_cat & 3u], ui->key_page + 1, binding_pages(ui));
     swat3_canvas_draw_text(c, pad, pad, sc, 0xf2c94cffu, title);
     const int count = keys_on_page(ui);
     for (int i = 0; i < count; i++) {
-      const int id = ui->key_page * KEYS_PER_PAGE + i;
-      const char *action = pad_bindings ? swat3_input_pad_label((enum swat3_pad_binding)id)
-                                        : swat3_input_key_label((enum swat3_key_binding)id);
+      const int id = binding_id_at(ui, ui->key_page * KEYS_PER_PAGE + i);
+      char action_buf[64];
+      const char *action;
+      if (pad_bindings) {
+        action = swat3_input_pad_label((enum swat3_pad_binding)id);
+      } else {
+        const char *fb = swat3_input_key_label((enum swat3_key_binding)id);
+        const char *tok = key_con_btn_token((enum swat3_key_binding)id);
+        action = tok ? ui_con_label(sim, tok, fb, action_buf, sizeof action_buf) : fb;
+      }
       const char *name = pad_bindings ?
           swat3_input_pad_name(swat3_input_pad_button(&ui->options_draft, (enum swat3_pad_binding)id)) :
           SDL_GetScancodeName((SDL_Scancode)swat3_input_key(&ui->options_draft, (enum swat3_key_binding)id));
