@@ -119,13 +119,20 @@ void swat3_sim_emit_sound(struct swat3_sim *sim, enum swat3_sa_event_kind kind,
     sim->sound_sink(sim->sound_ctx, kind, pos, weapon, radio);
 }
 
-void swat3_sim_push_radio(struct swat3_sim *sim, const char *msg)
+static void push_radio_text_only(struct swat3_sim *sim, const char *msg)
 {
   if (!sim || !msg)
     return;
   for (int i = 0; i < 3; i++)
     memcpy(sim->radio_log[i], sim->radio_log[i + 1], sizeof sim->radio_log[0]);
   snprintf(sim->radio_log[3], sizeof sim->radio_log[3], "%s", msg);
+}
+
+void swat3_sim_push_radio(struct swat3_sim *sim, const char *msg)
+{
+  if (!sim || !msg)
+    return;
+  push_radio_text_only(sim, msg);
   swat3_sim_emit_sound(sim, SWAT3_SA_RADIO, sim->player.pos, -1, msg);
 }
 
@@ -2742,11 +2749,17 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
   sim->device_objective_mask = staged_objectives.device_mask;
   sim->device_objective_required = staged_objectives.device_required;
   sim->narrest_objectives = 0;
+  sim->nrescue_objectives = 0;
+  sim->objective_strings = staged_objectives.strings;
   sim->has_arrest_selectors = 0;
   sim->mission_exit_cell = 0;
   sim->squad_waypoint_count = 0;
   sim->prev_actions = 0;
   memset(sim->slot_prev_actions, 0, sizeof sim->slot_prev_actions);
+  sim->officer_injured_mask = 0;
+  sim->officer_down_mask = 0;
+  sim->officer_evac_mask = 0;
+  sim->officer_ff_mask = 0;
   memset(sim->radio_log, 0, sizeof sim->radio_log);
   sim->loaded_map[0] = '\0';
   sim->scenario_path[0] = '\0';
@@ -3267,6 +3280,245 @@ int swat3_sim_can_reach(const struct swat3_sim *sim, struct swat3_vec3 from,
   return swat3_sa_segment_clear(&sim->sa, &sim->scn, from, to);
 }
 
+int swat3_sim_officer_slot_of_npc(const struct swat3_sim *sim, size_t npc_idx)
+{
+  if (!sim || npc_idx >= sim->nnpcs)
+    return -1;
+  const struct swat3_npc *n = &sim->npcs[npc_idx];
+  if (n->role != SWAT3_ROLE_OFFICER)
+    return -1;
+  if (n->officer_id >= 1 && n->officer_id < SWAT3_ROSTER_COUNT) {
+    for (int s = 1; s < 5; s++) {
+      if (sim->squad_slots[s] == n->officer_id)
+        return s;
+    }
+  }
+  if (strncmp(n->name, "Red 1", 5) == 0)  return 1;
+  if (strncmp(n->name, "Red 2", 5) == 0)  return 2;
+  if (strncmp(n->name, "Blue 1", 6) == 0) return 3;
+  if (strncmp(n->name, "Blue 2", 6) == 0) return 4;
+  int ord = 0;
+  for (size_t i = 0; i < npc_idx; i++) {
+    if (sim->npcs[i].role == SWAT3_ROLE_OFFICER)
+      ord++;
+  }
+  if (ord == 1 && sim->loaded == 2)
+    return 3;
+  int slot = ord + 1;
+  return (slot > 9) ? 9 : slot;
+}
+
+int swat3_sim_officer_elem_role(const struct swat3_sim *sim, int officer_slot)
+{
+  if (!sim || officer_slot < 0 || officer_slot > 9)
+    return -1;
+  if (officer_slot <= 4)
+    return officer_slot;
+  return 1 + ((officer_slot - 1) & 3);
+}
+
+static int officer_slot_living(const struct swat3_sim *sim, int slot)
+{
+  if (!sim || slot < 0 || slot > 9)
+    return 0;
+  if (sim->officer_down_mask & (1u << slot))
+    return 0;
+  if (slot == 0)
+    return sim->player.health > 0;
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    const struct swat3_npc *n = &sim->npcs[i];
+    if (!n->active || n->role != SWAT3_ROLE_OFFICER)
+      continue;
+    if (swat3_sim_officer_slot_of_npc(sim, i) == slot)
+      return n->health > 0 && n->state != SWAT3_NPC_INCAPACITATED;
+  }
+  return 0;
+}
+
+static void count_living_officers(const struct swat3_sim *sim, int *lead_alive,
+                                  int *red_alive, int *blue_alive)
+{
+  int l = officer_slot_living(sim, 0) ? 1 : 0;
+  int r = 0, b = 0;
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    const struct swat3_npc *n = &sim->npcs[i];
+    if (!n->active || n->role != SWAT3_ROLE_OFFICER ||
+        n->health <= 0 || n->state == SWAT3_NPC_INCAPACITATED)
+      continue;
+    int slot = swat3_sim_officer_slot_of_npc(sim, i);
+    if (slot < 1 || slot > 9 || (sim->officer_down_mask & (1u << slot)))
+      continue;
+    int role = swat3_sim_officer_elem_role(sim, slot);
+    if (role == 1 || role == 2)
+      r++;
+    else if (role == 3 || role == 4)
+      b++;
+  }
+  *lead_alive = l;
+  *red_alive = r;
+  *blue_alive = b;
+}
+
+static const char *pick_down_speaker_noun(const struct swat3_sim *sim, int target_role)
+{
+  int lead_alive = 0, red_alive = 0, blue_alive = 0;
+  count_living_officers(sim, &lead_alive, &red_alive, &blue_alive);
+  if (target_role == 0) {
+    if (red_alive >= 2) return "RED_TEAM2";
+    if (red_alive == 1) return "RED_TEAM1";
+    if (blue_alive >= 2) return "BLUE_TEAM2";
+    if (blue_alive == 1) return "BLUE_TEAM1";
+    return NULL;
+  }
+  if (target_role == 1 || target_role == 2) {
+    if (red_alive >= 2) return "RED_TEAM2";
+    if (red_alive == 1) return "RED_TEAM1";
+    if (lead_alive) return "PLAYER";
+    if (blue_alive >= 2) return "BLUE_TEAM2";
+    if (blue_alive == 1) return "BLUE_TEAM1";
+    return NULL;
+  }
+  if (blue_alive >= 2) return "BLUE_TEAM2";
+  if (blue_alive == 1) return "BLUE_TEAM1";
+  if (lead_alive) return "PLAYER";
+  if (red_alive >= 2) return "RED_TEAM2";
+  if (red_alive == 1) return "RED_TEAM1";
+  return NULL;
+}
+
+void swat3_sim_note_officer_ff(struct swat3_sim *sim, int target_slot, struct swat3_vec3 pos)
+{
+  if (!sim || target_slot < 0 || target_slot > 9)
+    return;
+  const uint16_t bit = (uint16_t)(1u << target_slot);
+  if (sim->officer_ff_mask & bit)
+    return;
+  sim->officer_ff_mask |= bit;
+  const int role = swat3_sim_officer_elem_role(sim, target_slot);
+  if (target_slot == 0)
+    push_radio_text_only(sim, "TOC: Cease fire! Friendly fire on Element Lead!");
+  else if (role == 1 || role == 2)
+    push_radio_text_only(sim, "TOC: Cease fire! Friendly fire on Red Team!");
+  else
+    push_radio_text_only(sim, "TOC: Cease fire! Friendly fire on Blue Team!");
+
+  int lead_alive = 0, red_alive = 0, blue_alive = 0;
+  count_living_officers(sim, &lead_alive, &red_alive, &blue_alive);
+  const char *noun = NULL;
+  if (role == 1 || role == 2) {
+    if (red_alive > 0) noun = "RED_TEAM";
+    else if (lead_alive + blue_alive > 0) noun = "ELEMENT";
+  } else if (role == 3 || role == 4) {
+    if (blue_alive > 0) noun = "BLUE_TEAM";
+    else if (lead_alive + red_alive > 0) noun = "ELEMENT";
+  } else if (red_alive + blue_alive > 0) {
+    noun = "ELEMENT";
+  }
+  if (noun) {
+    char cue[64];
+    snprintf(cue, sizeof cue, "@DLG:%s:SHOT_OFFICER:RESPECT", noun);
+    swat3_sim_emit_sound(sim, SWAT3_SA_RADIO, pos, -1, cue);
+  }
+}
+
+void swat3_sim_note_officer_injured(struct swat3_sim *sim, int target_slot, struct swat3_vec3 pos)
+{
+  if (!sim || target_slot < 0 || target_slot > 9)
+    return;
+  const uint16_t bit = (uint16_t)(1u << target_slot);
+  if ((sim->officer_injured_mask | sim->officer_down_mask) & bit)
+    return;
+  if (!officer_slot_living(sim, target_slot))
+    return;
+  const int role = swat3_sim_officer_elem_role(sim, target_slot);
+  if (role < 0)
+    return;
+  sim->officer_injured_mask |= bit;
+  static const char *const k_shot_log[5] = {
+    "10-David: Lead injured!",
+    "Red 1: Officer hit!",
+    "Red 2: Officer hit!",
+    "Blue 1: Officer hit!",
+    "Blue 2: Officer hit!"
+  };
+  push_radio_text_only(sim, k_shot_log[role]);
+  char cue[64];
+  if (role == 0) {
+    unsigned idx = 1u + (unsigned)((sim->tick + (uint64_t)target_slot) % 3u);
+    snprintf(cue, sizeof cue, "@DLG:PLAYER:SHOT:RANDOM_%u", idx);
+  } else if (role == 1 || role == 2) {
+    snprintf(cue, sizeof cue, "@DLG:RED_TEAM:SHOT:RED_%d", role);
+  } else {
+    snprintf(cue, sizeof cue, "@DLG:BLUE_TEAM:SHOT:BLUE_%d", role - 2);
+  }
+  swat3_sim_emit_sound(sim, SWAT3_SA_RADIO, pos, -1, cue);
+}
+
+void swat3_sim_note_officer_down(struct swat3_sim *sim, int target_slot, struct swat3_vec3 pos)
+{
+  if (!sim || target_slot < 0 || target_slot > 9)
+    return;
+  const uint16_t bit = (uint16_t)(1u << target_slot);
+  if (sim->officer_down_mask & bit)
+    return;
+  sim->officer_down_mask |= bit;
+  push_radio_text_only(sim, target_slot == 0
+                            ? "TOC: 10-David is down! Officer needs evac!"
+                            : "10-David to TOC: Officer down, needs evac!");
+  const int role = swat3_sim_officer_elem_role(sim, target_slot);
+  if (role < 0)
+    return;
+  const char *noun = pick_down_speaker_noun(sim, role);
+  if (noun) {
+    char cue[64];
+    snprintf(cue, sizeof cue, "@DLG:%s:OFFICER_DOWN:*", noun);
+    swat3_sim_emit_sound(sim, SWAT3_SA_RADIO, pos, -1, cue);
+  }
+}
+
+int swat3_sim_evacuate_downed_officer(struct swat3_sim *sim, int reporter_slot,
+                                      struct swat3_npc *downed,
+                                      struct swat3_officer_report *report)
+{
+  if (!sim || !downed || downed < sim->npcs || downed >= sim->npcs + sim->nnpcs)
+    return 0;
+  if (!downed->active || downed->role != SWAT3_ROLE_OFFICER ||
+      downed->state != SWAT3_NPC_INCAPACITATED || downed->reported_toc)
+    return 0;
+  const int target_slot = swat3_sim_officer_slot_of_npc(sim, (size_t)(downed - sim->npcs));
+  downed->reported_toc = 1;
+  sim->score.toc_reports++;
+  if (report)
+    report->custody++;
+  if (target_slot >= 0 && target_slot <= 9)
+    sim->officer_evac_mask |= (uint16_t)(1u << target_slot);
+  push_radio_text_only(sim, "10-David to TOC: Downed officer ready for evac.");
+  const int rep_role = swat3_sim_officer_elem_role(sim, reporter_slot);
+  const char *noun = (rep_role == 1 || rep_role == 2) ? "RED_TEAM"
+                   : (rep_role == 3 || rep_role == 4) ? "BLUE_TEAM" : "PLAYER";
+  char cue[64];
+  snprintf(cue, sizeof cue, "@DLG:%s:OFFICER_EVAC:*", noun);
+  swat3_sim_emit_sound(sim, SWAT3_SA_RADIO, downed->pos, -1, cue);
+  return 1;
+}
+
+unsigned swat3_sim_officers_evacuated(const struct swat3_sim *sim)
+{
+  if (!sim)
+    return 0u;
+  unsigned npc_evac = 0u;
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    const struct swat3_npc *n = &sim->npcs[i];
+    if (n->active && n->role == SWAT3_ROLE_OFFICER &&
+        n->state == SWAT3_NPC_INCAPACITATED && n->reported_toc)
+      npc_evac++;
+  }
+  unsigned mask_evac = 0u;
+  for (unsigned b = 0; b < 10u; b++)
+    mask_evac += (sim->officer_evac_mask >> b) & 1u;
+  return npc_evac > mask_evac ? npc_evac : mask_evac;
+}
+
 void swat3_sim_restrain_contact(struct swat3_sim *sim, struct swat3_npc *contact,
                                  struct swat3_officer_report *report)
 {
@@ -3321,7 +3573,18 @@ void swat3_sim_use_interact(struct swat3_sim *sim)
       return;
     }
   }
-  /* 2. Secure nearby dropped weapon evidence */
+  /* 2. Evacuate nearby incapacitated officer */
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    struct swat3_npc *n = &sim->npcs[i];
+    if (!n->active || n->role != SWAT3_ROLE_OFFICER ||
+        n->state != SWAT3_NPC_INCAPACITATED || n->reported_toc)
+      continue;
+    if (swat3_sim_can_reach(sim, sim->player.pos, n->pos, 92.f)) {
+      (void)swat3_sim_evacuate_downed_officer(sim, 0, n, &sim->player.report);
+      return;
+    }
+  }
+  /* 3. Secure nearby dropped weapon evidence */
   if (secure_nearby_evidence(sim, sim->player.pos, &sim->player.report))
     return;
   /* 3. Toggle nearest Door within 120 inches */
@@ -3774,7 +4037,7 @@ int swat3_sim_empty_training_complete(const struct swat3_sim *sim)
   const int training = m->training ||
                        (sim->selected_entry < m->nentrypoints &&
                         m->entrypoints[sim->selected_entry].training);
-  return training && !sim->narrest_objectives &&
+  return training && !sim->narrest_objectives && !sim->nrescue_objectives &&
          sim->score.suspects_total == 0 && sim->score.hostages_total == 0 &&
          sim->score.civilians_total == 0 && mission_objectives_met(sim);
 }
@@ -3822,16 +4085,20 @@ void swat3_sim_compute_score(struct swat3_sim *sim)
                     (int64_t)clamp_score_cnt(sim->score.officers_down, 1024) * 20 -
                     (int64_t)clamp_score_cnt(sim->score.officers_injured, 1024) * 5;
   const struct swat3_arrest_progress arrests = swat3_objectives_arrest_progress(sim);
+  const struct swat3_arrest_progress rescues = swat3_objectives_rescue_progress(sim);
   sim->score.mission_failed = sim->player.health <= 0 || sim->score.hostages_killed > 0 ||
-                             arrests.impossible;
+                             arrests.impossible || rescues.impossible;
   if (score64 < 0 || sim->score.mission_failed) score64 = 0;
   if (score64 > 100) score64 = 100;
   sim->score.total_score = (int)score64;
   const int has_objective = total_contacts > 0 || sim->device_objective_required > 0 ||
                             sim->required_devices != 0 || sim->evidence_required > 0 ||
-                            sim->mission_exit_cell != 0 || sim->narrest_objectives > 0;
+                            sim->mission_exit_cell != 0 || sim->narrest_objectives > 0 ||
+                            sim->nrescue_objectives > 0;
   sim->score.mission_complete = !sim->score.mission_failed && has_objective &&
-                                active_threats == 0 && arrests.fulfilled == sim->narrest_objectives &&
+                                active_threats == 0 &&
+                                arrests.fulfilled == sim->narrest_objectives &&
+                                rescues.fulfilled == sim->nrescue_objectives &&
                                 mission_objectives_met(sim);
 }
 static uint64_t sim_catalog_signature(const struct swat3_sim *sim)
@@ -3913,9 +4180,20 @@ void swat3_sim_mix_replay(const struct swat3_sim *sim, struct swat3_replay *r)
       swat3_replay_mix_u32(r, 0x7b, sim->arrest_objectives[i].required);
     }
   }
+  if (sim->nrescue_objectives) {
+    swat3_replay_mix_u32(r, 0x82, sim->nrescue_objectives);
+    for (unsigned i = 0; i < sim->nrescue_objectives; i++) {
+      swat3_replay_mix_u64(r, 0x83, sim->rescue_objectives[i].targets);
+      swat3_replay_mix_u32(r, 0x84, sim->rescue_objectives[i].required);
+    }
+  }
   swat3_replay_mix_u32(r, 0x53, sim->rng_state);
   swat3_replay_mix_u8(r, 0x6c, sim->selected_entry);
   swat3_replay_mix_u32(r, 0x6d, sim->spawn_seed);
+  swat3_replay_mix_u32(r, 0x80,
+                       ((uint32_t)sim->officer_injured_mask << 16) | sim->officer_down_mask);
+  swat3_replay_mix_u32(r, 0x81,
+                       ((uint32_t)sim->officer_evac_mask << 16) | sim->officer_ff_mask);
   swat3_replay_mix_mem(r, sim->scenario_path, strlen(sim->scenario_path) + 1);
   swat3_replay_mix_u8(r, 0x63, sim->squad_id);
   for (int s = 0; s < 5; s++)
@@ -4032,6 +4310,19 @@ static void npc_use_interact(struct swat3_sim *sim, struct swat3_npc *o)
     if (swat3_sim_can_reach(sim, o->pos, n->pos, 92.f)) {
       swat3_sim_restrain_contact(sim, n, &o->report);
       return;
+    }
+  }
+  if (o >= sim->npcs && o < sim->npcs + sim->nnpcs) {
+    int rep_slot = swat3_sim_officer_slot_of_npc(sim, (size_t)(o - sim->npcs));
+    for (size_t i = 0; i < sim->nnpcs; i++) {
+      struct swat3_npc *n = &sim->npcs[i];
+      if (!n->active || n->role != SWAT3_ROLE_OFFICER ||
+          n->state != SWAT3_NPC_INCAPACITATED || n->reported_toc)
+        continue;
+      if (swat3_sim_can_reach(sim, o->pos, n->pos, 92.f)) {
+        (void)swat3_sim_evacuate_downed_officer(sim, rep_slot, n, &o->report);
+        return;
+      }
     }
   }
   if (secure_nearby_evidence(sim, o->pos, &o->report))
@@ -4293,6 +4584,10 @@ void swat3_sim_export_snapshot(const struct swat3_sim *sim,
   out->rng_state = sim->rng_state;
   out->prev_actions = sim->prev_actions;
   memcpy(out->slot_prev_actions, sim->slot_prev_actions, sizeof out->slot_prev_actions);
+  out->officer_injured_mask = sim->officer_injured_mask;
+  out->officer_down_mask = sim->officer_down_mask;
+  out->officer_evac_mask = sim->officer_evac_mask;
+  out->officer_ff_mask = sim->officer_ff_mask;
   out->player = sim->player;
   out->roe_mode = (int32_t)sim->roe_mode;
   out->active_cmd = (int32_t)sim->active_cmd;
@@ -4421,8 +4716,14 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
     sim->device_objective_mask = 0;
     sim->device_objective_required = 0;
     sim->narrest_objectives = 0;
+    sim->nrescue_objectives = 0;
+    memset(&sim->objective_strings, 0, sizeof sim->objective_strings);
     sim->has_arrest_selectors = 0;
     sim->mission_exit_cell = 0;
+    sim->officer_injured_mask = 0;
+    sim->officer_down_mask = 0;
+    sim->officer_evac_mask = 0;
+    sim->officer_ff_mask = 0;
     prev_disarmed = 0ULL;
   } else if (sm_ieq(snap->map_name, "synthetic")) {
     if (snap->mission_signature != 0ULL || snap->mission_armor_signature != 0ULL ||
@@ -4524,6 +4825,10 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
   sim->rng_state = snap->rng_state;
   sim->prev_actions = snap->prev_actions;
   memcpy(sim->slot_prev_actions, snap->slot_prev_actions, sizeof sim->slot_prev_actions);
+  sim->officer_injured_mask = snap->officer_injured_mask & 0x03ffu;
+  sim->officer_down_mask = snap->officer_down_mask & 0x03ffu;
+  sim->officer_evac_mask = snap->officer_evac_mask & 0x03ffu;
+  sim->officer_ff_mask = snap->officer_ff_mask & 0x03ffu;
 
   sim->player = snap->player;
   sanitize_officer_report(&sim->player.report);

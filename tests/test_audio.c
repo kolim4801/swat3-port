@@ -1530,6 +1530,226 @@ static int test_owner_room_ambience(const char *game_data)
   return 0;
 }
 
+struct radio_log_probe {
+  unsigned count;
+  char msgs[16][64];
+};
+static void record_radio_cue(void *ctx, enum swat3_sa_event_kind kind,
+                             struct swat3_vec3 pos, int weapon, const char *msg)
+{
+  (void)pos; (void)weapon;
+  if (kind != SWAT3_SA_RADIO || !msg)
+    return;
+  struct radio_log_probe *p = ctx;
+  if (p->count < 16u)
+    snprintf(p->msgs[p->count], sizeof p->msgs[0], "%s", msg);
+  p->count++;
+}
+
+static int test_officer_radio_cues(const char *dir)
+{
+  const char *dlg =
+    "PLAYER RANDOM_1\n  SHOT\n   1 PLAYER [A] \"Lead hit.\"\n   TESTCUE1.001\n"
+    "PLAYER RANDOM_2\n  SHOT\n   1 PLAYER [A] \"Lead hit.\"\n   TESTCUE1.001\n"
+    "PLAYER RANDOM_3\n  SHOT\n   1 PLAYER [A] \"Lead hit.\"\n   TESTCUE1.001\n"
+    "RED_TEAM RED_1\n  SHOT\n   1 RED_TEAM [A] \"Red one hit.\"\n   TESTCUE1.001\n"
+    "RED_TEAM RED_2\n  SHOT\n   1 RED_TEAM [A] \"Red two hit.\"\n   TESTCUE1.001\n"
+    "BLUE_TEAM BLUE_1\n  SHOT\n   1 BLUE_TEAM [A] \"Blue one hit.\"\n   TESTCUE1.001\n"
+    "BLUE_TEAM BLUE_2\n  SHOT\n   1 BLUE_TEAM [A] \"Blue two hit.\"\n   TESTCUE1.001\n"
+    "RED_TEAM RESPECT\n  SHOT_OFFICER\n   1 RED_TEAM [A] \"Check fire red.\"\n   TESTCUE1.001\n"
+    "BLUE_TEAM RESPECT\n  SHOT_OFFICER\n   1 BLUE_TEAM [A] \"Check fire blue.\"\n   TESTCUE1.001\n"
+    "ELEMENT RESPECT\n  SHOT_OFFICER\n   1 ELEMENT [A] \"Check fire element.\"\n   TESTCUE1.001\n"
+    "RED_TEAM2 STEALTH\n  OFFICER_DOWN\n   1 RED_TEAM R [N] \"Red two.\"\n   TESTCUE1.001\n   [RED_TEAM1 OFFICER_DOWN STEALTH]\n"
+    "RED_TEAM1 STEALTH\n  OFFICER_DOWN\n   1 RED_TEAM [N] \"Red one reporting down.\"\n   TESTCUE1.001\n"
+    "BLUE_TEAM1 STEALTH\n  OFFICER_DOWN\n   1 BLU_TEAM [N] \"Blue one reporting down.\"\n   TESTCUE1.001\n"
+    "PLAYER STEALTH\n  OFFICER_DOWN\n   1 PLAYER [N] \"Lead reporting down.\"\n   TESTCUE1.001\n"
+    "PLAYER STEALTH\n  OFFICER_EVAC\n   1 PLAYER [N] \"Request evac.\"\n   TESTCUE1.001\n"
+    "   2 LT [N] \"Copy evac.\"\n   TESTCUE1.001\n"
+    "RED_TEAM STEALTH\n  OFFICER_EVAC\n   1 RED_TEAM [N] \"Red evac.\"\n   TESTCUE1.001\n"
+    "   2 LT [N] \"Copy evac.\"\n   TESTCUE1.001\n";
+
+  struct swat3_vfs *v = swat3_vfs_create();
+  CHECK(v && !swat3_vfs_mount_dir(v, dir));
+  CHECK(!mount_entry(v, "officer-dlg.res", "SWATDATA/Data/Global/dialog.dat", dlg, strlen(dlg)));
+
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim && !swat3_sim_init(sim, NULL) && !swat3_sim_load_mission(sim, "synthetic"));
+  /* Configure full 5-slot squad: Lead + Red1, Red2, Blue1, Blue2 */
+  sim->nnpcs = 4;
+  for (int i = 0; i < 4; i++) {
+    memset(&sim->npcs[i], 0, sizeof sim->npcs[i]);
+    sim->npcs[i].active = 1;
+    sim->npcs[i].role = SWAT3_ROLE_OFFICER;
+    sim->npcs[i].health = 100;
+    sim->npcs[i].officer_id = sim->squad_slots[i + 1];
+    sim->npcs[i].pos = sim->player.pos;
+  }
+  sim->player.health = 100;
+
+  /* 1. Single-emission radio log probe for injured + FF + evac */
+  struct radio_log_probe probe = {0};
+  sim->sound_sink = record_radio_cue;
+  sim->sound_ctx = &probe;
+  swat3_sim_note_officer_injured(sim, 0, sim->player.pos);
+  swat3_sim_note_officer_injured(sim, 0, sim->player.pos); /* suppressed repeat */
+  swat3_sim_note_officer_injured(sim, 1, sim->npcs[0].pos);
+  swat3_sim_note_officer_injured(sim, 2, sim->npcs[1].pos);
+  swat3_sim_note_officer_injured(sim, 3, sim->npcs[2].pos);
+  swat3_sim_note_officer_injured(sim, 4, sim->npcs[3].pos);
+  CHECK(probe.count == 5u);
+  CHECK(strncmp(probe.msgs[0], "@DLG:PLAYER:SHOT:RANDOM_", 24) == 0);
+  CHECK(strcmp(probe.msgs[1], "@DLG:RED_TEAM:SHOT:RED_1") == 0);
+  CHECK(strcmp(probe.msgs[2], "@DLG:RED_TEAM:SHOT:RED_2") == 0);
+  CHECK(strcmp(probe.msgs[3], "@DLG:BLUE_TEAM:SHOT:BLUE_1") == 0);
+  CHECK(strcmp(probe.msgs[4], "@DLG:BLUE_TEAM:SHOT:BLUE_2") == 0);
+
+  swat3_sim_note_officer_ff(sim, 1, sim->npcs[0].pos);
+  swat3_sim_note_officer_ff(sim, 1, sim->npcs[0].pos); /* suppressed repeat */
+  swat3_sim_note_officer_ff(sim, 3, sim->npcs[2].pos);
+  swat3_sim_note_officer_ff(sim, 0, sim->player.pos);
+  CHECK(probe.count == 8u);
+  CHECK(strcmp(probe.msgs[5], "@DLG:RED_TEAM:SHOT_OFFICER:RESPECT") == 0);
+  CHECK(strcmp(probe.msgs[6], "@DLG:BLUE_TEAM:SHOT_OFFICER:RESPECT") == 0);
+  CHECK(strcmp(probe.msgs[7], "@DLG:ELEMENT:SHOT_OFFICER:RESPECT") == 0);
+
+  /* 2. Living-speaker checks for OFFICER_DOWN across audio mixer */
+  struct swat3_audio *a = swat3_audio_create(v);
+  CHECK(a);
+  sim->sa.cells[0].reverb = 0.f;
+  sim->sound_sink = swat3_audio_event;
+  sim->sound_ctx = a;
+  swat3_audio_update(a, sim, 1, 0);
+
+  /* Lead goes down while Red1+Red2 alive -> RED_TEAM2 chains to RED_TEAM1 */
+  sim->player.health = 0;
+  swat3_sim_note_officer_down(sim, 0, sim->player.pos);
+  swat3_audio_update(a, sim, 1, 0);
+  CHECK(strcmp(swat3_audio_caption(a), "Red two.") == 0);
+  int16_t lr[130];
+  swat3_audio_mix(a, lr, 65);
+  sim->tick++;
+  swat3_audio_update(a, sim, 1, 0);
+  CHECK(strcmp(swat3_audio_caption(a), "Red one reporting down.") == 0);
+  swat3_audio_mix(a, lr, 65);
+  sim->tick++;
+  swat3_audio_update(a, sim, 1, 0);
+  CHECK(!*swat3_audio_caption(a));
+
+  /* Revive Lead, down last Red officers one by one -> PLAYER speaks when all Red down */
+  sim->player.health = 100;
+  sim->officer_down_mask = 0;
+  sim->npcs[1].health = 0;
+  sim->npcs[1].state = SWAT3_NPC_INCAPACITATED;
+  swat3_sim_note_officer_down(sim, 2, sim->npcs[1].pos);
+  sim->tick++;
+  swat3_audio_update(a, sim, 1, 0);
+  CHECK(strcmp(swat3_audio_caption(a), "Red one reporting down.") == 0);
+  swat3_audio_mix(a, lr, 65);
+  sim->tick++;
+  swat3_audio_update(a, sim, 1, 0);
+
+  sim->npcs[0].health = 0;
+  sim->npcs[0].state = SWAT3_NPC_INCAPACITATED;
+  swat3_sim_note_officer_down(sim, 1, sim->npcs[0].pos);
+  sim->tick++;
+  swat3_audio_update(a, sim, 1, 0);
+  CHECK(strcmp(swat3_audio_caption(a), "Lead reporting down.") == 0);
+  swat3_audio_mix(a, lr, 65);
+  sim->tick++;
+  swat3_audio_update(a, sim, 1, 0);
+
+  /* Evacuate downed Red 1 by Lead -> OFFICER_EVAC + LT reply */
+  CHECK(swat3_sim_evacuate_downed_officer(sim, 0, &sim->npcs[0], &sim->player.report) == 1);
+  CHECK(sim->npcs[0].reported_toc == 1 && swat3_sim_officers_evacuated(sim) == 1u);
+  sim->tick++;
+  swat3_audio_update(a, sim, 1, 0);
+  CHECK(strcmp(swat3_audio_caption(a), "Request evac.") == 0);
+  swat3_audio_mix(a, lr, 65);
+  sim->tick++;
+  swat3_audio_update(a, sim, 1, 0);
+  CHECK(strcmp(swat3_audio_caption(a), "Copy evac.") == 0);
+  swat3_audio_mix(a, lr, 65);
+  sim->tick++;
+  swat3_audio_update(a, sim, 1, 0);
+
+  /* Down all remaining officers cleanly: dead squad never speaks */
+  size_t started_before = swat3_audio_dialog_stats(a).started;
+  sim->player.health = 0;
+  sim->npcs[2].health = 0;
+  sim->npcs[2].state = SWAT3_NPC_INCAPACITATED;
+  sim->npcs[3].health = 0;
+  sim->npcs[3].state = SWAT3_NPC_INCAPACITATED;
+  sim->officer_down_mask = 0x1fu & ~(1u << 4);
+  swat3_sim_note_officer_down(sim, 4, sim->npcs[3].pos);
+  sim->tick++;
+  swat3_audio_update(a, sim, 1, 0);
+  CHECK(swat3_audio_dialog_stats(a).started == started_before);
+
+  swat3_audio_destroy(a);
+  swat3_sim_shutdown(sim);
+  free(sim);
+  swat3_vfs_destroy(v);
+  return 0;
+}
+
+static int test_owner_officer_dialog(const char *game_data)
+{
+  struct swat3_vfs *vfs = swat3_vfs_create();
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(vfs && sim && !swat3_vfs_mount_gamedata(vfs, game_data) && !swat3_sim_init(sim, vfs));
+  CHECK(!swat3_sim_load_mission(sim, "MissionA"));
+  uint32_t saved_nentities = sim->scn.nentities;
+  sim->scn.nentities = 0; /* Isolate global dialog cues from MissionA startup triggers. */
+  struct swat3_audio *audio = swat3_audio_create(vfs);
+  CHECK(audio);
+  sim->sound_sink = swat3_audio_event;
+  sim->sound_ctx = audio;
+  swat3_audio_update(audio, sim, 1, 0);
+  int16_t pcm[2048];
+  for (int i = 0; i < 800 && (*swat3_audio_caption(audio) ||
+       swat3_audio_dialog_stats(audio).started + swat3_audio_dialog_stats(audio).failed <
+       swat3_audio_dialog_stats(audio).queued); i++) {
+    swat3_audio_mix(audio, pcm, 1024);
+    sim->tick++;
+    swat3_audio_update(audio, sim, 1, 0);
+  }
+  size_t base_started = swat3_audio_dialog_stats(audio).started;
+  sim->player.health = 0;
+  swat3_sim_note_officer_down(sim, 0, sim->player.pos);
+  /* Tick 1 consumes the unvoiced RED_TEAM2 stub; tick 2 runs the chained RED_TEAM1 cue. */
+  sim->tick++;
+  swat3_audio_update(audio, sim, 1, 0);
+  sim->tick++;
+  swat3_audio_update(audio, sim, 1, 0);
+  CHECK(swat3_audio_dialog_stats(audio).started == base_started + 1u &&
+        *swat3_audio_caption(audio));
+  for (int i = 0; i < 600 && *swat3_audio_caption(audio); i++) {
+    swat3_audio_mix(audio, pcm, 1024);
+    sim->tick++;
+    swat3_audio_update(audio, sim, 1, 0);
+  }
+  CHECK(!*swat3_audio_caption(audio));
+  sim->player.health = 100;
+  sim->npcs[0].health = 0;
+  sim->npcs[0].state = SWAT3_NPC_INCAPACITATED;
+  size_t evac_base = swat3_audio_dialog_stats(audio).started;
+  CHECK(swat3_sim_evacuate_downed_officer(sim, 0, &sim->npcs[0], &sim->player.report) == 1);
+  sim->tick++;
+  swat3_audio_update(audio, sim, 1, 0);
+  for (int i = 0; i < 600 && swat3_audio_dialog_stats(audio).started < evac_base + 2u; i++) {
+    swat3_audio_mix(audio, pcm, 1024);
+    sim->tick++;
+    swat3_audio_update(audio, sim, 1, 0);
+  }
+  CHECK(swat3_audio_dialog_stats(audio).started >= evac_base + 2u);
+  swat3_audio_destroy(audio);
+  sim->scn.nentities = saved_nentities;
+  swat3_sim_shutdown(sim);
+  free(sim);
+  swat3_vfs_destroy(vfs);
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
   const char *owner_data = getenv("SWAT3_TEST_GAMEDATA");
@@ -1572,6 +1792,7 @@ int main(int argc, char **argv)
   CHECK(!test_room_ambience(dir));
   CHECK(!test_radio_reuse(dir,vfs));
   CHECK(!test_failed_device(vfs));
+  CHECK(!test_officer_radio_cues(dir));
   struct swat3_audio *a = swat3_audio_create(vfs);
   CHECK(a);
   int16_t lr[4096];
@@ -1632,6 +1853,7 @@ int main(int argc, char **argv)
   CHECK(test_gamedata() == 0);
   CHECK(!test_mission_cue_coverage());
   if (owner_data && *owner_data) CHECK(!test_owner_room_ambience(owner_data));
+  if (owner_data && *owner_data) CHECK(!test_owner_officer_dialog(owner_data));
   SDL_Quit();
   puts("test_audio OK");
   return 0;

@@ -1227,6 +1227,22 @@ static const struct swat3_pcm *event_clip(struct swat3_audio *a,
   case SWAT3_SA_SHOUT: return dialog(a, "PLAYER", "SUS_COMPLY_1", stealth);
   case SWAT3_SA_RADIO: {
     const char *m = e->message;
+    if (strncmp(m, "@DLG:", 5) == 0) {
+      char noun[32] = "", verb[32] = "", var[32] = "";
+      if (sscanf(m + 5, "%31[^:]:%31[^:]:%31s", noun, verb, var) == 3) {
+        const char *star_vars[2] = {stealth ? "STEALTH" : "DYNAMIC", "ALL"};
+        const char *exact_vars[2] = {var, "ALL"};
+        const char *const *vars = (strcmp(var, "*") == 0) ? star_vars : exact_vars;
+        size_t queued = queue_variants(a, noun, verb, vars, 2, 0, 0);
+        if (!queued && (!strcmp(noun, "RED_TEAM1") || !strcmp(noun, "RED_TEAM2")))
+          queued = queue_variants(a, "RED_TEAM", verb, vars, 2, 0, 0);
+        else if (!queued && (!strcmp(noun, "BLUE_TEAM1") || !strcmp(noun, "BLUE_TEAM2")))
+          queued = queue_variants(a, "BLUE_TEAM", verb, vars, 2, 0, 0);
+        if (!queued && strcmp(noun, "ELEMENT") != 0)
+          (void)queue_variants(a, "ELEMENT", verb, vars, 2, 0, 0);
+      }
+      return NULL;
+    }
     const char *key = NULL, *actor = "ELEMENT";
     if (strstr(m, "fall in")) key = "FALL_IN";
     else if (strstr(m, "move and clear")) key = "CLR";

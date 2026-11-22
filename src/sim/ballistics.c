@@ -938,11 +938,12 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
     int eff_armor = 0, sk = 0;
     int dmg = swat3_ballistics_armor_damage(ammo, armor, zone, dist, energy_scale,
                                             &eff_armor, &sk);
+    int ff_lead = 0;
     if (is_swat_shooter && shooter_npc_idx >= 0 &&
         (!roe_charged || !roe_charged->player)) {
       if (roe_charged) roe_charged->player = 1;
       sim->score.roe_penalties += 25;
-      swat3_sim_push_radio(sim, "TOC: Cease fire! Friendly fire on Element Lead!");
+      ff_lead = 1;
     }
     sim->player.inj.wounded_zones |= (1u << (unsigned)zone);
     sim->player.inj.last_hit_zone = (uint8_t)zone;
@@ -968,8 +969,10 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
     } else {
       sim->player.health -= dmg;
     }
-    if (pre_hp >= 100 && sim->player.health < 100 && sim->player.health > 0)
+    if (pre_hp >= 100 && sim->player.health < 100 && sim->player.health > 0) {
       sim->score.officers_injured++;
+      swat3_sim_note_officer_injured(sim, 0, sim->player.pos);
+    }
     if (sim->player.health <= 0) {
       if (pre_hp < 100 && sim->score.officers_injured > 0)
         sim->score.officers_injured--;
@@ -977,8 +980,10 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
       sim->player.inj.incap_lethal = (zone == SWAT3_ZONE_HEAD || dmg >= 80) ? 2 : 1;
       sim->score.officers_down++;
       sim->score.mission_failed = 1;
-      swat3_sim_push_radio(sim, "TOC: 10-David is down! Officer needs evac!");
+      swat3_sim_note_officer_down(sim, 0, sim->player.pos);
     }
+    if (ff_lead)
+      swat3_sim_note_officer_ff(sim, 0, sim->player.pos);
     return;
   }
 
@@ -1009,13 +1014,17 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
   }
 
   int pre_hp = t->health;
+  int ff_officer = 0;
   int is_ltl = ammo->less_lethal;
   if (is_ltl) {
     if (is_swat_shooter && shooter_npc_idx != target_npc_idx && can_charge &&
         (t->role == SWAT3_ROLE_OFFICER || t->state == SWAT3_NPC_CUFFED)) {
       if (roe_charged) roe_charged->npc_bits |= target_bit;
       sim->score.roe_penalties += 25;
-      swat3_sim_push_radio(sim, "TOC: Cease fire! Unauthorized use of force!");
+      if (t->role == SWAT3_ROLE_OFFICER)
+        ff_officer = 1;
+      else
+        swat3_sim_push_radio(sim, "TOC: Cease fire! Unauthorized use of force!");
     }
     t->stun_sec = fmaxf(t->stun_sec, 4.0f);
     t->morale -= 0.55f;
@@ -1035,7 +1044,10 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
          t->state == SWAT3_NPC_SURRENDERING || t->state == SWAT3_NPC_CUFFED)) {
       if (roe_charged) roe_charged->npc_bits |= target_bit;
       sim->score.roe_penalties += 25;
-      swat3_sim_push_radio(sim, "TOC: Cease fire! Unauthorized deadly force!");
+      if (t->role == SWAT3_ROLE_OFFICER)
+        ff_officer = 1;
+      else
+        swat3_sim_push_radio(sim, "TOC: Cease fire! Unauthorized deadly force!");
     }
     t->inj.wounded_zones |= (1u << (unsigned)zone);
     t->inj.last_hit_zone = (uint8_t)zone;
@@ -1056,10 +1068,14 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
     if (t->morale < 0.0f) t->morale = 0.0f;
   }
 
+  int target_slot = (t->role == SWAT3_ROLE_OFFICER)
+                  ? swat3_sim_officer_slot_of_npc(sim, (size_t)target_npc_idx) : -1;
   if (swat3_role_is_noncombatant(t->role) && pre_hp >= 100 && t->health < 100)
     sim->score.hostages_injured++;
-  else if (t->role == SWAT3_ROLE_OFFICER && pre_hp >= 100 && t->health < 100 && t->health > 0)
+  else if (t->role == SWAT3_ROLE_OFFICER && pre_hp >= 100 && t->health < 100 && t->health > 0) {
     sim->score.officers_injured++;
+    swat3_sim_note_officer_injured(sim, target_slot, t->pos);
+  }
 
   if (t->health <= 0) {
     int lethal = (zone == SWAT3_ZONE_HEAD || zone == SWAT3_ZONE_NECK || dmg >= 80) ? 2 : 1;
@@ -1076,10 +1092,13 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
       }
     } else if (t->role == SWAT3_ROLE_OFFICER) {
       sim->score.officers_down++;
+      swat3_sim_note_officer_down(sim, target_slot, t->pos);
     } else if (lethal == 2 && !t->friendly) {
       sim->score.suspects_killed++;
     }
   }
+  if (ff_officer && target_slot >= 0)
+    swat3_sim_note_officer_ff(sim, target_slot, t->pos);
 }
 
 void swat3_ballistics_apply_hit(struct swat3_sim *sim, int shooter_npc_idx,

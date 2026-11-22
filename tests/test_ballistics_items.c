@@ -17,6 +17,7 @@
 #include "render/raster3d.h"
 #include "sim/ballistics.h"
 #include "sim/items.h"
+#include "sim/objectives.h"
 #include "sim/sim.h"
 #include "ui/ui.h"
 #include "vfs/vfs.h"
@@ -2010,11 +2011,54 @@ static int test_owner_gamedata(const char *gd)
   printf("owner 3-mod stack: nammo=%zu nitems=%zu\n", bcat.nammo, icat.count);
   CHECK(bcat.nammo == 25 && icat.count == 78);
 
-  /* Verify MissionA loads real doors cleanly */
+  /* Verify MissionA loads real doors cleanly + MissionC downed officer objectives & Strings */
   struct swat3_sim *sim = calloc(1, sizeof *sim);
   CHECK(sim && swat3_sim_init(sim, v) == 0);
   CHECK(swat3_sim_load_mission(sim, "MissionA") == 0);
   CHECK(sim->ndoors > 0);
+  struct swat3_objective_spec obj_c;
+  CHECK(swat3_objectives_load(v, NULL, "MissionC", 0, NULL, &obj_c) == 0);
+  CHECK(obj_c.nrescues >= 1u);
+  CHECK(swat3_sim_load_mission(sim, "MissionC") == 0);
+  CHECK(sim->narrest_objectives == 0u);
+  CHECK(sim->nrescue_objectives >= 1u);
+  CHECK(sim->rescue_objectives[0].targets != 0u);
+  struct swat3_arrest_progress rp = swat3_objectives_rescue_progress(sim);
+  CHECK(!rp.impossible && rp.fulfilled == 0u);
+  uint64_t rmask = sim->rescue_objectives[0].targets;
+  for (size_t i = 0; i < sim->nnpcs && i < 64; i++) {
+    if (rmask & (UINT64_C(1) << i)) {
+      sim->npcs[i].state = SWAT3_NPC_CUFFED;
+      sim->npcs[i].reported_toc = 1;
+    }
+  }
+  rp = swat3_objectives_rescue_progress(sim);
+  CHECK(!rp.impossible && rp.fulfilled == 1u);
+  for (size_t i = 0; i < sim->nnpcs && i < 64; i++) {
+    if (rmask & (UINT64_C(1) << i)) {
+      sim->npcs[i].state = SWAT3_NPC_IDLE;
+      sim->npcs[i].reported_toc = 0;
+      sim->npcs[i].health = 0;
+    }
+  }
+  rp = swat3_objectives_rescue_progress(sim);
+  CHECK(rp.impossible && rp.fulfilled == 0u);
+  swat3_sim_compute_score(sim);
+  CHECK(sim->score.mission_failed && !sim->score.mission_complete);
+  {
+    struct swat3_ui ui_c;
+    struct swat3_canvas cv_c;
+    swat3_ui_init(&ui_c);
+    CHECK(swat3_canvas_init(&cv_c, 640, 480) == 0);
+    ui_c.screen = SWAT3_UI_IN_GAME;
+    swat3_ui_render(&ui_c, sim, NULL, &cv_c, NULL);
+    swat3_canvas_free(&cv_c);
+  }
+  char fmt_buf[160];
+  swat3_objectives_format_officer_counts(sim, 2, 1, fmt_buf, sizeof fmt_buf);
+  CHECK(strstr(fmt_buf, "2") && strstr(fmt_buf, "1"));
+  swat3_objectives_format_rescue_officer(sim, "Officer One", fmt_buf, sizeof fmt_buf);
+  CHECK(strstr(fmt_buf, "Officer One") != NULL);
 
   swat3_sim_shutdown(sim);
   free(sim);
@@ -2022,8 +2066,110 @@ static int test_owner_gamedata(const char *gd)
   return 0;
 }
 
+static int test_officer_hit_cues_evac_and_debrief(void)
+{
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim && swat3_sim_init(sim, NULL) == 0 && swat3_sim_load_mission(sim, "synthetic") == 0);
+  int id_hp = swat3_ballistics_find_ammo(&sim->ballistics, "9mmHP");
+  int id_50 = swat3_ballistics_find_ammo(&sim->ballistics, "50cal");
+  int lethal_id = id_50 >= 0 ? id_50 : id_hp;
+  CHECK(id_hp >= 0 && lethal_id >= 0);
+
+  struct swat3_npc off_tmpl = sim->npcs[0];
+  off_tmpl.reported_toc = 0;
+  sim->nnpcs = 4;
+  for (int i = 0; i < 4; i++) {
+    sim->npcs[i] = off_tmpl;
+    sim->npcs[i].active = 1;
+    sim->npcs[i].role = SWAT3_ROLE_OFFICER;
+    sim->npcs[i].state = SWAT3_NPC_IDLE;
+    sim->npcs[i].health = 100;
+    sim->npcs[i].officer_id = sim->squad_slots[i + 1];
+    sim->npcs[i].pos = (struct swat3_vec3){ (float)(i * 20), 0.f, 0.f };
+  }
+  snprintf(sim->npcs[0].name, sizeof sim->npcs[0].name, "Red 1 Officer");
+  snprintf(sim->npcs[2].name, sizeof sim->npcs[2].name, "Blue 1 Officer");
+  sim->player.health = 100;
+  sim->player.pos = (struct swat3_vec3){ -20.f, 0.f, 0.f };
+
+  /* Non-fatal injury on Red 1 + Blue 1 sets injured mask once & never repeats on 2nd hit */
+  swat3_ballistics_apply_hit(sim, -1, 0, id_hp, SWAT3_ZONE_L_FOOT, 80.f, 1.f,
+                             sim->npcs[0].pos, (struct swat3_vec3){-1.f, 0.f, 0.f});
+  swat3_ballistics_apply_hit(sim, -1, 0, id_hp, SWAT3_ZONE_L_FOOT, 80.f, 1.f,
+                             sim->npcs[0].pos, (struct swat3_vec3){-1.f, 0.f, 0.f});
+  CHECK(sim->score.officers_injured == 1);
+  CHECK((sim->officer_injured_mask & (1u << 1)) != 0u);
+  CHECK((sim->officer_ff_mask & (1u << 1)) != 0u);
+  CHECK(sim->score.roe_penalties == 50);
+
+  /* Fatal hit downs Red 1 -> officers_injured decrements, officers_down increments */
+  sim->npcs[0].health = 5;
+  swat3_ballistics_apply_hit(sim, -1, 0, lethal_id, SWAT3_ZONE_HEAD, 60.f, 1.f,
+                             sim->npcs[0].pos, (struct swat3_vec3){-1.f, 0.f, 0.f});
+  CHECK(sim->npcs[0].health == 0 && sim->npcs[0].state == SWAT3_NPC_INCAPACITATED);
+  CHECK(sim->score.officers_down == 1 && sim->score.officers_injured == 0);
+  CHECK((sim->officer_down_mask & (1u << 1)) != 0u);
+
+  /* Second officer down (Blue 1) */
+  sim->npcs[2].health = 5;
+  swat3_ballistics_apply_hit(sim, 2, 2, lethal_id, SWAT3_ZONE_HEAD, 60.f, 1.f,
+                             sim->npcs[2].pos, (struct swat3_vec3){-1.f, 0.f, 0.f});
+  CHECK(sim->npcs[2].state == SWAT3_NPC_INCAPACITATED && sim->score.officers_down == 2);
+
+  /* Snapshot preserves & sanitizes masks; replay hash tracks them */
+  uint64_t h_before = hash_sim(sim);
+  struct swat3_sim_snapshot snap;
+  swat3_sim_export_snapshot(sim, &snap);
+  struct swat3_sim *clone = calloc(1, sizeof *clone);
+  CHECK(clone && swat3_sim_init(clone, NULL) == 0);
+  snap.officer_ff_mask |= 0xfc00u; /* invalid upper bits clamped */
+  CHECK(swat3_sim_import_snapshot(clone, &snap) == 0);
+  CHECK(clone->officer_down_mask == sim->officer_down_mask);
+  CHECK(clone->officer_ff_mask == (sim->officer_ff_mask & 0x03ffu));
+  CHECK(hash_sim(clone) == h_before);
+  clone->officer_evac_mask ^= 1u;
+  CHECK(hash_sim(clone) != h_before);
+  swat3_sim_shutdown(clone);
+  free(clone);
+
+  /* Player USE evacuates Red 1 */
+  sim->player.pos = sim->npcs[0].pos;
+  swat3_sim_use_interact(sim);
+  CHECK(sim->npcs[0].reported_toc == 1 && swat3_sim_officers_evacuated(sim) == 1u);
+  CHECK(sim->player.report.custody == 1 && sim->score.toc_reports >= 1);
+
+  /* AI RESTRAIN_SECURE evacuates Blue 1 */
+  sim->npcs[1].pos = sim->npcs[2].pos;
+  swat3_sim_issue_command(sim, SWAT3_CMD_RESTRAIN_SECURE);
+  struct swat3_input_state idle = {0};
+  for (int t = 0; t < 4; t++)
+    swat3_sim_step(sim, &idle);
+  CHECK(sim->npcs[2].reported_toc == 1 && swat3_sim_officers_evacuated(sim) == 2u);
+
+  /* HUD + Debrief render cleanly with officer counts & Strings fallback */
+  struct swat3_ui ui;
+  struct swat3_canvas cv;
+  swat3_ui_init(&ui);
+  CHECK(swat3_canvas_init(&cv, 640, 480) == 0);
+  sim->loaded = 1;
+  ui.screen = SWAT3_UI_IN_GAME;
+  swat3_ui_render(&ui, sim, NULL, &cv, NULL);
+  ui.screen = SWAT3_UI_DEBRIEF;
+  swat3_ui_render(&ui, sim, NULL, &cv, NULL);
+  char msg[160];
+  swat3_objectives_format_officer_counts(sim, sim->score.officers_down,
+                                         swat3_sim_officers_evacuated(sim), msg, sizeof msg);
+  CHECK(strstr(msg, "2") != NULL);
+  swat3_canvas_free(&cv);
+
+  swat3_sim_shutdown(sim);
+  free(sim);
+  return 0;
+}
+
 static int test_toolkit_only_completion(void)
 {
+  CHECK(test_officer_hit_cues_evac_and_debrief() == 0);
   struct swat3_sim *sim = calloc(1, sizeof *sim);
   CHECK(sim);
   sim->player.health = 100;
@@ -2091,6 +2237,29 @@ static int test_arrest_selectors(void)
   sim->npcs[0].state = SWAT3_NPC_CUFFED;
   swat3_sim_compute_score(sim);
   CHECK(!sim->score.mission_failed && sim->score.mission_complete);
+
+  /* Healthy officers are excluded from Rescue binding; incapacitated officers
+   * bind and complete via TOC evacuation without requiring cuffs. */
+  memset(sim->npcs, 0, sizeof sim->npcs);
+  sim->nnpcs = 2;
+  sim->npcs[0] = (struct swat3_npc){.active = 1, .role = SWAT3_ROLE_OFFICER, .friendly = 1,
+                                  .health = 100, .state = SWAT3_NPC_IDLE,
+                                  .char_id = "HEALTHY_OFF"};
+  sim->npcs[1] = (struct swat3_npc){.active = 1, .role = SWAT3_ROLE_OFFICER, .friendly = 1,
+                                  .health = 0, .state = SWAT3_NPC_INCAPACITATED,
+                                  .char_id = "DOWNED_OFF"};
+  const struct swat3_objective_spec rspec = {.nrescues = 2, .rescues = {
+    {.subject = "HEALTHY_OFF", .required = 1}, {.subject = "DOWNED_OFF", .required = 1}
+  }};
+  swat3_objectives_bind_arrests(sim, &rspec);
+  CHECK(sim->has_arrest_selectors == 1);
+  CHECK(sim->narrest_objectives == 0 && sim->nrescue_objectives == 1);
+  CHECK(sim->rescue_objectives[0].targets == UINT64_C(2));
+  struct swat3_arrest_progress rprog = swat3_objectives_rescue_progress(sim);
+  CHECK(!rprog.impossible && rprog.fulfilled == 0);
+  CHECK(swat3_sim_evacuate_downed_officer(sim, 0, &sim->npcs[1], &sim->player.report) == 1);
+  rprog = swat3_objectives_rescue_progress(sim);
+  CHECK(!rprog.impossible && rprog.fulfilled == 1);
   free(sim);
   return 0;
 }

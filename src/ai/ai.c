@@ -473,17 +473,28 @@ void swat3_ai_step(struct swat3_sim *sim)
 
     if (sim->active_cmd == SWAT3_CMD_RESTRAIN_SECURE) {
       float best_d = 1e9f;
+      int evac_idx = -1;
+      float best_evac_d = 1e9f;
       for (size_t k = 0; k < sim->nnpcs; k++) {
-        if (sim->npcs[k].active &&
-            sim->npcs[k].role != SWAT3_ROLE_OFFICER &&
-            sim->npcs[k].state == SWAT3_NPC_SURRENDERING) {
-          float d = dist_xz(off->pos, sim->npcs[k].pos);
+        const struct swat3_npc *cn = &sim->npcs[k];
+        if (!cn->active)
+          continue;
+        float d = dist_xz(off->pos, cn->pos);
+        if (cn->role != SWAT3_ROLE_OFFICER && cn->state == SWAT3_NPC_SURRENDERING) {
           if (d < best_d) {
             best_d = d;
             restrain_idx = (int)k;
           }
+        } else if (cn->role == SWAT3_ROLE_OFFICER &&
+                   cn->state == SWAT3_NPC_INCAPACITATED && !cn->reported_toc) {
+          if (d < best_evac_d) {
+            best_evac_d = d;
+            evac_idx = (int)k;
+          }
         }
       }
+      if (restrain_idx < 0 && evac_idx >= 0)
+        restrain_idx = evac_idx;
       if (restrain_idx >= 0)
         goal = sim->npcs[restrain_idx].pos;
     }
@@ -582,14 +593,21 @@ void swat3_ai_step(struct swat3_sim *sim)
       }
     }
 
-    /* Cuff adjacent surrendering contact & report to TOC */
-    if (restrain_idx >= 0 && swat3_sim_can_reach(sim, off->pos, sim->npcs[restrain_idx].pos, 42.f)) {
+    /* Cuff adjacent surrendering contact or evacuate downed officer & report to TOC */
+    if (restrain_idx >= 0) {
       struct swat3_npc *t = &sim->npcs[restrain_idx];
-      swat3_sim_restrain_contact(sim, t, &off->report);
-      if (t->role == SWAT3_ROLE_SUSPECT && !t->friendly)
-        swat3_sim_push_radio(sim, "10-David to TOC: Suspect restrained, ready for evac.");
-      else
-        swat3_sim_push_radio(sim, "10-David to TOC: Civilian safe and secured.");
+      if (t->role == SWAT3_ROLE_OFFICER && t->state == SWAT3_NPC_INCAPACITATED &&
+          !t->reported_toc && swat3_sim_can_reach(sim, off->pos, t->pos, 48.f)) {
+        (void)swat3_sim_evacuate_downed_officer(sim,
+            swat3_sim_officer_slot_of_npc(sim, i), t, &off->report);
+      } else if (t->role != SWAT3_ROLE_OFFICER &&
+                 swat3_sim_can_reach(sim, off->pos, t->pos, 42.f)) {
+        swat3_sim_restrain_contact(sim, t, &off->report);
+        if (t->role == SWAT3_ROLE_SUSPECT && !t->friendly)
+          swat3_sim_push_radio(sim, "10-David to TOC: Suspect restrained, ready for evac.");
+        else
+          swat3_sim_push_radio(sim, "10-David to TOC: Civilian safe and secured.");
+      }
     }
 
     /* Secure nearby dropped weapons */

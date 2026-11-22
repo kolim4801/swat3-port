@@ -263,6 +263,10 @@ struct swat3_sim_snapshot {
   uint32_t spawn_seed;
   uint64_t mission_signature;
   uint64_t mission_armor_signature;
+  uint16_t officer_injured_mask;
+  uint16_t officer_down_mask;
+  uint16_t officer_evac_mask;
+  uint16_t officer_ff_mask;
   char scenario_path[96];
   struct swat3_slot_profile officer_profiles[SWAT3_ROSTER_COUNT];
   struct swat3_thrown_item thrown[SWAT3_MAX_THROWN];
@@ -332,6 +336,9 @@ struct swat3_sim {
   unsigned device_objective_required;
   struct swat3_arrest_objective arrest_objectives[SWAT3_MAX_ARREST_OBJECTIVES];
   unsigned narrest_objectives;
+  struct swat3_arrest_objective rescue_objectives[SWAT3_MAX_ARREST_OBJECTIVES];
+  unsigned nrescue_objectives;
+  struct swat3_objective_strings objective_strings;
   int has_arrest_selectors; /* A different spawn seed can change their bindings. */
   size_t squad_waypoint_count;
   struct swat3_squad_waypoint squad_waypoints[SWAT3_MAX_SQUAD_WAYPOINTS];
@@ -382,6 +389,10 @@ struct swat3_sim {
   uint32_t rng_state;
   uint32_t prev_actions;
   uint32_t slot_prev_actions[10];
+  uint16_t officer_injured_mask;
+  uint16_t officer_down_mask;
+  uint16_t officer_evac_mask;
+  uint16_t officer_ff_mask;
   char radio_log[4][96];
   struct swat3_score_report score;
 
@@ -468,6 +479,15 @@ void swat3_sim_set_deployment_view(struct swat3_sim *sim, swat3_weapon_id wpn, i
 /* Reload the current map/scenario and entry. A zero seed keeps its variant. */
 int swat3_sim_restart_mission(struct swat3_sim *sim, uint32_t spawn_seed);
 void swat3_sim_push_radio(struct swat3_sim *sim, const char *msg);
+int swat3_sim_officer_elem_role(const struct swat3_sim *sim, int officer_slot);
+int swat3_sim_officer_slot_of_npc(const struct swat3_sim *sim, size_t npc_idx);
+void swat3_sim_note_officer_ff(struct swat3_sim *sim, int target_slot, struct swat3_vec3 pos);
+void swat3_sim_note_officer_injured(struct swat3_sim *sim, int target_slot, struct swat3_vec3 pos);
+void swat3_sim_note_officer_down(struct swat3_sim *sim, int target_slot, struct swat3_vec3 pos);
+int swat3_sim_evacuate_downed_officer(struct swat3_sim *sim, int reporter_slot,
+                                      struct swat3_npc *downed,
+                                      struct swat3_officer_report *report);
+unsigned swat3_sim_officers_evacuated(const struct swat3_sim *sim);
 void swat3_sim_compute_score(struct swat3_sim *sim);
 int swat3_sim_empty_training_complete(const struct swat3_sim *sim);
 void swat3_sim_mix_replay(const struct swat3_sim *sim, struct swat3_replay *r);

@@ -2337,7 +2337,7 @@ static const char *npc_slot_status(const struct swat3_sim *sim, uint8_t oid)
     const struct swat3_npc *n = &sim->npcs[i];
     if (n->active && n->role == SWAT3_ROLE_OFFICER && n->officer_id == oid) {
       if (n->health <= 0 || n->state == SWAT3_NPC_INCAPACITATED)
-        return "DWN";
+        return n->reported_toc ? "EVAC" : "DWN";
       return (n->health < 100) ? "INJ" : "OK";
     }
   }
@@ -2867,7 +2867,21 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
     }
   }
 
-  const int objective_rows = (sim->device_objective_required > 0) + (sim->narrest_objectives > 0);
+  const struct swat3_npc *downed_npc = NULL;
+  if (sim->loaded == 1 && sim->score.officers_down > 0) {
+    for (size_t i = 0; i < sim->nnpcs; i++) {
+      const struct swat3_npc *n = &sim->npcs[i];
+      if (n->active && n->role == SWAT3_ROLE_OFFICER &&
+          n->state == SWAT3_NPC_INCAPACITATED && !n->reported_toc) {
+        downed_npc = n;
+        break;
+      }
+    }
+  }
+  const int objective_rows = (sim->device_objective_required > 0) +
+                             (sim->narrest_objectives > 0) +
+                             (sim->nrescue_objectives > 0) +
+                             (downed_npc != NULL);
   const int status_height = (64 + 12 * objective_rows) * sc;
   swat3_canvas_fill_rect(c, pad, pad, 316 * sc, status_height, 0x081322c8u);
   swat3_canvas_stroke_rect(c, pad, pad, 316 * sc, status_height, 0x3b6e9effu);
@@ -2903,6 +2917,20 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
     snprintf(hdr, sizeof hdr, "ARREST OBJECTIVES %u/%u", arrests.fulfilled, sim->narrest_objectives);
     const uint32_t color = arrests.fulfilled == sim->narrest_objectives ? 0x6fcf97ffu : 0xf2c94cffu;
     swat3_canvas_draw_text(c, pad + 6 * sc, objective_y, sc, color, hdr);
+    objective_y += 12 * sc;
+  }
+  if (sim->nrescue_objectives) {
+    const struct swat3_arrest_progress rescues = swat3_objectives_rescue_progress(sim);
+    snprintf(hdr, sizeof hdr, "RESCUE OBJECTIVES %u/%u", rescues.fulfilled, sim->nrescue_objectives);
+    const uint32_t color = rescues.impossible ? 0xff6b6bffu
+                         : (rescues.fulfilled == sim->nrescue_objectives ? 0x6fcf97ffu : 0xf2c94cffu);
+    swat3_canvas_draw_text(c, pad + 6 * sc, objective_y, sc, color, hdr);
+    objective_y += 12 * sc;
+  }
+  if (downed_npc) {
+    swat3_objectives_format_rescue_officer(sim, downed_npc->name, hdr, sizeof hdr);
+    draw_text_clipped(c, pad + 6 * sc, objective_y, sc, 0xff9f43ffu,
+                      (int)c->w - (pad + 12 * sc), hdr);
   }
 
   /* Top-right: Live TOC Radio Feed */
@@ -3815,7 +3843,7 @@ void swat3_ui_render_world(struct swat3_ui *ui, const struct swat3_sim *sim,
     swat3_canvas_draw_text(c, pad + 16, pad + 16, sc, 0xf2c94cffu,
                            "LAPD D-PLATOON AFTER-ACTION DEBRIEFING REPORT");
     if (sim) {
-      char ln[128];
+      char ln[192];
       int ly = pad + 54;
       snprintf(ln, sizeof ln, "Suspects Restrained (Alive) : %d / %d",
                sim->score.suspects_arrested, sim->score.suspects_total);
@@ -3830,6 +3858,17 @@ void swat3_ui_render_world(struct swat3_ui *ui, const struct swat3_sim *sim,
       snprintf(ln, sizeof ln, "Weapons Secured / TOC Evacs : %d / %d",
                sim->score.evidence_secured, sim->score.toc_reports);
       swat3_canvas_draw_text(c, pad + 16, ly, 1, 0xdde8f5ffu, ln); ly += 18;
+      unsigned evac = swat3_sim_officers_evacuated(sim);
+      if (sim->score.officers_injured || sim->score.officers_down || evac) {
+        char off_cnt[160];
+        swat3_objectives_format_officer_counts(sim, sim->score.officers_down,
+                                               evac, off_cnt, sizeof off_cnt);
+        snprintf(ln, sizeof ln, "%s   Injured: %d", off_cnt, sim->score.officers_injured);
+        draw_text_clipped(c, pad + 16, ly, 1,
+                          sim->score.officers_down ? 0xff6b6bffu : 0xf2c94cffu,
+                          (int)c->w - pad * 2 - 32, ln);
+        ly += 18;
+      }
       snprintf(ln, sizeof ln, "Rules of Engagement Penalty : -%d pts",
                sim->score.roe_penalties);
       swat3_canvas_draw_text(c, pad + 16, ly, 1, 0xff9f43ffu, ln); ly += 24;
