@@ -22,7 +22,7 @@ const char *swat3_sim_component(void);
 
 #define SWAT3_MAX_DOORS       SWAT3_SA_MAX_DOORS
 #define SWAT3_MAX_NPCS        64
-#define SWAT3_MAX_DROPS       64
+#define SWAT3_MAX_DROPS       80
 #define SWAT3_MAX_ENTRYPOINTS 8
 #define SWAT3_MAX_SKIN_GSMS   96u
 
@@ -198,10 +198,10 @@ struct swat3_npc {
 };
 
 struct swat3_dropped_evidence {
-  int active;
-  int secured;
   struct swat3_vec3 pos;
-  swat3_weapon_id wpn;
+  int16_t wpn;
+  uint8_t active;
+  uint8_t secured;
 };
 
 struct swat3_player {

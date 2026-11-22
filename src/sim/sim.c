@@ -20,6 +20,10 @@ _Static_assert(sizeof(struct swat3_sim_snapshot) <= 98304,
                "simulation snapshot exceeds the 96 KiB world-state budget");
 _Static_assert(SWAT3_MAX_NPCS + 1 < SWAT3_MAX_SKIN_GSMS,
                "skin_gsms cache must exceed max active actors");
+_Static_assert(SWAT3_MAX_WEAPONS <= INT16_MAX,
+               "dropped weapon id must fit in int16_t");
+_Static_assert(sizeof(struct swat3_dropped_evidence) == 16,
+               "unexpected swat3_dropped_evidence padding");
 
 static uint32_t next_spawn_rng(uint32_t *state)
 {
@@ -1593,20 +1597,21 @@ swat3_weapon_id swat3_npc_active_weapon(const struct swat3_sim *sim,
   return SWAT3_NO_WEAPON;
 }
 
-static void push_dropped_weapon(struct swat3_sim *sim, struct swat3_vec3 pos,
-                                float yaw_rad, float sign, swat3_weapon_id wid)
+static int push_dropped_weapon(struct swat3_sim *sim, struct swat3_vec3 pos,
+                               float yaw_rad, float sign, swat3_weapon_id wid)
 {
   if (!sim || sim->ndrops >= SWAT3_MAX_DROPS ||
       !swat3_weapon_get(&sim->weapons, wid))
-    return;
+    return -1;
   struct swat3_dropped_evidence *dr = &sim->drops[sim->ndrops++];
   memset(dr, 0, sizeof *dr);
-  dr->active = 1;
+  dr->active = 1u;
   dr->pos = pos;
   dr->pos.x += sign * 14.0f * cosf(yaw_rad);
   dr->pos.z += sign * 14.0f * sinf(yaw_rad);
-  dr->wpn = wid;
+  dr->wpn = (int16_t)wid;
   sim->score.evidence_total++;
+  return 0;
 }
 
 void swat3_sim_drop_npc_weapons(struct swat3_sim *sim, struct swat3_npc *n)
@@ -1614,30 +1619,42 @@ void swat3_sim_drop_npc_weapons(struct swat3_sim *sim, struct swat3_npc *n)
   if (!sim || !n)
     return;
   int was_armed = n->armed;
-  n->armed = 0;
   if (n->role == SWAT3_ROLE_OFFICER || swat3_role_is_noncombatant(n->role)) {
+    n->armed = 0;
     n->primary_wpn = SWAT3_NO_WEAPON;
     n->secondary_wpn = SWAT3_NO_WEAPON;
     n->primary_ammo = 0u;
     n->secondary_ammo = 0u;
     return;
   }
-  int dropped = 0;
+  int had_slot = 0, dropped = 0, kept = 0;
   if (swat3_weapon_get(&sim->weapons, n->primary_wpn)) {
-    push_dropped_weapon(sim, n->pos, n->yaw_rad, 1.0f, n->primary_wpn);
-    n->primary_wpn = SWAT3_NO_WEAPON;
-    n->primary_ammo = 0u;
-    dropped = 1;
+    had_slot = 1;
+    if (push_dropped_weapon(sim, n->pos, n->yaw_rad, 1.0f, n->primary_wpn) == 0) {
+      n->primary_wpn = SWAT3_NO_WEAPON;
+      n->primary_ammo = 0u;
+      dropped = 1;
+    } else {
+      kept = 1;
+    }
   }
   if (swat3_weapon_get(&sim->weapons, n->secondary_wpn)) {
-    push_dropped_weapon(sim, n->pos, n->yaw_rad, dropped ? -1.0f : 1.0f,
-                        n->secondary_wpn);
-    n->secondary_wpn = SWAT3_NO_WEAPON;
-    n->secondary_ammo = 0u;
-    dropped = 1;
+    had_slot = 1;
+    if (push_dropped_weapon(sim, n->pos, n->yaw_rad, dropped ? -1.0f : 1.0f,
+                            n->secondary_wpn) == 0) {
+      n->secondary_wpn = SWAT3_NO_WEAPON;
+      n->secondary_ammo = 0u;
+      dropped = 1;
+    } else {
+      kept = 1;
+    }
   }
-  if (!dropped && was_armed)
-    push_dropped_weapon(sim, n->pos, n->yaw_rad, 1.0f, sim->weapons.suspect);
+  if (!had_slot && was_armed &&
+      swat3_weapon_get(&sim->weapons, sim->weapons.suspect)) {
+    if (push_dropped_weapon(sim, n->pos, n->yaw_rad, 1.0f, sim->weapons.suspect) != 0)
+      kept = 1;
+  }
+  n->armed = kept ? was_armed : 0;
 }
 
 static int swt_pos_to_slot(int pos_id)
@@ -4681,10 +4698,15 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
   memset(sim->drops, 0, sizeof sim->drops);
   memcpy(sim->drops, snap->drops, sim->ndrops * sizeof(sim->drops[0]));
   for (size_t i = 0; i < sim->ndrops; i++) {
-    sim->drops[i].active = sim->drops[i].active ? 1 : 0;
-    sim->drops[i].secured = sim->drops[i].secured ? 1 : 0;
-    if (!swat3_weapon_get(&sim->weapons, sim->drops[i].wpn))
-      sim->drops[i].wpn = sim->weapons.suspect;
+    sim->drops[i].active = sim->drops[i].active ? 1u : 0u;
+    sim->drops[i].secured = sim->drops[i].secured ? 1u : 0u;
+    if (!isfinite(sim->drops[i].pos.x) || !isfinite(sim->drops[i].pos.y) ||
+        !isfinite(sim->drops[i].pos.z)) {
+      memset(&sim->drops[i], 0, sizeof sim->drops[i]);
+      sim->drops[i].wpn = SWAT3_NO_WEAPON;
+    } else if (!swat3_weapon_get(&sim->weapons, (swat3_weapon_id)sim->drops[i].wpn)) {
+      sim->drops[i].wpn = (int16_t)sim->weapons.suspect;
+    }
   }
 
   sim->nthrown = snap->nthrown <= SWAT3_MAX_THROWN ? snap->nthrown : SWAT3_MAX_THROWN;
