@@ -45,7 +45,10 @@
   X(UTIL_HANDCUFFS, util_handcuffs, "Select handcuffs", F8) \
   X(UTIL_OPTIWAND, util_optiwand, "Select camera wand", F9) \
   X(UTIL_NEXT, util_next, "Next utility", RIGHTBRACKET) \
-  X(UTIL_USE, util_use, "Use utility", V)
+  X(UTIL_USE, util_use, "Use utility", V) \
+  X(GUN1, gun1, "Primary weapon", F1) \
+  X(GUN2, gun2, "Secondary weapon", F2) \
+  X(WEAPON_TRAY, weapon_tray, "Weapon and item tray", B)
 
 enum swat3_key_binding {
 #define SWAT3_KEY_ENUM(id, ini, label, default_key) SWAT3_KEY_##id,

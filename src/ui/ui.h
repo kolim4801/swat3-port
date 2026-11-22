@@ -10,6 +10,7 @@
 #include "net/net.h"
 #include "render/raster3d.h"
 #include "sim/sim.h"
+#include "sim/tactical_hud.h"
 #include "ui/career.h"
 #include "vfs/mods.h"
 
@@ -86,6 +87,9 @@ struct swat3_ui {
   enum swat3_roe_mode chosen_roe;
   int cmd_menu_open;
   int cmd_selected;
+  uint8_t hud_match_mode;        /* 0=Co-op/SP, 1=Deathmatch, 2=Team DM */
+  uint8_t hud_force_subordinate; /* Override to Officer role hints when local_slot == 0 */
+  uint8_t weapon_tray_open;      /* Center tactical weapon/item tray overlay */
   int career_active;
   struct swat3_career career;
   enum swat3_ui_screen movie_return;
@@ -132,6 +136,8 @@ struct swat3_ui {
 };
 
 void swat3_ui_init(struct swat3_ui *ui);
+enum swat3_hud_role swat3_ui_active_hud_role(const struct swat3_ui *ui, const struct swat3_sim *sim);
+void swat3_ui_set_hud_mode(struct swat3_ui *ui, int match_mode, int force_subordinate);
 void swat3_ui_open_mods(struct swat3_ui *ui, enum swat3_ui_screen return_to);
 int swat3_ui_consume_mod_apply(struct swat3_ui *ui);
 void swat3_ui_finish_mod_apply(struct swat3_ui *ui, const char *error);

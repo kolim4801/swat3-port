@@ -325,3 +325,13 @@ set_tests_properties(options_keymap PROPERTIES
 add_test(NAME options_keymap_owner COMMAND test_options_keymap --owner)
 set_tests_properties(options_keymap_owner PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
   ENVIRONMENT "SDL_AUDIODRIVER=dummy;SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp;HOME=${CMAKE_BINARY_DIR}/test-tmp")
+
+add_executable(test_tactical_hud test_tactical_hud.c)
+target_include_directories(test_tactical_hud PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_tactical_hud PRIVATE swat3_ui swat3_audio PkgConfig::SDL2 m)
+add_test(NAME tactical_hud COMMAND test_tactical_hud)
+set_tests_properties(tactical_hud PROPERTIES
+  ENVIRONMENT "SDL_AUDIODRIVER=dummy;TMPDIR=${CMAKE_BINARY_DIR}/test-tmp;HOME=${CMAKE_BINARY_DIR}/test-tmp")
+add_test(NAME tactical_hud_owner COMMAND test_tactical_hud --owner)
+set_tests_properties(tactical_hud_owner PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+  ENVIRONMENT "SDL_AUDIODRIVER=dummy;SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp;HOME=${CMAKE_BINARY_DIR}/test-tmp")

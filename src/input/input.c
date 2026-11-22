@@ -143,6 +143,14 @@ int swat3_input_key(const struct swat3_settings *settings, enum swat3_key_bindin
   return key_defaults[binding].fallback;
 }
 
+const char *swat3_input_key_name(int scancode)
+{
+  if (scancode <= SDL_SCANCODE_UNKNOWN || scancode >= SDL_NUM_SCANCODES)
+    return "?";
+  const char *name = SDL_GetScancodeName((SDL_Scancode)scancode);
+  return (name && *name) ? name : "?";
+}
+
 const char *swat3_input_key_label(enum swat3_key_binding binding)
 {
   return (unsigned)binding < SWAT3_KEY_COUNT ? key_defaults[binding].label : "";
@@ -857,6 +865,8 @@ static int map_action_token_to_binding(const char *tok)
     {"reload", SWAT3_KEY_RELOAD},
     {"ammo1", SWAT3_KEY_AMMO1},
     {"ammo2", SWAT3_KEY_AMMO2},
+    {"gun1", SWAT3_KEY_GUN1},
+    {"gun2", SWAT3_KEY_GUN2},
     {"comply", SWAT3_KEY_SHOUT},
     {"cmdmenu", SWAT3_KEY_COMMANDS},
     {"collapsecmdmenu", SWAT3_KEY_COMMANDS},
@@ -900,6 +910,10 @@ void swat3_input_apply_pcontrol_defaults(struct swat3_settings *s,
     {"btn +zoom", SWAT3_KEY_ZOOM},
     {"btn +ammo1", SWAT3_KEY_AMMO1},
     {"btn +ammo2", SWAT3_KEY_AMMO2},
+    {"btn +gun1", SWAT3_KEY_GUN1},
+    {"btn gun1", SWAT3_KEY_GUN1},
+    {"btn +gun2", SWAT3_KEY_GUN2},
+    {"btn gun2", SWAT3_KEY_GUN2},
     {"btn +cmdmenu", SWAT3_KEY_COMMANDS},
     {"btn +flashbang", SWAT3_KEY_UTIL_FLASHBANG},
     {"btn +csgas", SWAT3_KEY_UTIL_GAS},
@@ -1004,7 +1018,8 @@ size_t swat3_input_key_cat_bindings(enum swat3_keymap_cat_id cat,
     SWAT3_KEY_FIRE, SWAT3_KEY_AIM_STEP, SWAT3_KEY_ZOOM, SWAT3_KEY_RELOAD,
     SWAT3_KEY_SWAP_WEAPON, SWAT3_KEY_AMMO1, SWAT3_KEY_AMMO2, SWAT3_KEY_FLASHLIGHT,
     SWAT3_KEY_FLASHBANG, SWAT3_KEY_UTIL_FLASHBANG, SWAT3_KEY_UTIL_GAS, SWAT3_KEY_UTIL_LIGHT,
-    SWAT3_KEY_UTIL_CHARGE, SWAT3_KEY_UTIL_TOOLKIT, SWAT3_KEY_UTIL_HANDCUFFS, SWAT3_KEY_UTIL_OPTIWAND
+    SWAT3_KEY_UTIL_CHARGE, SWAT3_KEY_UTIL_TOOLKIT, SWAT3_KEY_UTIL_HANDCUFFS, SWAT3_KEY_UTIL_OPTIWAND,
+    SWAT3_KEY_GUN1, SWAT3_KEY_GUN2, SWAT3_KEY_WEAPON_TRAY
   };
   static const enum swat3_key_binding k_misc[] = {
     SWAT3_KEY_USE, SWAT3_KEY_SHOUT, SWAT3_KEY_COMMANDS, SWAT3_KEY_ORDER_WHEEL,

@@ -57,6 +57,7 @@ enum swat3_action {
 /* Stable string id per action ("fire", "move", ...). */
 const char *swat3_action_name(enum swat3_action a);
 int swat3_input_key(const struct swat3_settings *settings, enum swat3_key_binding binding);
+const char *swat3_input_key_name(int scancode);
 const char *swat3_input_key_label(enum swat3_key_binding binding);
 int swat3_input_pad_button(const struct swat3_settings *settings, enum swat3_pad_binding binding);
 int swat3_input_pad_button_allowed(int button);

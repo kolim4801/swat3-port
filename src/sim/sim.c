@@ -18,6 +18,7 @@
 #include "fmt/swat4_s4m.h"
 #include "sim/objectives.h"
 #include "sim/swat4_equip.h"
+#include "sim/tactical_hud.h"
 #include "sim/text.h"
 
 _Static_assert(sizeof(struct swat4_sim_state) == 20,
@@ -1425,6 +1426,13 @@ int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs)
   if (!sim->has_shared_characters)
     load_character_anims(sim);
 
+  sim->hud_cat = calloc(1, sizeof *sim->hud_cat);
+  if (!sim->hud_cat) {
+    swat3_sim_shutdown(sim);
+    return -1;
+  }
+  (void)swat3_tactical_hud_load(sim->hud_cat, vfs);
+
   return 0;
 }
 
@@ -2336,6 +2344,8 @@ void swat3_sim_shutdown(struct swat3_sim *sim)
   free(sim->inv_anims);
   sim->inv_anims = NULL;
   sim->ninv_anims = sim->cap_inv_anims = 0;
+  free(sim->hud_cat);
+  sim->hud_cat = NULL;
   if (sim->text) {
     swat3_text_free(sim->text);
     free(sim->text);

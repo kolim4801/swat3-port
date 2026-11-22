@@ -20,6 +20,8 @@
 
 const char *swat3_sim_component(void);
 
+struct swat3_tactical_hud_catalog;
+
 #define SWAT3_MAX_DOORS       SWAT3_SA_MAX_DOORS
 #define SWAT3_MAX_NPCS        64
 #define SWAT3_MAX_DROPS       80
@@ -543,6 +545,7 @@ struct swat3_sim {
     char speed_reload[32];
   } *inv_anims;
   size_t ninv_anims, cap_inv_anims;
+  struct swat3_tactical_hud_catalog *hud_cat;
 };
 
 const struct swat3_inv_anim *swat3_sim_find_inv_anim(const struct swat3_sim *sim,
