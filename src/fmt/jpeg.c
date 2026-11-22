@@ -264,6 +264,7 @@ int swat3_fmt_load_jpg(const uint8_t *buf, size_t len, struct swat3_image *out)
   int qt_valid[4] = {0};
   struct jpeg_huff huff[2][4] = {0};
   struct jpeg_comp comp[3] = {0};
+  int scan_order[3] = {0, 1, 2};
   unsigned w = 0, h = 0, max_h = 1, max_v = 1;
   int ncomp = 0, sof_seen = 0, sos_seen = 0;
   uint16_t restart_interval = 0;
@@ -362,6 +363,7 @@ int swat3_fmt_load_jpg(const uint8_t *buf, size_t len, struct swat3_image *out)
             !huff[0][td].valid || !huff[1][ta].valid)
           return -1;
         seen_mask |= (uint8_t)(1u << match);
+        scan_order[k] = match;
         comp[match].td = td;
         comp[match].ta = ta;
       }
@@ -413,7 +415,12 @@ int swat3_fmt_load_jpg(const uint8_t *buf, size_t len, struct swat3_image *out)
       }
 
       uint8_t cbuf[3][16 * 16];
-      for (int ci = 0; ci < ncomp; ci++) {
+      for (int sk = 0; sk < ncomp; sk++) {
+        int ci = scan_order[sk];
+        if (ci < 0 || ci >= ncomp) {
+          free(px);
+          return -1;
+        }
         int cstride = (int)comp[ci].h * 8;
         const uint16_t *q = qt[comp[ci].tq];
         const struct jpeg_huff *hdc = &huff[0][comp[ci].td];

@@ -262,3 +262,16 @@ add_test(NAME combined_career_owner COMMAND test_combined_career
   "${FIELD_PACKS}/RelayRecovery" "${FIELD_PACKS}/ServiceCorridor")
 set_tests_properties(combined_career_owner PROPERTIES SKIP_RETURN_CODE 77
   ENVIRONMENT "SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA}" TIMEOUT 600)
+
+set(SWAT4_TEST_GAMEDATA "$ENV{SWAT4_TEST_GAMEDATA}" CACHE PATH "Private GOG SWAT 4 Gold install")
+if(NOT SWAT4_TEST_GAMEDATA AND EXISTS "/srv/storage/games/swat4-gold/Content/System/SwatMissions.ini")
+  set(SWAT4_TEST_GAMEDATA "/srv/storage/games/swat4-gold")
+endif()
+add_executable(test_swat4_fmt test_swat4_fmt.c)
+target_include_directories(test_swat4_fmt PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_swat4_fmt PRIVATE swat3_fmt m)
+add_test(NAME swat4_fmt COMMAND test_swat4_fmt)
+set_tests_properties(swat4_fmt PROPERTIES ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+add_test(NAME swat4_fmt_owner COMMAND test_swat4_fmt --owner)
+set_tests_properties(swat4_fmt_owner PROPERTIES SKIP_RETURN_CODE 77
+  ENVIRONMENT "SWAT4_TEST_GAMEDATA=${SWAT4_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
