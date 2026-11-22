@@ -41,7 +41,7 @@ target_sources(swat3_core PRIVATE
 target_sources(swat3_vfs PRIVATE src/vfs/mods.c)
 target_link_libraries(swat3_vfs PUBLIC swat3_core)
 target_link_libraries(swat3_fmt PUBLIC m)
-target_sources(swat3_fmt PRIVATE src/fmt/stream.c src/fmt/mission.c src/fmt/shell.c)
+target_sources(swat3_fmt PRIVATE src/fmt/jpeg.c src/fmt/stream.c src/fmt/mission.c src/fmt/shell.c)
 target_link_libraries(swat3_platform PUBLIC PkgConfig::SDL2 swat3_core)
 
 target_sources(swat3_render PRIVATE

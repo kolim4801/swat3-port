@@ -57,7 +57,8 @@ struct swat3_tex_entry {
   uint32_t hash;
   int loaded;
   int colorkey_mode;
-  uint8_t has_opaque_alpha, has_partial_alpha;
+  uint8_t has_opaque_alpha, has_partial_alpha, is_wal;
+  uint32_t wal_flags, wal_contents, wal_value;
   int scope;
   char mission[32];
 };
@@ -78,6 +79,8 @@ struct swat3_tex_cache {
   const struct swat3_scn *brush_scene;
   uint64_t brush_revision;
   char active_map[32];
+  uint8_t wal_palette[768];
+  uint8_t wal_palette_checked, has_wal_palette;
 };
 
 void swat3_tex_cache_init(struct swat3_tex_cache *tc, struct swat3_vfs *vfs);

@@ -19,12 +19,25 @@ bytes and the reader appends a C terminator to its copy.
 | `0x38` | Next animation texture name, 32 bytes |
 | `0x58` | Three u32 words for flags, contents and value |
 
-Mip `i` has `width >> i` by `height >> i` bytes, one palette index per
+Mips `0..3` hold `width >> i` by `height >> i` bytes, one palette index per
 pixel. Each range must fit the input and follow the previous level without
 overlap. The corpus uses contiguous ranges ending at EOF. The palette is
-external to this format. Preserve the three trailing header words even
-though they are zero in the GOG sample set. Material interpretation,
-palette selection and renderer routing belong to PAR-D23.
+external to this format (`Tools/Worldcraft/WC.PAL`, raw 768-byte RGB table).
+Preserve the three trailing header words (`flags`, `contents`, `value`).
+
+### Runtime routing (`PAR-D23`)
+
+- **Mission JPEGs:** `swat3_fmt_load_jpg` (`src/fmt/jpeg.c`, dispatched from
+  `swat3_fmt_load_image` on `0xFF 0xD8`) decodes 8-bit Baseline/Extended-Sequential
+  JFIF (`SOF0`/`SOF1`) textures, skipping embedded `APPn` thumbnails by segment
+  length and clipping partial edge MCUs cleanly (`CivilUnrest` `city_conc02.jpg`
+  at `256x256` with Photoshop `APP13`; `MissionK` `door60S.jpg` at `458x200`).
+- **`sample_1` WAL + `WC.PAL`:** `swat3_vfs_slurp_world_texture` resolves
+  `swatdata/textures/sample_1/<name>.{bmp,tga,jpg,wal}` in `WORLD_SHARED` and
+  `WORLD_OVERRIDE`, so all 51 `.wal`-only `sample_1` materials resolve alongside
+  the 267 `.bmp`/`.wal` pairs. `swat3_tex_cache` lazily loads `tools/worldcraft/wc.pal`
+  into `swat3_fmt_wal_to_image` (with a grayscale/colorkey fallback if absent)
+  and records `is_wal` and trailing metadata on `swat3_tex_entry`.
 
 ## JBF
 
@@ -54,8 +67,10 @@ input and decoded size, and the final entry ends at EOF.
 padding into caller storage.
 
 The three cache counts are 5 in Restore, 43 in GlobalDecals and 74 in
-GlobalSprites. PAR-D23/PAR-OWN track whether a shipped workflow uses the
-caches.
+GlobalSprites (`122` total thumbnails). Zero shipped runtime assets
+(`.scn`, `.sse`, `.con`, `.dat`) read `pspbrwse.jbf`; runtime playback does
+not consume JBF files, and any browser/authoring tool support stays under
+offline editor scope (`PAR-OWN` / `D-006`).
 
 ## Verification
 

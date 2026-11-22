@@ -1225,8 +1225,8 @@ int swat3_vfs_slurp_basename(struct swat3_vfs *v, const char *basename,
   if (strchr(bp, 46))
     return try_basename_once(v, bp, out_buf, out_len);
 
-  const char *exts[3] = { ".bmp", ".tga", ".cmp" };
-  for (int i = 0; i < 3; i++) {
+  const char *exts[5] = { ".bmp", ".tga", ".jpg", ".wal", ".cmp" };
+  for (int i = 0; i < 5; i++) {
     char cand[140];
     snprintf(cand, sizeof cand, "%s%s", bp, exts[i]);
     if (try_basename_once(v, cand, out_buf, out_len) == 0)
@@ -1241,7 +1241,7 @@ struct world_texture_path {
 };
 
 struct world_texture_names {
-  struct world_texture_path basename, exact, classic;
+  struct world_texture_path basename, exact, classic, sample;
 };
 
 enum world_texture_layer {
@@ -1274,9 +1274,9 @@ int swat3_vfs_slurp_world_texture(struct swat3_vfs *v, const char *map, const ch
   snprintf(archive, sizeof archive, "%s.zip", scene);
 
   const int qualified = base != path, has_extension = strchr(base, '.') != NULL;
-  const char *const extensions[] = {has_extension ? "" : ".bmp", ".tga"};
-  const int variants = has_extension ? 1 : 2;
-  struct world_texture_names names[2] = {0};
+  const char *const extensions[] = {has_extension ? "" : ".bmp", ".tga", ".jpg", ".wal"};
+  const int variants = has_extension ? 1 : 4;
+  struct world_texture_names names[4] = {0};
   for (int i = 0; i < variants; i++) {
     struct world_texture_names *set = &names[i];
     snprintf(set->basename.name, sizeof set->basename.name, "%s%s", base, extensions[i]);
@@ -1292,6 +1292,11 @@ int swat3_vfs_slurp_world_texture(struct swat3_vfs *v, const char *map, const ch
       if (classic < 0 || (size_t)classic >= sizeof set->classic.name)
         set->classic.name[0] = '\0';
       set->classic.hash = zip_name_hash(set->classic.name);
+      const int sample = snprintf(set->sample.name, sizeof set->sample.name, "swatdata/textures/sample_1/%s%s",
+                                  base, extensions[i]);
+      if (sample < 0 || (size_t)sample >= sizeof set->sample.name)
+        set->sample.name[0] = '\0';
+      set->sample.hash = zip_name_hash(set->sample.name);
     }
   }
 
@@ -1315,6 +1320,11 @@ int swat3_vfs_slurp_world_texture(struct swat3_vfs *v, const char *map, const ch
       for (int variant = 0; variant < variants; variant++)
         if (read_world_texture(mount, &names[variant].exact, 0, out_buf, out_len) == 0)
           return 0;
+      if (layer == WORLD_SHARED || layer == WORLD_OVERRIDE) {
+        for (int variant = 0; variant < variants; variant++)
+          if (read_world_texture(mount, &names[variant].sample, 0, out_buf, out_len) == 0)
+            return 0;
+      }
       for (int variant = 0; variant < variants; variant++)
         if (read_world_texture(mount, &names[variant].basename, 1, out_buf, out_len) == 0)
           return 0;

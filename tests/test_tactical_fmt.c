@@ -1,11 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
+#define _POSIX_C_SOURCE 200809L
 #include "fmt/fmt.h"
 #include "fmt/mission.h"
+#include "render/raster3d.h"
 #include "vfs/vfs.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define CHECK(x) do { if (!(x)) { \
   fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); return 1; \
@@ -120,6 +124,130 @@ static int synthetic_binary(void)
   CHECK(swat3_fmt_load_jbf(jbf, sizeof jbf - 1, &cache) && !cache.entries);
   dib[40] = 0x89;
   CHECK(swat3_fmt_load_jbf(jbf, sizeof jbf, &cache) && !cache.nentries);
+
+  /* Minimal 10x6 Baseline SOF0 JPEG with APP13 thumbnail decoy + partial edge MCU clipping. */
+  const uint8_t jpg_10x6[] = {
+    0xff, 0xd8, /* SOI */
+    0xff, 0xed, 0x00, 0x0c, 'P', 'h', 'o', 't', 0xff, 0xc0, 0x00, 0x03, 0x70, 0x70, /* APP13 */
+    0xff, 0xdb, 0x00, 0x43, 0x00, /* DQT tq=0 pq=0, Q0=64 */
+    64, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    0xff, 0xc0, 0x00, 0x0b, 8, 0, 6, 0, 10, 1, 1, 0x11, 0, /* SOF0: 10x6, 1 comp */
+    0xff, 0xc4, 0x00, 0x27, /* DHT DC0 + AC0 */
+    0x00, 1, 1, 0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0x00, 0x01,
+    0x10, 1, 0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0x00,
+    0xff, 0xda, 0x00, 0x08, 1, 1, 0x00, 0, 63, 0, /* SOS */
+    0x2b, /* MCU0: DC=0 (128), EOB; MCU1: DC=+1 (+8 -> 136), EOB */
+    0xff, 0xd9
+  };
+  struct swat3_image jimg = {0};
+  CHECK(swat3_fmt_load_image(jpg_10x6, sizeof jpg_10x6, 0, &jimg) == 0);
+  CHECK(jimg.w == 10u && jimg.h == 6u && jimg.px != NULL);
+  CHECK((jimg.px[0] >> 24) == 128u && (jimg.px[7] >> 24) == 128u);
+  CHECK((jimg.px[8] >> 24) == 136u && (jimg.px[9] >> 24) == 136u);
+  CHECK((jimg.px[5u * 10u + 9u] >> 24) == 136u);
+  swat3_fmt_free_image(&jimg);
+
+  /* Progressive SOF2 and truncated JPEGs fail cleanly with zero leaks. */
+  uint8_t bad_jpg[sizeof jpg_10x6];
+  memcpy(bad_jpg, jpg_10x6, sizeof bad_jpg);
+  CHECK(swat3_fmt_load_jpg(bad_jpg, sizeof bad_jpg - 3u, &jimg) != 0 && jimg.px == NULL);
+  CHECK(bad_jpg[85] == 0xffu && bad_jpg[86] == 0xc0u);
+  bad_jpg[86] = 0xc2u; /* SOF2 progressive marker */
+  CHECK(swat3_fmt_load_jpg(bad_jpg, sizeof bad_jpg, &jimg) != 0 && jimg.px == NULL);
+
+  /* Mounted VFS test: mission JPG + sample_1 WAL + WC.PAL + missing fallback. */
+  const char *tmp_base = getenv("TMPDIR");
+  if (!tmp_base || !*tmp_base)
+    tmp_base = "/srv/storage/tmp";
+  char root_tmpl[256];
+  snprintf(root_tmpl, sizeof root_tmpl, "%s/swat3_d23_XXXXXX", tmp_base);
+  char *root_dir = mkdtemp(root_tmpl);
+  CHECK(root_dir != NULL);
+
+  char d_mis[300], d_sw[300], d_tx[300], d_s1[300], d_tl[300], d_wc[300];
+  char p_zip[340], p_wal[340], p_pal[340];
+  snprintf(d_mis, sizeof d_mis, "%s/Missions", root_dir);
+  snprintf(d_sw, sizeof d_sw, "%s/swatdata", root_dir);
+  snprintf(d_tx, sizeof d_tx, "%s/swatdata/textures", root_dir);
+  snprintf(d_s1, sizeof d_s1, "%s/swatdata/textures/sample_1", root_dir);
+  snprintf(d_tl, sizeof d_tl, "%s/tools", root_dir);
+  snprintf(d_wc, sizeof d_wc, "%s/tools/worldcraft", root_dir);
+  CHECK(mkdir(d_mis, 0755) == 0 && mkdir(d_sw, 0755) == 0 && mkdir(d_tx, 0755) == 0 &&
+        mkdir(d_s1, 0755) == 0 && mkdir(d_tl, 0755) == 0 && mkdir(d_wc, 0755) == 0);
+  snprintf(p_zip, sizeof p_zip, "%s/jpgwal.zip", d_mis);
+  snprintf(p_wal, sizeof p_wal, "%s/only_wal.wal", d_s1);
+  snprintf(p_pal, sizeof p_pal, "%s/wc.pal", d_wc);
+
+  /* Build a stored-ZIP archive containing mission/textures/wall_jpg.jpg. */
+  {
+    const char zname[] = "mission/textures/wall_jpg.jpg";
+    const size_t nlen = sizeof zname - 1u;
+    const size_t data_len = sizeof jpg_10x6;
+    FILE *fp = fopen(p_zip, "wb");
+    CHECK(fp != NULL);
+    uint8_t lh[30] = { 0x50, 0x4b, 0x03, 0x04, 20, 0, 0, 0, 0, 0 };
+    le32(lh + 18, (uint32_t)data_len);
+    le32(lh + 22, (uint32_t)data_len);
+    lh[26] = (uint8_t)(nlen & 0xffu);
+    lh[27] = (uint8_t)(nlen >> 8);
+    CHECK(fwrite(lh, 1, sizeof lh, fp) == sizeof lh);
+    CHECK(fwrite(zname, 1, nlen, fp) == nlen);
+    CHECK(fwrite(jpg_10x6, 1, data_len, fp) == data_len);
+    uint32_t cd_off = (uint32_t)(sizeof lh + nlen + data_len);
+    uint8_t cd[46] = { 0x50, 0x4b, 0x01, 0x02, 20, 0, 20, 0, 0, 0, 0, 0 };
+    le32(cd + 20, (uint32_t)data_len);
+    le32(cd + 24, (uint32_t)data_len);
+    cd[28] = (uint8_t)(nlen & 0xffu);
+    cd[29] = (uint8_t)(nlen >> 8);
+    CHECK(fwrite(cd, 1, sizeof cd, fp) == sizeof cd);
+    CHECK(fwrite(zname, 1, nlen, fp) == nlen);
+    uint32_t cd_sz = (uint32_t)(sizeof cd + nlen);
+    uint8_t eocd[22] = { 0x50, 0x4b, 0x05, 0x06 };
+    eocd[8] = 1;
+    eocd[10] = 1;
+    le32(eocd + 12, cd_sz);
+    le32(eocd + 16, cd_off);
+    CHECK(fwrite(eocd, 1, sizeof eocd, fp) == sizeof eocd);
+    fclose(fp);
+  }
+  /* Build a 8x8 WAL file with indices[0]=1, indices[1]=255 and write WC.PAL. */
+  wal[100] = 1u;
+  wal[101] = 255u;
+  le32(wal + 44, 164u); /* restore valid mip 1 offset after invalid test above */
+  {
+    FILE *fp = fopen(p_wal, "wb");
+    CHECK(fp && fwrite(wal, 1, sizeof wal, fp) == sizeof wal);
+    fclose(fp);
+    uint8_t pal768[768] = {0};
+    pal768[1 * 3 + 0] = 20u; pal768[1 * 3 + 1] = 200u; pal768[1 * 3 + 2] = 40u;
+    pal768[255 * 3 + 0] = 255u; pal768[255 * 3 + 1] = 0u; pal768[255 * 3 + 2] = 255u;
+    fp = fopen(p_pal, "wb");
+    CHECK(fp && fwrite(pal768, 1, sizeof pal768, fp) == sizeof pal768);
+    fclose(fp);
+  }
+
+  struct swat3_vfs *vfs = swat3_vfs_create();
+  CHECK(vfs && swat3_vfs_mount_gamedata(vfs, root_dir) == 0);
+  struct swat3_tex_cache tc;
+  swat3_tex_cache_init(&tc, vfs);
+  swat3_tex_cache_use_map(&tc, "jpgwal");
+  const struct swat3_tex_entry *e_jpg = swat3_tex_cache_world_entry(&tc, "wall_jpg");
+  CHECK(e_jpg && !e_jpg->is_wal && e_jpg->img.w == 10u && e_jpg->img.h == 6u);
+  const struct swat3_tex_entry *e_wal = swat3_tex_cache_world_entry(&tc, "only_wal");
+  CHECK(e_wal && e_wal->is_wal && e_wal->wal_flags == 17u &&
+        e_wal->img.w == 8u && e_wal->img.h == 8u);
+  CHECK(e_wal->img.px[0] == ((20u << 24) | (200u << 16) | (40u << 8) | 0xffu));
+  CHECK((e_wal->img.px[1] & 0xffu) == 0u);
+  const struct swat3_tex_entry *e_miss = swat3_tex_cache_world_entry(&tc, "missing_mat_xyz");
+  CHECK(e_miss && !e_miss->is_wal && e_miss->img.w == 32u && e_miss->img.h == 32u);
+  swat3_tex_cache_free(&tc);
+  swat3_vfs_destroy(vfs);
+
+  unlink(p_zip); unlink(p_wal); unlink(p_pal);
+  rmdir(d_wc); rmdir(d_tl); rmdir(d_s1); rmdir(d_tx); rmdir(d_sw); rmdir(d_mis); rmdir(root_dir);
   return 0;
 }
 
@@ -327,6 +455,22 @@ static int owner(struct swat3_vfs *vfs)
     free(data);
   }
   CHECK(!check_wal(vfs, "SWATDATA/Textures/sample_1/1_24inchflofix.wal"));
+
+  /* PAR-D23 owner checks: archived Mission JPGs + sample_1 WAL + WC.PAL via tex cache. */
+  struct swat3_tex_cache tc;
+  swat3_tex_cache_init(&tc, vfs);
+  swat3_tex_cache_use_map(&tc, "civilunrest");
+  const struct swat3_tex_entry *e_cu = swat3_tex_cache_world_entry(&tc, "city_conc02");
+  CHECK(e_cu && !e_cu->is_wal && e_cu->img.w == 256u && e_cu->img.h == 256u);
+  swat3_tex_cache_use_map(&tc, "missionk");
+  const struct swat3_tex_entry *e_mk = swat3_tex_cache_world_entry(&tc, "door60s");
+  CHECK(e_mk && !e_mk->is_wal && e_mk->img.w == 458u && e_mk->img.h == 200u);
+  const struct swat3_tex_entry *e_w4 = swat3_tex_cache_world_entry(&tc, "1_walldec_4");
+  CHECK(e_w4 && e_w4->is_wal && tc.has_wal_palette &&
+        e_w4->img.w > 0u && e_w4->img.h > 0u);
+  const struct swat3_tex_entry *e_grw = swat3_tex_cache_world_entry(&tc, "1_grate.wal");
+  CHECK(e_grw && e_grw->is_wal && e_grw->img.w == 128u && e_grw->img.h == 128u);
+  swat3_tex_cache_free(&tc);
   return 0;
 }
 

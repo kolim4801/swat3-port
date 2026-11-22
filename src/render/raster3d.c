@@ -168,9 +168,35 @@ void swat3_tex_cache_use_map(struct swat3_tex_cache *tc, const char *map)
   char active_map[sizeof tc->active_map];
   memcpy(active_map, map, len + 1);
   struct swat3_vfs *vfs = tc->vfs;
+  uint8_t pal[768];
+  uint8_t checked = tc->wal_palette_checked;
+  uint8_t has_pal = tc->has_wal_palette;
+  if (has_pal)
+    memcpy(pal, tc->wal_palette, sizeof pal);
   swat3_tex_cache_free(tc);
   tc->vfs = vfs;
+  tc->wal_palette_checked = checked;
+  tc->has_wal_palette = has_pal;
+  if (has_pal)
+    memcpy(tc->wal_palette, pal, sizeof pal);
   memcpy(tc->active_map, active_map, len + 1);
+}
+
+static void ensure_wal_palette(struct swat3_tex_cache *tc)
+{
+  if (!tc || !tc->vfs || tc->wal_palette_checked)
+    return;
+  tc->wal_palette_checked = 1;
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  int ok = swat3_vfs_slurp(tc->vfs, "tools/worldcraft/wc.pal", &buf, &len);
+  if (ok != 0)
+    ok = swat3_vfs_slurp_basename(tc->vfs, "wc.pal", &buf, &len);
+  if (ok == 0 && buf && len >= 768u) {
+    memcpy(tc->wal_palette, buf, 768u);
+    tc->has_wal_palette = 1;
+  }
+  free(buf);
 }
 
 static void make_fallback_tex(const char *name, struct swat3_image *out)
@@ -234,6 +260,8 @@ static const struct swat3_tex_entry *get_texture(struct swat3_tex_cache *tc, con
     return NULL;
 
   struct swat3_image image = {0};
+  uint8_t is_wal = 0;
+  uint32_t wal_flags = 0, wal_contents = 0, wal_value = 0;
   const int has_path = strchr(name, '/') || strchr(name, '\\');
   if (tc->vfs) {
     uint8_t *buf = NULL;
@@ -248,7 +276,19 @@ static const struct swat3_tex_entry *get_texture(struct swat3_tex_cache *tc, con
     if (ok != 0 && scope == TEXTURE_UNSCOPED)
       ok = swat3_vfs_slurp_basename(tc->vfs, name, &buf, &len);
     if (ok == 0 && buf) {
-      (void)swat3_fmt_load_image(buf, len, colorkey_mode, &image);
+      if (swat3_fmt_load_image(buf, len, colorkey_mode, &image) != 0) {
+        struct swat3_wal wal;
+        if (swat3_fmt_load_wal(buf, len, &wal) == 0) {
+          ensure_wal_palette(tc);
+          const uint8_t *pal = tc->has_wal_palette ? tc->wal_palette : NULL;
+          if (swat3_fmt_wal_to_image(&wal, pal, colorkey_mode, &image) == 0) {
+            is_wal = 1;
+            wal_flags = wal.flags;
+            wal_contents = wal.contents;
+            wal_value = wal.value;
+          }
+        }
+      }
       free(buf);
     }
   }
@@ -268,6 +308,10 @@ static const struct swat3_tex_entry *get_texture(struct swat3_tex_cache *tc, con
   e->img = image;
   e->loaded = image.px != NULL;
   e->colorkey_mode = colorkey_mode;
+  e->is_wal = is_wal;
+  e->wal_flags = wal_flags;
+  e->wal_contents = wal_contents;
+  e->wal_value = wal_value;
   if (decoded && colorkey_mode && scope != TEXTURE_EXACT) {
     const size_t count = (size_t)image.w * image.h;
     for (size_t i = 0; i < count; i++) {

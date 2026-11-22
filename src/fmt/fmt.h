@@ -39,6 +39,7 @@ struct swat3_image {
 int swat3_fmt_load_bmp(const uint8_t *buf, size_t len, int colorkey_transparent,
                        struct swat3_image *out);
 int swat3_fmt_load_tga(const uint8_t *buf, size_t len, struct swat3_image *out);
+int swat3_fmt_load_jpg(const uint8_t *buf, size_t len, struct swat3_image *out);
 int swat3_fmt_load_image(const uint8_t *buf, size_t len, int colorkey_transparent,
                          struct swat3_image *out);
 void swat3_fmt_free_image(struct swat3_image *img);
@@ -56,6 +57,9 @@ struct swat3_wal {
 
 /* WAL mip indices borrow buf. The palette is external. */
 int swat3_fmt_load_wal(const uint8_t *buf, size_t len, struct swat3_wal *out);
+/* Expand mip 0 to top-down 0xRRGGBBAA using a 768-byte RGB palette (or grayscale fallback if NULL). */
+int swat3_fmt_wal_to_image(const struct swat3_wal *wal, const uint8_t *palette_rgb768,
+                           int colorkey_transparent, struct swat3_image *out);
 
 struct swat3_jbf_entry {
   const char *name; /* name_len bytes, no terminator */

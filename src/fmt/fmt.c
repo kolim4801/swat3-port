@@ -583,7 +583,11 @@ int swat3_fmt_load_tga(const uint8_t *buf, size_t len, struct swat3_image *out)
 int swat3_fmt_load_image(const uint8_t *buf, size_t len, int colorkey_transparent,
                          struct swat3_image *out)
 {
-  if (!buf || len < 18)
+  if (!buf || len < 4)
+    return -1;
+  if (buf[0] == 0xff && buf[1] == 0xd8)
+    return swat3_fmt_load_jpg(buf, len, out);
+  if (len < 18)
     return -1;
   if (buf[0] == 0x42 && buf[1] == 0x4d)
     return swat3_fmt_load_bmp(buf, len, colorkey_transparent, out);
@@ -621,6 +625,39 @@ int swat3_fmt_load_wal(const uint8_t *buf, size_t len, struct swat3_wal *out)
     end = offset + (size_t)w * h;
   }
   *out = wal;
+  return 0;
+}
+
+int swat3_fmt_wal_to_image(const struct swat3_wal *wal, const uint8_t *palette_rgb768,
+                           int colorkey_transparent, struct swat3_image *out)
+{
+  if (!wal || !out || !wal->mips[0].indices ||
+      wal->mips[0].w == 0u || wal->mips[0].h == 0u ||
+      wal->mips[0].w > 4096u || wal->mips[0].h > 4096u)
+    return -1;
+  memset(out, 0, sizeof *out);
+  unsigned w = wal->mips[0].w, h = wal->mips[0].h;
+  size_t n = (size_t)w * h;
+  uint32_t *px = calloc(n, sizeof *px);
+  if (!px)
+    return -1;
+  for (size_t i = 0; i < n; i++) {
+    uint8_t idx = wal->mips[0].indices[i];
+    uint8_t r, g, b;
+    if (palette_rgb768) {
+      r = palette_rgb768[(size_t)idx * 3u + 0u];
+      g = palette_rgb768[(size_t)idx * 3u + 1u];
+      b = palette_rgb768[(size_t)idx * 3u + 2u];
+    } else if (idx == 255u) {
+      r = 255u; g = 0u; b = 255u;
+    } else {
+      r = idx; g = idx; b = idx;
+    }
+    px[i] = apply_colorkey(r, g, b, 255u, colorkey_transparent);
+  }
+  out->w = w;
+  out->h = h;
+  out->px = px;
   return 0;
 }
 
