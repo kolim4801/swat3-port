@@ -100,3 +100,16 @@ See [sixth-pass acceptance](parity-20261118-sixth.md).
   - Current magnitude width `w` starts at `0`; `step_idx` starts at `2047`; `acc` starts at `0`.
   - Per output sample: read 1 sign bit `s` and `w` magnitude bits `m`. If `s == 1 && m == 0` (redundant negative zero escape), read a new 4-bit width `w = bits(4)` and then read `s = bits(1)` and `m = bits(w)`.
   - `delta_idx = s ? -(int)m : (int)m`; `step_idx = clamp(step_idx + delta_idx, 0, 4095)`; `acc = clamp16(acc + table[step_idx])`.
+
+### Deployment loading cues
+
+Menu deployment shows a loading screen before opening the mission. The
+selected standard entry and starting mode supply the loading cue from
+the mission catalog. The engine resolves that key through the selected
+mission's sound tables, including the flat legacy tables. If the key has
+no table row, it can name the audio file directly. Missing or explicitly silent cues leave loading silent.
+
+A producer fills the existing bounded PCM ring while the main thread loads
+and renders the scene. The cue stops when the first gameplay frame is
+presented, or when deployment fails. The mission's cell and worldspawn
+music rules then apply. Shell and debrief tracks still need verified cues.

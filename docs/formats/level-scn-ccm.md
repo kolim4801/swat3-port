@@ -70,6 +70,48 @@ and checks plane and polygon bounds, forward child references and parent
 links. The half-space polarity of the two child slots and the remaining
 leaf words are open for PAR-D11/D12/G7.
 
+## Compiled world cells and portals
+
+After the corner index arrays, the compiler writes 36 bytes of texture
+projection data per world polygon. A cell table follows in compiled cell
+index order. World BSP header words 7 and 8 count serialized cells and
+solid references. Each cell has a 76-byte header. Offsets 32 and 36
+hold the counts of BSP leaf references and portal records. Leaf references
+are little-endian `u16` node indices. The node must be a leaf assigned
+to the corresponding cell.
+
+Each portal has an 84-byte header followed by 12 bytes per corner.
+The header has a 32-byte name, a `u32` neighbor at offset 32, a
+four-float plane at offset 36, a `u32` corner count at offset 56,
+and minimum and maximum XYZ bounds at offsets 60 and 72. Neighbor
+`0xffff` represents a reflected surface. A record pointing to its own
+cell describes an internal partition rather than a room transition.
+A room-to-room passage occurs in both cells with equal bounds and
+opposite plane normals. Across the installed corpus, all 1,865 such
+passages have four finite, convex corners lying on the serialized plane
+using `dot(normal, point) + d = 0`. The records use opposite winding
+and place their outlines 0.04 inches apart along the normal. Each record's
+normal points into its own room. The reader pairs their corners
+and keeps the midpoint quad for the sky renderer. A missing or malformed quad leaves the room link available to
+the existing Spatial Awareness graph.
+
+The cell ends with a preorder box tree. Each box has six floats,
+then two `u16` counts for child boxes and polygon references, then
+its `u16` references. The next cell follows the complete tree.
+The world model ends with 32 bytes per solid reference. Geometry
+loading retains an owned table of reciprocal transitions and drops
+the optional table as a unit if record bounds, leaf ownership or
+reciprocity validation fails. The corpus contains 880 cells, 1,865
+reciprocal room transitions, five internal partitions and 262 reflected-surface records across 28
+scenes.
+
+The original world and brush polygons use `dot(normal, position) + d = 0`
+with the raw fourth plane field. In all 28 files, a face vertex satisfied
+that equation within 0.2 inches for all 401,243 tested polygons. In 2,038
+near-zero cases either sign met the tolerance. Some existing authored test scenes
+store the right-hand distance instead. Sight rays and floor height queries
+anchor plane equations at polygon vertices in both formats.
+
 ## Lightmap tail (2026-11-18 owner-corpus probe)
 
 Correction: header `0x3c` counts 24-byte light/surface links; it is NOT an

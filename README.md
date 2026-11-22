@@ -26,7 +26,18 @@ minimum hardware target.
    and **touch input for menus only** (never gameplay — `D-004`, `D-006`).
 3. **Multiplayer is pure self-hosted (`D-005`):** one instance hosts (`--host 27960`),
    others join by **`IP:port`** (`--join IP:27960`) plus UDP LAN discovery (`:27963`).
-   Zero master servers, accounts, or online services.
+   Zero master servers, accounts, or online services. The default room holds
+   five players. The field campaign supports ten players at every mission entry.
+   Choose **Host 10** or add `--host-players 10` to the host command with the
+   field packs mounted. From **Host 5** or **Host 10**, choose a mission, entry
+   and TCP port before selecting **Start hosting**. Choose **Direct join** to
+   enter an IPv4 address with an optional port. The menu accepts typing or its keypad and remembers the
+   last joined address for the current app session. The host can advance or retry
+   from the co-op debrief while the other players stay connected. Use the same
+   build on all peers. Each joined officer can crouch and lean using the
+   same bindings as the lead. Host setup offers a 3- or 6-tick input buffer for
+   higher-latency sessions. It delays input for the host and clients. The
+   buffer starts off. CLI hosts can choose 0–6 ticks with `--input-buffer`.
 4. **Spatial Awareness (`SA-P01`..`SA-P10`):** dynamic cell-and-portal sound
    propagation, open/closed door occlusion & low-pass filtering, light-level and
    flashlight AI sight awareness, squad radio channel, and 16-voice spatial mixer.

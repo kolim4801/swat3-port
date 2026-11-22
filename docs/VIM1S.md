@@ -253,3 +253,496 @@ is gated in `PAR-M5/V1`.
 | Khadas VIM1S native (`--ticks 60`, dummy) | 2131.7 | 10,744 KB (10.49 MB) | `<= 384 MB` peak PASS (< 192 MB sample) |
 | Khadas VIM1S native (`--replay 300`, x2) | 20169.6 / 20166.2 | 10,744 KB (10.49 MB) | `8c35f757fdf08a60 MATCH` |
 | Khadas VIM1S native (`MissionJ` SD GOTY, `--screen ingame --ticks 10 --render soft`) | 3042.2 | 42,596 KB (41.60 MB) | `<= 384 MB` peak PASS (10-tick sample < 192 MB) |
+
+## Relay Annex on the running compositor
+
+The ARM64 package launcher uses Wayland when the VIM1S compositor socket is
+available. Use `bin/swat3port-vim1s` from the ARM64 package. It respects an
+explicit `SDL_VIDEODRIVER` and falls back to KMSDRM at the console.
+
+The original Relay Annex test mission started on the physical VIM1S with
+the live compositor, GLES2 and ALSA stereo. A 120-tick run at 800×450
+sampled about 88 MiB steady RSS and a 92 MiB high-water mark including
+screenshot capture. The sampled ALSA device stayed in the running state
+once playback started. The resizing regression verifies that GLES2
+screenshots preserve the entire 800×450 canvas even when the compositor
+changes the presented size.
+
+The career and rescue tests also passed natively on the board. Measuring
+GPU frame time, sim CPU cost, underruns across a complete interactive run,
+and physical controls remains part of the full acceptance gate.
+
+## Freight Records 30-minute run
+
+The five-mission Freight Records build completed a bounded native run at
+800×450 with SDL dummy video and audio and the software renderer. The run
+was configured for 54,300 ticks and exited successfully in 1,810.43 seconds,
+with a final framebuffer capture. All 90 resident-memory samples were
+18,020 KiB, and the process peak was 22,108 KiB.
+
+Total CPU time was 1,816.50 seconds, including software rendering and audio
+mixing. That averages 1.003 cores over the run. The measurement does not
+isolate simulation CPU time. The Wayland renderer, physical controls, and
+ALSA playback need their own sustained acceptance run.
+
+## Timing an ARM64 build
+
+Add --profile to an engine command for a summary at exit. Use --ticks
+for a fixed-duration mission or --replay for two repeatable passes
+through the input path. In a solo run, sim_cpu_ms is the main thread's
+CPU time in simulation, including AI and Spatial Awareness. Draw time
+is elapsed time spent composing the view and submitting it to SDL.
+Present time can include waiting for display synchronization. Neither
+draw nor present time is an isolated GPU measurement.
+
+Audio profiling counts frames, callbacks starting more than two buffer
+periods apart, and mixing calls that exceeded their buffer period. The
+counters identify scheduling and mixing problems. Inspect the actual ALSA
+output separately when using a dummy device or interpreting device
+underruns. The default engine run leaves these counters disabled.
+
+The VIM1S launcher sets --world-percent 40. With an 800×450 output, the
+3D view renders at 320×180 and scales to the original output. The HUD, menus
+and briefings still draw at 800×450. Pass --world-half for 400×225 or
+--world-full to keep the original 3D resolution. The profile reports
+both resolutions and tests compare deterministic replays across scales.
+
+### Signal Vault measurements on the physical board
+
+| Wayland/ALSA at 800×450 output | 3D view | Mean draw time | Presented frames per second |
+|---|---:|---:|---:|
+| Full-resolution profile | 800×450 | 104.30 ms | 9.4 |
+| Half-resolution profile with optimized copying | 400×225 | 36.46 ms | 26.7 |
+| VIM1S launcher default | 320×180 | 30.16 ms | 29.4 |
+
+The default ran for 180 simulation ticks, presented 179 frames and had
+264 ALSA callbacks. No callback exceeded its mixing budget or started
+more than two periods apart. Peak RSS was 94,004 KiB including startup
+and screenshot capture. The separate offscreen Panfrost replay used
+360 simulation calls across two passes. Simulation, AI and Spatial
+Awareness took 64.46 ms of thread CPU in total. It presented 346 frames
+in 12.16 seconds and both replay hashes matched the half-resolution
+run. These measurements are scoped to Signal Vault and the sampled input.
+
+The 30-minute offscreen Panfrost run encountered allocation errors in
+its first pass. After 518 seconds and 15,397 simulation ticks, the test
+was stopped. The process used at most 88,584 KiB of RSS. The Panfrost
+client separately reported about 1.25 GiB of allocated buffers before
+termination. Available system memory recovered when the process exited.
+For unattended simulation use the dummy video driver and `--render soft`.
+
+### Generator Hall on the physical board
+
+The native campaign test completed all seven assignments in 8.22 seconds
+with video disabled. All eight 90-tick replay cases matched the Linux
+host. Generator Hall took 6 ms to load and averaged 0.008 ms per tick
+for five propagation queries.
+
+The Wayland/GLES2 build drew a 320×180 world into an 800×450 HUD in a
+6.07-second run with ALSA. It presented 179 frames, about 29.5 per second,
+with a mean draw time of 25.05 ms. ALSA completed 263 callbacks without
+a late start or an over-budget mix.
+
+A separate 30-minute Wayland/GLES2 run with ALSA completed two
+27,000-tick passes through the Generator Hall replay. Both produced
+`adc34af123fdeb69`. The game presented 53,676 frames at about 29.8 FPS.
+It recorded no dropped frames, late starts, or over-budget mixes across
+77,528 ALSA callbacks. Peak process RSS was 94,060 KiB. Across 119
+samples, Panfrost reported between 144,740 and 145,892 KiB allocated,
+with at most 16,868 KiB resident. Low-priority headless checks ran
+during part of the session.
+
+The subsequent controller build was exercised in the VIM1S game loop
+with scripted SDL controller events. The test used the utility menu,
+rescued the mechanic, shut down the generator, and reached the debrief
+with Wayland and ALSA active.
+
+### Room acoustics
+
+The seven-mission campaign test checked timed reflections in all 20
+rooms. On the VIM1S, a 512-frame mixer probe with 16 active voices
+and three echoes per voice used 0.617 ms of thread CPU on average
+and 0.636 ms at peak over 700 blocks. Each block has a 23.220 ms
+time budget at 22,050 Hz.
+
+The scripted Generator Hall playthrough completed with Wayland and
+ALSA. The game presented 305 frames and processed 494 ALSA callbacks
+without late starts or over-budget mixes. All eight 90-tick campaign
+cases matched Linux with the current build. The propagation benchmark
+averaged at most 0.011 ms per tick across the seven missions.
+
+### East Gate Terminal
+
+The eight-mission playthrough checks the acoustic impulse response in
+all 23 rooms. East Gate Terminal took 6 ms to load and the five-query
+propagation benchmark averaged 0.009 ms per tick on the VIM1S.
+
+The scripted SDL input run secured the controller while in Dispatch,
+then completed the mission in the Exit Platform cell. It presented
+195 frames across 195 simulation updates before debrief, with a mean
+draw time of 24.557 ms at 800×450 output and 320×180 world rendering.
+The run recorded 349 ALSA callbacks without late starts or over-budget
+mixes.
+
+### Field Campaign Spatial Awareness benchmark
+
+The probe accepts the same supplemental directories as the game and measures
+each listed insertion, including both entrances to Signal Vault.
+
+```sh
+cmake --build <arm64-build-dir> --target sa_bench
+./sa_bench field-campaign/packs/RelayRecovery \
+  --mission-pack field-campaign/packs/ServiceCorridor
+```
+
+For each entry it measures scene load and two sets of 120 ticks. Each tick
+rotates a footstep source among the player and active characters and measures
+propagation to the other characters. The first set uses the mission's initial
+door state. The second opens all tracked acoustic doors. The command exits
+with a failure status if any load exceeds five seconds or either propagation
+average exceeds 1.5 ms per tick.
+
+The VIM1S run covered eight maps and nine entries from the unpacked Field
+Campaign bundle. With the bundle in the board's temporary filesystem, the
+slowest load was 6.9 ms. The slowest mean propagation was 0.011 ms per tick
+across both door conditions. The campaign playthrough applies the separate
+functional checks for sight, sound direction, NPC behavior and objectives.
+
+The unpacked launcher also ran 150 simulation ticks per entry on the physical
+Wayland compositor with GLES2 and ALSA, at 800×450 output and 320×180 world
+resolution. The nine runs presented 149–150 frames each. There were no
+reported draw or present failures and no late audio starts or callback mixes
+over budget. The highest sampled process peak was 90,344 KiB. These runs
+started at each insertion and complement the controller and objective
+playthroughs.
+
+The complete private SWAT 3 compatibility catalog loaded 28 maps and 53
+entries. Its slowest case was the third entry of Mission T, with 858.0 ms
+load and 1.448 ms per tick for 31 propagation queries with all tracked
+doors open. The native and Linux runs covered the same entry list.
+
+#### Ordered portal adjacency
+
+Acoustic propagation traverses only the portals attached to each visited
+room. The graph keeps insertion order so equally costly passages retain
+their prior precedence. Door state still comes from the same portal records.
+
+A paired VIM1S benchmark over 28 compatibility maps and 53 entries measured
+a worst mean of 1.465 ms per tick before the indexing change and 1.216 ms
+after it. The slowest entry in both runs was Mission T entry index 2. The
+eight original maps and nine entries passed their benchmark at 0.012 ms per
+tick or less. Before-and-after hashes of level, filter, reverb, direction,
+and route length matched for all 62 entries on each of Linux and VIM1S.
+
+#### Mission V compiled portals
+
+The native compatibility suite checked 1,865 compiled room transitions
+across the 28 installed missions. Mission V uses 42 of them and links
+two to physical door panels. The two packaged 90-tick entry replays
+matched x86-64. The native propagation probe averaged at most 0.267 ms
+per tick for Mission V. The worst mean in the complete 53-entry
+compatibility run was 1.256 ms per tick.
+
+The stock Mission V scene fell below the 30 Hz visual target on the board.
+In a 300-tick Wayland/GLES2 run, 320×180 world rendering averaged 153 ms per
+frame and presentation averaged 0.51 ms. At 200×113, drawing still averaged
+105 ms. Both used 800×450 output and ALSA. The preceding engine measured
+154 ms per frame at 320×180 in the same mission.
+
+#### Front-to-back world rasterization
+
+The texture cache indexes names and color-key modes while keeping entry
+addresses and allocation order stable. Whole polygons outside a common
+clip plane are rejected early, and fully visible polygons project directly.
+Larger scenes sort world faces by their nearest camera-space depth.
+Overlapping faces at equal inverse depth use their original file order.
+The rasterizer skips a polygon only when its projected bounds are covered
+by nearer depth tiles with a conservative margin.
+
+The native scene-only run compared three warmed spawn views per installed
+mission at 320×180. All 84 color and depth hashes matched the prior
+renderer. Mean drawing time across the 28 missions decreased from 110.4
+to 72.7 ms per frame. Mission V dropped from 104.1 to 59.0 ms in that
+probe. The 300-tick Wayland run, which also renders characters and the HUD,
+dropped from about 153 to 91 ms of drawing per frame at the same
+resolution. Mission V remains below the 30 Hz visual target.
+
+#### OpenGL ES 3 world rendering
+
+The VIM1S launcher draws static world geometry in a separate OpenGL ES 3
+context. Pass `--gpu-world` when invoking the engine directly.
+The GPU returns color and inverse depth to the canvas. The existing
+renderer then draws moving doors and other submodels, characters, and
+the HUD. The simulation still uses the original collision and acoustic
+geometry. A missing ES 3 context or an unsupported scene automatically
+falls back to the CPU. Pass `--cpu-world` to select the CPU path explicitly.
+
+In two paired 180-tick Mission Y runs on the VIM1S, the CPU world path
+reached 11.17–11.28 gameplay fps and the Mali-G31 path reached 28.84–28.91
+fps. Both rendered at 320×180 world resolution and 800×450 output. The
+replay digest matched in all four runs.
+
+A four-view depth comparison per installed mission ran on both Linux and
+the VIM1S. All 112 views on each system drew with ES 3, and rendering
+preserved the simulation digest. On the board, 0.13% of pixels occupied
+by geometry in either renderer differed in inverse depth by more than
+2%. In the three warm views per map, static world rendering averaged
+21.2 ms on ES 3 and 60.6 ms on the CPU at 320×180.
+
+The 300-tick Mission V Wayland run at 800×450 output averaged 51.2 ms
+per draw, down from 91.0 ms, and presented 206 frames in 11.94 seconds.
+The first draw took 1.24 seconds, including 0.83 seconds to prepare and
+upload the map. Full gameplay remains below the 30 Hz visual target on
+this map. The software renderer is the reference for pixel-exact tests.
+
+#### Indexed world geometry and reuse at a fixed viewpoint
+
+The ES 3 world mesh uses indexed triangles so each polygon uploads one
+vertex per corner. The renderer reuses its last color and depth readback
+when the scene, camera, field of view, and flashlight are identical.
+Moving doors, characters, and HUD elements use the current frame.
+
+The VIM1S matched all 112 color and depth digests against the previous
+ES 3 renderer across four views per installed mission. The per-mission
+simulation digests also matched. With changing views, the mean warm
+static-world draw fell from 21.3 to 19.9 ms across the 28 maps. At a
+fixed viewpoint, the full Mission V run fell from 51.4 to 26.6 ms per
+draw and presented 266 frames in 11.78 seconds. The 30 Hz visual target
+remains open on the larger maps.
+
+#### Character projection and scene scaling
+
+The actor renderer transforms each posed mesh position once per draw. It
+checks whether existing depth fully hides the projected mesh and preserves
+material lookup order. Opaque nearest-neighbor scaling reuses source column
+indices and repeated rows when the two buffers are disjoint. The launcher
+still renders a 320×180 world at 800×450 output.
+
+The physical Mission Y comparisons used Wayland, ALSA, and the optional ES 3
+world path. The figures include scene upload. The moving camera test runs
+the deterministic input replay twice.
+
+| Mission Y run | Previous draw | Optimized draw | Previous fps | Optimized fps |
+|---|---:|---:|---:|---:|
+| 600 simulation ticks, fixed player view | 44.96 ms | 20.65 ms | 19.8 | 26.1 |
+| Two 180-tick input replays | 74.70 ms | 39.71 ms | 8.5 | 15.6 |
+
+Linux and VIM1S each matched 496 in-game color, depth, and replay probes
+across 36 maps and 62 entries against their previous build.
+The input replays produced the same simulation digest. Both runs reported
+zero late audio callbacks and zero mixes over budget. Moving-camera
+performance on larger maps remains below the 30 fps target.
+
+#### Movement and impact checks
+
+Movement tests a polygon plane before classifying its material. The
+ballistics trace classifies a face once the impact reaches the polygon.
+Both paths keep their original face order and use the same material
+filters and door checks.
+
+Linux comparison covered 15,872 moves and 992 traces in 62 entries across
+36 maps. Every compared result matched, including 928 blocked moves,
+361 impacts and per-entry replay digests. The cgroup-limited ARM64 proxy
+also matched the movement checks across all 62 entries and the Mission Y
+trace checks.
+
+On the physical VIM1S, two 180-tick Mission Y replays at 320×180 world
+resolution and 800×450 output took about 1.21 seconds of simulation CPU,
+down from 3.95 seconds. The longest simulation tick fell from 109 to
+44 ms. Presented frame rate rose from 15.6 to 20.6 fps across the same
+replay, with the simulation digest unchanged. The fixed-view 600-tick
+run presented 586 frames in 20.82 seconds (28.1 fps). ALSA reported zero
+late audio callbacks in both tests.
+
+#### Frame cadence during gameplay
+
+The ES 3 path uploads positions separately from the world shading inputs.
+On little-endian ARM64, it copies four pixels at a time from the color
+and depth attachments. Actor meshes wholly behind the near plane end
+early. Fully hidden meshes retain the order of their first material lookups.
+
+With --profile, the gameplay FPS is the cadence of successful application
+present calls within a scene. It tracks gaps and skipped simulation ticks
+between those frames. Overall elapsed time and frame totals still include
+mission loading and preparation.
+
+In two 180-tick Mission Y replays on the VIM1S, average draw time fell
+from 38.47 to 34.80–34.85 ms at 320×180 world resolution and 800×450
+output. Gameplay cadence rose from 24.27 to 26.49–26.52 fps. The same
+replay at --world-percent 30 (240×135 world) reached 28.28 fps. The
+replay digest matched at both resolutions, and the launcher uses 40
+percent by default.
+
+Both Linux and the VIM1S matched 496 color, depth, and replay samples
+across all 36 maps and 62 entrypoints. The native Spatial Awareness
+benchmark measured a worst-case mean of 1.243 ms per tick. The Mission Y
+profile also recorded an early frame gap of 261–268 ms. The first five
+ticks spent about 128–129 ms in audio updates, including around 90 ms
+loading ambient sources.
+
+#### Archive lookup and first-frame timing
+
+ZIP archives index normalized full paths and basenames at mount time.
+Matching names still take the last entry in the winning archive, and
+queries retain their existing loose-file and mission precedence. Audio
+clips decoded at the mixer rate use the decoded PCM directly. The first
+successful gameplay present establishes the new scene’s tick clock.
+The 320×180 world uses the exact opaque 2.5× expansion to 800×450.
+
+Across 36 maps and 62 entrypoints, Linux and VIM1S each matched the
+previous build’s mixed PCM, captions and replay checks. On the VIM1S,
+the total first-tick audio CPU over those entrypoints fell from 4.78 s
+to 1.72 s. In Mission Y, the first GPU upload fell from 718 ms to
+379–385 ms. Ambient initialization fell from about 90 to 22 ms, and the
+longest gap between presented gameplay frames fell from about 270 to
+162 ms. At 320×180 the two replay runs measured
+27.57–27.61 gameplay fps. The 240×135 run reached 28.59 fps and used
+the same replay digest.
+
+#### Movement and AI sight geometry
+
+Mission loading prepares compact floor and wall surfaces for movement.
+The queries keep the original bounds, height thresholds, material rules,
+and moving-door checks. The AI checks whether a segment reaches a face
+before classifying the face material.
+
+Across 36 maps and 62 entrypoints, both builds agreed on 15,872 movement
+checks and 6,944 AI visibility checks. The installation tests compare
+cached movement with decoded-scene queries and cover a known static wall
+in Mission Y.
+
+On the VIM1S, the longest Mission Y simulation tick fell from 42.8 ms
+to 11.4–11.8 ms. Two runs of the 180-tick replay at 320×180 world
+resolution and 800×450 output reached 28.60–28.72 gameplay fps, up
+from 27.53. The 360-tick replay reached 28.18 fps at the same resolution.
+At 240×135 the short replay reached 29.33 fps with the same digest.
+The unpacked VIM1S package reached 28.73 fps at 320×180 and peaked
+at about 132 MiB of resident memory during the sampled replay.
+
+#### Frame upload to SDL
+
+The GLES2 present path converts canvas words to RGBA in a vectorizable
+loop. The test reads back moving frames at 641×481 alongside the two
+even widths and checks pixel color and frame replacement.
+
+In two paired 360-tick Mission Y runs on the VIM1S at 320×180 world
+resolution and 800×450 output, average draw time fell from 34.74–35.02
+ms to 33.33–33.50 ms. Gameplay cadence rose from 27.16–27.43 to
+27.94–28.20 fps. All four replay digests matched. The unpacked release
+reached 28.96 fps in the same replay and recorded no late starts or
+over-budget audio callbacks. The propagation benchmark covered 36 maps
+and 62 entry points. The slowest entry averaged 1.243 ms per tick.
+
+## Campaign with an installed SWAT 3 copy
+
+Run this command from the extracted Field Campaign bundle.
+
+```sh
+./start-vim1s.sh --with-installation "/path/to/SWAT3/gamedata"
+```
+
+The path is the directory the port already uses as SWAT 3 game data.
+Choose Career Mode in the main menu. This launch puts the installed
+missions in their existing catalog order before Relay Recovery and
+Service Corridor. Briefing, roster, loadout, debrief, and saving work
+across chapters. On a contact-free training map, open the debrief and
+choose Complete Training to advance. Both launch modes enable OpenGL ES 3
+world rendering by default.
+
+The combined career has a separate automatic save. Run the same command
+to resume it. Launching without `--with-installation` opens the eight
+authored assignments as a standalone campaign. The bundle supplies
+those mission packs and reads an installed copy from the given path.
+
+### Brush visibility in dense scenes
+
+The software brush pass keeps the first texture lookup in scene order. Once
+the texture cache is warm for that scene, it skips unrotated brushes whose
+bounds lie entirely outside the viewport or behind the near plane. Rotated
+brushes still use the per-polygon clipper.
+
+In a paired 240-tick Wayland/GLES2 replay at 320×180 world resolution and
+800×450 output, the training map rose from 25.05 to 27.85 gameplay FPS.
+Mean draw time fell from 37.87 to 32.25 ms. Mission Y and Mission V remained
+within 0.1 FPS of the baseline. All three replay digests matched, and ALSA
+recorded zero late starts or over-budget callbacks. The 30 FPS target is
+still open.
+
+Color, inverse depth, texture-cache counts, and simulation hashes matched
+the baseline on 496 sampled views covering 36 maps and 62 entry points in
+each Linux renderer.
+
+### Brushes hidden by the world
+
+On dense maps at handheld resolutions, the brush pass checks the minimum
+inverse depth per screen tile after drawing the GPU world. It skips an
+unrotated brush only when every tile in its padded projected bounds has
+closer world geometry. Holes, intersecting bounds, and rotated brushes
+continue through the existing renderer.
+
+At 320×180 world resolution and 800×450 output, the training map rose from
+24.80 to 26.34 FPS in a 90-tick replay and from 27.76 to 28.48 FPS in a
+240-tick replay. Mean draw time in the longer run fell from 32.38 to
+29.02 ms. The two replay digests matched their baselines. This leaves the
+stable 30 FPS target open.
+
+The Linux comparison matched color and inverse depth for 496 views in
+each renderer. Another 48 GPU views matched on the VIM1S. A synthetic test
+covers a brush becoming visible when the closer world panel is removed.
+
+### Indexed BMP loading
+
+Indexed bitmaps apply the color key once per palette entry. Plain and RLE
+pixels then copy the resulting RGBA color by index. Missing palette entries
+keep the same black and transparency rules.
+
+On the VIM1S, decoding the training map’s 73 indexed BMPs took 11.08 ms
+per pass, down from 26.57–26.62 ms. All decoded pixels matched across the
+three color-key modes. In two 90-tick Wayland replays per build, the longest
+draw fell from 452–453 ms to 433–440 ms. Replay hashes matched and gameplay
+cadence stayed near 26 FPS in those short runs.
+
+### Floor and wall movement queries
+
+A bounded grid indexes the existing floor and wall bounds on the XZ plane.
+Each query checks the relevant cell in scene order with the same height and
+collision rules. Small or unsuitable scenes use the existing surface scan.
+
+Linux comparison matched 15,872 movement results and replay traces across
+36 maps and 62 entry points. On the VIM1S, 96,000 repeated training-map
+probes across its three entries dropped from 8.24 s to 0.60 s of CPU time.
+Each entry matched the previous movement and replay hashes.
+
+### Static geometry traces
+
+The simulation groups static faces in scene order and skips a group when the
+trace cannot reach its bounds. The original face tests and tie order still
+select hits. Dynamic doors and characters use their existing queries.
+
+Linux comparison matched 3,968 traces across 36 maps and 62 entry points,
+including hit distances, decals, and final simulation digests. On the VIM1S,
+the training map replay reduced total simulation CPU from 519 ms to 380 ms
+across two 240-tick runs. Cadence moved from 28.56 to 28.68 FPS with the same
+replay digest and no late audio callbacks. The 30 FPS target remains open.
+
+### Spatial Awareness door queries
+
+Scene loading records door submodels in their original order. Sight queries
+reuse that list and check the same projected row bounds as the polygon test.
+Compiled and inferred passages reuse the same door IDs. Scenes without a
+matching cache can still scan their entities directly.
+
+The Linux comparison matched 17,856 line checks and the visibility results
+across 36 maps and 62 entry points. CPU time for the line checks fell from
+2.25 s to 1.85 s. Tests also cover both projected row axes, the 25% opening
+threshold, missing models, and replacement scenes.
+
+### Animation track lookup
+
+Character meshes index bone names once when loaded. Sampling animations
+uses the same names, first-match order, and pose interpolation.
+
+Two paired VIM1S runs sampled 39,808 Mission Y poses each. CPU time fell from
+1.07–1.08 seconds to 0.40–0.41 seconds, and the sampled pose hashes matched.
+The 180-tick gameplay comparison remained near 29 FPS at 320×180 world
+resolution and 800×450 output. The sustained 30 FPS target remains open.

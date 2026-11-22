@@ -14,3 +14,12 @@
 | D-010 | 2026-11-17 | Renderer: GLES2/3 first-class (Panfrost/Mali), software rasterizer fallback first-class behind one scene API; internal resolution 640x480/800x600-class with family scaling settings. | family rule + VIM1S |
 | D-011 | 2026-11-17 | Spatial Awareness parity is defined by **measured behavioral envelopes** (SA-PROBES), not by extracted internal constants. | RE reality: constants may be unextractable; behavior parity is what matters |
 | D-012 | 2026-11-17 | Planning pass done by GLM (off-peak) after astra planning runs were cancelled in-session; structure kept identical to the planned astra outline. | owner 2026-11-17: "mach solang glm in off peak zeit ist" |
+
+## Speech asset generation for the original campaign
+
+The build host renders the authored cue lists using FFmpeg with Flite or
+the macOS voice synthesizer. Both tools produce ordinary 22.05 kHz mono WAV.
+The VIM1S mixer plays the generated WAV clips from the game-data pack.
+Linux voice generation uses the system FFmpeg and Flite packages and their
+installed license files. macOS uses the voice synthesizer supplied by the OS. The same authoring workflow
+produces a cue's caption and its spoken line.

@@ -190,3 +190,32 @@ cmake -S . -B build -DSWAT3_TEST_GAMEDATA=/path/to/private/install
 cmake --build build --target test_mission_fmt
 ctest --test-dir build -R '^mission_fmt' --output-on-failure
 ```
+
+#### Toolkit objectives in the runtime
+
+The mission loader binds `Officer DefuseBombs` to the count of Toolkit devices
+that send the `DefusedBomb` event. A mission overlay takes precedence over
+the global map block. A standalone scenario uses its own Objectives block.
+The count is clamped to the number of usable tagged devices. The ordered
+device indexes are shared by input, snapshots, and replay verification.
+The tactical HUD shows progress when the count is positive.
+
+The runtime recognizes Toolkit-enabled brush triggers. Their explicit
+`enable` and `disable` targets let a switch change the state of a linked
+trigger, including the objective device that begins disabled in Mission S.
+The owner-data regression exercises this sequence via the application's
+normal scene callbacks and verifies device counts on all 28 installed maps.
+
+#### Arrest objectives in the runtime
+
+Each `Arrest` row binds to the living actors who match its subject at
+deployment. Named subjects use the character ID. Category subjects match
+the corresponding role. Counts are capped at the eligible actors, and
+a subject absent from the selected spawn creates no objective. The
+Handcuffs action fulfills the objective when enough of those actors are
+in custody. An objective fails when too few eligible actors remain.
+
+The HUD tracks fulfilled arrest objectives. Snapshots rebuild the objective
+bindings with the host's spawn seed. Replay digests include the effective
+bindings. Installed-data tests cover 11 arrest targets in seven missions
+and check the separate objectives in four scenarios.
