@@ -1409,21 +1409,21 @@ static int test_owner_gamedata(const char *gd)
   CHECK(swat3_sim_load_mission(sim, "AbandonedGOTY") == 0);
   CHECK(sim->nskin_gsms > 0 && sim->roster.mission_signature != 0);
 
-  /* Fill 64-slot GSM cache with unused entries -> eviction loads active officer mesh */
+  /* Fill GSM cache with unused entries -> eviction loads active officer mesh */
   for (uint32_t i = 0; i < sim->nskin_gsms; i++)
     swat3_fmt_free_gsm(&sim->skin_gsms[i].gsm);
   free(sim->skin_gsms);
-  sim->skin_gsms = calloc(64, sizeof *sim->skin_gsms);
+  sim->skin_gsms = calloc(SWAT3_MAX_SKIN_GSMS, sizeof *sim->skin_gsms);
   CHECK(sim->skin_gsms != NULL);
-  sim->cap_skin_gsms = 64;
-  sim->nskin_gsms = 64;
+  sim->cap_skin_gsms = SWAT3_MAX_SKIN_GSMS;
+  sim->nskin_gsms = SWAT3_MAX_SKIN_GSMS;
   sim->skin_gsm_cursor = 0;
-  for (uint32_t i = 0; i < 64; i++)
+  for (uint32_t i = 0; i < SWAT3_MAX_SKIN_GSMS; i++)
     snprintf(sim->skin_gsms[i].name, sizeof sim->skin_gsms[i].name, "unused_%u.gsm", i);
   sim->squad_id = 1;
   swat3_roster_select_squad(&sim->roster, 1, sim->squad_slots);
   swat3_sim_sync_roster_selection(sim);
-  CHECK(sim->nskin_gsms == 64 && sim->skin_gsm_cursor > 0);
+  CHECK(sim->nskin_gsms == SWAT3_MAX_SKIN_GSMS && sim->skin_gsm_cursor > 0);
   CHECK(swat3_sim_player_mesh(sim) != NULL &&
         swat3_sim_player_mesh(sim) != &sim->gsm_officer);
 
@@ -1688,7 +1688,7 @@ static int test_review_regressions(void)
     free(msim);
   }
 
-  /* Inactive NPCs must NOT pin 64-slot skin_gsms entries against new active officer selection */
+  /* Inactive NPCs must NOT pin skin_gsms entries against new active officer selection */
   {
     CHECK(swat3_sim_load_mission(sim, "testgsm") == 0);
     int em_idx_check = swat3_roster_find_skin(&sim->roster, "enemy_mod");
@@ -1696,13 +1696,13 @@ static int test_review_regressions(void)
     for (uint32_t i = 0; i < sim->nskin_gsms; i++)
       swat3_fmt_free_gsm(&sim->skin_gsms[i].gsm);
     free(sim->skin_gsms);
-    sim->skin_gsms = calloc(64, sizeof *sim->skin_gsms);
+    sim->skin_gsms = calloc(SWAT3_MAX_SKIN_GSMS, sizeof *sim->skin_gsms);
     CHECK(sim->skin_gsms != NULL);
-    sim->cap_skin_gsms = 64;
-    sim->nskin_gsms = 64;
+    sim->cap_skin_gsms = SWAT3_MAX_SKIN_GSMS;
+    sim->nskin_gsms = SWAT3_MAX_SKIN_GSMS;
     sim->skin_gsm_cursor = 0;
     snprintf(sim->skin_gsms[0].name, sizeof sim->skin_gsms[0].name, "enemy_mesh.gsm");
-    for (uint32_t i = 1; i < 64; i++)
+    for (uint32_t i = 1; i < SWAT3_MAX_SKIN_GSMS; i++)
       snprintf(sim->skin_gsms[i].name, sizeof sim->skin_gsms[i].name, "pinned_%u.gsm", i);
 
     sim->nnpcs = 6;

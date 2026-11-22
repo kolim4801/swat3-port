@@ -236,13 +236,29 @@ static int test_poses(struct swat3_sim *s)
   CHECK(s->character_anims[role][kind].nframes>0);
   CHECK(s->character_anims[role][kind].nbones==meshes[role]->nbones);
   struct swat3_vec3 *vertices=malloc(meshes[role]->npos*sizeof *vertices);CHECK(vertices);
+  CHECK(meshes[role]->bone_names);
+  struct swat3_gsm unindexed = *meshes[role];
+  unindexed.bone_names = NULL;
+  const struct swat3_gsa *clip = &s->character_anims[role][kind];
   swat3_gsm_bind_pose(meshes[role],pose);
-  CHECK(!swat3_gsa_sample(&s->character_anims[role][kind],meshes[role],.2,0,pose));
+  swat3_gsm_bind_pose(&unindexed,walk);
+  CHECK(!swat3_gsa_sample(clip,meshes[role],.2,0,pose));
+  CHECK(!swat3_gsa_sample(clip,&unindexed,.2,0,walk));
+  CHECK(!memcmp(pose,walk,meshes[role]->nbones*sizeof *pose));
   CHECK(!swat3_gsm_skin(meshes[role],pose,vertices,meshes[role]->npos));
   for(uint32_t i=0;i<meshes[role]->npos;i++)
    CHECK(isfinite(vertices[i].x)&&isfinite(vertices[i].y)&&isfinite(vertices[i].z));
   free(vertices);
  }
+ struct swat3_gsa missing = s->character_anims[0][SWAT3_CHAR_WALK];
+ struct swat3_bone names[SWAT3_MAX_BONES];
+ memcpy(names,missing.bones,missing.nbones*sizeof *names);
+ strcpy(names[missing.tracks[missing.ntracks-1]].name,"missing-bone");
+ missing.bones = names;
+ swat3_gsm_bind_pose(m,pose);
+ memcpy(walk,pose,m->nbones*sizeof *pose);
+ CHECK(swat3_gsa_sample(&missing,m,.2,0,pose)!=0);
+ CHECK(!memcmp(pose,walk,m->nbones*sizeof *pose));
  struct swat3_canvas c;CHECK(!swat3_canvas_init(&c,300,300));
  struct swat3_tex_cache tc;swat3_tex_cache_init(&tc,s->vfs);
  uint32_t *pixels=malloc(300*300*sizeof *pixels);CHECK(pixels);
@@ -298,6 +314,19 @@ static int test_poses(struct swat3_sim *s)
  swat3_tex_cache_free(&tc);swat3_canvas_free(&c);free(pixels);free(p);free(q);return 0;
 }
 
+static struct swat3_tex_entry *fixture_texture(struct swat3_tex_cache *cache, const char *name)
+{
+  const size_t i = cache->count;
+  (void)swat3_tex_cache_get(cache, name, 1);
+  if (cache->count != i + 1)
+    return NULL;
+  struct swat3_tex_entry *entry = &cache->entries[i];
+  if (entry->loaded)
+    swat3_fmt_free_image(&entry->img);
+  entry->loaded = 1;
+  return entry;
+}
+
 static int test_hud_composition(struct swat3_sim *s)
 {
  struct swat3_vfs *v=swat3_vfs_create();CHECK(v);
@@ -305,8 +334,7 @@ static int test_hud_composition(struct swat3_sim *s)
  const char *names[]={"SWATDATA/UI/ui_Hel_11pt_blue.bmp","SWATDATA/UI/ui_EKG_100.BMP",
    "SWATDATA/UI/ui_Mode_1.bmp","SWATDATA/UI/ui_Aimpoint_redical.bmp"};
  for(size_t i=0;i<4;i++) {
-   struct swat3_tex_entry *e=&tc.entries[tc.count++];
-   snprintf(e->name,sizeof e->name,"%s",names[i]);e->loaded=1;e->colorkey_mode=1;
+   struct swat3_tex_entry *e=fixture_texture(&tc,names[i]);CHECK(e);
    e->img.w=e->img.h=2;e->img.px=malloc(4*sizeof *e->img.px);CHECK(e->img.px);
    for(int k=0;k<4;k++)e->img.px[k]=0xef12abffu;
  }
@@ -373,8 +401,7 @@ static int test_shell_assets(void)
    "SWATDATA/Shellart/Debrief/Debrief_Metro_button.bmp",
    "SWATDATA/Shellart/Debrief/Debrief_Restart_button.bmp"};
  for(unsigned i=0;i<7;i++) {
-   struct swat3_tex_entry *e=&tc.entries[tc.count++];
-   snprintf(e->name,sizeof e->name,"%s",paths[i]);e->loaded=1;e->colorkey_mode=1;
+   struct swat3_tex_entry *e=fixture_texture(&tc,paths[i]);CHECK(e);
    e->img.w=72;e->img.h=12;e->img.px=malloc(72*12*sizeof *e->img.px);CHECK(e->img.px);
    for(unsigned y=0;y<12;y++)for(unsigned x=0;x<72;x++)
      e->img.px[y*72+x]=x<24?0xf01020ff:x<48?0x10f020ff:0x1020f0ff;
@@ -421,8 +448,8 @@ static int test_local_hud(void)
    "ui_EKG_20.BMP","ui_EKG_80.BMP","ui_Aimpoint_redical.bmp",
    "ui_Benn_redical.bmp","ui_1911_redical.bmp"};
  for(size_t i=0;i<8;i++) {
-   struct swat3_tex_entry *e=&tc.entries[tc.count++];
-   snprintf(e->name,sizeof e->name,"SWATDATA/UI/%s",names[i]);e->loaded=e->colorkey_mode=1;
+   char path[128];snprintf(path,sizeof path,"SWATDATA/UI/%s",names[i]);
+   struct swat3_tex_entry *e=fixture_texture(&tc,path);CHECK(e);
    e->img.w=e->img.h=2;e->img.px=malloc(4*sizeof *e->img.px);CHECK(e->img.px);
    for(int k=0;k<4;k++)e->img.px[k]=0x101020ffu+(uint32_t)i*0x10100000u;
  }
@@ -581,7 +608,7 @@ int main(void) {
    float yaw=angle*0.785398163f;
    struct swat3_camera cam={0};cam.fov_y_deg=65;cam.yaw_rad=yaw;
    cam.pos=npc->pos;cam.pos.x-=cosf(yaw)*90;cam.pos.z-=sinf(yaw)*90;cam.pos.y+=32;
-   swat3_canvas_draw_scn(&c,&cam,&s->scn,NULL,&tc);
+   swat3_canvas_draw_scn(&c,&cam,&s->scn,NULL,0, &tc);
    memcpy(baseline,c.fb,400*300*sizeof *baseline);
    swat3_canvas_draw_gsm_world(&c,&cam,gm,npc->pos,npc->yaw_rad,1,0xffffffff,&tc);
    for(size_t p=0;p<400*300;p++)seen+=c.fb[p]!=baseline[p];

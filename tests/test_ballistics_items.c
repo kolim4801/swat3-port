@@ -301,6 +301,65 @@ static int test_zones_armor_buckshot_ltl_injuries(void)
   return 0;
 }
 
+static int test_indexed_static_trace(void)
+{
+  struct swat3_sim *linear = calloc(1, sizeof *linear);
+  struct swat3_sim *indexed = calloc(1, sizeof *indexed);
+  CHECK(linear && indexed);
+  CHECK(!swat3_sim_init(linear, NULL) && !swat3_sim_init(indexed, NULL));
+  CHECK(!swat3_sim_load_mission(linear, "synthetic") &&
+        !swat3_sim_load_mission(indexed, "synthetic"));
+
+  struct swat3_plane plane = {-1.f, 0.f, 0.f, -50.f};
+  struct swat3_vec3 verts[] = {
+    {50, -10, 350}, {50, -10, 450}, {50, 120, 450}, {50, 120, 350},
+    {50, -10, -50}, {50, -10, 50}, {50, 120, 50}, {50, 120, -50}
+  };
+  uint32_t indices[] = {0, 1, 2, 3, 4, 5, 6, 7};
+  struct swat3_scn_poly faces[128];
+  for (size_t i = 0; i < sizeof faces / sizeof *faces; i++)
+    faces[i] = (struct swat3_scn_poly){.tex_name = "steel_wall", .num_verts = 4};
+  faces[48] = (struct swat3_scn_poly){.tex_name = "glass_win", .num_verts = 4, .first_corner = 4};
+  faces[96].first_corner = 4;
+  linear->scn = (struct swat3_scn){
+    .nplanes = 1, .planes = &plane,
+    .nverts = sizeof verts / sizeof *verts, .verts = verts,
+    .ncorners = sizeof indices / sizeof *indices, .indices = indices,
+    .npolys = sizeof faces / sizeof *faces, .polys = faces
+  };
+  indexed->scn = linear->scn;
+  indexed->loaded = linear->loaded = 1;
+  indexed->nnpcs = linear->nnpcs = 0;
+  indexed->ndoors = linear->ndoors = 0;
+  swat3_ballistics_prepare_scene(indexed);
+  CHECK(indexed->trace_blocks);
+
+  const struct swat3_weapon *base_gun = swat3_weapon_get(&linear->weapons, linear->weapons.primary);
+  const struct swat3_weapon *indexed_gun = swat3_weapon_get(&indexed->weapons, indexed->weapons.primary);
+  CHECK(base_gun && indexed_gun);
+  const struct swat3_vec3 origins[] = {
+    {0, 44, 50.25f}, {0, 44, 50.5f}, {100, 44, 0}, {0, 44, 400}
+  };
+  const float yaws[] = {0, 0, 3.14159265f, 0};
+  for (size_t i = 0; i < sizeof origins / sizeof *origins; i++) {
+    float base_hit, indexed_hit;
+    swat3_ballistics_fire(linear, -1, origins[i], yaws[i], 0, base_gun, 0, &base_hit);
+    swat3_ballistics_fire(indexed, -1, origins[i], yaws[i], 0, indexed_gun, 0, &indexed_hit);
+    CHECK(indexed_hit == base_hit && hash_sim(indexed) == hash_sim(linear));
+    CHECK(i == 1 ? indexed_hit > 50.f : fabsf(indexed_hit - 50.f) < 0.01f);
+    if (i == 0)
+      CHECK(indexed->ndecals && indexed->decals[0].mat == SWAT3_MAT_GLASS);
+  }
+
+  /* The fixture shares stack geometry across both sims. */
+  indexed->loaded = linear->loaded = 2;
+  swat3_sim_shutdown(indexed);
+  swat3_sim_shutdown(linear);
+  free(indexed);
+  free(linear);
+  return 0;
+}
+
 static int test_penetration_decals_and_breach(void)
 {
   struct swat3_sim *sim = calloc(1, sizeof *sim);
@@ -872,6 +931,12 @@ static int test_items_review_regressions(void)
   sim->scn.nsubmodels = 1; sim->scn.submodels = &sub;
   sim->ndoors = 0;
   sim->disarmed_devices = 0ULL;
+  sim->device_objective_mask = 1;
+  sim->device_objective_required = 1;
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    if (sim->npcs[i].role != SWAT3_ROLE_OFFICER)
+      sim->npcs[i].state = SWAT3_NPC_CUFFED;
+  }
 
   in.actions = SWAT3_ACT_EXT_UTIL_SELECT(SWAT3_UTIL_TOOLKIT) | SWAT3_ACT_EXT_UTIL_USE;
   swat3_sim_step(sim, &in);
@@ -880,6 +945,7 @@ static int test_items_review_regressions(void)
   for (int t = 0; t < 155; t++)
     swat3_sim_step(sim, &in);
   CHECK(sim->player.kit.channel_kind == SWAT3_CHAN_NONE);
+  CHECK(!sim->score.mission_complete);
   CHECK(sim->disarmed_devices == 0ULL && rrec.mask == 0u);
 
   rrec.ready = 1;
@@ -890,6 +956,9 @@ static int test_items_review_regressions(void)
   for (int t = 0; t < 155; t++)
     swat3_sim_step(sim, &in);
   CHECK((sim->disarmed_devices & 1ULL) != 0ULL && (rrec.mask & 32u) != 0u);
+  CHECK(sim->score.mission_complete);
+  sim->device_objective_mask = 0;
+  sim->device_objective_required = 0;
 
   memset(&sim->scn, 0, sizeof sim->scn);
   sim->loaded = 2;
@@ -1953,6 +2022,79 @@ static int test_owner_gamedata(const char *gd)
   return 0;
 }
 
+static int test_toolkit_only_completion(void)
+{
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim);
+  sim->player.health = 100;
+  sim->device_objective_mask = UINT64_C(2);
+  sim->device_objective_required = 1;
+  sim->disarmed_devices = UINT64_C(1);
+  swat3_sim_compute_score(sim);
+  CHECK(!sim->score.mission_complete);
+  sim->disarmed_devices |= UINT64_C(2);
+  swat3_sim_compute_score(sim);
+  CHECK(sim->score.mission_complete);
+  free(sim);
+  return 0;
+}
+
+static int test_arrest_selectors(void)
+{
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim);
+  sim->nnpcs = 5;
+  sim->npcs[0] = (struct swat3_npc){.active = 1, .role = SWAT3_ROLE_CIVILIAN, .health = 100,
+                                  .char_id = "named_contact"};
+  sim->npcs[1] = (struct swat3_npc){.active = 1, .role = SWAT3_ROLE_SUSPECT, .health = 100};
+  sim->npcs[2] = sim->npcs[1];
+  sim->npcs[3] = (struct swat3_npc){.active = 1, .role = SWAT3_ROLE_SUSPECT, .friendly = 1,
+                                  .health = 100, .state = SWAT3_NPC_CUFFED};
+  sim->npcs[4] = (struct swat3_npc){.active = 1, .role = SWAT3_ROLE_SUSPECT,
+                                  .state = SWAT3_NPC_INCAPACITATED, .char_id = "absent"};
+  const struct swat3_objective_spec spec = {.narrests = 3, .arrests = {
+    {.subject = "NAMED_CONTACT", .required = 1}, {.subject = "Suspect", .required = 1},
+    {.subject = "absent", .required = 1}
+  }};
+  swat3_objectives_bind_arrests(sim, &spec);
+  CHECK(sim->narrest_objectives == 2);
+  CHECK(sim->arrest_objectives[0].targets == UINT64_C(1));
+  CHECK(sim->arrest_objectives[1].targets == UINT64_C(6));
+  struct swat3_arrest_progress progress = swat3_objectives_arrest_progress(sim);
+  CHECK(!progress.impossible && progress.fulfilled == 0);
+  sim->npcs[1].state = SWAT3_NPC_INCAPACITATED;
+  sim->npcs[2].state = SWAT3_NPC_CUFFED;
+  sim->npcs[0].state = SWAT3_NPC_CUFFED;
+  progress = swat3_objectives_arrest_progress(sim);
+  CHECK(!progress.impossible && progress.fulfilled == 2);
+  sim->npcs[0].health = 0;
+  progress = swat3_objectives_arrest_progress(sim);
+  CHECK(progress.impossible && progress.fulfilled == 1);
+
+  /* A mission may explicitly name a contact who is excluded from generic
+   * suspect totals. Training may not bypass that outstanding objective. */
+  struct swat3_mission_entry training = {.training = 1};
+  sim->loaded = 1;
+  sim->missions = &training;
+  sim->nmissions = 1;
+  sim->player.health = 100;
+  sim->nnpcs = 1;
+  sim->npcs[0].role = SWAT3_ROLE_SUSPECT;
+  sim->npcs[0].friendly = 1;
+  sim->npcs[0].health = 100;
+  sim->npcs[0].state = SWAT3_NPC_SURRENDERING;
+  swat3_objectives_bind_arrests(sim, &spec);
+  CHECK(sim->narrest_objectives == 1);
+  CHECK(!swat3_sim_empty_training_complete(sim));
+  swat3_sim_compute_score(sim);
+  CHECK(!sim->score.mission_failed && !sim->score.mission_complete);
+  sim->npcs[0].state = SWAT3_NPC_CUFFED;
+  swat3_sim_compute_score(sim);
+  CHECK(!sim->score.mission_failed && sim->score.mission_complete);
+  free(sim);
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
   if (argc >= 2 && strcmp(argv[1], "--owner") == 0) {
@@ -1963,9 +2105,12 @@ int main(int argc, char **argv)
   }
   CHECK(test_vfs_overlay_and_tables() == 0);
   CHECK(test_zones_armor_buckshot_ltl_injuries() == 0);
+  CHECK(test_indexed_static_trace() == 0);
   CHECK(test_penetration_decals_and_breach() == 0);
   CHECK(test_utilities_and_ui_keys() == 0);
   CHECK(test_assist_invariance_and_snapshot() == 0);
   CHECK(test_items_review_regressions() == 0);
+  CHECK(test_toolkit_only_completion() == 0);
+  CHECK(test_arrest_selectors() == 0);
   return 0;
 }

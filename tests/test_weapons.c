@@ -51,6 +51,32 @@ static void step(struct swat3_sim *sim, uint32_t actions)
   swat3_sim_step(sim, &in);
 }
 
+static int test_independent_inputs(struct swat3_sim *sim)
+{
+  struct swat3_sim_snapshot before;
+  swat3_sim_export_snapshot(sim, &before);
+  struct swat3_kit *kit = &sim->player.kit;
+  kit->active_util = SWAT3_UTIL_FLASHBANG;
+  int flashbangs = kit->flashbangs;
+
+  step(sim, SWAT3_ACTION_BIT(SWAT3_ACTION_ZOOM));
+  CHECK(kit->zoomed && !kit->ammo_slot && kit->active_util == SWAT3_UTIL_FLASHBANG);
+  step(sim, SWAT3_ACTION_BIT(SWAT3_ACTION_AMMO2));
+  CHECK(kit->zoomed && kit->ammo_slot == 1 && kit->active_util == SWAT3_UTIL_FLASHBANG);
+  step(sim, SWAT3_ACTION_BIT(SWAT3_ACTION_AMMO1));
+  CHECK(kit->zoomed && !kit->ammo_slot && kit->flashbangs == flashbangs);
+
+  step(sim, SWAT3_ACTION_BIT(SWAT3_ACTION_AMMO2) | SWAT3_ACT_EXT_UTIL_USE);
+  CHECK(kit->zoomed && kit->ammo_slot == 1 && kit->flashbangs == flashbangs - 1);
+  step(sim, SWAT3_ACT_EXT_UTIL_NEXT);
+  CHECK(kit->zoomed && kit->ammo_slot == 1 && kit->active_util == SWAT3_UTIL_CSGAS);
+  step(sim, SWAT3_ACTION_BIT(SWAT3_ACTION_AMMO1) | SWAT3_ACT_EXT_UTIL_SELECT(SWAT3_UTIL_TOOLKIT));
+  CHECK(kit->zoomed && !kit->ammo_slot && kit->active_util == SWAT3_UTIL_TOOLKIT);
+
+  CHECK(swat3_sim_import_snapshot(sim, &before) == 0);
+  return 0;
+}
+
 static int test_merge_and_sim(void)
 {
   const char *tmp = getenv("TMPDIR");
@@ -91,6 +117,7 @@ static int test_merge_and_sim(void)
   struct swat3_kit *kit = &sim->player.kit;
   CHECK(kit->mag_ammo[0][w] == 9 && kit->reserve_ammo[0][w] == 27);
   CHECK(kit->mag_ammo[1][w] == 5 && kit->reserve_ammo[1][w] == 10);
+  CHECK(test_independent_inputs(sim) == 0);
 
   struct shots shots = {0};
   sim->sound_ctx = &shots;
