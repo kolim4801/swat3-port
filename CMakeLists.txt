@@ -28,6 +28,22 @@ endif()
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
+option(SWAT3_WITH_VORBISFILE "Link libvorbisfile for Ogg/Vorbis decoding when available" ON)
+set(SWAT3_USE_VORBISFILE FALSE)
+if(SWAT3_WITH_VORBISFILE)
+  pkg_check_modules(VORBISFILE QUIET IMPORTED_TARGET vorbisfile)
+  if(VORBISFILE_FOUND)
+    include(CheckCSourceCompiles)
+    set(CMAKE_REQUIRED_LIBRARIES PkgConfig::VORBISFILE)
+    check_c_source_compiles(
+      "#define OV_EXCLUDE_STATIC_CALLBACKS 1\n#include <vorbis/vorbisfile.h>\nint main(void){OggVorbis_File *f = 0; return f ? ov_clear(f) : 0;}\n"
+      SWAT3_VORBISFILE_LINKS)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+    if(SWAT3_VORBISFILE_LINKS)
+      set(SWAT3_USE_VORBISFILE TRUE)
+    endif()
+  endif()
+endif()
 
 set(SWAT3_COMPONENTS core vfs fmt render sim ai sa ui input net platform)
 
@@ -41,8 +57,12 @@ target_sources(swat3_core PRIVATE
 target_sources(swat3_vfs PRIVATE src/vfs/mods.c)
 target_link_libraries(swat3_vfs PUBLIC swat3_core)
 target_link_libraries(swat3_fmt PUBLIC m)
+if(SWAT3_USE_VORBISFILE)
+  target_link_libraries(swat3_fmt PRIVATE PkgConfig::VORBISFILE)
+  target_compile_definitions(swat3_fmt PRIVATE SWAT3_HAVE_VORBISFILE=1)
+endif()
 target_sources(swat3_fmt PRIVATE
-  src/fmt/jpeg.c src/fmt/stream.c src/fmt/mission.c src/fmt/shell.c
+  src/fmt/jpeg.c src/fmt/ogg.c src/fmt/stream.c src/fmt/mission.c src/fmt/shell.c
   src/fmt/swat4_ini.c src/fmt/ue2pkg.c src/fmt/swat4_s4m.c)
 target_link_libraries(swat3_platform PUBLIC PkgConfig::SDL2 swat3_core)
 

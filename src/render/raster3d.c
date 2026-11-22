@@ -7,6 +7,8 @@
 #include "render/gpu_world.h"
 #include "render/sky.h"
 #include "core/loop.h"
+#include "fmt/swat4_ini.h"
+#include "fmt/ue2pkg.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -131,6 +133,8 @@ _Static_assert((SWAT3_TEX_CACHE_MAX & (SWAT3_TEX_CACHE_MAX - 1)) == 0,
 _Static_assert(SWAT3_TEX_CACHE_MAX <= UINT16_MAX, "Texture cache entries must fit the index");
 
 
+static void tex_cache_free_s4(struct swat3_tex_cache *tc);
+
 void swat3_tex_cache_init(struct swat3_tex_cache *tc, struct swat3_vfs *vfs)
 {
   if (!tc)
@@ -139,10 +143,22 @@ void swat3_tex_cache_init(struct swat3_tex_cache *tc, struct swat3_vfs *vfs)
   tc->vfs = vfs;
 }
 
+void swat3_tex_cache_set_swat4(struct swat3_tex_cache *tc, const char *swat4_root)
+{
+  if (!tc)
+    return;
+  if (!swat4_root)
+    swat4_root = "";
+  if (strcmp(tc->swat4_root, swat4_root) != 0)
+    tex_cache_free_s4(tc);
+  snprintf(tc->swat4_root, sizeof tc->swat4_root, "%s", swat4_root);
+}
+
 void swat3_tex_cache_free(struct swat3_tex_cache *tc)
 {
   if (!tc)
     return;
+  tex_cache_free_s4(tc);
   for (size_t i = 0; i < tc->count; i++) {
     if (tc->entries[i].loaded)
       swat3_fmt_free_image(&tc->entries[i].img);
@@ -168,6 +184,8 @@ void swat3_tex_cache_use_map(struct swat3_tex_cache *tc, const char *map)
   char active_map[sizeof tc->active_map];
   memcpy(active_map, map, len + 1);
   struct swat3_vfs *vfs = tc->vfs;
+  char s4_root[sizeof tc->swat4_root];
+  memcpy(s4_root, tc->swat4_root, sizeof s4_root);
   uint8_t pal[768];
   uint8_t checked = tc->wal_palette_checked;
   uint8_t has_pal = tc->has_wal_palette;
@@ -175,11 +193,150 @@ void swat3_tex_cache_use_map(struct swat3_tex_cache *tc, const char *map)
     memcpy(pal, tc->wal_palette, sizeof pal);
   swat3_tex_cache_free(tc);
   tc->vfs = vfs;
+  memcpy(tc->swat4_root, s4_root, sizeof tc->swat4_root);
   tc->wal_palette_checked = checked;
   tc->has_wal_palette = has_pal;
   if (has_pal)
     memcpy(tc->wal_palette, pal, sizeof pal);
   memcpy(tc->active_map, active_map, len + 1);
+}
+
+struct swat4_tex_pkg {
+  char name[64];
+  struct swat4_ue2_pkg pkg;
+  int failed;
+  uint64_t last_use;
+};
+
+struct swat4_tex_source {
+  char map_name[48];
+  struct swat4_ue2_pkg map_pkg;
+  int map_tried;
+  struct swat4_tex_pkg utx[8];
+  size_t nutx;
+  uint64_t clock;
+};
+
+static void tex_cache_free_s4(struct swat3_tex_cache *tc)
+{
+  if (!tc || !tc->s4_src)
+    return;
+  struct swat4_tex_source *s = tc->s4_src;
+  swat4_ue2_close(&s->map_pkg);
+  for (size_t i = 0; i < s->nutx; i++)
+    swat4_ue2_close(&s->utx[i].pkg);
+  free(s);
+  tc->s4_src = NULL;
+}
+
+static const struct swat4_ue2_pkg *get_s4_pkg(struct swat3_tex_cache *tc,
+                                              const char *pkg_name)
+{
+  if (!tc || !tc->swat4_root[0] || !pkg_name || !*pkg_name)
+    return NULL;
+  if (!tc->s4_src) {
+    tc->s4_src = calloc(1, sizeof *tc->s4_src);
+    if (!tc->s4_src)
+      return NULL;
+  }
+  struct swat4_tex_source *s = tc->s4_src;
+  s->clock++;
+  for (size_t i = 0; i < s->nutx; i++) {
+    if (r_ieq(s->utx[i].name, pkg_name)) {
+      s->utx[i].last_use = s->clock;
+      return s->utx[i].failed ? NULL : &s->utx[i].pkg;
+    }
+  }
+  size_t slot = s->nutx;
+  if (slot == 8u) {
+    slot = 0u;
+    for (size_t i = 1; i < 8u; i++) {
+      if (s->utx[i].last_use < s->utx[slot].last_use)
+        slot = i;
+    }
+    swat4_ue2_close(&s->utx[slot].pkg);
+  } else {
+    s->nutx++;
+  }
+  struct swat4_tex_pkg *up = &s->utx[slot];
+  memset(up, 0, sizeof *up);
+  snprintf(up->name, sizeof up->name, "%s", pkg_name);
+  up->last_use = s->clock;
+  if (swat4_ue2_open_named(tc->swat4_root, pkg_name, ".utx", &up->pkg) != 0 &&
+      swat4_ue2_open_named(tc->swat4_root, pkg_name, ".s4m", &up->pkg) != 0) {
+    up->failed = 1;
+    return NULL;
+  }
+  return &up->pkg;
+}
+
+static int try_load_swat4_tex(struct swat3_tex_cache *tc, const char *name,
+                              const char *mission, struct swat3_image *out)
+{
+  if (!tc || !tc->swat4_root[0] || !name || !*name || !out)
+    return -1;
+  const char *dot = strchr(name, '.');
+  if (dot && dot > name && dot[1]) {
+    char pkg[64];
+    size_t plen = (size_t)(dot - name);
+    if (plen >= sizeof pkg) plen = sizeof pkg - 1u;
+    memcpy(pkg, name, plen);
+    pkg[plen] = '\0';
+    const struct swat4_ue2_pkg *p = get_s4_pkg(tc, pkg);
+    size_t ei = 0;
+    if (p && swat4_ue2_find_export(p, dot + 1, NULL, &ei) == 0 &&
+        swat4_ue2_load_texture(p, ei, out) == 0)
+      return 0;
+    return -1;
+  }
+
+  const char *map = (mission && *mission) ? mission : tc->active_map;
+  if (!map || !*map)
+    return -1;
+  if (!tc->s4_src) {
+    tc->s4_src = calloc(1, sizeof *tc->s4_src);
+    if (!tc->s4_src)
+      return -1;
+  }
+  struct swat4_tex_source *s = tc->s4_src;
+  if (!r_ieq(s->map_name, map)) {
+    swat4_ue2_close(&s->map_pkg);
+    memset(&s->map_pkg, 0, sizeof s->map_pkg);
+    snprintf(s->map_name, sizeof s->map_name, "%s", map);
+    s->map_tried = 0;
+  }
+  if (!s->map_tried) {
+    s->map_tried = 1;
+    if (swat4_ue2_open_named(tc->swat4_root, map, ".s4m", &s->map_pkg) != 0)
+      memset(&s->map_pkg, 0, sizeof s->map_pkg);
+  }
+  const struct swat4_ue2_pkg *mp = s->map_pkg.nexports ? &s->map_pkg : NULL;
+  if (!mp)
+    return -1;
+
+  size_t ei = 0;
+  if (swat4_ue2_find_export(mp, name, NULL, &ei) == 0 &&
+      swat4_ue2_load_texture(mp, ei, out) == 0)
+    return 0;
+
+  for (size_t ii = 0; ii < mp->nimports; ii++) {
+    const char *on = swat4_ue2_name(mp, mp->imports[ii].object_name);
+    if (!on || !r_ieq(on, name))
+      continue;
+    const char *cn = swat4_ue2_name(mp, mp->imports[ii].class_name);
+    if (!cn || (!r_ieq(cn, "Texture") && !r_ieq(cn, "Shader") &&
+                !r_ieq(cn, "TexPanner") && !r_ieq(cn, "TexScaler") &&
+                !r_ieq(cn, "TexRotator") && !r_ieq(cn, "TexEnvMap") &&
+                !r_ieq(cn, "Combiner") && !r_ieq(cn, "ColorModifier") &&
+                !r_ieq(cn, "FinalBlend")))
+      continue;
+    const char *rp = swat4_ue2_obj_package(mp, -(int32_t)ii - 1);
+    const struct swat4_ue2_pkg *up = rp ? get_s4_pkg(tc, rp) : NULL;
+    if (up && swat4_ue2_find_export(up, name, NULL, &ei) == 0 &&
+        swat4_ue2_load_texture(up, ei, out) == 0)
+      return 0;
+  }
+  return -1;
 }
 
 static void ensure_wal_palette(struct swat3_tex_cache *tc)
@@ -293,6 +450,8 @@ static const struct swat3_tex_entry *get_texture(struct swat3_tex_cache *tc, con
     }
   }
   const int decoded = image.px != NULL;
+  if (!image.px && tc->swat4_root[0] && !has_path)
+    (void)try_load_swat4_tex(tc, name, mission, &image);
   if (!image.px && scope == TEXTURE_EXACT)
     return NULL;
   if (!image.px && !has_path)

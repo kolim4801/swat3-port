@@ -11,6 +11,9 @@ struct swat3_scene_sprite_state;
 struct swat3_scene_checkpoint;
 
 struct swat3_audio *swat3_audio_create(struct swat3_vfs *vfs);
+/* Mount optional SWAT 4 / Stetchkov audio corpus (.ogg streams, .uax, Speakers/Conversations INIs). */
+int swat3_audio_mount_swat4(struct swat3_audio *a, const char *swat4_root);
+int swat3_audio_swat4_conversation(struct swat3_audio *a, const char *conv_name);
 /* Failure enables a silent tick clock so radio/captions continue to finish.
  * Instances never opened retain explicit offline mixing for tests/tools. */
 int swat3_audio_open(struct swat3_audio *a);

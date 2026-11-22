@@ -17,6 +17,8 @@ enum swat3_aim_assist {
   SWAT3_AIM_ASSIST_AUTO = 2
 };
 
+#define SWAT3_SETTINGS_PATH_SIZE 512
+
 struct swat3_settings {
   /* [video] */
   int window_w, window_h;
@@ -27,9 +29,9 @@ struct swat3_settings {
   float deadzone_left, deadzone_right;  /* radial stick deadzones, 0..0.5 */
   int key_override[SWAT3_KEY_COUNT];     /* SDL scancode, default, or unbound. */
   int pad_override[SWAT3_PAD_COUNT];     /* SDL button plus one, default, or unbound. */
+  /* [paths] */
+  char swat4_gamedata[SWAT3_SETTINGS_PATH_SIZE];
 };
-
-#define SWAT3_SETTINGS_PATH_SIZE 512
 
 int swat3_settings_config_path(char path[SWAT3_SETTINGS_PATH_SIZE], const char *name);
 /* Writer returns zero on success. A failure keeps the previous file. */

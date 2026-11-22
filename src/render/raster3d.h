@@ -66,6 +66,7 @@ struct swat3_brush_material;
 struct swat3_decal_materials;
 struct swat3_sky_cache;
 struct swat3_translucent_scene;
+struct swat4_tex_source;
 
 struct swat3_tex_cache {
   struct swat3_vfs *vfs;
@@ -81,9 +82,12 @@ struct swat3_tex_cache {
   char active_map[32];
   uint8_t wal_palette[768];
   uint8_t wal_palette_checked, has_wal_palette;
+  char swat4_root[512];
+  struct swat4_tex_source *s4_src;
 };
 
 void swat3_tex_cache_init(struct swat3_tex_cache *tc, struct swat3_vfs *vfs);
+void swat3_tex_cache_set_swat4(struct swat3_tex_cache *tc, const char *swat4_root);
 void swat3_tex_cache_free(struct swat3_tex_cache *tc);
 /* A different map retires its texture and material references before drawing.
  * Re-entering the same map keeps textures cached, even with a new scene revision. */

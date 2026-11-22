@@ -105,6 +105,7 @@ void swat3_settings_defaults(struct swat3_settings *s)
   s->deadzone_right = 0.15f;
   memset(s->key_override, 0, sizeof s->key_override);
   memset(s->pad_override, 0, sizeof s->pad_override);
+  s->swat4_gamedata[0] = '\0';
 }
 
 /* Apply one "key=value" inside [section]. Invalid values warn and keep the
@@ -205,6 +206,12 @@ static void apply_kv(struct swat3_settings *s, const char *section,
                   val, (double)s->deadzone_right);
     } else {
       swat3_log(SWAT3_LOG_DEBUG, "settings", "ignored [input] %s", key);
+    }
+  } else if (!strcasecmp(section, "paths")) {
+    if (!strcasecmp(key, "swat4_gamedata")) {
+      snprintf(s->swat4_gamedata, sizeof s->swat4_gamedata, "%s", val);
+    } else {
+      swat3_log(SWAT3_LOG_DEBUG, "settings", "ignored [paths] %s", key);
     }
   } else {
     swat3_log(SWAT3_LOG_DEBUG, "settings", "ignored [%s] %s", section, key);

@@ -290,6 +290,7 @@ struct swat3_pcm {
 };
 int swat3_fmt_load_cmp(const uint8_t *buf, size_t len, struct swat3_pcm *out);
 int swat3_fmt_load_wav(const uint8_t *buf, size_t len, struct swat3_pcm *out);
+int swat3_fmt_load_ogg(const uint8_t *buf, size_t len, struct swat3_pcm *out);
 void swat3_fmt_free_pcm(struct swat3_pcm *p);
 
 #endif

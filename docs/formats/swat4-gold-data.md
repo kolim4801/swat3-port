@@ -151,10 +151,49 @@ After properties (`Materials` array -> section material names):
 5. `UVStreams`: `FCompactIndex nsets` + per set `(FCompactIndex nuvs + nuvs * 8B + u32 coord_idx + u32 revision)`.
 6. `FRawIndexBuffer`: `FCompactIndex nindices` + `nindices * u16`.
 
+## Equipment, Less-Lethal Arsenal & Leadership RoE (`SWAT4-4`, `src/sim/swat4_equip.{h,c}`)
+
+- **Equipment Catalogs:** `Content/System/SwatEquipment.ini` and
+  `ContentExpansion/System/SwatEquipment.ini` declare `[SwatEquipment.*]`,
+  `[SwatDesignerEquipment.*]`, and `[SwatProtectiveEquipment.*]` sections with
+  multi-value `PlayerAmmoOption=`, `EnemyUsesAmmo=`, `MagazineSize=`, `Range=` (converted
+  from UU via `70 / 128`), `ZoomedFOV=`, `RecoilMagnitude=`, and less-lethal stun durations.
+- **Extended Snapshot-Safe Utilities & State:** `struct swat3_kit` reuses its 2 padding bytes
+  as `stingers` (`0..16`) and `wedges` (bits `0..6`: `0..16`, bit `7` `0x80`: `AmmoBandolier`),
+  and `struct swat3_sim_snapshot` appends the 20-byte `struct swat4_sim_state` (`team_cmd[2]`,
+  `team_target_xz[2][2]`, `hold_cmd[3]`, `hold_target_xz[2]`, `sniper_state`, `roe_unauth`,
+  `flags`) within the 96 KiB lockstep budget (`<= 98304` B). `SWAT3_DOOR_WEDGED` (`bit 5`)
+  blocks manual/AI opening until cleared by `SWAT3_UTIL_TOOLKIT` (refunding 1 wedge),
+  `SWAT3_UTIL_SEMTEX`, or breaching shotgun.
+- **100-Point Leadership Evaluation:** `swat4_score_evaluate` evaluates `[SwatGame.Procedures]`
+  and `[SwatProcedures.Procedure_*]` rules from `Leadership.ini` across the four difficulty
+  thresholds (`Easy=0`, `Normal=50`, `Hard=75`, `Elite=95`), tracking non-lethal
+  `unauth_force` (low nibble of `roe_unauth`) and `unauth_deadly_force` (high nibble).
+
+## Audio, UE2 Textures, Teams, Sierra Overwatch & 56-Mission Integration (`SWAT4-5`)
+
+- **Ogg Vorbis & `.uax` Radio (`src/fmt/ogg.c`, `src/sa/audio.{h,c}`):**
+  `swat3_audio_mount_swat4` indexes `Speakers.ini`, `Conversations.ini`, `SoundEffects.ini`,
+  and `SoundEffectsConfig.int` (base + `ContentExpansion`) into `s4_specs[]` / `s4_dialog`,
+  loading `.ogg` voice streams via `swat3_fmt_load_ogg` (`libvorbisfile` when present on
+  target, OggS/Vorbis framing fallback for static cross-builds) and `.uax` `USound` WAV
+  cues via `ue2pkg`, emitting `"Speaker: Caption"` subtitles via `swat3_audio_caption`.
+- **UE2 Texture Cache (`src/render/raster3d.{h,c}`):** `swat3_tex_cache_set_swat4` resolves
+  both `Package.Texture` names and bare `.s4m` BSP/StaticMesh material names through the active
+  map's `.s4m` exports/import chain into bounded LRU `.utx` packages (`<= 8` open).
+- **Teams, Stetchkov Go-Code, Sierra Sniper & Unified Career (`src/sim/sim.{h,c}`, `src/ai/ai.c`):**
+  `swat3_sim_mount_swat4` is opt-in (`--swat4 <dir>`, `[paths] swat4_gamedata`, or
+  `SWAT4_GAMEDATA`) so standalone SWAT 3 and Field Pack careers remain unchanged when absent.
+  When mounted alongside SWAT 3 + Field Packs, `swat3_sim_career_count` exposes the full
+  56-mission unified career (`28` SWAT 3 + `8` Field Packs + `13` SWAT 4 + `7` Stetchkov) plus
+  unlisted `SP-Training`; `swat4_sim_issue_team_command`, `swat4_sim_execute_go_code`,
+  `swat4_sim_configure_sniper`/`engage`, and floor-cell 10-player co-op run across `.s4m` maps.
+
 ## Verification
 
 ```sh
 export TMPDIR=/srv/storage/tmp
+export SWAT3_TEST_GAMEDATA=/root/.local/share/swat3port/gamedata
 export SWAT4_TEST_GAMEDATA=/srv/storage/games/swat4-gold
-ctest --test-dir build -R '^swat4_(fmt|s4m)' --output-on-failure
+ctest --test-dir build -R '^swat4_(fmt|s4m|equip|sim)' --output-on-failure
 ```

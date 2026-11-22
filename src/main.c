@@ -863,6 +863,7 @@ int main(int argc, char **argv)
   uint64_t replay_ticks = 0;
   const char *settings_path = "config/defaults/settings.ini";
   const char *gamedata_dir = NULL;
+  const char *swat4_dir = NULL;
   const char *career_save = NULL;
   const char *career_prelude = NULL;
   const char *mission_name = NULL;
@@ -924,6 +925,8 @@ int main(int argc, char **argv)
       settings_path = argv[++i];
     } else if (!strcmp(argv[i], "--gamedata") && i + 1 < argc) {
       gamedata_dir = argv[++i];
+    } else if (!strcmp(argv[i], "--swat4") && i + 1 < argc) {
+      swat4_dir = argv[++i];
     } else if (!strcmp(argv[i], "--career-prelude")) {
       if (i + 1 >= argc || !argv[i + 1][0] || !strncmp(argv[i + 1], "--", 2)) {
         fprintf(stderr, "swat3port: --career-prelude requires a chapter title\n");
@@ -1086,11 +1089,37 @@ int main(int argc, char **argv)
     }
   }
 
-  if (gamedata_dir && *gamedata_dir) {
+  if (!swat4_dir && a.st.swat4_gamedata[0])
+    swat4_dir = a.st.swat4_gamedata;
+  if (!swat4_dir && !replay_ticks && !max_ticks) {
+    const char *env_s4 = getenv("SWAT4_GAMEDATA");
+    if (env_s4 && *env_s4)
+      swat4_dir = env_s4;
+  }
+
+  int game_ok = 0;
+  if ((gamedata_dir && *gamedata_dir) || (swat4_dir && *swat4_dir)) {
     const int skip_saved = no_saved_mods || replay_ticks || max_ticks;
-    if (swat3_canvas_init(&a.canvas, (unsigned)a.st.window_w, (unsigned)a.st.window_h) == 0 &&
-        init_game_assets(&a, gamedata_dir, pack_paths, pack_count,
-                         mod_paths, mod_count, skip_saved) == 0) {
+    if (swat3_canvas_init(&a.canvas, (unsigned)a.st.window_w, (unsigned)a.st.window_h) == 0) {
+      if (gamedata_dir && *gamedata_dir) {
+        game_ok = (init_game_assets(&a, gamedata_dir, pack_paths, pack_count,
+                                    mod_paths, mod_count, skip_saved) == 0);
+      } else {
+        game_ok = (swat3_sim_init(&a.sim, NULL) == 0);
+      }
+      if (game_ok && swat4_dir && *swat4_dir) {
+        if (swat3_sim_mount_swat4(&a.sim, swat4_dir) != 0) {
+          fprintf(stderr, "swat3port: failed to mount SWAT 4 Gold at '%s'\n", swat4_dir);
+          swat3_sim_shutdown(&a.sim);
+          swat3_canvas_free(&a.canvas);
+          swat3_vfs_destroy(a.vfs);
+          swat3_mods_free(&a.mods);
+          swat3_net_destroy(a.net);
+          return 2;
+        }
+      }
+    }
+    if (game_ok) {
       if (career_prelude) {
         if (swat3_sim_prepend_campaign(&a.sim, career_prelude) != 0) {
           fprintf(stderr, "swat3port: --career-prelude requires unlisted missions, an explicit campaign, and a valid title\n");
@@ -1105,6 +1134,8 @@ int main(int argc, char **argv)
                   a.sim.career_prelude_missions, swat3_sim_career_count(&a.sim), a.sim.nchapters);
       }
       swat3_tex_cache_init(&a.tc, a.vfs);
+      if (swat4_dir && *swat4_dir)
+        swat3_tex_cache_set_swat4(&a.tc, swat4_dir);
       swat3_ui_init(&a.ui);
       swat3_ui_set_net(&a.ui, a.net);
       if (a.mods.files.count)
@@ -1121,7 +1152,7 @@ int main(int argc, char **argv)
         }
       }
       if (!career_prelude && !mission_name && !host_port && !join_spec && !max_ticks &&
-          !replay_ticks && swat3_vfs_has_basename(a.vfs, "swat_intro.avi"))
+          !replay_ticks && a.vfs && swat3_vfs_has_basename(a.vfs, "swat_intro.avi"))
         swat3_ui_movie_unavailable(&a.ui, "swat_intro.avi", SWAT3_UI_MAIN_MENU);
       a.start_mission = mission_name;
       a.start_scenario = scenario_name;
@@ -1181,7 +1212,7 @@ int main(int argc, char **argv)
           swat3_ui_open_mods(&a.ui, SWAT3_UI_MAIN_MENU);
       }
       swat3_log(SWAT3_LOG_INFO, "vfs", "mounted gamedata '%s' (%zu missions)",
-                gamedata_dir, a.sim.nmissions);
+                gamedata_dir ? gamedata_dir : swat4_dir, a.sim.nmissions);
     } else {
       swat3_canvas_free(&a.canvas);
       swat3_vfs_destroy(a.vfs);
@@ -1288,6 +1319,8 @@ int main(int argc, char **argv)
   struct swat3_loop_callbacks cb = { &a, on_tick, on_render };
   if (a.has_game) {
     a.audio = swat3_audio_create(a.vfs);
+    if (swat4_dir && *swat4_dir)
+      (void)swat3_audio_mount_swat4(a.audio, swat4_dir);
     if (profile)
       swat3_audio_enable_callback_stats(a.audio);
     /* Failed open selects audio_update's silent tick clock for captions. */

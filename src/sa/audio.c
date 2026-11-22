@@ -14,6 +14,8 @@
 #include "core/log.h"
 #include "core/loop.h"
 #include "core/replay.h"
+#include "fmt/swat4_ini.h"
+#include "fmt/ue2pkg.h"
 #include "sa/dialog.h"
 #include "sa/music.h"
 #include "sim/items.h"
@@ -120,6 +122,24 @@ struct swat3_audio {
   uint64_t tick;
   struct ambient_source ambient[SWAT3_SA_MAX_CELLS + AMBIENT_CAP];
   size_t nambient, nroom_ambient;
+  char s4_root[512];
+  struct {
+    char name[64];
+    char target[128];
+    char speaker[32];
+    char caption[384];
+    uint8_t is_uax;
+  } *s4_specs;
+  size_t ns4_specs, cap_s4_specs;
+  struct {
+    char name[64];
+    uint32_t first_cue;
+    uint16_t count;
+  } *s4_convs;
+  size_t ns4_convs, cap_s4_convs;
+  struct swat3_dialog s4_dialog;
+  struct swat3_dialog_cue s4_single_cues[RADIO_CAP];
+  uint8_t s4_single_next;
 };
 
 static void lock(struct swat3_audio *a)
@@ -149,6 +169,448 @@ static void evict(struct swat3_audio *a,size_t slot)
   a->cached_samples-=a->clips[slot].pcm.nsamples;
   swat3_fmt_free_pcm(&a->clips[slot].pcm);
   memset(&a->clips[slot],0,sizeof a->clips[slot]);
+}
+
+static int s4_ieq(const char *a, const char *b)
+{
+  if (!a || !b) return 0;
+  return SDL_strcasecmp(a, b) == 0;
+}
+
+static uint32_t s4_hash_ci(const char *s)
+{
+  uint32_t h = 2166136261u;
+  for (; s && *s; s++) {
+    unsigned char c = (unsigned char)*s;
+    if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+    h = (h ^ c) * 16777619u;
+  }
+  return h;
+}
+
+static void s4_copy_str(char *dst, size_t cap, const char *src)
+{
+  if (!dst || cap == 0) return;
+  if (!src) { dst[0] = '\0'; return; }
+  size_t n = strlen(src);
+  if (n >= cap) n = cap - 1u;
+  if (n > 0u) memcpy(dst, src, n);
+  dst[n] = '\0';
+}
+
+static void s4_strip_tags(const char *src, char *dst, size_t cap)
+{
+  if (!dst || cap == 0) return;
+  dst[0] = '\0';
+  if (!src || !*src) return;
+  size_t len = strlen(src);
+  while (len >= 2u && src[0] == '"' && src[len - 1u] == '"') {
+    src++;
+    len -= 2u;
+  }
+  size_t o = 0;
+  for (size_t i = 0; i < len && o + 1u < cap; i++) {
+    if (src[i] == '[') {
+      const char *cl = memchr(src + i, ']', len - i);
+      if (cl && (src[i + 1] == 'c' || src[i + 1] == 'C' ||
+                 src[i + 1] == 'b' || src[i + 1] == 'B' ||
+                 src[i + 1] == '\\' || src[i + 1] == '/')) {
+        i = (size_t)(cl - src);
+        continue;
+      }
+    }
+    char ch = (src[i] == '\r' || src[i] == '\n') ? ' ' : src[i];
+    if (ch == ' ' && (o == 0 || dst[o - 1] == ' '))
+      continue;
+    dst[o++] = ch;
+  }
+  while (o > 0 && dst[o - 1] == ' ') o--;
+  dst[o] = '\0';
+}
+
+static uint32_t s4_ht_find(const struct swat3_audio *a, const uint32_t *ht,
+                           size_t hmask, const char *name)
+{
+  uint32_t idx = s4_hash_ci(name) & (uint32_t)hmask;
+  while (ht[idx]) {
+    uint32_t si = ht[idx] - 1u;
+    if (s4_ieq(a->s4_specs[si].name, name))
+      return ht[idx];
+    idx = (idx + 1u) & (uint32_t)hmask;
+  }
+  return 0u;
+}
+
+static uint32_t s4_upsert_spec(struct swat3_audio *a, uint32_t *ht,
+                               size_t hmask, const char *name)
+{
+  if (!name || !*name) return UINT32_MAX;
+  uint32_t idx = s4_hash_ci(name) & (uint32_t)hmask;
+  while (ht[idx]) {
+    uint32_t si = ht[idx] - 1u;
+    if (s4_ieq(a->s4_specs[si].name, name))
+      return si;
+    idx = (idx + 1u) & (uint32_t)hmask;
+  }
+  if (a->ns4_specs >= (hmask / 2u))
+    return UINT32_MAX;
+  if (a->ns4_specs == a->cap_s4_specs) {
+    size_t nc = a->cap_s4_specs ? a->cap_s4_specs * 2u : 256u;
+    void *grown = realloc(a->s4_specs, nc * sizeof *a->s4_specs);
+    if (!grown) return UINT32_MAX;
+    a->s4_specs = grown;
+    a->cap_s4_specs = nc;
+  }
+  uint32_t si = (uint32_t)a->ns4_specs++;
+  memset(&a->s4_specs[si], 0, sizeof a->s4_specs[si]);
+  s4_copy_str(a->s4_specs[si].name, sizeof a->s4_specs[si].name, name);
+  ht[idx] = si + 1u;
+  return si;
+}
+
+static int s4_extract_KV_field(const char *line, const char *key, char *out, size_t cap)
+{
+  if (!line || !key || !out || cap == 0) return -1;
+  size_t kl = strlen(key);
+  for (const char *p = line; *p; p++) {
+    if ((p == line || p[-1] == '(' || p[-1] == ',' || p[-1] == ' ') &&
+        SDL_strncasecmp(p, key, kl) == 0 && p[kl] == '=') {
+      const char *v = p + kl + 1u;
+      if (*v == '"') {
+        v++;
+        const char *q = strchr(v, '"');
+        size_t n = q ? (size_t)(q - v) : strlen(v);
+        if (n >= cap) n = cap - 1u;
+        memcpy(out, v, n);
+        out[n] = '\0';
+        return 0;
+      }
+      size_t n = 0;
+      while (v[n] && v[n] != ',' && v[n] != ')' && v[n] != '\r' && v[n] != '\n')
+        n++;
+      while (n > 0 && v[n - 1] == ' ') n--;
+      if (n >= cap) n = cap - 1u;
+      memcpy(out, v, n);
+      out[n] = '\0';
+      return 0;
+    }
+  }
+  return -1;
+}
+
+static int s4_slurp_rel_file(const char *root, const char *rel,
+                             uint8_t **out_buf, size_t *out_len)
+{
+  char full[1024];
+  if (swat4_resolve_path(root, rel, full, sizeof full) != 0)
+    return -1;
+  FILE *f = fopen(full, "rb");
+  if (!f)
+    return -1;
+  if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+  long sz = ftell(f);
+  if (sz <= 0 || sz > 16L * 1024L * 1024L || fseek(f, 0, SEEK_SET) != 0) {
+    fclose(f);
+    return -1;
+  }
+  uint8_t *buf = malloc((size_t)sz);
+  if (!buf) { fclose(f); return -1; }
+  size_t nr = fread(buf, 1, (size_t)sz, f);
+  fclose(f);
+  if (nr != (size_t)sz) { free(buf); return -1; }
+  *out_buf = buf;
+  *out_len = (size_t)sz;
+  return 0;
+}
+
+static int read_swat4_pcm(struct swat3_audio *a, const char *base, struct swat3_pcm *out)
+{
+  if (!a || !a->s4_root[0] || !base || !*base || !out)
+    return -1;
+  char target[128] = "";
+  uint8_t is_uax = 0;
+  if (strncmp(base, "@S4:", 4) == 0) {
+    char *end = NULL;
+    unsigned long idx = strtoul(base + 4, &end, 10);
+    if (end == base + 4 || *end || idx >= a->ns4_specs)
+      return -1;
+    s4_copy_str(target, sizeof target, a->s4_specs[idx].target);
+    is_uax = a->s4_specs[idx].is_uax;
+  } else {
+    for (size_t i = 0; i < a->ns4_specs; i++) {
+      if (s4_ieq(a->s4_specs[i].name, base)) {
+        s4_copy_str(target, sizeof target, a->s4_specs[i].target);
+        is_uax = a->s4_specs[i].is_uax;
+        break;
+      }
+    }
+    if (!target[0]) {
+      s4_copy_str(target, sizeof target, base);
+      size_t bl = strlen(base);
+      is_uax = !(bl > 4u && s4_ieq(base + bl - 4u, ".ogg")) && (strchr(base, '.') != NULL);
+    }
+  }
+  if (!target[0])
+    return -1;
+
+  if (is_uax) {
+    const char *dot = strchr(target, '.');
+    if (!dot || dot == target || !dot[1])
+      return -1;
+    char pkg[64], obj[64];
+    size_t pl = (size_t)(dot - target);
+    if (pl >= sizeof pkg) pl = sizeof pkg - 1u;
+    memcpy(pkg, target, pl);
+    pkg[pl] = '\0';
+    s4_copy_str(obj, sizeof obj, dot + 1);
+    struct swat4_ue2_pkg upkg;
+    if (swat4_ue2_open_named(a->s4_root, pkg, ".uax", &upkg) != 0)
+      return -1;
+    size_t ei = 0;
+    int ok = (swat4_ue2_find_export(&upkg, obj, "Sound", &ei) == 0 ||
+              swat4_ue2_find_export(&upkg, obj, NULL, &ei) == 0) &&
+             swat4_ue2_load_sound(&upkg, ei, out) == 0;
+    swat4_ue2_close(&upkg);
+    return ok ? 0 : -1;
+  }
+
+  for (size_t k = 0; target[k]; k++)
+    if (target[k] == '\\') target[k] = '/';
+  static const char *const k_prefixes[] = {
+    "ContentExpansion/Sounds/", "Content/Sounds/", "ContentExpansion/", "Content/", ""
+  };
+  for (size_t p = 0; p < sizeof k_prefixes / sizeof k_prefixes[0]; p++) {
+    char rel[320];
+    snprintf(rel, sizeof rel, "%s%s", k_prefixes[p], target);
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    if (s4_slurp_rel_file(a->s4_root, rel, &buf, &len) == 0) {
+      int rc = swat3_fmt_load_ogg(buf, len, out);
+      free(buf);
+      if (rc == 0 && out->sample_rate && out->nsamples)
+        return 0;
+      swat3_fmt_free_pcm(out);
+    }
+  }
+  return -1;
+}
+
+int swat3_audio_mount_swat4(struct swat3_audio *a, const char *swat4_root)
+{
+  if (!a || !swat4_root || !*swat4_root)
+    return -1;
+  swat3_dialog_free(&a->s4_dialog);
+  free(a->s4_specs); a->s4_specs = NULL; a->ns4_specs = a->cap_s4_specs = 0;
+  free(a->s4_convs); a->s4_convs = NULL; a->ns4_convs = a->cap_s4_convs = 0;
+  a->s4_root[0] = '\0';
+
+  enum { S4_HT_CAP = 32768u, S4_MAX_SPK = 128u };
+  uint32_t *ht = calloc(S4_HT_CAP, sizeof *ht);
+  struct { char id[24]; char label[64]; } *spk = calloc(S4_MAX_SPK, sizeof *spk);
+  size_t nspk = 0;
+  if (!ht || !spk) { free(ht); free(spk); return -1; }
+
+  /* 1. Speakers.ini (base + expansion) */
+  static const char *const k_spk_files[] = {
+    "Content/System/Speakers.ini", "ContentExpansion/System/Speakers.ini"
+  };
+  for (size_t fi = 0; fi < 2u; fi++) {
+    char path[1024];
+    struct swat4_ini ini = {0};
+    if (swat4_resolve_path(swat4_root, k_spk_files[fi], path, sizeof path) != 0 ||
+        swat4_ini_load_file(path, &ini) != 0)
+      continue;
+    const struct swat4_ini_section *sec = swat4_ini_find_section(&ini, "IGSoundEffectsSubsystem.Speakers");
+    if (sec) {
+      for (size_t k = 0; k < sec->nkvs; k++) {
+        if (!s4_ieq(sec->kvs[k].key, "Speaker")) continue;
+        char id[24] = "", raw_lbl[96] = "", lbl[64] = "";
+        if (s4_extract_KV_field(sec->kvs[k].val, "SpeakerId", id, sizeof id) == 0 && id[0]) {
+          (void)s4_extract_KV_field(sec->kvs[k].val, "SpeakerString", raw_lbl, sizeof raw_lbl);
+          s4_strip_tags(raw_lbl, lbl, sizeof lbl);
+          size_t hit = nspk;
+          for (size_t s = 0; s < nspk; s++)
+            if (s4_ieq(spk[s].id, id)) { hit = s; break; }
+          if (hit == nspk && nspk < S4_MAX_SPK) nspk++;
+          if (hit < S4_MAX_SPK) {
+            s4_copy_str(spk[hit].id, sizeof spk[hit].id, id);
+            s4_copy_str(spk[hit].label, sizeof spk[hit].label, lbl[0] ? lbl : id);
+          }
+        }
+      }
+    }
+    swat4_ini_free(&ini);
+  }
+
+  /* 2. SoundEffects.ini + SoundEffectsConfig.int */
+  static const char *const k_sfx_files[] = {
+    "Content/System/SoundEffects.ini",
+    "ContentExpansion/System/SoundEffects.ini",
+    "Content/System/SoundEffectsConfig.int",
+    "ContentExpansion/System/SoundEffectsConfig.int"
+  };
+  for (size_t fi = 0; fi < 4u; fi++) {
+    char path[1024];
+    struct swat4_ini ini = {0};
+    if (swat4_resolve_path(swat4_root, k_sfx_files[fi], path, sizeof path) != 0 ||
+        swat4_ini_load_file(path, &ini) != 0)
+      continue;
+    for (size_t si = 0; si < ini.nsections; si++) {
+      const struct swat4_ini_section *sec = &ini.sections[si];
+      if (!sec->name || !sec->name[0] || strchr(sec->name, '.') != NULL)
+        continue;
+      const char *stm = swat4_ini_get(sec, "Streams");
+      const char *flg = swat4_ini_get(sec, "FlaggedSounds");
+      if (!flg) flg = swat4_ini_get(sec, "Sounds");
+      if (!flg) flg = swat4_ini_get(sec, "Sound");
+      const char *cap_s = swat4_ini_get(sec, "Caption");
+      const char *spk_s = swat4_ini_get(sec, "Speaker");
+      if (!stm && !flg && !cap_s && !spk_s)
+        continue;
+      uint32_t sp = s4_upsert_spec(a, ht, S4_HT_CAP - 1u, sec->name);
+      if (sp == UINT32_MAX) continue;
+      if (stm && *stm) {
+        s4_copy_str(a->s4_specs[sp].target, sizeof a->s4_specs[sp].target, stm);
+        a->s4_specs[sp].is_uax = 0u;
+      } else if (flg && *flg) {
+        char ecls[32] = "", epkg[64] = "", eobj[64] = "";
+        if (swat4_parse_objref(flg, ecls, sizeof ecls, epkg, sizeof epkg, eobj, sizeof eobj) == 0 &&
+            epkg[0] && eobj[0]) {
+          snprintf(a->s4_specs[sp].target, sizeof a->s4_specs[sp].target, "%s.%s", epkg, eobj);
+          a->s4_specs[sp].is_uax = 1u;
+        }
+      }
+      if (spk_s && *spk_s)
+        s4_copy_str(a->s4_specs[sp].speaker, sizeof a->s4_specs[sp].speaker, spk_s);
+      if (cap_s && *cap_s)
+        s4_strip_tags(cap_s, a->s4_specs[sp].caption, sizeof a->s4_specs[sp].caption);
+    }
+    swat4_ini_free(&ini);
+  }
+
+  /* 3. Conversations.ini (base + expansion) -> s4_convs + s4_dialog.cues */
+  size_t cue_cap = 0;
+  static const char *const k_conv_files[] = {
+    "Content/System/Conversations.ini",
+    "ContentExpansion/System/Conversations.ini"
+  };
+  for (size_t fi = 0; fi < 2u; fi++) {
+    char path[1024];
+    struct swat4_ini ini = {0};
+    if (swat4_resolve_path(swat4_root, k_conv_files[fi], path, sizeof path) != 0 ||
+        swat4_ini_load_file(path, &ini) != 0)
+      continue;
+    for (size_t si = 0; si < ini.nsections; si++) {
+      const struct swat4_ini_section *sec = &ini.sections[si];
+      if (!sec->name || s4_ieq(sec->name, "SwatGame.ConversationManager"))
+        continue;
+      size_t first = a->s4_dialog.count;
+      uint16_t cnt = 0;
+      for (size_t k = 0; k < sec->nkvs; k++) {
+        if (!s4_ieq(sec->kvs[k].key, "Line")) continue;
+        char lspk[32] = "", lspeech[64] = "";
+        (void)s4_extract_KV_field(sec->kvs[k].val, "Speaker", lspk, sizeof lspk);
+        (void)s4_extract_KV_field(sec->kvs[k].val, "Speech", lspeech, sizeof lspeech);
+        if (!lspeech[0] || s4_ieq(lspeech, "None"))
+          continue;
+        if (a->s4_dialog.count == cue_cap) {
+          size_t nc = cue_cap ? cue_cap * 2u : 128u;
+          void *grown = realloc(a->s4_dialog.cues, nc * sizeof *a->s4_dialog.cues);
+          if (!grown) break;
+          a->s4_dialog.cues = grown;
+          cue_cap = nc;
+        }
+        struct swat3_dialog_cue *c = &a->s4_dialog.cues[a->s4_dialog.count++];
+        memset(c, 0, sizeof *c);
+        s4_copy_str(c->noun, sizeof c->noun, sec->name);
+        s4_copy_str(c->verb, sizeof c->verb, lspeech);
+        c->delivery[0] = 'R';
+        uint32_t hit = s4_ht_find(a, ht, S4_HT_CAP - 1u, lspeech);
+        const char *sp_id = lspk[0] ? lspk : (hit ? a->s4_specs[hit - 1u].speaker : "");
+        const char *sp_lbl = sp_id;
+        for (size_t s = 0; s < nspk; s++) {
+          if (s4_ieq(spk[s].id, sp_id)) { sp_lbl = spk[s].label; break; }
+        }
+        s4_copy_str(c->speaker, sizeof c->speaker, sp_lbl);
+        if (hit && (hit - 1u) < 1000000u)
+          snprintf(c->wave, sizeof c->wave, "@S4:%u", (unsigned)(hit - 1u));
+        const char *cap_txt = hit ? a->s4_specs[hit - 1u].caption : "";
+        if (sp_lbl[0] && cap_txt[0])
+          snprintf(c->text, sizeof c->text, "%s: %s", sp_lbl, cap_txt);
+        else
+          snprintf(c->text, sizeof c->text, "%s", cap_txt[0] ? cap_txt : (sp_lbl[0] ? sp_lbl : lspeech));
+        cnt++;
+      }
+      if (cnt > 0u) {
+        size_t hit_c = a->ns4_convs;
+        for (size_t c = 0; c < a->ns4_convs; c++) {
+          if (s4_ieq(a->s4_convs[c].name, sec->name)) { hit_c = c; break; }
+        }
+        if (hit_c == a->ns4_convs) {
+          if (a->ns4_convs == a->cap_s4_convs) {
+            size_t nc = a->cap_s4_convs ? a->cap_s4_convs * 2u : 64u;
+            void *grown = realloc(a->s4_convs, nc * sizeof *a->s4_convs);
+            if (!grown) break;
+            a->s4_convs = grown;
+            a->cap_s4_convs = nc;
+          }
+          a->ns4_convs++;
+        }
+        s4_copy_str(a->s4_convs[hit_c].name, sizeof a->s4_convs[hit_c].name, sec->name);
+        a->s4_convs[hit_c].first_cue = (uint32_t)first;
+        a->s4_convs[hit_c].count = cnt;
+      }
+    }
+    swat4_ini_free(&ini);
+  }
+
+  free(spk);
+  free(ht);
+  s4_copy_str(a->s4_root, sizeof a->s4_root, swat4_root);
+  return 0;
+}
+
+int swat3_audio_swat4_conversation(struct swat3_audio *a, const char *conv_name)
+{
+  if (!a || !conv_name || !*conv_name || !a->s4_root[0])
+    return 0;
+  for (size_t i = 0; i < a->ns4_convs; i++) {
+    if (!s4_ieq(a->s4_convs[i].name, conv_name))
+      continue;
+    uint16_t q = 0;
+    for (uint16_t k = 0; k < a->s4_convs[i].count && a->nradio < RADIO_CAP; k++) {
+      uint32_t ci = a->s4_convs[i].first_cue + k;
+      if (ci >= a->s4_dialog.count) break;
+      a->radio[a->nradio++] = (struct dialog_entry){
+        &a->s4_dialog.cues[ci], &a->s4_dialog, ci, 0u
+      };
+      a->dialog_stats.queued++;
+      q++;
+    }
+    return (int)q;
+  }
+  for (size_t i = 0; i < a->ns4_specs && i < 1000000u; i++) {
+    if (!s4_ieq(a->s4_specs[i].name, conv_name))
+      continue;
+    if (a->nradio >= RADIO_CAP)
+      return 0;
+    struct swat3_dialog_cue *c = &a->s4_single_cues[a->s4_single_next % RADIO_CAP];
+    a->s4_single_next = (uint8_t)((a->s4_single_next + 1u) % RADIO_CAP);
+    memset(c, 0, sizeof *c);
+    s4_copy_str(c->noun, sizeof c->noun, conv_name);
+    c->delivery[0] = 'R';
+    snprintf(c->wave, sizeof c->wave, "@S4:%u", (unsigned)i);
+    s4_copy_str(c->speaker, sizeof c->speaker, a->s4_specs[i].speaker);
+    if (a->s4_specs[i].speaker[0] && a->s4_specs[i].caption[0])
+      snprintf(c->text, sizeof c->text, "%s: %s", a->s4_specs[i].speaker, a->s4_specs[i].caption);
+    else
+      snprintf(c->text, sizeof c->text, "%s",
+               a->s4_specs[i].caption[0] ? a->s4_specs[i].caption : a->s4_specs[i].name);
+    a->radio[a->nradio++] = (struct dialog_entry){ c, &a->s4_dialog, 0u, 0u };
+    a->dialog_stats.queued++;
+    return 1;
+  }
+  return 0;
 }
 
 #define SHARED_AUDIO "shared/presentation/v1/audio/"
@@ -197,9 +659,15 @@ static const struct swat3_pcm *clip(struct swat3_audio *a, const char *base)
   for(size_t i=0;i<a->nnegative;i++)if(!strcmp(a->negative[i],base)) {
     a->dialog_stats.negative_hits++;return NULL;
   }
-  if (!a->vfs) return NULL;
+  if (!a->vfs && !a->s4_root[0]) return NULL;
   a->dialog_stats.clip_load_attempts++;
   struct swat3_pcm src = {0};
+  if (a->s4_root[0]) {
+    if (read_swat4_pcm(a, base, &src) == 0)
+      goto resamp;
+    if (!a->vfs)
+      goto invalid;
+  }
   int layered = a->shared_dialog.count > 0 && !strpbrk(base, "/\\");
   enum sound_layer first = layered ? MISSION_SOUND : LEGACY_SOUND;
   for (enum sound_layer layer = first; layer <= LEGACY_SOUND; layer++)
@@ -207,6 +675,7 @@ static const struct swat3_pcm *clip(struct swat3_audio *a, const char *base)
       break;
   if (!src.samples)
     goto invalid;
+resamp:;
   uint64_t count = (uint64_t)src.nsamples * SWAT3_AUDIO_RATE / src.sample_rate;
   if (!count || count > SWAT3_AUDIO_RATE * 120u) {
     swat3_fmt_free_pcm(&src);
@@ -1141,6 +1610,9 @@ void swat3_audio_destroy(struct swat3_audio *a)
   swat3_fmt_free_pcm(&a->radio_pcm);
   swat3_dialog_free(&a->dialog);swat3_dialog_free(&a->shared_dialog);
   swat3_dialog_free(&a->mission_dialog);free(a->triggers);
+  swat3_dialog_free(&a->s4_dialog);
+  free(a->s4_specs);
+  free(a->s4_convs);
   clear_scene_sprite_states(a);
   swat3_fmt_free_dat(&a->mod_sounds);
   free(a);
@@ -1227,6 +1699,10 @@ static const struct swat3_pcm *event_clip(struct swat3_audio *a,
   case SWAT3_SA_SHOUT: return dialog(a, "PLAYER", "SUS_COMPLY_1", stealth);
   case SWAT3_SA_RADIO: {
     const char *m = e->message;
+    if (strncmp(m, "@SWAT4:", 7) == 0) {
+      (void)swat3_audio_swat4_conversation(a, m + 7);
+      return NULL;
+    }
     if (strncmp(m, "@DLG:", 5) == 0) {
       char noun[32] = "", verb[32] = "", var[32] = "";
       if (sscanf(m + 5, "%31[^:]:%31[^:]:%31s", noun, verb, var) == 3) {
@@ -1276,6 +1752,7 @@ static void reset_audio_scene(struct swat3_audio *a, const struct swat3_sim *sim
 {
   for(size_t i=0;i<a->dialog.count;i++)a->dialog.cues[i].failed=0;
   for(size_t i=0;i<a->shared_dialog.count;i++)a->shared_dialog.cues[i].failed=0;
+  for(size_t i=0;i<a->s4_dialog.count;i++)a->s4_dialog.cues[i].failed=0;
   lock(a);
   swat3_music_reset(&a->music);
   swat3_sa_init(&a->mixer); a->nradio = 0; a->radio_voice = -1;

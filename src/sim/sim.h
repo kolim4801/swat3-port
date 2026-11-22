@@ -594,6 +594,14 @@ void swat3_sim_secure_drop(struct swat3_sim *sim, struct swat3_dropped_evidence 
                            struct swat3_officer_report *report);
 void swat3_sim_deploy_flashbang(struct swat3_sim *sim);
 void swat3_sim_issue_command(struct swat3_sim *sim, enum swat3_elem_cmd cmd);
+int swat3_sim_mount_swat4(struct swat3_sim *sim, const char *swat4_root);
+void swat4_sim_issue_team_command(struct swat3_sim *sim,
+                                  enum swat4_elem_team team,
+                                  enum swat3_elem_cmd cmd,
+                                  int queued_zulu);
+int swat4_sim_execute_go_code(struct swat3_sim *sim);
+int swat4_sim_configure_sniper(struct swat3_sim *sim, struct swat3_vec3 pos);
+int swat4_sim_sniper_engage(struct swat3_sim *sim);
 void swat3_sim_toggle_flashlight(struct swat3_sim *sim);
 void swat3_sim_select_weapon(struct swat3_sim *sim, swat3_weapon_id wpn);
 void swat3_sim_set_deployment_view(struct swat3_sim *sim, swat3_weapon_id wpn, int flashlight);
