@@ -300,13 +300,17 @@ static int network_keypad(const struct swat3_ui *ui)
 
 int swat3_ui_accepts_text(const struct swat3_ui *ui)
 {
-  return ui && (ui->screen == SWAT3_UI_EDIT_OFFICER || network_keypad(ui));
+  return ui && (ui->console.open || ui->screen == SWAT3_UI_EDIT_OFFICER || network_keypad(ui));
 }
 
 int swat3_ui_text_input(struct swat3_ui *ui, const char *utf8_text)
 {
   if (!ui)
     return 0;
+  if (ui->console.open) {
+    swat3_console_text_input(&ui->console, utf8_text);
+    return 1;
+  }
   if (network_keypad(ui)) {
     if (utf8_text) {
       const int port = ui->screen == SWAT3_UI_HOST_PORT;
@@ -1978,6 +1982,21 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
 {
   if (!ui)
     return 0;
+  if (!(binding_screen(ui->screen) && ui->key_capture)) {
+    if (scancode == SDL_SCANCODE_GRAVE) {
+      swat3_console_toggle(&ui->console);
+      return 0;
+    }
+    if (ui->console.open) {
+      if (scancode == SDL_SCANCODE_ESCAPE)
+        ui->console.open = 0;
+      else if (scancode == SDL_SCANCODE_RETURN || scancode == SDL_SCANCODE_KP_ENTER)
+        (void)swat3_console_submit(&ui->console, sim, settings, NULL);
+      else if (scancode == SDL_SCANCODE_BACKSPACE)
+        swat3_console_backspace(&ui->console);
+      return 0;
+    }
+  }
   if (ui->screen == SWAT3_UI_LOADING_MISSION)
     return 0;
   if (ui->screen == SWAT3_UI_MODS) {
@@ -3877,6 +3896,30 @@ static void draw_coop_officer_report(struct swat3_canvas *canvas, const struct s
   }
 }
 
+int swat3_ui_key_up(struct swat3_ui *ui, const struct swat3_settings *settings,
+                    int scancode)
+{
+  (void)settings;
+  if (!ui)
+    return 0;
+  if (scancode == SDL_SCANCODE_PRINTSCREEN) {
+    ui->console.screenshot_requested = 1;
+    return 1;
+  }
+  return 0;
+}
+
+int swat3_ui_consume_screenshot(struct swat3_ui *ui, char *out_name, size_t cap)
+{
+  if (!ui || !ui->console.screenshot_requested)
+    return 0;
+  ui->console.screenshot_requested = 0;
+  ui->console.screenshot_seq++;
+  if (out_name && cap > 0)
+    snprintf(out_name, cap, "swat3shot_%04u.png", (unsigned)ui->console.screenshot_seq);
+  return 1;
+}
+
 void swat3_ui_render_world(struct swat3_ui *ui, const struct swat3_sim *sim,
                           const struct swat3_settings *settings,
                           struct swat3_canvas *c, struct swat3_canvas *world,
@@ -3897,6 +3940,8 @@ void swat3_ui_render_world(struct swat3_ui *ui, const struct swat3_sim *sim,
     render_in_game(ui, sim, settings, c, world, tc, sprite_states);
     if (ui->screen != SWAT3_UI_IN_GAME)
       render_mission_menu(ui, sim, c);
+    if (ui->console.open)
+      swat3_console_render(&ui->console, c);
     return;
   }
 
@@ -4888,6 +4933,8 @@ void swat3_ui_render_world(struct swat3_ui *ui, const struct swat3_sim *sim,
     add_btn(ui, 1, bx1, cy0, cw, cb_h, "NO - CANCEL");
     draw_btns(ui, c, 1);
   }
+  if (ui->console.open)
+    swat3_console_render(&ui->console, c);
 }
 
 void swat3_ui_render(struct swat3_ui *ui, const struct swat3_sim *sim,

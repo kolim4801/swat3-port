@@ -317,15 +317,24 @@ static void on_sdl_event(void *ctx, const void *sdl_ev)
   int consumed = shell;
   int activate = 0;
 
-  if (e->type == SDL_KEYDOWN &&
-      (!e->key.repeat ||
-       (swat3_ui_accepts_text(&a->ui) &&
-        (e->key.keysym.scancode == SDL_SCANCODE_BACKSPACE ||
-         e->key.keysym.scancode == SDL_SCANCODE_DELETE)))) {
-    a->pending_key_actions |=
-        swat3_ui_key_nav(&a->ui, &a->sim, &a->st, (int)e->key.keysym.scancode);
-    activate = e->key.keysym.scancode == SDL_SCANCODE_RETURN;
-    a->dirty = 1;
+  if (e->type == SDL_KEYDOWN) {
+    const int was_console = a->ui.console.open;
+    if (was_console || e->key.keysym.scancode == SDL_SCANCODE_GRAVE)
+      consumed = 1;
+    if (!e->key.repeat ||
+        (swat3_ui_accepts_text(&a->ui) &&
+         (e->key.keysym.scancode == SDL_SCANCODE_BACKSPACE ||
+          e->key.keysym.scancode == SDL_SCANCODE_DELETE))) {
+      a->pending_key_actions |=
+          swat3_ui_key_nav(&a->ui, &a->sim, &a->st, (int)e->key.keysym.scancode);
+      if (a->ui.console.open)
+        consumed = 1;
+      activate = e->key.keysym.scancode == SDL_SCANCODE_RETURN && !a->ui.console.open;
+      a->dirty = 1;
+    }
+  } else if (e->type == SDL_KEYUP) {
+    if (swat3_ui_key_up(&a->ui, &a->st, (int)e->key.keysym.scancode))
+      a->dirty = 1;
   } else if (e->type == SDL_TEXTINPUT) {
     if (swat3_ui_text_input(&a->ui, e->text.text)) {
       consumed = 1;
@@ -753,6 +762,22 @@ static int on_render(void *ctx, double alpha)
     a->scene.fb = a->canvas.fb;
   }
   const int drew = swat3_renderer_draw(a->ren, &a->scene) == 0;
+  char shot_name[64];
+  if (drew && swat3_ui_consume_screenshot(&a->ui, shot_name, sizeof shot_name)) {
+    const char *dir = getenv("SWAT3_SCREENSHOT_DIR");
+    if (!dir || !*dir) dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = ".";
+    char full_path[512];
+    snprintf(full_path, sizeof full_path, "%.440s/%s", dir, shot_name);
+    size_t npx = (size_t)a->st.window_w * (size_t)a->st.window_h;
+    uint32_t *rb = npx ? malloc(npx * sizeof *rb) : NULL;
+    if (rb && swat3_renderer_readback(a->ren, rb, npx) == 0 &&
+        swat3_write_png(full_path, rb, (unsigned)a->st.window_w,
+                        (unsigned)a->st.window_h) == 0) {
+      swat3_log(SWAT3_LOG_INFO, "screenshot", "wrote %s", full_path);
+    }
+    free(rb);
+  }
   const uint64_t drew_at = start ? SDL_GetPerformanceCounter() : 0;
   const int presented = drew && swat3_renderer_present(a->ren) == 0;
   if (start) {

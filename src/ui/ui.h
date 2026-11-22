@@ -12,6 +12,7 @@
 #include "sim/sim.h"
 #include "sim/tactical_hud.h"
 #include "ui/career.h"
+#include "ui/console.h"
 #include "vfs/mods.h"
 
 const char *swat3_ui_component(void);
@@ -90,6 +91,7 @@ struct swat3_ui {
   uint8_t hud_match_mode;        /* 0=Co-op/SP, 1=Deathmatch, 2=Team DM */
   uint8_t hud_force_subordinate; /* Override to Officer role hints when local_slot == 0 */
   uint8_t weapon_tray_open;      /* Center tactical weapon/item tray overlay */
+  struct swat3_console console;  /* POD runtime console (+~) & -PRTSCN flag */
   int career_active;
   struct swat3_career career;
   enum swat3_ui_screen movie_return;
@@ -172,6 +174,9 @@ int swat3_ui_pointer_tap(struct swat3_ui *ui, struct swat3_sim *sim,
  * into the deterministic lockstep input stream (never mutates sim directly!). */
 uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
                           struct swat3_settings *settings, int scancode);
+int swat3_ui_key_up(struct swat3_ui *ui, const struct swat3_settings *settings,
+                    int scancode);
+int swat3_ui_consume_screenshot(struct swat3_ui *ui, char *out_name, size_t cap);
 
 int swat3_ui_accepts_text(const struct swat3_ui *ui);
 /* Handle layout-resolved SDL text for officer names, direct join and host ports.

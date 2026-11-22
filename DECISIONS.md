@@ -14,6 +14,7 @@
 | D-010 | 2026-11-17 | Renderer: GLES2/3 first-class (Panfrost/Mali), software rasterizer fallback first-class behind one scene API; internal resolution 640x480/800x600-class with family scaling settings. | family rule + VIM1S |
 | D-011 | 2026-11-17 | Spatial Awareness parity is defined by **measured behavioral envelopes** (SA-PROBES), not by extracted internal constants. | RE reality: constants may be unextractable; behavior parity is what matters |
 | D-012 | 2026-11-17 | Planning pass done by GLM (off-peak) after astra planning runs were cancelled in-session; structure kept identical to the planned astra outline. | owner 2026-11-17: "mach solang glm in off peak zeit ist" |
+| D-013 | 2026-11-22 | **PAR-D26 console/editor scope:** public `+~` (`showconsole`) and release-edge `-PRTSCN` (`screenshot`) runtime console commands are supported without mutating deterministic `swat3_sim` state (D-009); unreferenced `EPrompt` `edit_*.con` GUI editor prompts and `debug.con` cheats remain out of scope under D-006 pending PAR-OWN. | PAR-D26 audit (`docs/formats/shell-con.md`) |
 
 ## Speech asset generation for the original campaign
 

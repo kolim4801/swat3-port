@@ -51,3 +51,30 @@ prompts respectively. The three prompts have zero mappings.
   `TAB` in `SWAT3_UI_OPTIONS` toggles between Display/Controls and
   Audio/Gameplay; `TAB` in `SWAT3_UI_KEY_BINDINGS` filters by Move / Weapons /
   Misc categories, and `F10` applies retail `Pcontrol.con` key defaults.
+
+## Console, Debug, and Prompt Editor Trace (`PAR-D26`)
+
+- **Inbound reference trace across all 86 `.con` members and `MENU.DAT`:**
+  - `Console.con` executes `run pcontrol.con` (`81` `mapkey`s), establishing
+    both public runtime console bindings: `+~` (`showconsole`) and release-edge
+    `-PRTSCN` (`screenshot`).
+  - `debug.con` defines `8` `mapkey`s and `0` controls, with **0** inbound
+    `run` or `MENU.DAT` references in the retail asset graph.
+  - All twelve `edit_*.con` prompt definitions (`edit_button_props` `19`,
+    `edit_confexit` `5`, `edit_container_props` `7`, `edit_edittext_props` `7`,
+    `edit_newctrl` `11`, `edit_progress_props` `9`,
+    `edit_pulldownmenu_props` `11`, `edit_semaphorebutton_props` `9`,
+    `edit_sprite_props` `14`, `edit_text_props` `15`,
+    `edit_textbutton_props` `9`, `edit_togglebutton_props` `7`) use `EPrompt`
+    with `0` `mapkey`s and **0** inbound retail references.
+- **Public runtime handling (`src/ui/console.{h,c}`, `src/ui/ui.{h,c}`, `src/main.c`):**
+  - `+~` (`SDL_SCANCODE_GRAVE`, except during key-capture) toggles the POD
+    runtime console overlay (`help`, `clear`, `status`, `screenshot`,
+    `showconsole`, `mapkey`, and read-only `run <script.con>`).
+  - `-PRTSCN` (`SDL_SCANCODE_PRINTSCREEN`) queues a lossless PNG frame dump
+    strictly on key release (`swat3_ui_key_up`), saved via `swat3_write_png`.
+- **Editor & debug scope (`D-006` / `D-009` / `PAR-OWN`):**
+  - Developer `EPrompt` GUI property editing (`edit_*.con`) and state-mutating
+    debug cheats (`debug.con`) remain out of scope / non-mutating so gameplay
+    stays aligned with `D-006` and deterministic replay digests (`D-009`) stay
+    invariant.

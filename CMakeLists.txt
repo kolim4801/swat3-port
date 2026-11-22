@@ -79,7 +79,7 @@ target_link_libraries(swat3_audio PUBLIC swat3_sim swat3_sa swat3_vfs swat3_core
 target_link_libraries(swat3_sim PUBLIC swat3_sa swat3_ai swat3_fmt swat3_vfs swat3_input swat3_core m)
 target_sources(swat3_sim PRIVATE src/sim/campaign.c src/sim/objectives.c src/sim/text.c src/sim/movescript.c src/sim/weapons.c src/sim/ballistics.c src/sim/items.c src/sim/roster.c src/sim/swat4_equip.c src/sim/tactical_hud.c)
 target_link_libraries(swat3_ai PUBLIC swat3_sa swat3_fmt m)
-target_sources(swat3_ui PRIVATE src/ui/career.c)
+target_sources(swat3_ui PRIVATE src/ui/career.c src/ui/console.c)
 target_link_libraries(swat3_ui PUBLIC swat3_sim swat3_net swat3_render swat3_core m)
 target_link_libraries(swat3_ui PRIVATE PkgConfig::SDL2)
 target_link_libraries(swat3_net PUBLIC swat3_input swat3_core)

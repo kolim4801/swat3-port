@@ -335,3 +335,13 @@ set_tests_properties(tactical_hud PROPERTIES
 add_test(NAME tactical_hud_owner COMMAND test_tactical_hud --owner)
 set_tests_properties(tactical_hud_owner PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
   ENVIRONMENT "SDL_AUDIODRIVER=dummy;SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp;HOME=${CMAKE_BINARY_DIR}/test-tmp")
+
+add_executable(test_con_trace test_con_trace.c)
+target_include_directories(test_con_trace PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_con_trace PRIVATE swat3_ui swat3_audio PkgConfig::SDL2 m)
+add_test(NAME con_trace COMMAND test_con_trace)
+set_tests_properties(con_trace PROPERTIES
+  ENVIRONMENT "SDL_AUDIODRIVER=dummy;TMPDIR=${CMAKE_BINARY_DIR}/test-tmp;HOME=${CMAKE_BINARY_DIR}/test-tmp")
+add_test(NAME con_trace_owner COMMAND test_con_trace --owner)
+set_tests_properties(con_trace_owner PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+  ENVIRONMENT "SDL_AUDIODRIVER=dummy;SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp;HOME=${CMAKE_BINARY_DIR}/test-tmp")
