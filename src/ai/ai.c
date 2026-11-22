@@ -550,7 +550,8 @@ void swat3_ai_step(struct swat3_sim *sim)
       struct swat3_vec3 o_eye_d = { off->pos.x, off->pos.y + 58.f, off->pos.z };
       for (size_t di = 0; di < sim->ndoors; di++) {
         struct swat3_door *d_door = &sim->doors[di];
-        if (d_door->locked || swat3_door_is_trigger_only(d_door)) {
+        if (d_door->locked || (d_door->door_flags & SWAT3_DOOR_WEDGED) ||
+            swat3_door_is_trigger_only(d_door)) {
           d_door->bang_pending = 0;
           continue;
         }

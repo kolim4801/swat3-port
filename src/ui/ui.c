@@ -3115,15 +3115,22 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
            local.kit.reserve_ammo[local.kit.ammo_slot][w], local.kit.flashbangs, local.health);
     swat3_canvas_draw_text(c, ax + 6 * sc, by + 18 * sc, sc, 0xe2eef8ffu, hdr);
 
-    if (c->h >= 240 && local.kit.active_util < SWAT3_UTIL_COUNT) {
+    if (c->h >= 240 && local.kit.active_util < SWAT3_EXT_UTIL_TOTAL) {
       int uy = by - 15 * sc;
       swat3_canvas_fill_rect(c, ax, uy, aw, 13 * sc, 0x081322c0u);
       swat3_canvas_stroke_rect(c, ax, uy, aw, 13 * sc, 0x2d5378ffu);
-      snprintf(hdr, sizeof hdr, "UTIL: %s x%u%s",
-               ui_util_label(sim, (enum swat3_util_id)local.kit.active_util),
-               (unsigned)local.kit.util_counts[local.kit.active_util],
-               (local.kit.active_util == SWAT3_UTIL_OPTIWAND && local.kit.optiwand_active)
-               ? " [ON]" : "");
+      if (local.kit.active_util == SWAT3_EXT_UTIL_STINGER) {
+        snprintf(hdr, sizeof hdr, "UTIL: Stinger x%u", (unsigned)local.kit.stingers);
+      } else if (local.kit.active_util == SWAT3_EXT_UTIL_WEDGE) {
+        snprintf(hdr, sizeof hdr, "UTIL: Door Wedge x%u",
+                 (unsigned)(local.kit.wedges & 0x7fu));
+      } else {
+        snprintf(hdr, sizeof hdr, "UTIL: %s x%u%s",
+                 ui_util_label(sim, (enum swat3_util_id)local.kit.active_util),
+                 (unsigned)local.kit.util_counts[local.kit.active_util],
+                 (local.kit.active_util == SWAT3_UTIL_OPTIWAND && local.kit.optiwand_active)
+                 ? " [ON]" : "");
+      }
       swat3_canvas_draw_text(c, ax + 6 * sc, uy + 3 * sc, sc, 0x9ec5e8ffu, hdr);
     }
   }

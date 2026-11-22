@@ -32,17 +32,89 @@ static swat3_weapon_id find_key(const struct swat3_weapon_catalog *catalog, cons
   return SWAT3_NO_WEAPON;
 }
 
+static swat3_weapon_id find_alias(const struct swat3_weapon_catalog *catalog, const char *key)
+{
+  if (same_key(key, "m4a1") || same_key(key, "M4A1MG") || same_key(key, "M4MG"))
+    return find_key(catalog, "m4");
+  if (same_key(key, "mp5sd") || same_key(key, "SilencedMP5SMG") ||
+      same_key(key, "BadguySilencedMP5SMG"))
+    return find_key(catalog, "mp5s");
+  if (same_key(key, "MP5SMG") || same_key(key, "BadguyMP5SMG"))
+    return find_key(catalog, "mp5");
+  if (same_key(key, "ColtM1911HG") || same_key(key, "BadguyColtM1911HG") ||
+      same_key(key, "VIPColtM1911HG") || same_key(key, "PythonRevolverHG") ||
+      same_key(key, "PythonRevolverHG_LowAmmo") || same_key(key, "USP40HG") ||
+      same_key(key, "DesertEagleHG"))
+    return find_key(catalog, "1911");
+  if (same_key(key, "Glock9mmHG") || same_key(key, "BerettaM9HG") ||
+      same_key(key, "BerettaM9HG_LowAmmo")) {
+    swat3_weapon_id id = find_key(catalog, "glock_hip");
+    return id != SWAT3_NO_WEAPON ? id : find_key(catalog, "1911");
+  }
+  if (same_key(key, "winchester70") || same_key(key, "SniperRifle"))
+    return find_key(catalog, "win70");
+  if (same_key(key, "steyr_aug"))
+    return find_key(catalog, "aug");
+  if (same_key(key, "1187_shotgun"))
+    return find_key(catalog, "1187");
+  if (same_key(key, "M4Super90SG") || same_key(key, "BadguyM4Super90SG") ||
+      same_key(key, "NovaPumpSG") || same_key(key, "M1Super90SG") ||
+      same_key(key, "Pump1SG") || same_key(key, "Pump2RifleGripSG") ||
+      same_key(key, "SawedOffSG"))
+    return find_key(catalog, "benelli");
+  if (same_key(key, "AK47MG") || same_key(key, "AK74MG") || same_key(key, "AK74suMG"))
+    return find_key(catalog, "ak47");
+  if (same_key(key, "UZISMG") || same_key(key, "TEC9SMG") || same_key(key, "IngramHG"))
+    return find_key(catalog, "uzi");
+  if (same_key(key, "ScorpionHG"))
+    return find_key(catalog, "scorpion");
+  if (same_key(key, "G36kMG") || same_key(key, "BadGuyG36kMG"))
+    return find_key(catalog, "g36_r3");
+  if (same_key(key, "UMP45SMG") || same_key(key, "BadguyUMP45SMG"))
+    return find_key(catalog, "ump45");
+  if (same_key(key, "ColtAccurizedRifle"))
+    return find_key(catalog, "ar15");
+  return SWAT3_NO_WEAPON;
+}
+
 swat3_weapon_id swat3_weapon_find(const struct swat3_weapon_catalog *catalog, const char *key)
 {
-  if (!catalog || !key)
+  if (!catalog || !key || !*key)
     return SWAT3_NO_WEAPON;
   swat3_weapon_id id = find_key(catalog, key);
   if (id != SWAT3_NO_WEAPON) return id;
-  if (same_key(key, "m4a1")) return find_key(catalog, "m4");
-  if (same_key(key, "mp5sd")) return find_key(catalog, "mp5s");
-  if (same_key(key, "winchester70")) return find_key(catalog, "win70");
-  if (same_key(key, "steyr_aug")) return find_key(catalog, "aug");
-  if (same_key(key, "1187_shotgun")) return find_key(catalog, "1187");
+  id = find_alias(catalog, key);
+  if (id != SWAT3_NO_WEAPON) return id;
+
+  /* Strip optional Unreal `class'SwatEquipment.M4A1MG'` wrapper or package prefix. */
+  const char *s = key;
+  size_t slen = strlen(s);
+  if (slen >= 2u && s[0] == '"' && s[slen - 1u] == '"') {
+    s++;
+    slen -= 2u;
+  }
+  const char *q1 = memchr(s, '\'', slen);
+  if (q1) {
+    const char *q2 = memchr(q1 + 1, '\'', (size_t)((s + slen) - (q1 + 1)));
+    s = q1 + 1;
+    slen = q2 ? (size_t)(q2 - s) : (size_t)((s + slen) - s);
+  }
+  const char *dot = NULL;
+  for (size_t i = 0; i < slen; i++) {
+    if (s[i] == '.') dot = s + i;
+  }
+  if (dot && dot + 1 < s + slen) {
+    slen = (size_t)((s + slen) - (dot + 1));
+    s = dot + 1;
+  }
+  if (slen > 0 && slen < 64) {
+    char clean[64];
+    memcpy(clean, s, slen);
+    clean[slen] = '\0';
+    id = find_key(catalog, clean);
+    if (id != SWAT3_NO_WEAPON) return id;
+    return find_alias(catalog, clean);
+  }
   return SWAT3_NO_WEAPON;
 }
 
@@ -460,4 +532,20 @@ int swat3_weapons_load_with_text(struct swat3_weapon_catalog *catalog, struct sw
 int swat3_weapons_load(struct swat3_weapon_catalog *catalog, struct swat3_vfs *vfs)
 {
   return swat3_weapons_load_with_text(catalog, vfs, NULL);
+}
+
+int swat3_weapons_add_custom(struct swat3_weapon_catalog *catalog,
+                             const struct swat3_weapon *gun)
+{
+  if (!catalog || !gun || !gun->key[0])
+    return -1;
+  swat3_weapon_id id = find_key(catalog, gun->key);
+  if (id == SWAT3_NO_WEAPON) {
+    if (catalog->count >= SWAT3_MAX_WEAPONS)
+      return -1;
+    id = (swat3_weapon_id)catalog->count++;
+  }
+  catalog->defs[id] = *gun;
+  catalog->signature = catalog_signature(catalog);
+  return 0;
 }

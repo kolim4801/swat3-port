@@ -459,6 +459,78 @@ void swat3_items_spawn_gas(struct swat3_sim *sim, struct swat3_vec3 pos)
                               (struct swat3_vec3){0.f, 1.f, 0.f});
 }
 
+void swat3_items_spawn_pepper_cloud(struct swat3_sim *sim, struct swat3_vec3 pos)
+{
+  if (!sim) return;
+  size_t slot = SWAT3_MAX_GAS_CLOUDS;
+  uint16_t min_ticks = 0xffffu;
+  for (size_t i = 0; i < SWAT3_MAX_GAS_CLOUDS; i++) {
+    if (!sim->gas_clouds[i].active) {
+      slot = i;
+      break;
+    }
+    if (sim->gas_clouds[i].ticks_left < min_ticks) {
+      min_ticks = sim->gas_clouds[i].ticks_left;
+      slot = i;
+    }
+  }
+  if (slot >= SWAT3_MAX_GAS_CLOUDS) slot = 0;
+  struct swat3_gas_cloud *gc = &sim->gas_clouds[slot];
+  memset(gc, 0, sizeof *gc);
+  gc->active = 1;
+  gc->pad0[0] = 1u; /* OC Pepper-ball localized cloud */
+  gc->pos = pos;
+  gc->radius = 110.0f;
+  gc->ticks_left = 120;
+  if (sim->ngas_clouds <= slot) sim->ngas_clouds = slot + 1;
+}
+
+void swat3_items_detonate_stinger(struct swat3_sim *sim, struct swat3_vec3 pos)
+{
+  if (!sim) return;
+  const float range = 437.5f; /* 800 UU * (70/128) in./UU */
+  const float r2 = range * range;
+  struct swat3_vec3 s_src = { pos.x, pos.y + 12.f, pos.z };
+  swat3_ai_notify_event(sim, SWAT3_SA_FLASHBANG, pos);
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    struct swat3_npc *n = &sim->npcs[i];
+    if (!n->active || n->state == SWAT3_NPC_INCAPACITATED || n->state == SWAT3_NPC_CUFFED)
+      continue;
+    if (n->role == SWAT3_ROLE_OFFICER)
+      continue;
+    struct swat3_vec3 ntgt = { n->pos.x, n->pos.y + 44.f, n->pos.z };
+    float dx = ntgt.x - pos.x, dy = ntgt.y - s_src.y, dz = ntgt.z - pos.z;
+    if (fabsf(n->pos.y - pos.y) <= 96.f &&
+        dx * dx + dy * dy + dz * dz <= r2 &&
+        items_has_los(sim, s_src, ntgt, -1)) {
+      if (n->health > 5)
+        n->health -= 5;
+      else if (n->health > 1)
+        n->health = 1;
+      n->stun_sec = fmaxf(n->stun_sec, 6.0f);
+      n->morale -= 0.45f;
+      if (n->morale < 0.f) n->morale = 0.f;
+      if (n->morale < 0.40f) {
+        n->state = SWAT3_NPC_SURRENDERING;
+        swat3_sim_drop_npc_weapons(sim, n);
+      }
+    }
+  }
+  if (sim->player.health > 1 && fabsf(sim->player.pos.y - pos.y) <= 96.f) {
+    struct swat3_vec3 p_eye = {
+      sim->player.pos.x,
+      sim->player.pos.y + (sim->player.crouched ? 38.f : 58.f),
+      sim->player.pos.z
+    };
+    float px = p_eye.x - pos.x, py = p_eye.y - s_src.y, pz = p_eye.z - pos.z;
+    float pd2 = px * px + py * py + pz * pz;
+    if (pd2 <= r2 && items_has_los(sim, s_src, p_eye, -1)) {
+      float frac = 1.0f - sqrtf(pd2) / range;
+      sim->flash_blind = fmaxf(sim->flash_blind, 0.20f + 0.35f * frac);
+    }
+  }
+}
+
 static void drop_chemlite(struct swat3_sim *sim, struct swat3_vec3 pos)
 {
   size_t slot = sim->nchemlites < SWAT3_MAX_CHEMLITES
@@ -520,7 +592,8 @@ static int find_nearest_door(const struct swat3_sim *sim, struct swat3_vec3 pos,
     const struct swat3_door *d = &sim->doors[i];
     if (swat3_door_is_trigger_only(d) || (d->door_flags & SWAT3_DOOR_SLIDING))
       continue;
-    if (require_locked && !d->locked) continue;
+    if (require_locked && !d->locked && !(d->door_flags & SWAT3_DOOR_WEDGED))
+      continue;
     if (require_closed && fabsf(d->open_deg) >= 25.f) continue;
     struct swat3_vec3 m = swat3_door_midpoint(sim, d);
     if (fabsf(m.y - pos.y) > 72.f) continue;
@@ -620,6 +693,7 @@ static void detonate_c2_door(struct swat3_sim *sim, int door_idx)
   struct swat3_vec3 b_src = { m.x, m.y + 36.f, m.z };
   d->c2_planted = 0;
   d->locked = 0;
+  d->door_flags &= (uint8_t)~SWAT3_DOOR_WEDGED;
   d->breached = 1;
   d->target_deg = d->max_deg;
   swat3_ai_notify_event(sim, SWAT3_SA_BREACH_C2, m);
@@ -679,7 +753,7 @@ static uint16_t clamp_ticks_u16(double raw_ticks, uint16_t min_ticks,
   return (uint16_t)lround(raw_ticks);
 }
 
-static int spawn_thrown_item(struct swat3_sim *sim, enum swat3_util_id kind,
+static int spawn_thrown_item(struct swat3_sim *sim, int kind,
                              int owner_slot, struct swat3_vec3 eye,
                              float yaw_rad, float pitch_rad)
 {
@@ -772,6 +846,33 @@ int swat3_items_optiwand_camera(const struct swat3_sim *sim, int slot,
   return 1;
 }
 
+int swat3_items_deploy_wedge(struct swat3_sim *sim, int owner_slot)
+{
+  if (!sim)
+    return -1;
+  struct swat3_kit *kit = NULL;
+  struct swat3_vec3 pos = {0}, eye = {0};
+  if (!resolve_actor(sim, owner_slot, &kit, NULL, &pos, NULL, NULL, &eye) || !kit)
+    return -1;
+  if ((kit->wedges & 0x7fu) == 0u)
+    return -1;
+  int di = find_nearest_door(sim, pos, eye, 96.f, 0, 1);
+  if (di < 0 || (size_t)di >= sim->ndoors)
+    return -1;
+  struct swat3_door *d = &sim->doors[di];
+  if (d->door_flags & SWAT3_DOOR_WEDGED)
+    return -1;
+  d->door_flags |= SWAT3_DOOR_WEDGED;
+  d->target_deg = 0.0f;
+  uint8_t cnt = (uint8_t)(kit->wedges & 0x7fu);
+  if (cnt > 0u)
+    cnt--;
+  kit->wedges = (uint8_t)((kit->wedges & 0x80u) | cnt);
+  if (owner_slot == 0)
+    swat3_sim_push_radio(sim, "10-David: Door wedged.");
+  return 0;
+}
+
 static float c2_place_dist(const struct swat3_sim *sim)
 {
   float d = sim ? sim->ballistics.cfg.max_door_breach_dist : 120.f;
@@ -832,7 +933,8 @@ void swat3_items_step_actor(struct swat3_sim *sim, int owner_slot,
             fabsf(m.y - pos.y) > 84.f ||
             fabsf(cd->open_deg) >= 25.f ||
             (kit->channel_kind == SWAT3_CHAN_SEMTEX && (cd->spawnflags & 4u) != 0u) ||
-            (kit->channel_kind == SWAT3_CHAN_TOOLKIT_DOOR && !cd->locked) ||
+            (kit->channel_kind == SWAT3_CHAN_TOOLKIT_DOOR &&
+             !cd->locked && !(cd->door_flags & SWAT3_DOOR_WEDGED)) ||
             !items_has_los(sim, eye, (struct swat3_vec3){ m.x, m.y + 40.f, m.z },
                            kit->channel_target))
           in_range = 0;
@@ -881,8 +983,16 @@ void swat3_items_step_actor(struct swat3_sim *sim, int owner_slot,
           }
         } else if (ckind == SWAT3_CHAN_TOOLKIT_DOOR && tgt >= 0 && (size_t)tgt < sim->ndoors &&
                    !swat3_door_is_trigger_only(&sim->doors[tgt])) {
+          int was_wedged = (sim->doors[tgt].door_flags & SWAT3_DOOR_WEDGED) != 0u;
           sim->doors[tgt].locked = 0;
-          if (owner_slot == 0) swat3_sim_push_radio(sim, "10-David: Door unlocked quietly.");
+          sim->doors[tgt].door_flags &= (uint8_t)~SWAT3_DOOR_WEDGED;
+          if (was_wedged && (kit->wedges & 0x7fu) < 16u)
+            kit->wedges++;
+          if (owner_slot == 0) {
+            swat3_sim_push_radio(sim, was_wedged
+                                      ? "10-David: Door wedge removed."
+                                      : "10-David: Door unlocked quietly.");
+          }
         } else if (ckind == SWAT3_CHAN_TOOLKIT_DEVICE && tgt >= 0 && tgt < 64) {
           uint32_t ent_idx = 0;
           if (!(sim->disarmed_devices & (1ULL << (unsigned)tgt)) &&
@@ -903,22 +1013,25 @@ void swat3_items_step_actor(struct swat3_sim *sim, int owner_slot,
   }
 
   /* Select specific utility via bits 29..31 value edge */
+  uint8_t max_utils = ((sim->swat4.flags & SWAT4_SIM_ACTIVE) ||
+                       kit->stingers > 0u || (kit->wedges & 0x7fu) > 0u)
+                    ? (uint8_t)SWAT3_EXT_UTIL_TOTAL
+                    : (uint8_t)SWAT3_UTIL_COUNT;
   int cur_sel = SWAT3_ACT_EXT_UTIL_DECODE(actions);
   int old_sel = SWAT3_ACT_EXT_UTIL_DECODE(prev_actions);
-  if (cur_sel >= 0 && cur_sel < SWAT3_UTIL_COUNT && cur_sel != old_sel) {
+  if (cur_sel >= 0 && cur_sel < (int)max_utils && cur_sel != old_sel) {
     kit->active_util = (uint8_t)cur_sel;
     kit->optiwand_active = 0;
   }
   if (pressed & SWAT3_ACT_EXT_UTIL_NEXT) {
-    kit->active_util = (uint8_t)((kit->active_util + 1u) % SWAT3_UTIL_COUNT);
+    kit->active_util = (uint8_t)((kit->active_util + 1u) % max_utils);
     kit->optiwand_active = 0;
   }
 
   if (cancel_action || !(pressed & SWAT3_ACT_EXT_UTIL_USE))
     return;
 
-  enum swat3_util_id u = (enum swat3_util_id)(kit->active_util < SWAT3_UTIL_COUNT
-                                              ? kit->active_util : 0);
+  unsigned u = (kit->active_util < max_utils) ? (unsigned)kit->active_util : 0u;
   switch (u) {
   case SWAT3_UTIL_FLASHBANG:
     if (kit->util_counts[SWAT3_UTIL_FLASHBANG] > 0 &&
@@ -1015,6 +1128,16 @@ void swat3_items_step_actor(struct swat3_sim *sim, int owner_slot,
     break;
   case SWAT3_UTIL_OPTIWAND:
     kit->optiwand_active = !kit->optiwand_active;
+    break;
+  case SWAT3_EXT_UTIL_STINGER:
+    if (kit->stingers > 0 &&
+        spawn_thrown_item(sim, SWAT3_EXT_UTIL_STINGER, owner_slot, eye, yaw, pitch) == 0) {
+      kit->stingers--;
+      if (owner_slot == 0) swat3_sim_push_radio(sim, "10-David: Deploying Stinger!");
+    }
+    break;
+  case SWAT3_EXT_UTIL_WEDGE:
+    (void)swat3_items_deploy_wedge(sim, owner_slot);
     break;
   default:
     break;
@@ -1232,9 +1355,10 @@ void swat3_items_step_world(struct swat3_sim *sim)
     if (ti->fuse_ticks > 0) ti->fuse_ticks--;
     if (ti->fuse_ticks == 0) {
       struct swat3_vec3 bpos = ti->pos;
-      enum swat3_util_id k = (enum swat3_util_id)ti->kind;
+      unsigned k = (unsigned)ti->kind;
       ti->active = 0;
       if (k == SWAT3_UTIL_CSGAS) swat3_items_spawn_gas(sim, bpos);
+      else if (k == SWAT3_EXT_UTIL_STINGER) swat3_items_detonate_stinger(sim, bpos);
       else swat3_items_detonate_flashbang(sim, bpos);
     }
   }
@@ -1261,9 +1385,9 @@ void swat3_items_step_world(struct swat3_sim *sim)
       float dx = n->pos.x - gc->pos.x, dz = n->pos.z - gc->pos.z;
       if (dx * dx + dz * dz <= r2 && fabsf(n->pos.y - gc->pos.y) <= 84.f &&
           items_has_los(sim, g_src, ntgt, -1)) {
-        n->inj.gas_ticks = 45;
-        n->stun_sec = fmaxf(n->stun_sec, 1.5f);
-        n->morale -= 0.025f;
+        n->inj.gas_ticks = (gc->pad0[0] == 1u) ? 90 : 45;
+        n->stun_sec = fmaxf(n->stun_sec, (gc->pad0[0] == 1u) ? 2.5f : 1.5f);
+        n->morale -= (gc->pad0[0] == 1u) ? 0.06f : 0.025f;
         if (n->morale < 0.f) n->morale = 0.f;
         if (n->morale < 0.35f && n->state != SWAT3_NPC_SURRENDERING) {
           n->state = SWAT3_NPC_SURRENDERING;

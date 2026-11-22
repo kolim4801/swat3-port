@@ -43,6 +43,9 @@ struct swat3_text_catalog;
 int swat3_weapons_load(struct swat3_weapon_catalog *catalog, struct swat3_vfs *vfs);
 int swat3_weapons_load_with_text(struct swat3_weapon_catalog *catalog, struct swat3_vfs *vfs,
                                  const struct swat3_text_catalog *text);
+/* Upsert an expansion/custom weapon definition and refresh catalog->signature. */
+int swat3_weapons_add_custom(struct swat3_weapon_catalog *catalog,
+                             const struct swat3_weapon *gun);
 swat3_weapon_id swat3_weapon_find(const struct swat3_weapon_catalog *catalog, const char *key);
 swat3_weapon_id swat3_weapon_next(const struct swat3_weapon_catalog *catalog,
                                    swat3_weapon_id current, int sidearm);

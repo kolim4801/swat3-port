@@ -14,7 +14,7 @@ struct swat3_sim;
 struct swat3_vfs;
 struct swat3_weapon;
 
-#define SWAT3_MAX_AMMO_TYPES  48
+#define SWAT3_MAX_AMMO_TYPES  96
 #define SWAT3_BODY_ZONE_COUNT 21
 #define SWAT3_MAT_COUNT       12
 #define SWAT3_MAX_ARMOR_TYPES 32
@@ -178,6 +178,9 @@ void swat3_ballistics_commit_mission_armors(struct swat3_ballistics_catalog *cat
                                             uint64_t overlay_sig);
 int swat3_ballistics_find_ammo(const struct swat3_ballistics_catalog *cat, const char *key);
 int swat3_ballistics_find_armor(const struct swat3_ballistics_catalog *cat, const char *key);
+/* Upsert a custom or expansion ammo definition and refresh cat->signature. */
+int swat3_ballistics_add_ammo(struct swat3_ballistics_catalog *cat,
+                              const struct swat3_ammo_def *def);
 
 enum swat3_mat_class swat3_ballistics_classify_texture(const char *tex_name,
                                                        float *out_default_thickness);

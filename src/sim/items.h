@@ -25,6 +25,12 @@ enum swat3_util_id {
   SWAT3_UTIL_COUNT     = 7
 };
 
+/* Extended SWAT 4 tactical utility slots packed into kit.stingers / kit.wedges
+ * without expanding util_counts[7] inside swat3_sim_snapshot. */
+#define SWAT3_EXT_UTIL_STINGER 7
+#define SWAT3_EXT_UTIL_WEDGE   8
+#define SWAT3_EXT_UTIL_TOTAL   9
+
 enum swat3_chan_kind {
   SWAT3_CHAN_NONE = 0,
   SWAT3_CHAN_SEMTEX = 1,
@@ -99,7 +105,10 @@ const char *swat3_items_util_display_name(const struct swat3_item_catalog *cat,
                                           enum swat3_util_id id);
 
 void swat3_items_detonate_flashbang(struct swat3_sim *sim, struct swat3_vec3 pos);
+void swat3_items_detonate_stinger(struct swat3_sim *sim, struct swat3_vec3 pos);
 void swat3_items_spawn_gas(struct swat3_sim *sim, struct swat3_vec3 pos);
+void swat3_items_spawn_pepper_cloud(struct swat3_sim *sim, struct swat3_vec3 pos);
+int swat3_items_deploy_wedge(struct swat3_sim *sim, int owner_slot);
 
 /* Returns 1 when an active OptiWand mirror camera pose is resolved without
  * opening the door or modifying sim state (safe inside renderer). */

@@ -590,6 +590,22 @@ int swat3_ballistics_load(struct swat3_ballistics_catalog *cat, struct swat3_vfs
   return 0;
 }
 
+int swat3_ballistics_add_ammo(struct swat3_ballistics_catalog *cat,
+                              const struct swat3_ammo_def *def)
+{
+  if (!cat || !def || !def->key[0])
+    return -1;
+  int idx = swat3_ballistics_find_ammo(cat, def->key);
+  if (idx < 0) {
+    idx = alloc_ammo(cat, def->key);
+    if (idx < 0)
+      return -1;
+  }
+  cat->ammo[idx] = *def;
+  cat->signature = compute_ballistics_signature(cat);
+  return 0;
+}
+
 static uint64_t compute_armor_overlay_signature(const struct swat3_armor_def *armors,
                                                 size_t count)
 {
@@ -1017,17 +1033,33 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
   int ff_officer = 0;
   int is_ltl = ammo->less_lethal;
   if (is_ltl) {
+    int is_taser = b_icontains(ammo->key, "Taser") || b_icontains(ammo->key, "Stingray");
+    int is_pepper = b_icontains(ammo->key, "PepperSpray") || b_icontains(ammo->key, "CSBall");
+    int is_swat4_ltl = is_taser || is_pepper ||
+                       b_icontains(ammo->key, "LessLethal") ||
+                       b_icontains(ammo->key, "Beanbag") ||
+                       b_icontains(ammo->key, "TripleBaton");
     if (is_swat_shooter && shooter_npc_idx != target_npc_idx && can_charge &&
         (t->role == SWAT3_ROLE_OFFICER || t->state == SWAT3_NPC_CUFFED)) {
       if (roe_charged) roe_charged->npc_bits |= target_bit;
       sim->score.roe_penalties += 25;
+      if (sim->swat4.flags & SWAT4_SIM_ACTIVE) {
+        if ((sim->swat4.roe_unauth & 0x0fu) < 15u)
+          sim->swat4.roe_unauth++;
+      }
       if (t->role == SWAT3_ROLE_OFFICER)
         ff_officer = 1;
       else
         swat3_sim_push_radio(sim, "TOC: Cease fire! Unauthorized use of force!");
     }
-    t->stun_sec = fmaxf(t->stun_sec, 4.0f);
-    t->morale -= 0.55f;
+    float stun_d = is_taser ? 6.0f : is_pepper ? 5.0f : 4.0f;
+    float moral_d = is_taser ? 0.80f : is_pepper ? 0.65f : 0.55f;
+    t->stun_sec = fmaxf(t->stun_sec, stun_d);
+    t->morale -= moral_d;
+    if (is_pepper && t->inj.gas_ticks < 120)
+      t->inj.gas_ticks = 120;
+    if (b_icontains(ammo->key, "CSBall"))
+      swat3_items_spawn_pepper_cloud(sim, hit_pos);
     if (t->morale < 0.0f) t->morale = 0.0f;
     if (t->role != SWAT3_ROLE_OFFICER &&
         t->state != SWAT3_NPC_CUFFED &&
@@ -1035,15 +1067,32 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
       t->state = SWAT3_NPC_SURRENDERING;
       swat3_sim_drop_npc_weapons(sim, t);
     }
-    if (cell->health_pct > 0 && dmg > 0 && zone <= SWAT3_ZONE_NECK)
-      t->health -= dmg / 2;
+    if (cell->health_pct > 0 && dmg > 0 && (is_swat4_ltl || zone <= SWAT3_ZONE_NECK)) {
+      int sub = dmg / 2;
+      if (sub < 1) sub = 1;
+      if (is_swat4_ltl) {
+        if (t->health > sub + 1) t->health -= sub;
+        else if (t->health > 1) t->health = 1;
+      } else {
+        t->health -= dmg / 2;
+      }
+    }
   } else {
-    if (is_swat_shooter && shooter_npc_idx != target_npc_idx && can_charge &&
-        (swat3_role_is_noncombatant(t->role) || t->friendly ||
-         t->role == SWAT3_ROLE_OFFICER ||
-         t->state == SWAT3_NPC_SURRENDERING || t->state == SWAT3_NPC_CUFFED)) {
+    int bad_deadly = swat3_role_is_noncombatant(t->role) || t->friendly ||
+                     t->role == SWAT3_ROLE_OFFICER ||
+                     t->state == SWAT3_NPC_SURRENDERING || t->state == SWAT3_NPC_CUFFED;
+    if ((sim->swat4.flags & SWAT4_SIM_ACTIVE) && t->role == SWAT3_ROLE_SUSPECT && !t->friendly) {
+      if (!t->armed || (t->state != SWAT3_NPC_ENGAGING && t->fire_cooldown == 0))
+        bad_deadly = 1;
+    }
+    if (is_swat_shooter && shooter_npc_idx != target_npc_idx && can_charge && bad_deadly) {
       if (roe_charged) roe_charged->npc_bits |= target_bit;
       sim->score.roe_penalties += 25;
+      if (sim->swat4.flags & SWAT4_SIM_ACTIVE) {
+        uint8_t hi = (uint8_t)((sim->swat4.roe_unauth >> 4) & 0x0fu);
+        if (hi < 15u)
+          sim->swat4.roe_unauth = (uint8_t)((sim->swat4.roe_unauth & 0x0fu) | ((hi + 1u) << 4));
+      }
       if (t->role == SWAT3_ROLE_OFFICER)
         ff_officer = 1;
       else
@@ -1121,7 +1170,9 @@ static int is_launcher_ammo_key(const struct swat3_ammo_def *a)
       b_lo(k[3]) == 'r' && b_lo(k[4]) == 'o' && b_lo(k[5]) == 'w' && k[6] == '_')
     return 1;
   if (b_ieq(k, "m79") || b_icontains(k, "40cs") ||
-      b_icontains(k, "40flash") || b_icontains(k, "40mm"))
+      b_icontains(k, "40flash") || b_icontains(k, "40mm") ||
+      b_icontains(k, "HK69GL_Flashbang") || b_icontains(k, "HK69GL_CSGas") ||
+      b_icontains(k, "HK69GL_Stinger"))
     return 1;
   if (b_icontains(a->name_key, "40mm") ||
       b_icontains(a->name_key, "flashbang") ||
@@ -1587,17 +1638,22 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
 
   const char *raw_ammo = (gun && ammo_slot >= 0 && ammo_slot < 2)
                          ? gun->ammo[ammo_slot].type : "";
-  int is_launcher_cs = (raw_def && (b_ieq(raw_def->key, "_throw_40cs") || b_ieq(raw_def->key, "_throw_cs"))) ||
+  int is_launcher_stinger = (raw_def && b_icontains(raw_def->key, "HK69GL_Stinger")) ||
+                            b_icontains(raw_ammo, "HK69GL_Stinger");
+  int is_launcher_cs = (raw_def && (b_ieq(raw_def->key, "_throw_40cs") || b_ieq(raw_def->key, "_throw_cs") ||
+                                    b_icontains(raw_def->key, "HK69GL_CSGas"))) ||
                        b_ieq(raw_ammo, "_throw_40cs") || b_ieq(raw_ammo, "_throw_cs") ||
-                       b_icontains(raw_ammo, "40cs");
-  int is_launcher_fb = (raw_def && (b_ieq(raw_def->key, "_throw_40flash") || b_ieq(raw_def->key, "_throw_fb"))) ||
+                       b_icontains(raw_ammo, "40cs") || b_icontains(raw_ammo, "HK69GL_CSGas");
+  int is_launcher_fb = (raw_def && (b_ieq(raw_def->key, "_throw_40flash") || b_ieq(raw_def->key, "_throw_fb") ||
+                                    b_icontains(raw_def->key, "HK69GL_Flashbang"))) ||
                        b_ieq(raw_ammo, "_throw_40flash") || b_ieq(raw_ammo, "_throw_fb") ||
-                       b_icontains(raw_ammo, "40flash");
-  if (!is_launcher_cs && !is_launcher_fb && gun && b_icontains(gun->key, "m79")) {
+                       b_icontains(raw_ammo, "40flash") || b_icontains(raw_ammo, "HK69GL_Flashbang");
+  if (!is_launcher_cs && !is_launcher_fb && !is_launcher_stinger &&
+      gun && b_icontains(gun->key, "m79")) {
     is_launcher_cs = (ammo_slot == 1);
     is_launcher_fb = (ammo_slot != 1);
   }
-  if (!is_launcher_cs && !is_launcher_fb && raw_def && !raw_def->has_body &&
+  if (!is_launcher_cs && !is_launcher_fb && !is_launcher_stinger && raw_def && !raw_def->has_body &&
       gun && (b_icontains(gun->key, "m79") || b_icontains(raw_ammo, "40") ||
               b_icontains(raw_ammo, "_throw_")) &&
       (b_ieq(raw_def->key, "m79") || b_icontains(raw_def->name_key, "40mm") ||
@@ -1607,7 +1663,7 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
   }
 
   /* Launcher / grenade rounds detonate on first impact. */
-  if (is_launcher_cs || is_launcher_fb) {
+  if (is_launcher_cs || is_launcher_fb || is_launcher_stinger) {
     float cp = cosf(pitch_rad), sp = sinf(pitch_rad);
     struct swat3_vec3 dir = { cosf(yaw_rad) * cp, sp, sinf(yaw_rad) * cp };
     struct seg_hit hit = trace_segment(sim, shooter_npc_idx, eye, dir,
@@ -1619,7 +1675,9 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
     struct swat3_vec3 bpos = hit.kind != SEG_NONE
       ? (struct swat3_vec3){ hit.pos.x - dir.x * back, hit.pos.y - dir.y * back, hit.pos.z - dir.z * back }
       : (struct swat3_vec3){ eye.x + dir.x * 300.f, eye.y + dir.y * 300.f, eye.z + dir.z * 300.f };
-    if (is_launcher_cs)
+    if (is_launcher_stinger)
+      swat3_items_detonate_stinger(sim, bpos);
+    else if (is_launcher_cs)
       swat3_items_spawn_gas(sim, bpos);
     else
       swat3_items_detonate_flashbang(sim, bpos);
@@ -1634,8 +1692,15 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
 
   int npellets = ammo->buckshot ? 8 : 1;
   float pellet_scale = ammo->buckshot ? (1.0f / 8.0f) : 1.0f;
-  float max_dist = (gun && (gun->zoom >= 2.0f || b_icontains(gun->key, "win70")))
+  float max_dist = (gun && (gun->zoom >= 2.0f || b_icontains(gun->key, "win70") ||
+                            b_ieq(gun->key, "ColtAccurizedRifle")))
                  ? 3200.0f : 2400.0f;
+  if (gun && (b_ieq(gun->key, "Taser") || b_ieq(gun->key, "Stingray")))
+    max_dist = 200.0f;
+  else if (gun && b_ieq(gun->key, "PepperSpray"))
+    max_dist = 175.0f;
+  else if (gun && b_ieq(gun->key, "LessLethalSG"))
+    max_dist = 900.0f;
   int recorded_first = 0;
   struct roe_mask roe_charged = { 0ULL, 0 };
   int breach_door_idx = -1;
@@ -1768,6 +1833,7 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
     struct swat3_door *bd = &sim->doors[breach_door_idx];
     if (!bd->breached) {
       bd->locked = 0;
+      bd->door_flags &= (uint8_t)~SWAT3_DOOR_WEDGED;
       bd->breached = 1;
       bd->target_deg = bd->max_deg;
       swat3_ai_notify_event(sim, SWAT3_SA_DOOR, bd->hinge);

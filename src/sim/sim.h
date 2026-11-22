@@ -51,7 +51,8 @@ struct swat3_kit {
   uint8_t util_counts[SWAT3_UTIL_COUNT];
   uint8_t channel_kind;
   uint8_t optiwand_active;
-  uint8_t util_pad[2];
+  uint8_t stingers; /* SWAT 4 Stinger grenades (0..16) */
+  uint8_t wedges;   /* bits 0..6: Door Wedges (0..16), bit 7 (0x80): AmmoBandolier */
   int16_t channel_target;
   uint16_t channel_ticks;
 };
@@ -146,6 +147,34 @@ struct swat3_scenario_entry {
 #define SWAT3_DOOR_DELETED  4u
 #define SWAT3_DOOR_SCORED   8u
 #define SWAT3_DOOR_SLIDING  16u
+#define SWAT3_DOOR_WEDGED   32u
+
+enum swat4_difficulty {
+  SWAT4_DIFF_EASY   = 0,
+  SWAT4_DIFF_NORMAL = 1,
+  SWAT4_DIFF_HARD   = 2,
+  SWAT4_DIFF_ELITE  = 3
+};
+
+enum swat4_elem_team {
+  SWAT4_TEAM_GOLD = 0,
+  SWAT4_TEAM_RED  = 1,
+  SWAT4_TEAM_BLUE = 2
+};
+
+#define SWAT4_SIM_ACTIVE 0x04u
+
+/* 20-byte POD lockstep extension for SWAT 4 / Stetchkov teams, Zulu Go-Code,
+ * Sierra sniper overwatch, RoE force violations, and difficulty gate. */
+struct swat4_sim_state {
+  int16_t team_target_xz[2][2];
+  int16_t hold_target_xz[2];
+  uint8_t team_cmd[2];
+  uint8_t hold_cmd[3];
+  uint8_t sniper_state;
+  uint8_t roe_unauth;
+  uint8_t flags;
+};
 
 struct swat3_door {
   int submodel_idx;
@@ -307,6 +336,7 @@ struct swat3_sim_snapshot {
   uint8_t sub_hidden_bits[32];
   uint16_t scene_event_mask;
   uint16_t valor_earned;
+  struct swat4_sim_state swat4;
 };
 
 struct swat3_skin_gsm_entry {
@@ -346,6 +376,9 @@ struct swat3_tutorial_entry {
   char key[32];
   char text[512];
 };
+
+struct swat4_catalog;
+struct swat4_equip_catalog;
 
 struct swat3_sim {
   /* One-way presentation events: excluded from world snapshots and replay hashes.
@@ -490,6 +523,14 @@ struct swat3_sim {
   /* Read-only presentation assets, excluded from canonical replay state. */
   struct swat3_gsa character_anims[3][SWAT3_CHAR_ANIM_COUNT];
   float character_transitions[3][SWAT3_CHAR_ANIM_COUNT][SWAT3_CHAR_ANIM_COUNT];
+  /* Integrated SWAT 4: Gold Edition state, catalog & Sniper overwatch (excluded
+   * from SWAT 3 snapshot size except the 20-byte POD swat4 struct above). */
+  struct swat4_sim_state swat4;
+  struct swat4_catalog *swat4_cat;
+  struct swat4_equip_catalog *swat4_equip;
+  struct swat3_vec3 sniper_pos;
+  int32_t sniper_sighted_idx;
+  uint8_t swat4_owned_cats;
 };
 
 void swat3_sim_emit_sound(struct swat3_sim *sim, enum swat3_sa_event_kind kind,
