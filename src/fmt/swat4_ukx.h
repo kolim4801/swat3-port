@@ -20,13 +20,29 @@ enum swat4_ukx_pose_kind {
   SWAT4_UKX_POSE_STEALTH_WALK = 7
 };
 
+struct swat4_ukx_attach_coord {
+  int32_t bone_idx;
+  float orig[3];
+  float x[3];
+  float y[3];
+  float z[3];
+  uint8_t valid;
+};
+
 struct swat4_ukx_sockets {
   float head_wq[4];
   float head_wp[3];
+  float head_orig[3];
+  float head_x[3], head_y[3], head_z[3];
+  int has_head_coords;
   float grip_wq[4];
   float grip_wp[3];
+  float wpn_orig[3];
+  float wpn_x[3], wpn_y[3], wpn_z[3];
   int has_grip_q;
+  int has_wpn_coords;
   struct swat3_vec3 r_hand_gsm;
+  struct swat3_vec3 l_hand_gsm;
   int valid;
 };
 
@@ -39,9 +55,10 @@ enum swat4_ukx_move_dir {
 };
 
 struct swat4_ukx_mocap_params {
-  int role;              /* 0=Officer, 1=Suspect, 2=Civilian */
-  int state;             /* enum swat3_npc_state */
+  int role;              /* 0=Officer, 1=Suspect, 2=Hostage, 3=Civilian */
+  int state;             /* 0=Idle,1=Patrol,2=Alerted,3=Engaging,4=Surrender,5=Cuffed,6=Incap */
   int roe_dynamic;       /* 1=Dynamic, 0=Stealth */
+  int low_ready;         /* 1=calm LowReady posture, 0=sighted AimCenter */
   int crouched;          /* 0/1 */
   int moving;            /* 0/1 */
   int running;           /* 0/1 */
@@ -100,6 +117,9 @@ struct swat4_ukx_mesh {
   struct swat3_vec3 *points; /* raw UE2 bind-pose positions */
   size_t npoints;
   uint8_t is_viewmodel;
+  struct swat4_ukx_attach_coord sock_grip;    /* GripRhand */
+  struct swat4_ukx_attach_coord sock_grip_sg; /* GripRhandSG */
+  struct swat4_ukx_attach_coord sock_head;    /* HeadGear */
   struct swat3_gsm gsm;      /* static/bind-pose GSM ready for raster3d */
 };
 

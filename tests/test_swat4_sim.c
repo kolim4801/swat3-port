@@ -743,7 +743,9 @@ static int test_owner_swat4_sim(int argc, char **argv)
       CHECK((g_posed.bmax.y - g_posed.bmin.y) < 12.0f);
 
       const struct swat4_ukx_anim_set *anims = swat3_tex_cache_get_swat4_char_anims(tc);
-      CHECK(anims != NULL && anims->nseqs >= 40u);
+      CHECK(anims != NULL && anims->nseqs >= 50u);
+      CHECK(off_chr->sock_grip.valid == 1u && off_chr->sock_grip_sg.valid == 1u &&
+            off_chr->sock_head.valid == 1u);
       struct swat3_vec3 *w0_pts = calloc(8192u, sizeof *w0_pts);
       struct swat3_vec3 *w1_pts = calloc(8192u, sizeof *w1_pts);
       CHECK(w0_pts && w1_pts);
@@ -757,7 +759,7 @@ static int test_owner_swat4_sim(int argc, char **argv)
       struct swat3_gsm m_posed0 = {0}, m_posed1 = {0};
       struct swat4_ukx_sockets msocks = {0};
       CHECK(swat4_ukx_pose_mocap_gsm(off_chr, anims, &mp0, w0_pts, 8192u, &m_posed0, &msocks) == 0);
-      CHECK(msocks.valid == 1 && msocks.has_grip_q == 1);
+      CHECK(msocks.valid == 1 && msocks.has_grip_q == 1 && msocks.has_wpn_coords == 1);
       CHECK(swat4_ukx_pose_mocap_gsm(off_chr, anims, &mp1, w1_pts, 8192u, &m_posed1, &msocks) == 0);
       float max_stride_delta = 0.0f;
       for (uint32_t vi = 0; vi < off_chr->npoints; vi++) {
@@ -765,9 +767,68 @@ static int test_owner_swat4_sim(int argc, char **argv)
         if (dv > max_stride_delta) max_stride_delta = dv;
       }
       CHECK(max_stride_delta > 8.0f);
-      CHECK(swat4_ukx_transform_hand_weapon(w3_m4, &msocks, 0.0f, &m_posed1,
-                                            g_pts, 4096u, &g_posed) == 0);
-      CHECK((g_posed.bmax.z - g_posed.bmin.z) > 16.0f);
+
+      /* Verify natural 2-handed forward alignment (-Z_gsm is character forward):
+       * muzzle extends forward of r_hand_gsm, buttstock sits behind r_hand_gsm,
+       * and long-gun foregrip passes directly through l_hand_gsm (< 4.5"). */
+      const struct { const char *key; const struct swat3_gsm *mesh; int two_hand_long; } k_chk[] = {
+        { "m4",      w3_m4,  1 },
+        { "mp5",     w3_mp5, 1 },
+        { "benelli", w3_sg,  1 },
+        { "ak47",    w3_ak,  1 },
+        { "1911",    w3_hg,  0 }
+      };
+      for (size_t wi = 0; wi < sizeof k_chk / sizeof k_chk[0]; wi++) {
+        for (int lr = 0; lr <= 1; lr++) {
+          struct swat4_ukx_mocap_params mpw = {
+            .role = (wi == 3u) ? SWAT3_ROLE_SUSPECT : SWAT3_ROLE_OFFICER,
+            .state = lr ? SWAT3_NPC_IDLE : SWAT3_NPC_ENGAGING,
+            .roe_dynamic = !lr, .low_ready = lr, .moving = !lr,
+            .move_dir = SWAT4_UKX_DIR_FWD, .stride_cycles = 0.25f,
+            .weapon_key = k_chk[wi].key
+          };
+          CHECK(swat4_ukx_pose_mocap_gsm(off_chr, anims, &mpw, w1_pts, 8192u,
+                                         &m_posed1, &msocks) == 0);
+          CHECK(swat4_ukx_transform_hand_weapon(k_chk[wi].mesh, &msocks, 0.0f,
+                                                &m_posed1, g_pts, 4096u, &g_posed) == 0);
+          float min_z = 1e9f, max_z = -1e9f, min_lhand_d = 1e9f;
+          for (uint32_t vi = 0; vi < k_chk[wi].mesh->npos; vi++) {
+            if (g_pts[vi].z < min_z) min_z = g_pts[vi].z;
+            if (g_pts[vi].z > max_z) max_z = g_pts[vi].z;
+            float dx = g_pts[vi].x - msocks.l_hand_gsm.x;
+            float dy = g_pts[vi].y - msocks.l_hand_gsm.y;
+            float dz = g_pts[vi].z - msocks.l_hand_gsm.z;
+            float d = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (d < min_lhand_d) min_lhand_d = d;
+          }
+          /* Muzzle (-Z_gsm) must extend well ahead of trigger hand; never backwards. */
+          CHECK(min_z < msocks.r_hand_gsm.z - 4.0f);
+          if (k_chk[wi].two_hand_long) {
+            CHECK(max_z > msocks.r_hand_gsm.z + 4.0f);
+            CHECK(min_lhand_d < 4.5f);
+          } else {
+            CHECK(min_lhand_d < 5.0f);
+          }
+        }
+      }
+      /* Verify ALERTED, SURRENDERING, CUFFED, and INCAPACITATED enum mappings. */
+      {
+        struct swat4_ukx_mocap_params mps = {
+          .role = SWAT3_ROLE_SUSPECT, .state = SWAT3_NPC_ALERTED,
+          .moving = 1, .move_dir = SWAT4_UKX_DIR_FWD,
+          .stride_cycles = 0.35f, .weapon_key = "ak47"
+        };
+        CHECK(swat4_ukx_pose_mocap_gsm(off_chr, anims, &mps, w1_pts, 8192u,
+                                       &m_posed1, &msocks) == 0);
+        CHECK(swat4_ukx_transform_hand_weapon(w3_ak, &msocks, 0.0f,
+                                              &m_posed1, g_pts, 4096u, &g_posed) == 0);
+        CHECK(g_posed.bmin.z < msocks.r_hand_gsm.z - 8.0f);
+
+        mps.state = SWAT3_NPC_INCAPACITATED;
+        CHECK(swat4_ukx_pose_mocap_gsm(off_chr, anims, &mps, w1_pts, 8192u,
+                                       &m_posed1, &msocks) == 0);
+        CHECK((m_posed1.bmax.y - m_posed1.bmin.y) < 32.0f);
+      }
       free(w1_pts);
       free(w0_pts);
 

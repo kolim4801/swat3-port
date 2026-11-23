@@ -4187,6 +4187,7 @@ static int draw_s4_npc_ukx(struct swat3_canvas *c, const struct swat3_camera *ca
   struct swat3_gsm posed;
   struct swat4_ukx_sockets sockets;
   int posed_ok = 0;
+  int active_cuffing = 0;
 
   const struct swat4_ukx_anim_set *s4_anims = swat3_tex_cache_get_swat4_char_anims(tc);
   if (s4_anims) {
@@ -4205,11 +4206,35 @@ static int draw_s4_npc_ukx(struct swat3_canvas *c, const struct swat3_camera *ca
                    (tick - ui->anim[npc_idx].cuff_started) < 60u);
     if (cuffing && tick >= ui->anim[npc_idx].cuff_started)
       state_s = (float)(tick - ui->anim[npc_idx].cuff_started) / hz;
+    active_cuffing = cuffing;
+
+    int low_ready = 0;
+    if (n->role == SWAT3_ROLE_OFFICER) {
+      int tm = (elem_slot >= 3) ? 1 : 0;
+      uint8_t ord = sim->cmd_state.team_order[tm];
+      if (ord == SWAT3_ORDER_NONE)
+        ord = sim->cmd_state.elem_order;
+      const int combat_alert =
+          sim->roe_mode == SWAT3_ROE_DYNAMIC ||
+          n->state == SWAT3_NPC_ALERTED ||
+          n->state == SWAT3_NPC_ENGAGING ||
+          n->kit.muzzle_flash_ticks > 0 ||
+          n->fire_cooldown > 0 ||
+          fabsf(n->pitch_rad) > 0.05f ||
+          ord == SWAT3_ORDER_MOVE_CLEAR ||
+          (ord >= SWAT3_ORDER_OPEN_CLEAR && ord <= SWAT3_ORDER_COVER_HOLD);
+      if (!moving && !combat_alert)
+        low_ready = 1;
+    } else if (n->role == SWAT3_ROLE_SUSPECT) {
+      if (n->state == SWAT3_NPC_IDLE || n->state == SWAT3_NPC_PATROL)
+        low_ready = 1;
+    }
 
     struct swat4_ukx_mocap_params mp = {
       .role = (int)n->role,
       .state = (int)n->state,
       .roe_dynamic = (sim->roe_mode == SWAT3_ROE_DYNAMIC),
+      .low_ready = low_ready,
       .crouched = n->crouched ? 1 : 0,
       .moving = moving ? 1 : 0,
       .running = (valid_ai && ui->anim[npc_idx].fast_moving) ? 1 : 0,
@@ -4260,7 +4285,7 @@ static int draw_s4_npc_ukx(struct swat3_canvas *c, const struct swat3_camera *ca
     }
   }
 
-  if (show_wpn && sockets.valid && wkey) {
+  if (show_wpn && !active_cuffing && sockets.valid && wkey) {
     const struct swat3_gsm *wpn3p = swat3_tex_cache_get_swat4_3p_weapon_gsm(tc, wkey);
     if (wpn3p && swat4_ukx_transform_hand_weapon(wpn3p, &sockets, n->pitch_rad,
                                                  &posed, gear_pts, 4096u,

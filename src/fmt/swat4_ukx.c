@@ -140,6 +140,125 @@ static void parse_ukx_materials(const struct swat4_ue2_pkg *pkg, size_t body_sta
   }
 }
 
+static int find_exact_bone(const struct swat4_ukx_mesh *ukx, const char *name)
+{
+  if (!ukx || !name || !*name)
+    return -1;
+  for (size_t i = 0; i < ukx->nbones; i++) {
+    if (ieq(ukx->bones[i].name, name))
+      return (int)i;
+  }
+  return -1;
+}
+
+static void init_default_ukx_sockets(struct swat4_ukx_mesh *out)
+{
+  int bg = find_exact_bone(out, "GripRhand");
+  if (bg >= 0) {
+    /* Authored SwatOfficer GripRhand FCoords (for M4, SMG, UMP, MG, HG, PB, TA). */
+    out->sock_grip = (struct swat4_ukx_attach_coord){
+      .bone_idx = bg,
+      .orig = { -0.019519f, -0.406459f, 0.066412f },
+      .x    = {  0.397057f,  0.019048f, 0.917596f },
+      .y    = { -0.909071f,  0.145675f, 0.390344f },
+      .z    = { -0.126235f, -0.989149f, 0.075157f },
+      .valid = 1u
+    };
+    /* Authored SwatOfficer GripRhandSG FCoords (for all shotguns using *_SG poses). */
+    out->sock_grip_sg = (struct swat4_ukx_attach_coord){
+      .bone_idx = bg,
+      .orig = { -2.593186f, -1.579999f,  0.896263f },
+      .x    = {  0.317756f,  0.014916f,  0.948063f },
+      .y    = { -0.928457f, -0.198632f,  0.314896f },
+      .z    = {  0.193182f, -0.979961f, -0.048842f },
+      .valid = 1u
+    };
+  }
+  int bh = find_exact_bone(out, "Bip01_Head");
+  if (bh >= 0) {
+    out->sock_head = (struct swat4_ukx_attach_coord){
+      .bone_idx = bh,
+      .orig = { 0.0f, -0.10f, 0.0f },
+      .x    = { 1.0f,  0.0f,  0.0f },
+      .y    = { 0.0f,  1.0f,  0.0f },
+      .z    = { 0.0f,  0.0f,  1.0f },
+      .valid = 1u
+    };
+  }
+}
+
+static void parse_ukx_attach_sockets(const struct swat4_ue2_pkg *pkg,
+                                     size_t q, size_t e,
+                                     struct swat4_ukx_mesh *out)
+{
+  const uint8_t *b = pkg->buf;
+  int32_t def_anim = 0, nwi = 0, nbi_leg = 0;
+  if (swat4_ue2_read_compact_index(b, e, &q, &def_anim) != 0 ||
+      q > e || e - q < 4u)
+    return;
+  q += 4u; /* int32 SkeletalDepth */
+  if (swat4_ue2_read_compact_index(b, e, &q, &nwi) != 0 || nwi != 0 ||
+      swat4_ue2_read_compact_index(b, e, &q, &nbi_leg) != 0 || nbi_leg != 0)
+    return;
+
+  int32_t nalias = 0, nbn = 0, ncoords = 0;
+  int32_t alias_ni[64], bone_ni[64];
+  if (swat4_ue2_read_compact_index(b, e, &q, &nalias) != 0 ||
+      nalias <= 0 || nalias > 64)
+    return;
+  for (int32_t i = 0; i < nalias; i++) {
+    if (swat4_ue2_read_compact_index(b, e, &q, &alias_ni[i]) != 0)
+      return;
+  }
+  if (swat4_ue2_read_compact_index(b, e, &q, &nbn) != 0 || nbn != nalias)
+    return;
+  for (int32_t i = 0; i < nbn; i++) {
+    if (swat4_ue2_read_compact_index(b, e, &q, &bone_ni[i]) != 0)
+      return;
+  }
+  if (swat4_ue2_read_compact_index(b, e, &q, &ncoords) != 0 ||
+      ncoords != nalias || q > e || (size_t)ncoords > (e - q) / 48u)
+    return;
+
+  for (int32_t i = 0; i < ncoords; i++) {
+    const char *anm = swat4_ue2_name(pkg, alias_ni[i]);
+    const char *bnm = swat4_ue2_name(pkg, bone_ni[i]);
+    if (!anm || !bnm)
+      continue;
+    struct swat4_ukx_attach_coord *dst = NULL;
+    if (ieq(anm, "GripRhand"))
+      dst = &out->sock_grip;
+    else if (ieq(anm, "GripRhandSG"))
+      dst = &out->sock_grip_sg;
+    else if (ieq(anm, "HeadGear"))
+      dst = &out->sock_head;
+    if (!dst)
+      continue;
+    int bi = find_exact_bone(out, bnm);
+    if (bi < 0)
+      continue;
+    const uint8_t *fp = b + q + (size_t)i * 48u;
+    float fc[12];
+    int ok = 1;
+    for (int k = 0; k < 12; k++) {
+      fc[k] = rdf32(fp + (size_t)k * 4u);
+      if (!isfinite(fc[k]))
+        ok = 0;
+    }
+    float lx = fc[3] * fc[3] + fc[4] * fc[4] + fc[5] * fc[5];
+    float ly = fc[6] * fc[6] + fc[7] * fc[7] + fc[8] * fc[8];
+    float lz = fc[9] * fc[9] + fc[10] * fc[10] + fc[11] * fc[11];
+    if (!ok || lx < 0.25f || ly < 0.25f || lz < 0.25f)
+      continue;
+    dst->bone_idx = bi;
+    dst->orig[0] = fc[0]; dst->orig[1] = fc[1]; dst->orig[2] = fc[2];
+    dst->x[0] = fc[3];    dst->x[1] = fc[4];    dst->x[2] = fc[5];
+    dst->y[0] = fc[6];    dst->y[1] = fc[7];    dst->y[2] = fc[8];
+    dst->z[0] = fc[9];    dst->z[1] = fc[10];   dst->z[2] = fc[11];
+    dst->valid = 1u;
+  }
+}
+
 int swat4_ukx_load_mesh(const char *install_root,
                         const char *pkg_name,
                         const char *mesh_name,
@@ -200,10 +319,14 @@ int swat4_ukx_load_mesh(const char *install_root,
       out->bones = calloc((size_t)nb, sizeof *out->bones);
       if (!out->bones) goto fail;
       out->nbones = (size_t)nb;
-      for (int32_t i = 0; i < nb && q + 57u <= e; i++) {
+      int full_bones = 1;
+      for (int32_t i = 0; i < nb; i++) {
         int32_t ni = 0;
-        if (swat4_ue2_read_compact_index(b, e, &q, &ni) != 0 || q + 56u > e) {
+        if (q > e || e - q < 57u ||
+            swat4_ue2_read_compact_index(b, e, &q, &ni) != 0 ||
+            q > e || e - q < 56u) {
           out->nbones = (size_t)i;
+          full_bones = 0;
           break;
         }
         const char *bn = swat4_ue2_name(&pkg, ni);
@@ -220,6 +343,9 @@ int swat4_ukx_load_mesh(const char *install_root,
         out->bones[i].parent_idx = par;
         q += 56u;
       }
+      init_default_ukx_sockets(out);
+      if (full_bones)
+        parse_ukx_attach_sockets(&pkg, q, e, out);
     }
   }
 
@@ -313,12 +439,12 @@ int swat4_ukx_load_mesh(const char *install_root,
       if (out->points[i].x > xmax) xmax = out->points[i].x;
     }
     const int compact_hg = (xmax - xmin) < 28.0f;
-    float s = compact_hg ? 0.34f : 0.25f;
+    float s = compact_hg ? 0.36f : 0.25f;
     float back_shift = -xmin - 12.0f; /* put breech near x=-12 so z >= 4.0 */
     if (back_shift < 0.0f) back_shift = 0.0f;
-    float fwd_add = compact_hg ? 16.0f : 0.0f;
-    float up_add  = compact_hg ? 8.5f  : 0.0f;
-    float left_add = compact_hg ? -5.0f : 0.0f;
+    float fwd_add = compact_hg ? 5.5f : 0.0f;
+    float up_add  = compact_hg ? 1.8f : 0.0f;
+    float left_add = compact_hg ? -2.2f : 0.0f;
     for (size_t i = 0; i < out->npoints; i++) {
       struct swat3_vec3 pt = out->points[i];
       out->gsm.pos[i] = (struct swat3_vec3){
@@ -634,7 +760,24 @@ int swat4_ukx_pose_gsm_ex(const struct swat4_ukx_mesh *ukx,
     int hi = (b_head >= 0) ? b_head : 0;
     memcpy(out_sockets->head_wq, wq_pose[hi], sizeof out_sockets->head_wq);
     memcpy(out_sockets->head_wp, wp_pose[hi], sizeof out_sockets->head_wp);
+    if (ukx->sock_head.valid && ukx->sock_head.bone_idx >= 0 &&
+        (size_t)ukx->sock_head.bone_idx < ukx->nbones) {
+      int sb = ukx->sock_head.bone_idx;
+      float o[3] = { ukx->sock_head.orig[0], ukx->sock_head.orig[1], ukx->sock_head.orig[2] };
+      memcpy(out_sockets->head_x, ukx->sock_head.x, 12u);
+      memcpy(out_sockets->head_y, ukx->sock_head.y, 12u);
+      memcpy(out_sockets->head_z, ukx->sock_head.z, 12u);
+      qrot(wq_pose[sb], o);
+      qrot(wq_pose[sb], out_sockets->head_x);
+      qrot(wq_pose[sb], out_sockets->head_y);
+      qrot(wq_pose[sb], out_sockets->head_z);
+      out_sockets->head_orig[0] = wp_pose[sb][0] + o[0];
+      out_sockets->head_orig[1] = wp_pose[sb][1] + o[1];
+      out_sockets->head_orig[2] = wp_pose[sb][2] + o[2];
+      out_sockets->has_head_coords = 1;
+    }
     out_sockets->has_grip_q = 0;
+    out_sockets->has_wpn_coords = 0;
     float hx = -9.5f, hy = 18.0f, hz = 86.0f;
     if (b_grip >= 0 && b_r_hd >= 0) {
       hx = 0.5f * (wp_pose[b_grip][0] + wp_pose[b_r_hd][0]);
@@ -648,6 +791,12 @@ int swat4_ukx_pose_gsm_ex(const struct swat4_ukx_mesh *ukx,
     out_sockets->r_hand_gsm = (struct swat3_vec3){
       -hx * s, hz * s, -hy * s
     };
+    int b_l_hd = find_bone(ukx, "Bip01_L_Hand");
+    if (b_l_hd >= 0 && (size_t)b_l_hd < ukx->nbones) {
+      out_sockets->l_hand_gsm = (struct swat3_vec3){
+        -wp_pose[b_l_hd][0] * s, wp_pose[b_l_hd][2] * s, -wp_pose[b_l_hd][1] * s
+      };
+    }
     out_sockets->valid = 1;
   }
   return 0;
@@ -685,7 +834,11 @@ static int want_s4_anim_seq(const char *nm)
     "AimCenter_M4", "AimCenter_SMG", "AimCenter_SG", "AimCenter_HG",
     "AimCenter_MG", "AimCenter_UMP", "AimCenter_PB", "AimCenter_TA",
     "cAimCenter_M4", "cAimCenter_SMG", "cAimCenter_SG", "cAimCenter_HG",
-    "cAimCenter_MG", "cAimCenter_UMP",
+    "cAimCenter_MG", "cAimCenter_UMP", "cAimCenter_PB", "cAimCenter_TA",
+    "LowReady_M4", "LowReady_SMG", "LowReady_SG", "LowReady_HG",
+    "LowReady_MG", "LowReady_UMP", "LowReady_PB", "LowReady_TA",
+    "cLowReady_M4", "cLowReady_SMG", "cLowReady_SG", "cLowReady_HG",
+    "cLowReady_MG", "cLowReady_UMP", "cLowReady_PB", "cLowReady_TA",
     "AimCenter_Comply", "AimCenter_Cuffed",
     "sStackUpLowReadyM4A1", "sStackUpLowReadySMG", "sStackUpLowReadySG",
     "sStackUpLowReadyHG", "sStackUpLowReadyUMP",
@@ -1114,7 +1267,9 @@ static const char *classify_s4_aim_suffix(const char *wkey)
     return "HG";
   if (icontains_str(wkey, "beretta") || icontains_str(wkey, "usp") ||
       icontains_str(wkey, "python") || icontains_str(wkey, "revolver") ||
-      icontains_str(wkey, "desert") || icontains_str(wkey, "hg"))
+      icontains_str(wkey, "desert") || icontains_str(wkey, "scorpion") ||
+      icontains_str(wkey, "ingram") || icontains_str(wkey, "tec9") ||
+      icontains_str(wkey, "hg"))
     return "HG";
   if (icontains_str(wkey, "taser") || icontains_str(wkey, "stingray"))
     return "TA";
@@ -1123,14 +1278,14 @@ static const char *classify_s4_aim_suffix(const char *wkey)
   if (icontains_str(wkey, "super90") || icontains_str(wkey, "benelli") ||
       icontains_str(wkey, "nova") || icontains_str(wkey, "pump") ||
       icontains_str(wkey, "1187") || icontains_str(wkey, "lesslethal") ||
-      icontains_str(wkey, "breachingsg") || icontains_str(wkey, "sg"))
+      icontains_str(wkey, "breachingsg") || icontains_str(wkey, "sawedoff") ||
+      icontains_str(wkey, "sg"))
     return "SG";
   if (icontains_str(wkey, "ump"))
     return "UMP";
   if (icontains_str(wkey, "mp5") || icontains_str(wkey, "smg") ||
       icontains_str(wkey, "uzi") || icontains_str(wkey, "p90") ||
-      icontains_str(wkey, "scorpion") || icontains_str(wkey, "ingram") ||
-      icontains_str(wkey, "tec9") || icontains_str(wkey, "hk53"))
+      icontains_str(wkey, "hk53"))
     return "SMG";
   if (icontains_str(wkey, "ak47") || icontains_str(wkey, "ak74") ||
       icontains_str(wkey, "saw"))
@@ -1149,7 +1304,7 @@ int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
   if (!ukx || !anims || !mp || ukx->nbones < 48u || ukx->nbones > 64u)
     return -1;
   /* Incapacitated falls back to flat prone pose on floor. */
-  if (mp->state == 4 /* SWAT3_NPC_INCAPACITATED */) {
+  if (mp->state == 6 /* SWAT3_NPC_INCAPACITATED */) {
     return swat4_ukx_pose_gsm_ex(ukx, SWAT4_UKX_POSE_PRONE, 0.0f, 0.0f,
                                  out_pos, max_pos, out_gsm, out_sockets);
   }
@@ -1160,14 +1315,14 @@ int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
   const char *up_name = NULL;
   int lo_loop = 1, up_loop = 1;
   float lo_frame = 0.0f, up_frame = 0.0f;
-  int calibrate_aim_yaw = 0;
+  int is_aim_pose = 0;
 
-  if (mp->state == 3 /* SWAT3_NPC_CUFFED */) {
+  if (mp->state == 5 /* SWAT3_NPC_CUFFED */) {
     lo_name = "sGetCuffedMP";
     lo_loop = 0;
     lo_frame = 90.0f;
     up_name = "AimCenter_Cuffed";
-  } else if (mp->state == 2 /* SWAT3_NPC_SURRENDERING */) {
+  } else if (mp->state == 4 /* SWAT3_NPC_SURRENDERING */) {
     if (mp->state_sec < 1.30f) {
       lo_name = "cComply";
       lo_loop = 0;
@@ -1216,11 +1371,12 @@ int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
         lo_name = bwd ? "sWalkBWD_normal" : "sWalkFWD_normal1";
       }
       if (has_wpn && !mp->stunned && !mp->gassed) {
-        snprintf(up_buf, sizeof up_buf, "%sAimCenter_%s",
+        snprintf(up_buf, sizeof up_buf, "%s%s_%s",
                  mp->crouched ? "c" : "",
-                 (mp->crouched && (ieq(sfx, "PB") || ieq(sfx, "TA"))) ? "SMG" : sfx);
+                 mp->low_ready ? "LowReady" : "AimCenter",
+                 sfx);
         up_name = up_buf;
-        calibrate_aim_yaw = 1;
+        is_aim_pose = 1;
       }
     } else {
       /* Stationary idle */
@@ -1245,11 +1401,12 @@ int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
         lo_frame = mp->idle_sec * 20.0f;
       }
       if (has_wpn && !mp->stunned && !mp->gassed) {
-        snprintf(up_buf, sizeof up_buf, "%sAimCenter_%s",
+        snprintf(up_buf, sizeof up_buf, "%s%s_%s",
                  mp->crouched ? "c" : "",
-                 (mp->crouched && (ieq(sfx, "PB") || ieq(sfx, "TA"))) ? "SMG" : sfx);
+                 mp->low_ready ? "LowReady" : "AimCenter",
+                 sfx);
         up_name = up_buf;
-        calibrate_aim_yaw = 1;
+        is_aim_pose = 1;
       }
     }
   }
@@ -1259,20 +1416,27 @@ int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
     lo_seq = find_s4_seq(anims, "sStand1");
   if (!lo_seq)
     return -1;
-  if (mp->moving && mp->state != 2 && mp->state != 3 && !mp->cuffing)
+  if (mp->moving && mp->state != 4 && mp->state != 5 && !mp->cuffing)
     lo_frame = mp->stride_cycles * (float)lo_seq->nframes;
 
   const struct swat4_ukx_anim_seq *up_seq = up_name ? find_s4_seq(anims, up_name) : NULL;
-  if (!up_seq && up_name && calibrate_aim_yaw)
-    up_seq = find_s4_seq(anims, mp->crouched ? "cAimCenter_M4" : "AimCenter_M4");
+  if (!up_seq && is_aim_pose) {
+    char fb_buf[40];
+    snprintf(fb_buf, sizeof fb_buf, "%sAimCenter_%s", mp->crouched ? "c" : "", sfx);
+    up_seq = find_s4_seq(anims, fb_buf);
+    if (!up_seq)
+      up_seq = find_s4_seq(anims, mp->crouched ? "cAimCenter_M4" : "AimCenter_M4");
+  }
 
   float wq_bind[128][4], wp_bind[128][3];
   float wq_pose[128][4], wp_pose[128][3];
   float wq_up[128][4], lq_up[128][4], lp_up[128][3];
 
-  int b_head = find_bone(ukx, "Bip01_Head");
-  int b_r_hd = find_bone(ukx, "Bip01_R_Hand");
-  int b_grip = find_bone(ukx, "GripRhand");
+  int b_spine = find_exact_bone(ukx, "Bip01_Spine");
+  int b_head  = find_bone(ukx, "Bip01_Head");
+  int b_r_hd  = find_bone(ukx, "Bip01_R_Hand");
+  int b_l_hd  = find_bone(ukx, "Bip01_L_Hand");
+  int b_grip  = find_bone(ukx, "GripRhand");
 
   if (up_seq) {
     for (size_t i = 0; i < ukx->nbones; i++) {
@@ -1291,19 +1455,13 @@ int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
     }
   }
 
+  /* AimCenter_* and LowReady_* are authored facing straight along +Y_world
+   * once paired with USkeletalMesh AttachCoords on GripRhand / GripRhandSG;
+   * only apply clamped vertical sight pitch around +X_world. */
   float q_spine_corr[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-  if (up_seq) {
-    float yaw_corr = 0.0f;
-    if (calibrate_aim_yaw && b_grip >= 0 && (size_t)b_grip < ukx->nbones) {
-      float gf[3] = { 1.0f, 0.0f, 0.0f };
-      qrot(wq_up[b_grip], gf);
-      yaw_corr = atan2f(gf[0], gf[1]);
-    }
+  if (up_seq && is_aim_pose && !mp->low_ready) {
     float pitch_clamped = fmaxf(-0.50f, fminf(0.50f, mp->aim_pitch_rad));
-    float qy[4], qp[4];
-    qaxis(0.0f, 0.0f, 1.0f, yaw_corr, qy);
-    qaxis(1.0f, 0.0f, 0.0f, pitch_clamped, qp);
-    qmul(qp, qy, q_spine_corr);
+    qaxis(1.0f, 0.0f, 0.0f, pitch_clamped, q_spine_corr);
   }
 
   for (size_t i = 0; i < ukx->nbones; i++) {
@@ -1323,8 +1481,8 @@ int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
       wp_bind[i][2] = wp_bind[par][2] + rp[2];
     }
 
-    const int use_up = (up_seq != NULL && i >= 2u && i <= 47u &&
-                        up_seq->tracks[i].nq > 0u);
+    const int use_up = (up_seq != NULL && b_spine > 0 &&
+                        bone_in_subtree(ukx->bones, (int)i, b_spine));
     if (use_up) {
       int par = b->parent_idx;
       float rp[3] = { lp_up[i][0], lp_up[i][1], lp_up[i][2] };
@@ -1332,10 +1490,10 @@ int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
       wp_pose[i][0] = wp_pose[par][0] + rp[0];
       wp_pose[i][1] = wp_pose[par][1] + rp[1];
       wp_pose[i][2] = wp_pose[par][2] + rp[2];
-      if (i == 2u) {
-        /* Weld upper-body world aim orientation at Bip01_Spine (bone 2) so legs
-         * walk/crouch/strafe independently while muzzle aims straight along yaw. */
-        qmul(q_spine_corr, wq_up[2], wq_pose[2]);
+      if ((int)i == b_spine) {
+        /* Weld entire upper-body subtree at Bip01_Spine so legs walk/crouch/strafe
+         * independently while both hands and GripRhand preserve 100% rigid alignment. */
+        qmul(q_spine_corr, wq_up[i], wq_pose[i]);
       } else {
         qmul(wq_pose[par], lq_up[i], wq_pose[i]);
       }
@@ -1420,6 +1578,40 @@ int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
     int hi = (b_head >= 0) ? b_head : 0;
     memcpy(out_sockets->head_wq, wq_pose[hi], 16u);
     memcpy(out_sockets->head_wp, wp_pose[hi], 12u);
+    if (ukx->sock_head.valid && ukx->sock_head.bone_idx >= 0 &&
+        (size_t)ukx->sock_head.bone_idx < ukx->nbones) {
+      int sb = ukx->sock_head.bone_idx;
+      float o[3] = { ukx->sock_head.orig[0], ukx->sock_head.orig[1], ukx->sock_head.orig[2] };
+      memcpy(out_sockets->head_x, ukx->sock_head.x, 12u);
+      memcpy(out_sockets->head_y, ukx->sock_head.y, 12u);
+      memcpy(out_sockets->head_z, ukx->sock_head.z, 12u);
+      qrot(wq_pose[sb], o);
+      qrot(wq_pose[sb], out_sockets->head_x);
+      qrot(wq_pose[sb], out_sockets->head_y);
+      qrot(wq_pose[sb], out_sockets->head_z);
+      out_sockets->head_orig[0] = wp_pose[sb][0] + o[0];
+      out_sockets->head_orig[1] = wp_pose[sb][1] + o[1];
+      out_sockets->head_orig[2] = wp_pose[sb][2] + o[2];
+      out_sockets->has_head_coords = 1;
+    }
+
+    const struct swat4_ukx_attach_coord *wsc =
+        (ieq(sfx, "SG") && ukx->sock_grip_sg.valid) ? &ukx->sock_grip_sg : &ukx->sock_grip;
+    if (wsc->valid && wsc->bone_idx >= 0 && (size_t)wsc->bone_idx < ukx->nbones) {
+      int wb = wsc->bone_idx;
+      float o[3] = { wsc->orig[0], wsc->orig[1], wsc->orig[2] };
+      memcpy(out_sockets->wpn_x, wsc->x, 12u);
+      memcpy(out_sockets->wpn_y, wsc->y, 12u);
+      memcpy(out_sockets->wpn_z, wsc->z, 12u);
+      qrot(wq_pose[wb], o);
+      qrot(wq_pose[wb], out_sockets->wpn_x);
+      qrot(wq_pose[wb], out_sockets->wpn_y);
+      qrot(wq_pose[wb], out_sockets->wpn_z);
+      out_sockets->wpn_orig[0] = wp_pose[wb][0] + o[0];
+      out_sockets->wpn_orig[1] = wp_pose[wb][1] + o[1];
+      out_sockets->wpn_orig[2] = wp_pose[wb][2] + o[2];
+      out_sockets->has_wpn_coords = 1;
+    }
     if (b_grip >= 0 && (size_t)b_grip < ukx->nbones) {
       memcpy(out_sockets->grip_wq, wq_pose[b_grip], 16u);
       memcpy(out_sockets->grip_wp, wp_pose[b_grip], 12u);
@@ -1430,6 +1622,11 @@ int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
     } else if (b_r_hd >= 0 && (size_t)b_r_hd < ukx->nbones) {
       out_sockets->r_hand_gsm = (struct swat3_vec3){
         -wp_pose[b_r_hd][0] * sc, wp_pose[b_r_hd][2] * sc, -wp_pose[b_r_hd][1] * sc
+      };
+    }
+    if (b_l_hd >= 0 && (size_t)b_l_hd < ukx->nbones) {
+      out_sockets->l_hand_gsm = (struct swat3_vec3){
+        -wp_pose[b_l_hd][0] * sc, wp_pose[b_l_hd][2] * sc, -wp_pose[b_l_hd][1] * sc
       };
     }
     out_sockets->valid = 1;
@@ -1490,11 +1687,22 @@ int swat4_ukx_transform_head_gear(const struct swat3_gsm *gear_ue2,
     return -1;
   const float s = SWAT4_UU_TO_INCHES;
   for (uint32_t i = 0; i < gear_ue2->npos; i++) {
-    float v[3] = { gear_ue2->pos[i].x, gear_ue2->pos[i].y, gear_ue2->pos[i].z };
-    qrot(sockets->head_wq, v);
-    float px = sockets->head_wp[0] + v[0];
-    float py = sockets->head_wp[1] + v[1];
-    float pz = sockets->head_wp[2] + v[2];
+    struct swat3_vec3 pt = gear_ue2->pos[i];
+    float px, py, pz;
+    if (sockets->has_head_coords) {
+      px = sockets->head_orig[0] + pt.x * sockets->head_x[0] +
+           pt.y * sockets->head_y[0] + pt.z * sockets->head_z[0];
+      py = sockets->head_orig[1] + pt.x * sockets->head_x[1] +
+           pt.y * sockets->head_y[1] + pt.z * sockets->head_z[1];
+      pz = sockets->head_orig[2] + pt.x * sockets->head_x[2] +
+           pt.y * sockets->head_y[2] + pt.z * sockets->head_z[2];
+    } else {
+      float v[3] = { pt.x, pt.y, pt.z };
+      qrot(sockets->head_wq, v);
+      px = sockets->head_wp[0] + v[0];
+      py = sockets->head_wp[1] + v[1];
+      pz = sockets->head_wp[2] + v[2];
+    }
     out_pos[i] = (struct swat3_vec3){ -px * s, pz * s, -py * s };
   }
   *out_gsm = *gear_ue2;
@@ -1514,11 +1722,33 @@ int swat4_ukx_transform_hand_weapon(const struct swat3_gsm *wpn_ue2,
   if (!wpn_ue2 || !sockets || !sockets->valid || !char_posed ||
       !out_pos || !out_gsm || wpn_ue2->npos == 0 || wpn_ue2->npos > max_pos)
     return -1;
+  if (sockets->has_wpn_coords) {
+    const float sc = SWAT4_UU_TO_INCHES;
+    for (uint32_t i = 0; i < wpn_ue2->npos; i++) {
+      struct swat3_vec3 pt = wpn_ue2->pos[i];
+      float px = sockets->wpn_orig[0] + pt.x * sockets->wpn_x[0] +
+                 pt.y * sockets->wpn_y[0] + pt.z * sockets->wpn_z[0];
+      float py = sockets->wpn_orig[1] + pt.x * sockets->wpn_x[1] +
+                 pt.y * sockets->wpn_y[1] + pt.z * sockets->wpn_z[1];
+      float pz = sockets->wpn_orig[2] + pt.x * sockets->wpn_x[2] +
+                 pt.y * sockets->wpn_y[2] + pt.z * sockets->wpn_z[2];
+      out_pos[i] = (struct swat3_vec3){ -px * sc, pz * sc, -py * sc };
+    }
+    *out_gsm = *wpn_ue2;
+    out_gsm->pos = out_pos;
+    bound_attached_gear_gsm(char_posed, out_pos, wpn_ue2->npos, out_gsm);
+    return 0;
+  }
   if (sockets->has_grip_q) {
     const float sc = SWAT4_UU_TO_INCHES;
     for (uint32_t i = 0; i < wpn_ue2->npos; i++) {
       struct swat3_vec3 pt = wpn_ue2->pos[i];
-      float v[3] = { pt.y * 1.04f, -pt.z * 1.04f, pt.x * 1.04f };
+      /* Fallback UE2 GripRhand FCoords when mesh AttachCoords were absent. */
+      float v[3] = {
+        -0.02f + 0.397f * pt.x - 0.909f * pt.y - 0.126f * pt.z,
+        -0.41f + 0.019f * pt.x + 0.146f * pt.y - 0.989f * pt.z,
+         0.07f + 0.918f * pt.x + 0.390f * pt.y + 0.075f * pt.z
+      };
       qrot(sockets->grip_wq, v);
       float px = sockets->grip_wp[0] + v[0];
       float py = sockets->grip_wp[1] + v[1];
