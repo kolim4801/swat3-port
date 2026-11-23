@@ -31,9 +31,14 @@ enum swat3_net_mode {
 
 enum swat3_mp_gamemode {
   SWAT3_MP_COOP = 0,
-  SWAT3_MP_TEAM_COOP,
-  SWAT3_MP_DEATHMATCH
+  SWAT3_MP_TEAM_COOP = 1,
+  SWAT3_MP_DEATHMATCH = 2,
+  SWAT3_MP_TEAM_DEATHMATCH = 3,
+  SWAT3_MP_LAST_MAN_STANDING = 4,
+  SWAT3_MP_MODE_COUNT = 5
 };
+
+const char *swat3_net_gamemode_name(enum swat3_mp_gamemode mode);
 
 struct swat3_net_slot_in {
   uint32_t actions;
@@ -85,6 +90,7 @@ int swat3_net_connected_peers(const struct swat3_net *n);
 int swat3_net_host_capacity(const struct swat3_net *n);
 void swat3_net_set_host_map(struct swat3_net *n, const char *map);
 enum swat3_net_mode swat3_net_mode(const struct swat3_net *n);
+enum swat3_mp_gamemode swat3_net_gamemode(const struct swat3_net *n);
 int swat3_net_assigned_slot(const struct swat3_net *n);
 
 /* Host updates current simulation snapshot before stepping so newly accepted

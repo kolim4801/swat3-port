@@ -483,6 +483,8 @@ static uint64_t cpu_clock_ns(clockid_t clock)
 
 static int coop_mission_over(const struct swat3_sim *sim)
 {
+  if (swat3_mp_is_adversarial(sim))
+    return (sim->mp.flags & SWAT3_MP_FLAG_MATCH_OVER) != 0u;
   return sim->score.mission_complete || sim->score.mission_failed || sim->player.health <= 0;
 }
 
@@ -508,25 +510,53 @@ static void redeploy_coop_host(struct app *a)
   const enum swat3_ui_coop_action action = a->ui.coop_action;
   a->ui.coop_action = SWAT3_UI_COOP_STAY;
   const uint64_t previous_scene = a->sim.scene_generation;
+  const struct swat3_mp_state prev_mp = a->sim.mp;
+  size_t career_next_node = prev_mp.career_node;
   const size_t next = a->sim.current_mission + 1;
   int result = -1;
-  if (action == SWAT3_UI_COOP_RETRY)
+  if (action == SWAT3_UI_COOP_RETRY) {
     result = swat3_sim_restart_mission(&a->sim, 0);
-  else if (action == SWAT3_UI_COOP_ADVANCE && next < swat3_sim_career_count(&a->sim))
+  } else if (action == SWAT3_UI_COOP_ADVANCE && (prev_mp.flags & SWAT3_MP_FLAG_CAREER_10)) {
+    int outcome = 0;
+    if (swat3_mp_career_step_node(a->sim.mp_cat, prev_mp.career_node,
+                                  a->sim.score.mission_complete,
+                                  &career_next_node, &outcome) == 0 && outcome == 0) {
+      int sc_idx = swat3_mp_career_scenario_index(&a->sim, career_next_node);
+      if (sc_idx >= 0 && (size_t)sc_idx < a->sim.nscenario_defs)
+        result = swat3_sim_load_scenario(&a->sim, a->sim.scenario_defs[sc_idx].vpath, 0, 0);
+    }
+  } else if (action == SWAT3_UI_COOP_ADVANCE && next < swat3_sim_career_count(&a->sim)) {
     result = swat3_sim_load_mission_ex(&a->sim, a->sim.missions[next].map_name, 0, 0);
+  }
 
   if (result != 0 && a->sim.scene_generation == previous_scene) {
     a->ui.launch_failed = 1;
     a->dirty = 1;
     return;
   }
-  if (result != 0 || (swat3_net_host_capacity(a->net) == SWAT3_NET_MAX_PLAYERS &&
-                      swat3_sim_prepare_ten_player_coop(&a->sim) != 0)) {
+  if (result == 0 && prev_mp.active_slots > 0u) {
+    if (swat3_mp_configure(&a->sim, (enum swat3_sim_mp_mode)prev_mp.gamemode,
+                           (int)prev_mp.active_slots, prev_mp.max_score,
+                           prev_mp.time_limit_s, prev_mp.max_lives,
+                           (uint8_t)(prev_mp.flags & ~SWAT3_MP_FLAG_MATCH_OVER)) != 0)
+      result = -1;
+    else {
+      a->sim.mp.career_node = (uint8_t)career_next_node;
+      (void)swat3_mp_apply_slot_model(&a->sim, 0, prev_mp.slots[0].model_idx);
+    }
+  } else if (result == 0 && swat3_net_host_capacity(a->net) == SWAT3_NET_MAX_PLAYERS &&
+             swat3_sim_prepare_ten_player_coop(&a->sim) != 0) {
+    result = -1;
+  }
+  if (result != 0) {
     swat3_ui_return_to_lobby(&a->ui, "Could not deploy the co-op squad");
     a->dirty = 1;
     return;
   }
 
+  a->ui.local_slot = 0;
+  a->ui.mp_observing = 0u;
+  a->ui.scoreboard_open = 0u;
   swat3_net_set_host_map(a->net, a->sim.loaded_map);
   show_coop_mission(a);
   swat3_log(SWAT3_LOG_INFO, "net", "hosting next deployment in %s", a->sim.loaded_map);
@@ -637,6 +667,12 @@ static void on_tick(void *ctx, uint64_t tickno)
               swat3_log(SWAT3_LOG_INFO, "net", "synced mission %s as officer %d",
                         a->sim.loaded_map, a->ui.local_slot + 1);
             }
+          }
+          if (sync_ok && a->sim.mp.active_slots > 0u) {
+            a->ui.mp_gamemode = a->sim.mp.gamemode;
+            a->ui.hud_match_mode = (a->sim.mp.gamemode == SWAT3_SIM_MP_DEATHMATCH ||
+                                    a->sim.mp.gamemode == SWAT3_SIM_MP_LAST_MAN_STANDING) ? 1u
+                                 : (a->sim.mp.gamemode == SWAT3_SIM_MP_TEAM_DEATHMATCH ? 2u : 0u);
           }
           if (sync_ok && nm == SWAT3_NET_HOST && nf.redeploy) {
             redeploy_coop_host(a);
@@ -998,6 +1034,14 @@ int main(int argc, char **argv)
   uint16_t host_port = 0;
   uint64_t host_players = 0, input_buffer = 0;
   int has_input_buffer = 0;
+  enum swat3_mp_gamemode mp_mode = SWAT3_MP_COOP;
+  int has_mp_mode = 0;
+  int16_t mp_max_score = 0;
+  uint16_t mp_time_limit = 0;
+  uint8_t mp_lives = 0;
+  uint8_t mp_flags = 0;
+  uint8_t mp_career_10 = 0;
+  const char *mp_model_id = NULL;
   int start_fl = 0;
   int lsan_check = 0;
   int profile = 0;
@@ -1119,10 +1163,54 @@ int main(int argc, char **argv)
       }
     } else if (!strcmp(argv[i], "--host-players")) {
       if (i + 1 >= argc || parse_u64(argv[++i], &host_players) != 0 ||
-          (host_players != SWAT3_NET_DEFAULT_PLAYERS && host_players != SWAT3_NET_MAX_PLAYERS)) {
-        fprintf(stderr, "swat3port: --host-players requires 5 or 10\n");
+          host_players < 2 || host_players > SWAT3_NET_MAX_PLAYERS) {
+        fprintf(stderr, "swat3port: --host-players requires 2 to 10\n");
         return 2;
       }
+    } else if (!strcmp(argv[i], "--mp-mode") && i + 1 < argc) {
+      const char *m = argv[++i];
+      has_mp_mode = 1;
+      if (!strcmp(m, "coop")) mp_mode = SWAT3_MP_COOP;
+      else if (!strcmp(m, "team_coop") || !strcmp(m, "team-coop")) mp_mode = SWAT3_MP_TEAM_COOP;
+      else if (!strcmp(m, "dm") || !strcmp(m, "deathmatch")) mp_mode = SWAT3_MP_DEATHMATCH;
+      else if (!strcmp(m, "tdm") || !strcmp(m, "team_dm") || !strcmp(m, "team-dm"))
+        mp_mode = SWAT3_MP_TEAM_DEATHMATCH;
+      else if (!strcmp(m, "lms") || !strcmp(m, "last_man_standing") || !strcmp(m, "last-man-standing"))
+        mp_mode = SWAT3_MP_LAST_MAN_STANDING;
+      else {
+        fprintf(stderr, "swat3port: invalid --mp-mode '%s'\n", m);
+        return 2;
+      }
+    } else if (!strcmp(argv[i], "--mp-max-score") && i + 1 < argc) {
+      uint64_t sc_val = 0;
+      if (parse_u64(argv[++i], &sc_val) != 0 || sc_val > 999) {
+        fprintf(stderr, "swat3port: --mp-max-score requires 0..999\n");
+        return 2;
+      }
+      mp_max_score = (int16_t)sc_val;
+    } else if (!strcmp(argv[i], "--mp-time-limit") && i + 1 < argc) {
+      uint64_t tl_val = 0;
+      if (parse_u64(argv[++i], &tl_val) != 0 || tl_val > 36000) {
+        fprintf(stderr, "swat3port: --mp-time-limit requires 0..36000\n");
+        return 2;
+      }
+      mp_time_limit = (uint16_t)tl_val;
+    } else if (!strcmp(argv[i], "--mp-lives") && i + 1 < argc) {
+      uint64_t lv_val = 0;
+      if (parse_u64(argv[++i], &lv_val) != 0 || lv_val > 50) {
+        fprintf(stderr, "swat3port: --mp-lives requires 0..50\n");
+        return 2;
+      }
+      mp_lives = (uint8_t)lv_val;
+    } else if (!strcmp(argv[i], "--mp-life-support")) {
+      mp_flags |= SWAT3_MP_FLAG_LIFE_SUPPORT;
+    } else if (!strcmp(argv[i], "--mp-assumable-ai")) {
+      mp_flags |= SWAT3_MP_FLAG_ASSUMABLE_AI;
+    } else if (!strcmp(argv[i], "--mp-career-10")) {
+      mp_career_10 = 1u;
+      mp_flags |= SWAT3_MP_FLAG_CAREER_10;
+    } else if (!strcmp(argv[i], "--mp-model") && i + 1 < argc) {
+      mp_model_id = argv[++i];
     } else if (!strcmp(argv[i], "--input-buffer")) {
       if (i + 1 >= argc || parse_u64(argv[++i], &input_buffer) != 0 ||
           input_buffer > SWAT3_NET_MAX_INPUT_BUFFER) {
@@ -1149,6 +1237,11 @@ int main(int argc, char **argv)
     }
   }
 
+  if (host_players && !has_mp_mode &&
+      host_players != SWAT3_NET_DEFAULT_PLAYERS && host_players != SWAT3_NET_MAX_PLAYERS) {
+    fprintf(stderr, "swat3port: --host-players requires 5 or 10 in co-op\n");
+    return 2;
+  }
   if (host_players && (!host_port || join_spec)) {
     fprintf(stderr, "swat3port: --host-players requires --host\n");
     return 2;
@@ -1355,11 +1448,19 @@ int main(int argc, char **argv)
 
   if (a.net && (host_port > 0 || join_spec)) {
     if (host_port > 0) {
+      const int mp_custom = has_mp_mode || mp_max_score > 0 || mp_time_limit > 0 ||
+                            mp_lives > 0 || mp_flags != 0 || mp_career_10 || mp_model_id;
+      if (mp_career_10 && a.has_game && !a.sim.loaded && !scenario_name && !mission_name) {
+        size_t snode = swat3_mp_career_start_node(a.sim.mp_cat);
+        int sc_idx = swat3_mp_career_scenario_index(&a.sim, snode);
+        if (sc_idx >= 0 && (size_t)sc_idx < a.sim.nscenario_defs)
+          (void)swat3_sim_load_scenario(&a.sim, a.sim.scenario_defs[sc_idx].vpath, cli_entry, a.start_seed);
+      }
       if (a.has_game && !a.sim.loaded && !mission_name) {
         const char *map = a.sim.nmissions ? a.sim.missions[0].map_name : "synthetic";
         (void)swat3_sim_load_mission_ex(&a.sim, map, cli_entry, a.start_seed);
       }
-      if (host_players == SWAT3_NET_MAX_PLAYERS &&
+      if (!mp_custom && host_players == SWAT3_NET_MAX_PLAYERS &&
           (!a.has_game || swat3_sim_prepare_ten_player_coop(&a.sim) != 0)) {
         fprintf(stderr, "swat3port: this mission entry has no ten-player deployment\n");
         if (a.has_game) {
@@ -1372,13 +1473,31 @@ int main(int argc, char **argv)
         swat3_net_destroy(a.net);
         return 2;
       }
+      if (a.has_game && a.sim.loaded && mp_custom) {
+        (void)swat3_mp_configure(&a.sim, (enum swat3_sim_mp_mode)mp_mode, (int)host_players,
+                                 mp_max_score, mp_time_limit, mp_lives, mp_flags);
+        if (mp_career_10)
+          a.sim.mp.career_node = (uint8_t)swat3_mp_career_start_node(a.sim.mp_cat);
+        if (mp_model_id) {
+          int midx = swat3_mp_model_find(a.sim.mp_cat, mp_model_id);
+          if (midx >= 0)
+            (void)swat3_mp_apply_slot_model(&a.sim, 0, (uint8_t)midx);
+        }
+      }
       if (!a.has_game || !a.sim.loaded) {
         swat3_log(SWAT3_LOG_WARN, "net", "could not load a mission to host");
-      } else if (swat3_net_host_buffered(a.net, host_port, (int)host_players, SWAT3_MP_COOP,
+      } else if (swat3_net_host_buffered(a.net, host_port, (int)host_players, mp_mode,
                                           a.sim.loaded_map, (unsigned)input_buffer) == 0) {
         a.ui.local_slot = 0;
+        a.ui.mp_gamemode = (uint8_t)mp_mode;
+        a.ui.mp_career_10 = mp_career_10;
+        swat3_ui_set_hud_mode(&a.ui,
+                              (mp_mode == SWAT3_MP_DEATHMATCH || mp_mode == SWAT3_MP_LAST_MAN_STANDING) ? 1
+                              : (mp_mode == SWAT3_MP_TEAM_DEATHMATCH ? 2 : 0),
+                              0);
         a.ui.screen = SWAT3_UI_IN_GAME;
-        swat3_log(SWAT3_LOG_INFO, "net", "hosting %u-player co-op on TCP :%u", (unsigned)host_players, host_port);
+        swat3_log(SWAT3_LOG_INFO, "net", "hosting %u-player %s on TCP :%u",
+                  (unsigned)host_players, swat3_net_gamemode_name(mp_mode), host_port);
         if (input_buffer)
           swat3_log(SWAT3_LOG_INFO, "net", "co-op input buffer is %u ticks", (unsigned)input_buffer);
       }

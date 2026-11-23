@@ -21,7 +21,7 @@
 #include "ui/ui.h"
 #include "vfs/vfs.h"
 
-_Static_assert(sizeof(struct swat3_sim_snapshot) == 98304u, "snapshot size unchanged");
+_Static_assert(sizeof(struct swat3_sim_snapshot) == 98480u, "snapshot size with Wave 10 MP state");
 _Static_assert(sizeof(struct swat3_npc) == 1252u, "npc size unchanged");
 
 #define CHECK(x) do { \

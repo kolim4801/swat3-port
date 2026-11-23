@@ -13,6 +13,7 @@
 #include "core/replay.h"
 #include "fmt/mission.h"
 #include "sim/items.h"
+#include "sim/mp.h"
 #include "sim/sim.h"
 #include "sim/weapons.h"
 #include "vfs/vfs.h"
@@ -1063,6 +1064,9 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
   const struct swat3_ammo_def *ammo = &sim->ballistics.ammo[ammo_idx];
   const struct swat3_ammo_body_cell *cell = &ammo->body[zone];
   float hit_scale = fminf(1.0f, fmaxf(0.0f, energy_scale));
+  const int is_adv = swat3_mp_is_adversarial(sim);
+  const int shooter_slot = (shooter_npc_idx == -1) ? 0
+                         : swat3_mp_npc_slot(sim, shooter_npc_idx);
   int is_swat_shooter = (shooter_npc_idx < 0) ||
                         ((size_t)shooter_npc_idx < sim->nnpcs &&
                          sim->npcs[shooter_npc_idx].role == SWAT3_ROLE_OFFICER);
@@ -1079,7 +1083,7 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
     int dmg = swat3_ballistics_armor_damage(ammo, armor, zone, dist, energy_scale,
                                             &eff_armor, &sk);
     int ff_lead = 0;
-    if (is_swat_shooter && shooter_npc_idx >= 0 &&
+    if (!is_adv && is_swat_shooter && shooter_npc_idx >= 0 &&
         (!roe_charged || !roe_charged->player)) {
       if (roe_charged) roe_charged->player = 1;
       sim->score.roe_penalties += 25;
@@ -1109,20 +1113,26 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
     } else {
       sim->player.health -= dmg;
     }
-    if (pre_hp >= 100 && sim->player.health < 100 && sim->player.health > 0) {
+    if (is_adv)
+      swat3_mp_on_damage(sim, shooter_slot, 0, -1, pre_hp - sim->player.health);
+    if (!is_adv && pre_hp >= 100 && sim->player.health < 100 && sim->player.health > 0) {
       sim->score.officers_injured++;
       swat3_sim_note_officer_injured(sim, 0, sim->player.pos);
     }
     if (sim->player.health <= 0) {
-      if (pre_hp < 100 && sim->score.officers_injured > 0)
+      if (!is_adv && pre_hp < 100 && sim->score.officers_injured > 0)
         sim->score.officers_injured--;
       sim->player.health = 0;
       sim->player.inj.incap_lethal = (zone == SWAT3_ZONE_HEAD || dmg >= 80) ? 2 : 1;
-      sim->score.officers_down++;
-      sim->score.mission_failed = 1;
-      swat3_sim_note_officer_down(sim, 0, sim->player.pos);
+      if (is_adv) {
+        swat3_mp_on_incap(sim, shooter_slot, 0, -1);
+      } else {
+        sim->score.officers_down++;
+        sim->score.mission_failed = 1;
+        swat3_sim_note_officer_down(sim, 0, sim->player.pos);
+      }
     }
-    if (ff_lead)
+    if (!is_adv && ff_lead)
       swat3_sim_note_officer_ff(sim, 0, sim->player.pos);
     return;
   }
@@ -1163,7 +1173,7 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
                        b_icontains(ammo->key, "LessLethal") ||
                        b_icontains(ammo->key, "Beanbag") ||
                        b_icontains(ammo->key, "TripleBaton");
-    if (is_swat_shooter && shooter_npc_idx != target_npc_idx && can_charge &&
+    if (!is_adv && is_swat_shooter && shooter_npc_idx != target_npc_idx && can_charge &&
         (t->role == SWAT3_ROLE_OFFICER || t->state == SWAT3_NPC_CUFFED)) {
       if (roe_charged) roe_charged->npc_bits |= target_bit;
       sim->score.roe_penalties += 25;
@@ -1209,7 +1219,7 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
       if (!t->armed || (t->state != SWAT3_NPC_ENGAGING && t->fire_cooldown == 0))
         bad_deadly = 1;
     }
-    if (is_swat_shooter && shooter_npc_idx != target_npc_idx && can_charge && bad_deadly) {
+    if (!is_adv && is_swat_shooter && shooter_npc_idx != target_npc_idx && can_charge && bad_deadly) {
       if (roe_charged) roe_charged->npc_bits |= target_bit;
       sim->score.roe_penalties += 25;
       if (sim->swat4.flags & SWAT4_SIM_ACTIVE) {
@@ -1241,34 +1251,43 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
     if (t->morale < 0.0f) t->morale = 0.0f;
   }
 
-  int target_slot = (t->role == SWAT3_ROLE_OFFICER)
-                  ? swat3_sim_officer_slot_of_npc(sim, (size_t)target_npc_idx) : -1;
-  if (swat3_role_is_noncombatant(t->role) && pre_hp >= 100 && t->health < 100)
-    sim->score.hostages_injured++;
-  else if (t->role == SWAT3_ROLE_OFFICER && pre_hp >= 100 && t->health < 100 && t->health > 0) {
-    sim->score.officers_injured++;
-    swat3_sim_note_officer_injured(sim, target_slot, t->pos);
+  int target_slot = is_adv ? swat3_mp_npc_slot(sim, target_npc_idx)
+                  : ((t->role == SWAT3_ROLE_OFFICER)
+                     ? swat3_sim_officer_slot_of_npc(sim, (size_t)target_npc_idx) : -1);
+  if (is_adv) {
+    swat3_mp_on_damage(sim, shooter_slot, target_slot, target_npc_idx, pre_hp - t->health);
+  } else {
+    if (swat3_role_is_noncombatant(t->role) && pre_hp >= 100 && t->health < 100)
+      sim->score.hostages_injured++;
+    else if (t->role == SWAT3_ROLE_OFFICER && pre_hp >= 100 && t->health < 100 && t->health > 0) {
+      sim->score.officers_injured++;
+      swat3_sim_note_officer_injured(sim, target_slot, t->pos);
+    }
   }
 
   if (t->health <= 0) {
     int lethal = (zone == SWAT3_ZONE_HEAD || zone == SWAT3_ZONE_NECK || dmg >= 80) ? 2 : 1;
-    if (t->role == SWAT3_ROLE_OFFICER && pre_hp < 100 && sim->score.officers_injured > 0)
+    if (!is_adv && t->role == SWAT3_ROLE_OFFICER && pre_hp < 100 && sim->score.officers_injured > 0)
       sim->score.officers_injured--;
     t->health = 0;
     t->state = SWAT3_NPC_INCAPACITATED;
     t->inj.incap_lethal = (uint8_t)lethal;
+    if (is_adv)
+      swat3_mp_on_incap(sim, shooter_slot, target_slot, target_npc_idx);
     swat3_sim_drop_npc_weapons(sim, t);
     swat3_sim_emit_sound(sim, SWAT3_SA_FOOTSTEP_STEALTH, t->pos, -1, "Bodyfall_*");
-    if (swat3_role_is_noncombatant(t->role)) {
-      if (lethal == 2) {
-        sim->score.hostages_killed++;
-        sim->score.mission_failed = 1;
+    if (!is_adv) {
+      if (swat3_role_is_noncombatant(t->role)) {
+        if (lethal == 2) {
+          sim->score.hostages_killed++;
+          sim->score.mission_failed = 1;
+        }
+      } else if (t->role == SWAT3_ROLE_OFFICER) {
+        sim->score.officers_down++;
+        swat3_sim_note_officer_down(sim, target_slot, t->pos);
+      } else if (lethal == 2 && !t->friendly) {
+        sim->score.suspects_killed++;
       }
-    } else if (t->role == SWAT3_ROLE_OFFICER) {
-      sim->score.officers_down++;
-      swat3_sim_note_officer_down(sim, target_slot, t->pos);
-    } else if (lethal == 2 && !t->friendly) {
-      sim->score.suspects_killed++;
     }
   }
   {

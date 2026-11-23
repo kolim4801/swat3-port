@@ -2087,6 +2087,8 @@ static const struct swat3_pcm *event_clip(struct swat3_audio *a, const struct sw
       (void)swat3_audio_swat4_conversation(a, m + 7);
       return NULL;
     }
+    if (strncmp(m, "@SFX:", 5) == 0)
+      return sfx_message_clip(a, m + 5, gain);
     if (strncmp(m, "@DLG:", 5) == 0) {
       char noun[32] = "", verb[32] = "", var[32] = "";
       if (sscanf(m + 5, "%31[^:]:%31[^:]:%31s", noun, verb, var) == 3) {

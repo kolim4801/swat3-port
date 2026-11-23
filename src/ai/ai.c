@@ -3,6 +3,7 @@
 #include "ai/ai.h"
 #include "sim/ballistics.h"
 #include "sim/items.h"
+#include "sim/mp.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1068,7 +1069,9 @@ static int ai_nearest_swat_pos(const struct swat3_sim *sim, struct swat3_vec3 re
   int found = 0;
   float best_d = 1e9f;
   struct swat3_vec3 best_pos = ref;
-  if (sim->player.health > 0) {
+  const int tdm = sim->mp.active_slots > 0u &&
+                  sim->mp.gamemode == SWAT3_SIM_MP_TEAM_DEATHMATCH;
+  if (sim->player.health > 0 && (!tdm || sim->mp.slots[0].team == 0u)) {
     float d = dist_xz(ref, sim->player.pos);
     best_d = d;
     best_pos = sim->player.pos;
@@ -1077,7 +1080,8 @@ static int ai_nearest_swat_pos(const struct swat3_sim *sim, struct swat3_vec3 re
   for (size_t k = 0; k < sim->nnpcs; k++) {
     const struct swat3_npc *o = &sim->npcs[k];
     if (!o->active || o->role != SWAT3_ROLE_OFFICER ||
-        o->state == SWAT3_NPC_INCAPACITATED || o->health <= 0)
+        o->state == SWAT3_NPC_INCAPACITATED || o->health <= 0 ||
+        (tdm && !o->friendly))
       continue;
     float d = dist_xz(ref, o->pos);
     if (d < best_d) {
@@ -1783,7 +1787,11 @@ void swat3_ai_step(struct swat3_sim *sim)
     const struct swat3_weapon *sgun = swat3_weapon_get(&sim->weapons, wid);
     float sniper_range = (sgun && (sgun->zoom >= 2.0f || ai_icontains(sgun->key, "win70")))
                        ? 3000.0f : 0.0f;
-    const int sees_player = sim->player.health > 0 &&
+    const int tdm_sus = sim->mp.active_slots > 0u &&
+                        sim->mp.gamemode == SWAT3_SIM_MP_TEAM_DEATHMATCH;
+    const int player_targetable = sim->player.health > 0 &&
+                                  (!tdm_sus || sim->mp.slots[0].team == 0u);
+    const int sees_player = player_targetable &&
                             sees_human(sim, n, n_eye, sim->player.pos,
                                        p_eye, sim->player.flashlight_on, sniper_range);
 
@@ -1792,6 +1800,8 @@ void swat3_ai_step(struct swat3_sim *sim)
       float nearest = INFINITY;
       for (size_t k = 0; k < human_count; k++) {
         const struct swat3_npc *off = human_officers[k].officer;
+        if (tdm_sus && !off->friendly)
+          continue;
         const float dx = off->pos.x - n->pos.x, dz = off->pos.z - n->pos.z;
         const float distance2 = dx * dx + dz * dz;
         if (distance2 >= nearest)

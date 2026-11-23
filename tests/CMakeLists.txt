@@ -407,3 +407,14 @@ set_tests_properties(vfx_lighting PROPERTIES
 add_test(NAME vfx_lighting_owner COMMAND test_vfx_lighting --owner)
 set_tests_properties(vfx_lighting_owner PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
   ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+
+add_executable(test_mp_parity test_mp_parity.c)
+target_include_directories(test_mp_parity PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_mp_parity PRIVATE
+  swat3_ui swat3_sim swat3_ai swat3_sa swat3_net swat3_render swat3_fmt swat3_vfs swat3_input swat3_core PkgConfig::SDL2 m)
+add_test(NAME mp_parity COMMAND test_mp_parity)
+set_tests_properties(mp_parity PROPERTIES TIMEOUT 120
+  ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+add_test(NAME mp_parity_owner COMMAND test_mp_parity --owner)
+set_tests_properties(mp_parity_owner PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+  ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")

@@ -458,7 +458,7 @@ static int test_owner_retail(const char *gamedata)
 
 int main(int argc, char **argv)
 {
-  if (sizeof(struct swat3_npc) != 1252 || sizeof(struct swat3_sim_snapshot) > 98304) {
+  if (sizeof(struct swat3_npc) != 1252 || sizeof(struct swat3_sim_snapshot) > 98816) {
     fprintf(stderr, "FAIL: struct sizes npc=%zu snap=%zu\n",
             sizeof(struct swat3_npc), sizeof(struct swat3_sim_snapshot));
     return 1;

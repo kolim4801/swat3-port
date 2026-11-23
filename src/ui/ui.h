@@ -108,6 +108,18 @@ struct swat3_ui {
   char mp_last_ip[SWAT3_NET_IPV4_TEXT];
   uint16_t mp_last_port;
   char mp_status[192];
+  uint8_t mp_gamemode;      /* enum swat3_mp_gamemode (0..4) */
+  uint8_t mp_model_idx;     /* selected MP model/armor class index */
+  uint8_t mp_team;          /* 0 = Good Guys, 1 = Bad Guys */
+  uint8_t mp_life_support;  /* LMS Life Support option */
+  uint8_t mp_assumable_ai;  /* Co-op Assumable AI option */
+  uint8_t mp_career_10;     /* 10-Man Career flow toggle */
+  uint8_t mp_max_lives;     /* LMS respawns */
+  int16_t mp_max_score;     /* DM/TDM score limit (0 = unlimited) */
+  uint16_t mp_time_limit_s; /* match timer limit in seconds (0 = unlimited) */
+  uint8_t scoreboard_open;  /* Tab scoreboard overlay toggle */
+  uint8_t mp_observing;     /* Observing alive player */
+  uint8_t mp_observe_slot;  /* Target slot while observing */
   enum swat3_ui_coop_action coop_action;
   char radio_caption[512]; /* Spoken asset text; presentation-only lifetime. */
   int last_w, last_h;

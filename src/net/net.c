@@ -412,6 +412,23 @@ enum swat3_net_mode swat3_net_mode(const struct swat3_net *n)
   return n ? n->mode : SWAT3_NET_OFF;
 }
 
+enum swat3_mp_gamemode swat3_net_gamemode(const struct swat3_net *n)
+{
+  return n ? n->gamemode : SWAT3_MP_COOP;
+}
+
+const char *swat3_net_gamemode_name(enum swat3_mp_gamemode mode)
+{
+  switch (mode) {
+  case SWAT3_MP_TEAM_COOP:          return "Team Co-op";
+  case SWAT3_MP_DEATHMATCH:         return "Deathmatch";
+  case SWAT3_MP_TEAM_DEATHMATCH:    return "Team DM";
+  case SWAT3_MP_LAST_MAN_STANDING:  return "Last Man Standing";
+  case SWAT3_MP_COOP:
+  default:                          return "Co-op";
+  }
+}
+
 int swat3_net_assigned_slot(const struct swat3_net *n)
 {
   return n ? n->assigned_slot : 0;
@@ -493,8 +510,8 @@ int swat3_net_take_join_snapshot(struct swat3_net *n, void *out_snap, size_t cap
  * Welcome hdr:   16 bytes [u32 version, u32 slot, u32 snap_len, u32 input buffer] + snapshot
  * Frame packet:  220 bytes [u64 tickno, u32 mask, u64 hash, 10 * 20B slots]
  */
-#define WIRE_CLIENT_HELLO  UINT64_C(0x5357415433430009)
-#define WIRE_MAGIC_WELCOME UINT32_C(0x53573339)
+#define WIRE_CLIENT_HELLO  UINT64_C(0x535741543343000a)
+#define WIRE_MAGIC_WELCOME UINT32_C(0x5357333a)
 #define WIRE_CLIENT_LEN    28u
 #define WIRE_WELCOME_LEN   16u
 #define WIRE_FRAME_LEN     (20u + SWAT3_NET_MAX_PLAYERS * 20u)
@@ -877,13 +894,14 @@ int swat3_net_lan_send_beacon(uint16_t udp_port,
   dst.sin_port = htons(udp_port ? udp_port : SWAT3_NET_LAN_PORT);
   dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
   int sent = sendto(s, wire, sizeof wire, 0, (struct sockaddr *)&dst, sizeof dst) == (ssize_t)sizeof wire;
-  /* A LAN can be reachable even without a route to the limited broadcast. */
+  /* A LAN can be reachable even without a route to the limited broadcast,
+   * and Docker/virtual bridges can mark IFF_RUNNING while dropping local
+   * broadcast frames, so always mirror a copy to loopback as well. */
   if (!sent)
     sent = send_lan_subnet_beacons(s, dst, wire, sizeof wire);
-  if (!sent) {
-    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    sent = sendto(s, wire, sizeof wire, 0, (struct sockaddr *)&dst, sizeof dst) == (ssize_t)sizeof wire;
-  }
+  dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (sendto(s, wire, sizeof wire, 0, (struct sockaddr *)&dst, sizeof dst) == (ssize_t)sizeof wire)
+    sent = 1;
   close(s);
   return sent ? 0 : -1;
 }
@@ -936,7 +954,7 @@ int swat3_net_lan_recv_beacon(int udp_sock, struct swat3_net_lan_beacon *out,
   out->gamemode = wire[68];
   if (out->tcp_port == 0 || out->cur_players == 0 || out->max_players < 2 ||
       out->max_players > SWAT3_NET_MAX_PLAYERS || out->cur_players > out->max_players ||
-      out->gamemode > SWAT3_MP_DEATHMATCH)
+      out->gamemode >= SWAT3_MP_MODE_COUNT)
     return -2;
   if (out_ip && ip_cap > 0 &&
       !inet_ntop(AF_INET, &src.sin_addr, out_ip, (socklen_t)ip_cap))
@@ -964,7 +982,8 @@ static void lan_announce(struct swat3_net *n, uint16_t port, uint32_t now_ms)
   n->lan_last_advertisement_ms = now_ms;
 
   struct swat3_net_lan_beacon beacon = {0};
-  snprintf(beacon.server_name, sizeof beacon.server_name, "SWAT3 Co-op");
+  snprintf(beacon.server_name, sizeof beacon.server_name, "SWAT3 %s",
+           swat3_net_gamemode_name(n->gamemode));
   snprintf(beacon.map_name, sizeof beacon.map_name, "%s", n->map_name);
   beacon.tcp_port = n->bound_port;
   beacon.cur_players = (uint8_t)(swat3_net_connected_peers(n) + 1);
@@ -973,11 +992,41 @@ static void lan_announce(struct swat3_net *n, uint16_t port, uint32_t now_ms)
   (void)swat3_net_lan_send_beacon(port, &beacon);
 }
 
+static int is_local_ipv4(const char *ip)
+{
+  if (!ip || !*ip)
+    return 0;
+  if (!strcmp(ip, "127.0.0.1"))
+    return 1;
+  struct in_addr addr;
+  if (inet_pton(AF_INET, ip, &addr) != 1)
+    return 0;
+  struct ifaddrs *interfaces = NULL;
+  if (getifaddrs(&interfaces) != 0)
+    return 0;
+  int match = 0;
+  for (const struct ifaddrs *iface = interfaces; iface; iface = iface->ifa_next) {
+    if (!(iface->ifa_flags & IFF_UP) || !iface->ifa_addr ||
+        iface->ifa_addr->sa_family != AF_INET)
+      continue;
+    const struct sockaddr_in *sa = (const struct sockaddr_in *)iface->ifa_addr;
+    if (sa->sin_addr.s_addr == addr.s_addr) {
+      match = 1;
+      break;
+    }
+  }
+  freeifaddrs(interfaces);
+  return match;
+}
+
 static int lan_update_host(struct swat3_net *n, const struct swat3_net_lan_host *incoming)
 {
   for (size_t i = 0; i < n->lan_count; i++) {
     struct swat3_net_lan_host *host = &n->lan_hosts[i];
-    if (host->beacon.tcp_port != incoming->beacon.tcp_port || strcmp(host->ip, incoming->ip))
+    if (host->beacon.tcp_port != incoming->beacon.tcp_port)
+      continue;
+    const int same_ip = !strcmp(host->ip, incoming->ip);
+    if (!same_ip && !(is_local_ipv4(host->ip) && is_local_ipv4(incoming->ip)))
       continue;
     const struct swat3_net_lan_beacon *latest = &incoming->beacon;
     const int changed = host->beacon.cur_players != latest->cur_players ||
@@ -985,7 +1034,13 @@ static int lan_update_host(struct swat3_net *n, const struct swat3_net_lan_host 
                         host->beacon.gamemode != latest->gamemode ||
                         strcmp(host->beacon.server_name, latest->server_name) ||
                         strcmp(host->beacon.map_name, latest->map_name);
+    char kept_ip[SWAT3_NET_IPV4_TEXT];
+    const int keep_existing_ip = !same_ip && strcmp(host->ip, "127.0.0.1") != 0;
+    if (keep_existing_ip)
+      snprintf(kept_ip, sizeof kept_ip, "%s", host->ip);
     *host = *incoming;
+    if (keep_existing_ip)
+      snprintf(host->ip, sizeof host->ip, "%s", kept_ip);
     return changed;
   }
   if (n->lan_count == SWAT3_NET_LAN_MAX_HOSTS)

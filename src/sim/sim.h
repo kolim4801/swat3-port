@@ -13,6 +13,7 @@
 #include "sa/sa.h"
 #include "sim/ballistics.h"
 #include "sim/items.h"
+#include "sim/mp.h"
 #include "sim/objectives.h"
 #include "sim/roster.h"
 #include "sim/weapons.h"
@@ -433,6 +434,7 @@ struct swat3_sim_snapshot {
   uint16_t valor_earned;
   struct swat4_sim_state swat4;
   struct swat3_command_snap cmd_snap;
+  struct swat3_mp_state mp;
 };
 
 struct swat3_skin_gsm_entry {
@@ -578,6 +580,7 @@ struct swat3_sim {
   enum swat3_elem_cmd active_cmd;
   struct swat3_vec3 cmd_target;
   struct swat3_command_state cmd_state;
+  struct swat3_mp_state mp;
   uint8_t squad_id;
   uint8_t squad_slots[5];
   uint8_t active_camo;
@@ -628,6 +631,7 @@ struct swat3_sim {
   size_t ntutorial_strings;
   char tutorial_text[512];
   struct swat3_text_catalog *text;
+  struct swat3_mp_catalog *mp_cat;
 
   struct swat3_gsm gsm_officer;
   struct swat3_gsm gsm_suspect;
@@ -719,6 +723,7 @@ struct swat3_vec3 swat3_sim_officer_eye(const struct swat3_npc *officer);
 void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in);
 /* Set up a ten-player deployment from five reserve or nine complete coop_start positions. */
 int swat3_sim_prepare_ten_player_coop(struct swat3_sim *sim);
+int swat3_sim_prepare_mp_slots(struct swat3_sim *sim, int max_players);
 void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
                          const struct swat3_input_state *slots, size_t nslots);
 
