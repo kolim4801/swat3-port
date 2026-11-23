@@ -130,6 +130,10 @@ const struct swat4_ukx_mesh *swat3_tex_cache_get_swat4_weapon_ukx(
     struct swat3_tex_cache *tc, const char *weapon_key);
 const struct swat4_ukx_mesh *swat3_tex_cache_get_swat4_char_ukx(
     struct swat3_tex_cache *tc, int role, int variant);
+const struct swat3_gsm *swat3_tex_cache_get_swat4_gear_gsm(
+    struct swat3_tex_cache *tc, const char *mesh_name);
+const struct swat3_gsm *swat3_tex_cache_get_swat4_3p_weapon_gsm(
+    struct swat3_tex_cache *tc, const char *weapon_key);
 
 /* Low-level 3D convex polygon draw (used by SCN, GSM, and unit tests) */
 struct swat3_vtx3d {

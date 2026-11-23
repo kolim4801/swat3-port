@@ -15,7 +15,16 @@ enum swat4_ukx_pose_kind {
   SWAT4_UKX_POSE_CROUCH = 2,
   SWAT4_UKX_POSE_SURRENDER = 3,
   SWAT4_UKX_POSE_CUFFED = 4,
-  SWAT4_UKX_POSE_PRONE = 5
+  SWAT4_UKX_POSE_PRONE = 5,
+  SWAT4_UKX_POSE_STEALTH = 6,
+  SWAT4_UKX_POSE_STEALTH_WALK = 7
+};
+
+struct swat4_ukx_sockets {
+  float head_wq[4];
+  float head_wp[3];
+  struct swat3_vec3 r_hand_gsm;
+  int valid;
 };
 
 struct swat4_ukx_bone {
@@ -77,5 +86,34 @@ int swat4_ukx_pose_gsm(const struct swat4_ukx_mesh *ukx,
                        struct swat3_vec3 *out_pos,
                        size_t max_pos,
                        struct swat3_gsm *out_gsm);
+
+int swat4_ukx_pose_gsm_ex(const struct swat4_ukx_mesh *ukx,
+                          enum swat4_ukx_pose_kind pose,
+                          float walk_phase,
+                          float aim_pitch_rad,
+                          struct swat3_vec3 *out_pos,
+                          size_t max_pos,
+                          struct swat3_gsm *out_gsm,
+                          struct swat4_ukx_sockets *out_sockets);
+
+int swat4_ukx_transform_head_gear(const struct swat3_gsm *gear_ue2,
+                                  const struct swat4_ukx_sockets *sockets,
+                                  const struct swat3_gsm *char_posed,
+                                  struct swat3_vec3 *out_pos,
+                                  size_t max_pos,
+                                  struct swat3_gsm *out_gsm);
+
+int swat4_ukx_transform_hand_weapon(const struct swat3_gsm *wpn_ue2,
+                                    const struct swat4_ukx_sockets *sockets,
+                                    float aim_pitch_rad,
+                                    const struct swat3_gsm *char_posed,
+                                    struct swat3_vec3 *out_pos,
+                                    size_t max_pos,
+                                    struct swat3_gsm *out_gsm);
+
+int swat4_ukx_transform_floor_drop(const struct swat3_gsm *wpn_ue2,
+                                   struct swat3_vec3 *out_pos,
+                                   size_t max_pos,
+                                   struct swat3_gsm *out_gsm);
 
 #endif

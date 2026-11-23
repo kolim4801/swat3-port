@@ -8,6 +8,7 @@
 #include "render/sky.h"
 #include "core/loop.h"
 #include "fmt/swat4_ini.h"
+#include "fmt/swat4_s4m.h"
 #include "fmt/swat4_ukx.h"
 #include "fmt/ue2pkg.h"
 
@@ -209,7 +210,7 @@ struct swat4_tex_pkg {
   uint64_t last_use;
 };
 
-enum { SWAT4_UTX_CACHE = 32, SWAT4_UKX_CACHE = 32 };
+enum { SWAT4_UTX_CACHE = 32, SWAT4_UKX_CACHE = 32, SWAT4_GEAR_CACHE = 32 };
 
 struct swat4_ukx_slot {
   char pkg[48];
@@ -219,14 +220,24 @@ struct swat4_ukx_slot {
   struct swat4_ukx_mesh mesh;
 };
 
+struct swat4_gear_slot {
+  char obj[48];
+  int failed;
+  struct swat3_gsm gsm;
+};
+
 struct swat4_tex_source {
   char map_name[48];
   struct swat4_ue2_pkg map_pkg;
   int map_tried;
+  struct swat4_ue2_pkg gear_pkg;
+  int gear_tried;
   struct swat4_tex_pkg utx[SWAT4_UTX_CACHE];
   size_t nutx;
   struct swat4_ukx_slot ukx[SWAT4_UKX_CACHE];
   size_t nukx;
+  struct swat4_gear_slot gear[SWAT4_GEAR_CACHE];
+  size_t ngear;
   uint64_t clock;
 };
 
@@ -236,10 +247,13 @@ static void tex_cache_free_s4(struct swat3_tex_cache *tc)
     return;
   struct swat4_tex_source *s = tc->s4_src;
   swat4_ue2_close(&s->map_pkg);
+  swat4_ue2_close(&s->gear_pkg);
   for (size_t i = 0; i < s->nutx; i++)
     swat4_ue2_close(&s->utx[i].pkg);
   for (size_t i = 0; i < s->nukx; i++)
     swat4_ukx_free_mesh(&s->ukx[i].mesh);
+  for (size_t i = 0; i < s->ngear; i++)
+    swat3_fmt_free_gsm(&s->gear[i].gsm);
   free(s);
   tc->s4_src = NULL;
 }
@@ -939,6 +953,155 @@ const struct swat4_ukx_mesh *swat3_tex_cache_get_swat4_char_ukx(
   if (!m)
     m = get_or_load_s4_ukx(tc, "SWATMaleAnimation", "SwatOfficer", 0);
   return m;
+}
+
+const struct swat3_gsm *swat3_tex_cache_get_swat4_gear_gsm(
+    struct swat3_tex_cache *tc, const char *mesh_name)
+{
+  if (!tc || !tc->swat4_root[0] || !mesh_name || !*mesh_name)
+    return NULL;
+  if (!tc->s4_src) {
+    tc->s4_src = calloc(1, sizeof *tc->s4_src);
+    if (!tc->s4_src)
+      return NULL;
+  }
+  struct swat4_tex_source *s = tc->s4_src;
+  for (size_t i = 0; i < s->ngear; i++) {
+    if (r_ieq(s->gear[i].obj, mesh_name))
+      return s->gear[i].failed ? NULL : &s->gear[i].gsm;
+  }
+  if (s->ngear >= SWAT4_GEAR_CACHE)
+    return NULL;
+  if (!s->gear_tried) {
+    s->gear_tried = 1;
+    if (swat4_ue2_open_named(tc->swat4_root, "SWATgear_sm", ".usx", &s->gear_pkg) != 0)
+      memset(&s->gear_pkg, 0, sizeof s->gear_pkg);
+  }
+  struct swat4_gear_slot *sl = &s->gear[s->ngear++];
+  memset(sl, 0, sizeof *sl);
+  snprintf(sl->obj, sizeof sl->obj, "%s", mesh_name);
+  size_t exp_idx = SIZE_MAX;
+  if (!s->gear_pkg.nexports ||
+      swat4_ue2_find_export(&s->gear_pkg, mesh_name, "StaticMesh", &exp_idx) != 0) {
+    sl->failed = 1;
+    return NULL;
+  }
+  struct swat4_usx_mesh um = {0};
+  if (swat4_usx_load_mesh(&s->gear_pkg, exp_idx, &um) != 0 ||
+      um.nverts == 0 || um.nverts > 4096u || um.nindices < 3u) {
+    swat4_usx_free_mesh(&um);
+    sl->failed = 1;
+    return NULL;
+  }
+  uint32_t total_tris = 0;
+  for (size_t sec = 0; sec < um.nsections; sec++)
+    total_tris += um.sections[sec].num_faces;
+  if (total_tris == 0u)
+    total_tris = (uint32_t)(um.nindices / 3u);
+
+  struct swat3_gsm *g = &sl->gsm;
+  g->npos = (uint32_t)um.nverts;
+  g->nuvs = (uint32_t)um.nverts;
+  g->ncorners = (uint32_t)um.nverts;
+  g->ntris = total_tris;
+  g->pos = calloc(um.nverts, sizeof *g->pos);
+  g->uvs = calloc(um.nverts, sizeof *g->uvs);
+  g->corners = calloc(um.nverts, sizeof *g->corners);
+  g->tris = calloc(total_tris, sizeof *g->tris);
+  if (!g->pos || !g->uvs || !g->corners || !g->tris) {
+    swat4_usx_free_mesh(&um);
+    swat3_fmt_free_gsm(g);
+    sl->failed = 1;
+    return NULL;
+  }
+  for (size_t i = 0; i < um.nverts; i++) {
+    g->pos[i] = um.pos[i]; /* raw UE2 coordinates transformed by attachment helpers */
+    g->uvs[i] = um.uv[i];
+    g->corners[i] = (struct swat3_gsm_corner){ (uint16_t)i, (uint16_t)i };
+  }
+  g->bmin = um.bmin;
+  g->bmax = um.bmax;
+  uint32_t tw = 0;
+  if (um.nsections > 0) {
+    for (size_t sec = 0; sec < um.nsections && g->ntex < 64u; sec++) {
+      uint16_t mid = (uint16_t)g->ntex++;
+      snprintf(g->tex_names[mid], sizeof g->tex_names[mid], "%.63s",
+               um.sections[sec].material_name);
+      g->mat_rgba[mid] = 0x242830ffu;
+      size_t base = um.sections[sec].first_index;
+      uint16_t nf = um.sections[sec].num_faces;
+      for (uint16_t f = 0; f < nf && tw < total_tris && base + (size_t)f * 3u + 2u < um.nindices; f++) {
+        uint16_t i0 = um.indices[base + (size_t)f * 3u + 0u];
+        uint16_t i1 = um.indices[base + (size_t)f * 3u + 1u];
+        uint16_t i2 = um.indices[base + (size_t)f * 3u + 2u];
+        if (i0 < um.nverts && i1 < um.nverts && i2 < um.nverts)
+          g->tris[tw++] = (struct swat3_gsm_tri){ mid, i0, i1, i2 };
+      }
+    }
+  } else {
+    g->ntex = 1u;
+    snprintf(g->tex_names[0], sizeof g->tex_names[0], "SwatGearTex.Rifle_m4");
+    g->mat_rgba[0] = 0x242830ffu;
+    for (size_t k = 0; k + 2u < um.nindices && tw < total_tris; k += 3u) {
+      uint16_t i0 = um.indices[k], i1 = um.indices[k + 1u], i2 = um.indices[k + 2u];
+      if (i0 < um.nverts && i1 < um.nverts && i2 < um.nverts)
+        g->tris[tw++] = (struct swat3_gsm_tri){ 0u, i0, i1, i2 };
+    }
+  }
+  g->ntris = tw;
+  swat4_usx_free_mesh(&um);
+  if (g->ntris == 0u) {
+    swat3_fmt_free_gsm(g);
+    sl->failed = 1;
+    return NULL;
+  }
+  return g;
+}
+
+const struct swat3_gsm *swat3_tex_cache_get_swat4_3p_weapon_gsm(
+    struct swat3_tex_cache *tc, const char *weapon_key)
+{
+  const char *mesh = "SMG_mp5Flashlight";
+  if (weapon_key && *weapon_key) {
+    static const struct { const char *key; const char *obj; } k_3p[] = {
+      { "M4A1MG", "MG_m4Flashlight" }, { "M4MG", "MG_m4Flashlight" },
+      { "coltm4a1", "MG_m4Flashlight" }, { "m4", "MG_m4Flashlight" }, { "m4a1", "MG_m4Flashlight" },
+      { "ColtAccurizedRifle", "MG_sr25" }, { "ar15", "MG_m4" }, { "win70", "MG_sr25" },
+      { "AK47MG", "MG_ak47" }, { "AK74MG", "MG_ak74" }, { "AK74suMG", "MG_ak74su" }, { "ak47", "MG_ak47" },
+      { "G36kMG", "MG_g36k" }, { "BadGuyG36kMG", "MG_g36k" }, { "g36_r3", "MG_g36k" }, { "aug", "MG_g36ka4" },
+      { "SAWMG", "MG_m4Flashlight" }, { "BadguySAWMG", "MG_ak47" }, { "FNP90SMG", "SMG_ump45flashlight" },
+      { "UZISMG", "SMG_uzi" }, { "IngramHG", "HG_Ingram" }, { "uzi", "SMG_uzi" }, { "TEC9SMG", "HG_Ingram" },
+      { "SilencedMP5SMG", "SMG_mp5FlashlightSilenced" }, { "BadguySilencedMP5SMG", "SMG_mp5Silenced" },
+      { "mp5sd", "SMG_mp5FlashlightSilenced" }, { "mp5s", "SMG_mp5FlashlightSilenced" },
+      { "MP5SMG", "SMG_mp5Flashlight" }, { "BadguyMP5SMG", "SMG_mp5" },
+      { "HK53SMG", "SMG_hk53" }, { "mp5a4", "SMG_mp5Flashlight" }, { "mp5", "SMG_mp5Flashlight" },
+      { "UMP45SMG", "SMG_ump45flashlight" }, { "BadguyUMP45SMG", "SMG_ump45" }, { "ump45", "SMG_ump45flashlight" },
+      { "M1Super90SG", "SG_m1super90Flashlight" }, { "m1super90", "SG_m1super90Flashlight" },
+      { "M4Super90SG", "SG_m4super90Flashlight" }, { "BadguyM4Super90SG", "SG_m4super90" },
+      { "benelli", "SG_m4super90Flashlight" }, { "benellim4", "SG_m4super90Flashlight" },
+      { "NovaPumpSG", "SG_NovaPump" }, { "Pump1SG", "SG_Pump1" },
+      { "Pump2RifleGripSG", "SG_Pump2RifleGrip" }, { "1187", "SG_Pump2RifleGrip" },
+      { "LessLethalSG", "SG_LessLethalTraining" }, { "BreachingSG", "BreachingSG" },
+      { "CSBallLauncher", "paintballGun" }, { "HK69GrenadeLauncher", "MG_g36k" },
+      { "ColtM1911HG", "HG_1911Flashlight" }, { "BadguyColtM1911HG", "HG_1911" },
+      { "VIPColtM1911HG", "HG_1911" }, { "m1911", "HG_1911Flashlight" }, { "1911", "HG_1911Flashlight" },
+      { "Glock9mmHG", "HG_9mm" }, { "glock_hip", "HG_9mm" },
+      { "BerettaM9HG", "HG_BerettaM9" }, { "USP40HG", "HG_USP40" },
+      { "ScorpionHG", "HG_Scorpion" }, { "scorpion", "HG_Scorpion" },
+      { "PythonRevolverHG", "HG_Python" }, { "DesertEagleHG", "HG_Python" },
+      { "Taser", "Taser" }, { "Stingray", "Taser" }
+    };
+    for (size_t i = 0; i < sizeof k_3p / sizeof k_3p[0]; i++) {
+      if (r_ieq(weapon_key, k_3p[i].key)) {
+        mesh = k_3p[i].obj;
+        break;
+      }
+    }
+  }
+  const struct swat3_gsm *g = swat3_tex_cache_get_swat4_gear_gsm(tc, mesh);
+  if (!g && !r_ieq(mesh, "MG_m4Flashlight"))
+    g = swat3_tex_cache_get_swat4_gear_gsm(tc, "MG_m4Flashlight");
+  return g;
 }
 
 /* ---- 3D Camera & Perspective-Correct Span Rasterizer -------------------- */

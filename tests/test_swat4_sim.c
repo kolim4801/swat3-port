@@ -707,6 +707,42 @@ static int test_owner_swat4_sim(int argc, char **argv)
       CHECK(mp5 && mp5->gsm.ntris > 500u);
       CHECK(sg  && sg->gsm.ntris > 500u && sg != mp5);
       CHECK(hg  && hg->gsm.ntris > 300u && hg != mp5);
+
+      /* Verify 3rd-person SWATgear_sm helmets, weapons, Stealth pose & sockets */
+      const struct swat3_gsm *helm = swat3_tex_cache_get_swat4_gear_gsm(
+          tc, "SWATkevlarHelmetGoggles");
+      const struct swat3_gsm *w3_m4  = swat3_tex_cache_get_swat4_3p_weapon_gsm(tc, "m4");
+      const struct swat3_gsm *w3_mp5 = swat3_tex_cache_get_swat4_3p_weapon_gsm(tc, "mp5");
+      const struct swat3_gsm *w3_sg  = swat3_tex_cache_get_swat4_3p_weapon_gsm(tc, "benelli");
+      const struct swat3_gsm *w3_hg  = swat3_tex_cache_get_swat4_3p_weapon_gsm(tc, "1911");
+      const struct swat3_gsm *w3_ak  = swat3_tex_cache_get_swat4_3p_weapon_gsm(tc, "ak47");
+      CHECK(helm && helm->ntris > 500u);
+      CHECK(w3_m4  && w3_m4->ntris > 300u);
+      CHECK(w3_mp5 && w3_mp5->ntris > 300u && w3_mp5 != w3_m4);
+      CHECK(w3_sg  && w3_sg->ntris > 300u  && w3_sg  != w3_m4);
+      CHECK(w3_hg  && w3_hg->ntris > 100u  && w3_hg  != w3_m4);
+      CHECK(w3_ak  && w3_ak->ntris > 300u  && w3_ak  != w3_m4);
+
+      const struct swat4_ukx_mesh *off_chr = swat3_tex_cache_get_swat4_char_ukx(
+          tc, SWAT3_ROLE_OFFICER, 1);
+      struct swat3_vec3 *c_pts = calloc(8192u, sizeof *c_pts);
+      struct swat3_vec3 *g_pts = calloc(4096u, sizeof *g_pts);
+      CHECK(off_chr && c_pts && g_pts);
+      struct swat3_gsm c_posed = {0}, g_posed = {0};
+      struct swat4_ukx_sockets socks = {0};
+      CHECK(swat4_ukx_pose_gsm_ex(off_chr, SWAT4_UKX_POSE_STEALTH, 0.0f, 0.1f,
+                                  c_pts, 8192u, &c_posed, &socks) == 0);
+      CHECK(socks.valid == 1);
+      CHECK(swat4_ukx_transform_head_gear(helm, &socks, &c_posed,
+                                          g_pts, 4096u, &g_posed) == 0);
+      CHECK(g_posed.ntris == helm->ntris && g_posed.pos[0].y > 45.0f);
+      CHECK(swat4_ukx_transform_hand_weapon(w3_m4, &socks, 0.1f, &c_posed,
+                                            g_pts, 4096u, &g_posed) == 0);
+      CHECK(g_posed.ntris == w3_m4->ntris);
+      CHECK(swat4_ukx_transform_floor_drop(w3_ak, g_pts, 4096u, &g_posed) == 0);
+      CHECK((g_posed.bmax.y - g_posed.bmin.y) < 12.0f);
+      free(g_pts);
+      free(c_pts);
     }
     struct swat3_vec3 porch_a = { -148.0f, -8.0f, -408.0f };
     struct swat3_vec3 porch_b = porch_a;

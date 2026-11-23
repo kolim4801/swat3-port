@@ -4156,29 +4156,69 @@ static const char *resolve_s4_npc_tex_cb(const char *base_tex,
 }
 
 static int draw_s4_npc_ukx(struct swat3_canvas *c, const struct swat3_camera *cam,
-                           struct swat3_tex_cache *tc, const struct swat3_npc *n,
-                           int elem_slot, int moving, uint64_t tick, uint32_t tint)
+                           struct swat3_tex_cache *tc, const struct swat3_sim *sim,
+                           const struct swat3_npc *n, int elem_slot,
+                           int moving, uint64_t tick, uint32_t tint)
 {
-  if (!c || !cam || !tc || !n)
+  if (!c || !cam || !tc || !sim || !n)
     return 0;
   int var = (elem_slot >= 0) ? elem_slot : ((int)n->officer_id + (n->skin_idx > 0 ? (int)n->skin_idx : 0));
   const struct swat4_ukx_mesh *ukx = swat3_tex_cache_get_swat4_char_ukx(tc, (int)n->role, var);
   if (!ukx || ukx->npoints == 0 || ukx->npoints > 8192u)
     return 0;
+  const int stealth_officer = (n->role == SWAT3_ROLE_OFFICER &&
+                               sim->roe_mode == SWAT3_ROE_STEALTH);
   enum swat4_ukx_pose_kind pk = SWAT4_UKX_POSE_READY;
   if (n->state == SWAT3_NPC_INCAPACITATED) pk = SWAT4_UKX_POSE_PRONE;
   else if (n->state == SWAT3_NPC_SURRENDERING) pk = SWAT4_UKX_POSE_SURRENDER;
   else if (n->state == SWAT3_NPC_CUFFED) pk = SWAT4_UKX_POSE_CUFFED;
   else if (n->crouched) pk = SWAT4_UKX_POSE_CROUCH;
+  else if (stealth_officer) pk = moving ? SWAT4_UKX_POSE_STEALTH_WALK : SWAT4_UKX_POSE_STEALTH;
   else if (moving) pk = SWAT4_UKX_POSE_WALK;
 
   struct swat3_vec3 posed_pts[8192];
   struct swat3_gsm posed;
+  struct swat4_ukx_sockets sockets;
   float phase = moving ? ((float)(tick % 36u) * 0.34906585f) : 0.0f;
-  if (swat4_ukx_pose_gsm(ukx, pk, phase, n->pitch_rad, posed_pts, 8192u, &posed) != 0)
+  if (swat4_ukx_pose_gsm_ex(ukx, pk, phase, n->pitch_rad, posed_pts, 8192u,
+                            &posed, &sockets) != 0)
     return 0;
   swat3_canvas_draw_gsm_world_skinned(c, cam, &posed, n->pos, n->yaw_rad, 1.0f,
                                       tint, tc, resolve_s4_npc_tex_cb, &elem_slot);
+
+  struct swat3_vec3 gear_pts[4096];
+  struct swat3_gsm gear_posed;
+  if (n->role == SWAT3_ROLE_OFFICER && sockets.valid) {
+    const struct swat3_gsm *helm = swat3_tex_cache_get_swat4_gear_gsm(
+        tc, "SWATkevlarHelmetGoggles");
+    if (helm && swat4_ukx_transform_head_gear(helm, &sockets, &posed,
+                                              gear_pts, 4096u, &gear_posed) == 0) {
+      swat3_canvas_draw_gsm_world(c, cam, &gear_posed, n->pos, n->yaw_rad,
+                                  1.0f, tint, tc);
+    }
+  }
+
+  const int show_wpn =
+      sockets.valid &&
+      n->state != SWAT3_NPC_SURRENDERING &&
+      n->state != SWAT3_NPC_CUFFED &&
+      n->state != SWAT3_NPC_INCAPACITATED &&
+      (n->role == SWAT3_ROLE_OFFICER ||
+       (n->armed && !((n->spawn_flags & 128u) && n->state == SWAT3_NPC_IDLE)));
+  if (show_wpn) {
+    swat3_weapon_id wid = swat3_npc_active_weapon(sim, n);
+    const struct swat3_weapon *wdef = swat3_weapon_get(&sim->weapons, wid);
+    const char *wkey = (wdef && wdef->key[0])
+                     ? wdef->key
+                     : (n->role == SWAT3_ROLE_OFFICER ? "mp5" : "ak47");
+    const struct swat3_gsm *wpn3p = swat3_tex_cache_get_swat4_3p_weapon_gsm(tc, wkey);
+    if (wpn3p && swat4_ukx_transform_hand_weapon(wpn3p, &sockets, n->pitch_rad,
+                                                 &posed, gear_pts, 4096u,
+                                                 &gear_posed) == 0) {
+      swat3_canvas_draw_gsm_world(c, cam, &gear_posed, n->pos, n->yaw_rad,
+                                  1.0f, tint, tc);
+    }
+  }
   return 1;
 }
 
@@ -4298,21 +4338,35 @@ static void render_pip_world(struct swat3_canvas *pip, const struct swat3_sim *s
   } else {
     swat3_canvas_clear(pip, 0x10221cffu);
   }
-  const struct swat3_gsm *pip_lead_gm = swat3_sim_player_mesh(sim);
-  if (draw_player_mesh && pip_lead_gm) {
-    float sy_lead = sim->player.crouched ? 0.65f : 1.0f;
-    uint8_t lid = sim->player.officer_id;
-    const char *lrace = (sim->roster.officers && lid < SWAT3_ROSTER_COUNT)
-                        ? sim->roster.officers[lid].race : "W";
-    struct npc_tex_ctx pctx = {
-      &sim->roster, tc ? tc->vfs : sim->vfs, sim->player.skin_idx,
-      active_swat_camo_idx(sim), lrace, 0
-    };
-    swat3_canvas_draw_gsm_world_skinned(pip, pcam, pip_lead_gm, sim->player.pos,
-                                        sim->player.yaw_rad, sy_lead, 0xffffffffu, tc,
-                                        resolve_npc_tex_cb, &pctx);
-  }
   int s4_vis = is_swat4_visual(sim, tc);
+  const struct swat3_gsm *pip_lead_gm = swat3_sim_player_mesh(sim);
+  if (draw_player_mesh) {
+    struct swat3_npc lead_npc = {0};
+    lead_npc.active = 1;
+    lead_npc.role = SWAT3_ROLE_OFFICER;
+    lead_npc.state = sim->player.health <= 0 ? SWAT3_NPC_INCAPACITATED : SWAT3_NPC_IDLE;
+    lead_npc.pos = sim->player.pos;
+    lead_npc.yaw_rad = sim->player.yaw_rad;
+    lead_npc.pitch_rad = sim->player.pitch_rad;
+    lead_npc.crouched = (uint8_t)(sim->player.crouched ? 1u : 0u);
+    lead_npc.kit = sim->player.kit;
+    lead_npc.officer_id = sim->player.officer_id;
+    lead_npc.skin_idx = sim->player.skin_idx;
+    if (!(s4_vis && draw_s4_npc_ukx(pip, pcam, tc, sim, &lead_npc, 0, 0, sim->tick, 0xffffffffu)) &&
+        pip_lead_gm) {
+      float sy_lead = sim->player.crouched ? 0.65f : 1.0f;
+      uint8_t lid = sim->player.officer_id;
+      const char *lrace = (sim->roster.officers && lid < SWAT3_ROSTER_COUNT)
+                          ? sim->roster.officers[lid].race : "W";
+      struct npc_tex_ctx pctx = {
+        &sim->roster, tc ? tc->vfs : sim->vfs, sim->player.skin_idx,
+        active_swat_camo_idx(sim), lrace, 0
+      };
+      swat3_canvas_draw_gsm_world_skinned(pip, pcam, pip_lead_gm, sim->player.pos,
+                                          sim->player.yaw_rad, sy_lead, 0xffffffffu, tc,
+                                          resolve_npc_tex_cb, &pctx);
+    }
+  }
   int pip_off = 0;
   for (size_t i = 0; i < sim->nnpcs; i++) {
     const struct swat3_npc *n = &sim->npcs[i];
@@ -4323,7 +4377,7 @@ static void render_pip_world(struct swat3_canvas *pip, const struct swat3_sim *s
       cur_slot = pip_off;
     }
     if ((int)i == skip_npc_idx) continue;
-    if (s4_vis && draw_s4_npc_ukx(pip, pcam, tc, n, cur_slot, 0, sim->tick, 0xffffffffu))
+    if (s4_vis && draw_s4_npc_ukx(pip, pcam, tc, sim, n, cur_slot, 0, sim->tick, 0xffffffffu))
       continue;
     const struct swat3_gsm *gm = swat3_sim_npc_mesh(sim, n);
     if (gm) {
@@ -4393,23 +4447,37 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
     swat3_canvas_clear(c, 0x1a2636ffu);
   }
 
+  const int s4_vis = is_swat4_visual(sim, tc);
   /* When rendering as a Co-op Officer (local_slot > 0), draw Host Lead in world */
   const struct swat3_gsm *lead_gm = swat3_sim_player_mesh(sim);
-  if (self_npc_idx >= 0 && lead_gm) {
-    float sy_lead = sim->player.crouched ? 0.65f : 1.0f;
-    uint8_t lid = sim->player.officer_id;
-    const char *lrace = (sim->roster.officers && lid < SWAT3_ROSTER_COUNT)
-                        ? sim->roster.officers[lid].race : "W";
-    struct npc_tex_ctx pctx = {
-      &sim->roster, tc ? tc->vfs : sim->vfs, sim->player.skin_idx,
-      active_swat_camo_idx(sim), lrace, 0
-    };
-    swat3_canvas_draw_gsm_world_skinned(c, &cam, lead_gm, sim->player.pos,
-                                        sim->player.yaw_rad, sy_lead, 0xffffffffu,
-                                        tc, resolve_npc_tex_cb, &pctx);
+  if (self_npc_idx >= 0) {
+    struct swat3_npc lead_npc = {0};
+    lead_npc.active = 1;
+    lead_npc.role = SWAT3_ROLE_OFFICER;
+    lead_npc.state = sim->player.health <= 0 ? SWAT3_NPC_INCAPACITATED : SWAT3_NPC_IDLE;
+    lead_npc.pos = sim->player.pos;
+    lead_npc.yaw_rad = sim->player.yaw_rad;
+    lead_npc.pitch_rad = sim->player.pitch_rad;
+    lead_npc.crouched = (uint8_t)(sim->player.crouched ? 1u : 0u);
+    lead_npc.kit = sim->player.kit;
+    lead_npc.officer_id = sim->player.officer_id;
+    lead_npc.skin_idx = sim->player.skin_idx;
+    if (!(s4_vis && draw_s4_npc_ukx(c, &cam, tc, sim, &lead_npc, 0, 0, sim->tick, 0xffffffffu)) &&
+        lead_gm) {
+      float sy_lead = sim->player.crouched ? 0.65f : 1.0f;
+      uint8_t lid = sim->player.officer_id;
+      const char *lrace = (sim->roster.officers && lid < SWAT3_ROSTER_COUNT)
+                          ? sim->roster.officers[lid].race : "W";
+      struct npc_tex_ctx pctx = {
+        &sim->roster, tc ? tc->vfs : sim->vfs, sim->player.skin_idx,
+        active_swat_camo_idx(sim), lrace, 0
+      };
+      swat3_canvas_draw_gsm_world_skinned(c, &cam, lead_gm, sim->player.pos,
+                                          sim->player.yaw_rad, sy_lead, 0xffffffffu,
+                                          tc, resolve_npc_tex_cb, &pctx);
+    }
   }
 
-  const int s4_vis = is_swat4_visual(sim, tc);
   int reset_anim=!ui->anim_valid||ui->anim_mission!=sim->current_mission||sim->tick<ui->anim_tick;
   int off_ord = 0;
   for (size_t i = 0; i < sim->nnpcs; i++) {
@@ -4432,7 +4500,7 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
         ui->anim[i].moving = (dx * dx + dz * dz) > 0.01f;
         ui->anim[i].pos = n->pos;
       }
-      if (draw_s4_npc_ukx(c, &cam, tc, n, cur_off_slot, ui->anim[i].moving,
+      if (draw_s4_npc_ukx(c, &cam, tc, sim, n, cur_off_slot, ui->anim[i].moving,
                           sim->tick, 0xffffffffu))
         continue;
     }
@@ -4719,8 +4787,22 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
   for(size_t i=0;i<sim->nnpcs;i++)ui->anim[i].last_state=sim->npcs[i].state;
 
   for (size_t d = 0; d < sim->ndrops; d++) {
+    if (!sim->drops[d].active || sim->drops[d].secured)
+      continue;
+    if (s4_vis) {
+      const struct swat3_weapon *dgun = swat3_weapon_get(&sim->weapons, sim->drops[d].wpn);
+      const struct swat3_gsm *s4_drop = swat3_tex_cache_get_swat4_3p_weapon_gsm(
+          tc, (dgun && dgun->key[0]) ? dgun->key : "ak47");
+      struct swat3_vec3 drop_pts[4096];
+      struct swat3_gsm drop_gsm;
+      if (s4_drop && swat4_ukx_transform_floor_drop(s4_drop, drop_pts, 4096u, &drop_gsm) == 0) {
+        swat3_canvas_draw_gsm_world(c, &cam, &drop_gsm, sim->drops[d].pos,
+                                    0.5f + (float)d * 0.7f, 1.0f, 0xe0e0e0ffu, tc);
+        continue;
+      }
+    }
     const struct swat3_gsm *item = swat3_sim_weapon_mesh(sim, sim->drops[d].wpn);
-    if (item && sim->drops[d].active && !sim->drops[d].secured) {
+    if (item) {
       struct swat3_gsm display;
       struct swat3_vec3 vertices[SHARED_GEAR_VERTICES];
       if (sim->has_shared_equipment && !gear_upright(item, &display, vertices))

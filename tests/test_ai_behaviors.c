@@ -335,6 +335,61 @@ static int test_hide_flee_hostage_rearm(void)
   step_n(sim, 25);
   CHECK(sim->npcs[2].armed == 1 && sim->drops[0].active == 0u);
 
+  /* 5. Squad anti-clumping separation, player-yield, crouch parity & SA sound bearing */
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  sim->npcs[2].active = 0;
+  sim->npcs[3].active = 0;
+  sim->player.pos = (struct swat3_vec3){ 0.f, 0.f, 0.f };
+  sim->player.crouched = 1;
+  /* Start two officers completely overlapping at the exact same point */
+  sim->npcs[0].pos = (struct swat3_vec3){ -50.f, 0.f, 0.f };
+  sim->npcs[1].pos = (struct swat3_vec3){ -50.f, 0.f, 0.f };
+  swat3_sim_issue_command(sim, SWAT3_CMD_FALL_IN);
+  step_n(sim, 35);
+  float sep = hypotf(sim->npcs[0].pos.x - sim->npcs[1].pos.x,
+                     sim->npcs[0].pos.z - sim->npcs[1].pos.z);
+  CHECK(sep >= 25.0f);
+  CHECK(sim->npcs[0].crouched == 1u && sim->npcs[1].crouched == 1u);
+
+  /* Player walks within < 32" of officer 0 -> officer yields clear */
+  sim->player.crouched = 0;
+  sim->player.pos = (struct swat3_vec3){
+    sim->npcs[0].pos.x - 10.f, 0.f, sim->npcs[0].pos.z
+  };
+  step_n(sim, 25);
+  float yield_d = hypotf(sim->npcs[0].pos.x - sim->player.pos.x,
+                         sim->npcs[0].pos.z - sim->player.pos.z);
+  CHECK(yield_d >= 32.0f);
+  CHECK(sim->npcs[0].crouched == 0u);
+
+  /* Spatial Awareness sound bearing: fleeing suspect at +Z causes stationary
+   * officer (outside LOS or facing -X) to orient toward +Z (+pi/2) */
+  sim->npcs[0].pos = (struct swat3_vec3){ -48.f, 0.f, 0.f };
+  sim->npcs[0].yaw_rad = 3.1415926f;
+  sim->npcs[1].active = 0;
+  sim->player.pos = (struct swat3_vec3){ 0.f, 0.f, 0.f };
+  sim->npcs[2].active = 1;
+  sim->npcs[2].role = SWAT3_ROLE_SUSPECT;
+  sim->npcs[2].state = SWAT3_NPC_ALERTED;
+  sim->npcs[2].ai_mode = (uint8_t)SWAT3_AI_MODE_FLEEING;
+  sim->npcs[2].pos = (struct swat3_vec3){ -48.f, 0.f, 180.f };
+  step_n(sim, 2);
+  CHECK(sinf(sim->npcs[0].yaw_rad) > 0.85f);
+
+  /* COVER_HOLD must preserve assigned cover sector even with nonhostile contact nearby */
+  sim->player.pos = (struct swat3_vec3){ 0.f, 0.f, 0.f };
+  sim->player.yaw_rad = 0.0f; /* +X */
+  sim->npcs[0].pos = (struct swat3_vec3){ -24.f, 0.f, 0.f };
+  sim->npcs[0].yaw_rad = 0.0f;
+  sim->npcs[2].role = SWAT3_ROLE_CIVILIAN;
+  sim->npcs[2].armed = 0;
+  sim->npcs[2].state = SWAT3_NPC_IDLE;
+  sim->npcs[2].ai_mode = (uint8_t)SWAT3_AI_MODE_NORMAL;
+  sim->npcs[2].pos = (struct swat3_vec3){ 40.f, 0.f, 60.f };
+  swat3_sim_issue_tactical_order(sim, SWAT3_TEAM_ELEMENT, SWAT3_ORDER_COVER_HOLD);
+  step_n(sim, 6);
+  CHECK(cosf(sim->npcs[0].yaw_rad) > 0.90f);
+
   swat3_sim_shutdown(sim);
   free(sim);
   return 0;

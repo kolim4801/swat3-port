@@ -312,7 +312,7 @@ int swat4_ukx_load_mesh(const char *install_root,
       if (out->points[i].x < xmin) xmin = out->points[i].x;
       if (out->points[i].x > xmax) xmax = out->points[i].x;
     }
-    const int compact_hg = (xmax - xmin) < 52.0f;
+    const int compact_hg = (xmax - xmin) < 28.0f;
     float s = compact_hg ? 0.34f : 0.25f;
     float back_shift = -xmin - 12.0f; /* put breech near x=-12 so z >= 4.0 */
     if (back_shift < 0.0f) back_shift = 0.0f;
@@ -453,14 +453,17 @@ static void rotate_subtree(const struct swat4_ukx_mesh *ukx,
   }
 }
 
-int swat4_ukx_pose_gsm(const struct swat4_ukx_mesh *ukx,
-                       enum swat4_ukx_pose_kind pose,
-                       float walk_phase,
-                       float aim_pitch_rad,
-                       struct swat3_vec3 *out_pos,
-                       size_t max_pos,
-                       struct swat3_gsm *out_gsm)
+int swat4_ukx_pose_gsm_ex(const struct swat4_ukx_mesh *ukx,
+                          enum swat4_ukx_pose_kind pose,
+                          float walk_phase,
+                          float aim_pitch_rad,
+                          struct swat3_vec3 *out_pos,
+                          size_t max_pos,
+                          struct swat3_gsm *out_gsm,
+                          struct swat4_ukx_sockets *out_sockets)
 {
+  if (out_sockets)
+    memset(out_sockets, 0, sizeof *out_sockets);
   if (!ukx || !out_pos || !out_gsm || ukx->npoints == 0 ||
       ukx->npoints > max_pos || ukx->nbones == 0 || ukx->nbones > 128)
     return -1;
@@ -491,10 +494,13 @@ int swat4_ukx_pose_gsm(const struct swat4_ukx_mesh *ukx,
   int b_root  = find_bone(ukx, "bip01");
   int b_pelv  = find_bone(ukx, "Bip01_Pelvis");
   int b_sp1   = find_bone(ukx, "Bip01_Spine1");
+  int b_head  = find_bone(ukx, "Bip01_Head");
   int b_l_ua  = find_bone(ukx, "Bip01_L_UpperArm");
   int b_l_fa  = find_bone(ukx, "Bip01_L_Forearm");
   int b_r_ua  = find_bone(ukx, "Bip01_R_UpperArm");
   int b_r_fa  = find_bone(ukx, "Bip01_R_Forearm");
+  int b_r_hd  = find_bone(ukx, "Bip01_R_Hand");
+  int b_grip  = find_bone(ukx, "GripRhand");
   int b_l_th  = find_bone(ukx, "Bip01_L_Thigh");
   int b_l_ca  = find_bone(ukx, "Bip01_L_Calf");
   int b_r_th  = find_bone(ukx, "Bip01_R_Thigh");
@@ -524,16 +530,25 @@ int swat4_ukx_pose_gsm(const struct swat4_ukx_mesh *ukx,
     rotate_subtree(ukx, wq_pose, wp_pose, b_l_ca, 1.0f,  0.0f, 0.0f, -1.75f);
     rotate_subtree(ukx, wq_pose, wp_pose, b_r_ca, 1.0f,  0.0f, 0.0f, -1.75f);
   } else {
-    /* Tactical rifle-ready arms (bring out of T-pose downward and forward across chest) */
-    rotate_subtree(ukx, wq_pose, wp_pose, b_l_ua, 0.0f,  1.0f, 0.0f, 0.92f);
-    rotate_subtree(ukx, wq_pose, wp_pose, b_l_ua, 0.0f,  0.0f, 1.0f, 0.72f);
-    rotate_subtree(ukx, wq_pose, wp_pose, b_l_fa, 0.0f,  0.0f, 1.0f, 0.85f);
-    rotate_subtree(ukx, wq_pose, wp_pose, b_r_ua, 0.0f, -1.0f, 0.0f, 0.96f);
-    rotate_subtree(ukx, wq_pose, wp_pose, b_r_ua, 0.0f,  0.0f, -1.0f, 0.58f);
-    rotate_subtree(ukx, wq_pose, wp_pose, b_r_fa, 0.0f,  0.0f, -1.0f, 0.75f);
+    /* Two-handed shoulder-mounted rifle/SMG ready stance:
+     * Right elbow tucks down under right shoulder with forearm raised to chest;
+     * Left arm lowers and swings across chest so left hand cradles the forend. */
+    rotate_subtree(ukx, wq_pose, wp_pose, b_l_ua, 0.0f,  1.0f,  0.0f, 1.05f);
+    rotate_subtree(ukx, wq_pose, wp_pose, b_l_ua, 1.0f,  0.0f,  0.0f, 0.55f);
+    rotate_subtree(ukx, wq_pose, wp_pose, b_l_ua, 0.0f,  0.0f,  1.0f, 0.78f);
+    rotate_subtree(ukx, wq_pose, wp_pose, b_l_fa, 1.0f,  0.0f,  0.0f, 0.85f);
+    rotate_subtree(ukx, wq_pose, wp_pose, b_l_fa, 0.0f,  0.0f,  1.0f, 1.08f);
+
+    rotate_subtree(ukx, wq_pose, wp_pose, b_r_ua, 0.0f, -1.0f,  0.0f, 1.28f);
+    rotate_subtree(ukx, wq_pose, wp_pose, b_r_ua, 1.0f,  0.0f,  0.0f, 0.35f);
+    rotate_subtree(ukx, wq_pose, wp_pose, b_r_fa, 1.0f,  0.0f,  0.0f, 1.12f);
+    rotate_subtree(ukx, wq_pose, wp_pose, b_r_fa, 0.0f,  0.0f, -1.0f, 0.48f);
 
     float pitch_clamped = fmaxf(-0.45f, fminf(0.45f, aim_pitch_rad));
-    rotate_subtree(ukx, wq_pose, wp_pose, b_sp1, 1.0f, 0.0f, 0.0f, pitch_clamped * 0.45f);
+    float stealth_lean = (pose == SWAT4_UKX_POSE_STEALTH ||
+                          pose == SWAT4_UKX_POSE_STEALTH_WALK) ? -0.11f : 0.0f;
+    rotate_subtree(ukx, wq_pose, wp_pose, b_sp1, 1.0f, 0.0f, 0.0f,
+                   pitch_clamped * 0.45f + stealth_lean);
 
     if (pose == SWAT4_UKX_POSE_CROUCH) {
       for (size_t k = 0; k < ukx->nbones; k++) wp_pose[k][2] -= 22.0f;
@@ -541,6 +556,14 @@ int swat4_ukx_pose_gsm(const struct swat4_ukx_mesh *ukx,
       rotate_subtree(ukx, wq_pose, wp_pose, b_l_ca, 1.0f, 0.0f, 0.0f, -1.45f);
       rotate_subtree(ukx, wq_pose, wp_pose, b_r_th, 1.0f, 0.0f, 0.0f,  0.90f);
       rotate_subtree(ukx, wq_pose, wp_pose, b_r_ca, 1.0f, 0.0f, 0.0f, -1.35f);
+    } else if (pose == SWAT4_UKX_POSE_STEALTH || pose == SWAT4_UKX_POSE_STEALTH_WALK) {
+      /* Original SWAT 3 tactical knees-bent Stealth ready crouch */
+      for (size_t k = 0; k < ukx->nbones; k++) wp_pose[k][2] -= 7.5f;
+      float sw = (pose == SWAT4_UKX_POSE_STEALTH_WALK) ? (sinf(walk_phase) * 0.36f) : 0.0f;
+      rotate_subtree(ukx, wq_pose, wp_pose, b_l_th, 1.0f, 0.0f, 0.0f,  0.38f + sw);
+      rotate_subtree(ukx, wq_pose, wp_pose, b_l_ca, 1.0f, 0.0f, 0.0f, -0.64f - fabsf(sw) * 0.55f);
+      rotate_subtree(ukx, wq_pose, wp_pose, b_r_th, 1.0f, 0.0f, 0.0f,  0.34f - sw);
+      rotate_subtree(ukx, wq_pose, wp_pose, b_r_ca, 1.0f, 0.0f, 0.0f, -0.58f - fabsf(sw) * 0.55f);
     } else if (pose == SWAT4_UKX_POSE_WALK) {
       float sw = sinf(walk_phase) * 0.45f;
       rotate_subtree(ukx, wq_pose, wp_pose, b_l_th, 1.0f, 0.0f, 0.0f,  sw);
@@ -598,6 +621,125 @@ int swat4_ukx_pose_gsm(const struct swat4_ukx_mesh *ukx,
   out_gsm->pos = out_pos;
   out_gsm->bmin = out_gsm->bmax = out_pos[0];
   for (size_t i = 1; i < ukx->npoints; i++) {
+    struct swat3_vec3 v = out_pos[i];
+    if (v.x < out_gsm->bmin.x) out_gsm->bmin.x = v.x;
+    if (v.y < out_gsm->bmin.y) out_gsm->bmin.y = v.y;
+    if (v.z < out_gsm->bmin.z) out_gsm->bmin.z = v.z;
+    if (v.x > out_gsm->bmax.x) out_gsm->bmax.x = v.x;
+    if (v.y > out_gsm->bmax.y) out_gsm->bmax.y = v.y;
+    if (v.z > out_gsm->bmax.z) out_gsm->bmax.z = v.z;
+  }
+
+  if (out_sockets) {
+    int hi = (b_head >= 0) ? b_head : 0;
+    memcpy(out_sockets->head_wq, wq_pose[hi], sizeof out_sockets->head_wq);
+    memcpy(out_sockets->head_wp, wp_pose[hi], sizeof out_sockets->head_wp);
+    float hx = -9.5f, hy = 18.0f, hz = 86.0f;
+    if (b_grip >= 0 && b_r_hd >= 0) {
+      hx = 0.5f * (wp_pose[b_grip][0] + wp_pose[b_r_hd][0]);
+      hy = 0.5f * (wp_pose[b_grip][1] + wp_pose[b_r_hd][1]);
+      hz = 0.5f * (wp_pose[b_grip][2] + wp_pose[b_r_hd][2]);
+    } else if (b_r_hd >= 0) {
+      hx = wp_pose[b_r_hd][0];
+      hy = wp_pose[b_r_hd][1];
+      hz = wp_pose[b_r_hd][2];
+    }
+    out_sockets->r_hand_gsm = (struct swat3_vec3){
+      -hx * s, hz * s, -hy * s
+    };
+    out_sockets->valid = 1;
+  }
+  return 0;
+}
+
+int swat4_ukx_pose_gsm(const struct swat4_ukx_mesh *ukx,
+                       enum swat4_ukx_pose_kind pose,
+                       float walk_phase,
+                       float aim_pitch_rad,
+                       struct swat3_vec3 *out_pos,
+                       size_t max_pos,
+                       struct swat3_gsm *out_gsm)
+{
+  return swat4_ukx_pose_gsm_ex(ukx, pose, walk_phase, aim_pitch_rad,
+                               out_pos, max_pos, out_gsm, NULL);
+}
+
+int swat4_ukx_transform_head_gear(const struct swat3_gsm *gear_ue2,
+                                  const struct swat4_ukx_sockets *sockets,
+                                  const struct swat3_gsm *char_posed,
+                                  struct swat3_vec3 *out_pos,
+                                  size_t max_pos,
+                                  struct swat3_gsm *out_gsm)
+{
+  if (!gear_ue2 || !sockets || !sockets->valid || !char_posed ||
+      !out_pos || !out_gsm || gear_ue2->npos == 0 || gear_ue2->npos > max_pos)
+    return -1;
+  const float s = SWAT4_UU_TO_INCHES;
+  for (uint32_t i = 0; i < gear_ue2->npos; i++) {
+    float v[3] = { gear_ue2->pos[i].x, gear_ue2->pos[i].y, gear_ue2->pos[i].z };
+    qrot(sockets->head_wq, v);
+    float px = sockets->head_wp[0] + v[0];
+    float py = sockets->head_wp[1] + v[1];
+    float pz = sockets->head_wp[2] + v[2];
+    out_pos[i] = (struct swat3_vec3){ -px * s, pz * s, -py * s };
+  }
+  *out_gsm = *gear_ue2;
+  out_gsm->pos = out_pos;
+  out_gsm->bmin = char_posed->bmin;
+  out_gsm->bmax = char_posed->bmax;
+  return 0;
+}
+
+int swat4_ukx_transform_hand_weapon(const struct swat3_gsm *wpn_ue2,
+                                    const struct swat4_ukx_sockets *sockets,
+                                    float aim_pitch_rad,
+                                    const struct swat3_gsm *char_posed,
+                                    struct swat3_vec3 *out_pos,
+                                    size_t max_pos,
+                                    struct swat3_gsm *out_gsm)
+{
+  if (!wpn_ue2 || !sockets || !sockets->valid || !char_posed ||
+      !out_pos || !out_gsm || wpn_ue2->npos == 0 || wpn_ue2->npos > max_pos)
+    return -1;
+  const float s = SWAT4_UU_TO_INCHES * 1.05f;
+  const float p = fmaxf(-0.55f, fminf(0.55f, aim_pitch_rad));
+  const float cp = cosf(p), sp = sinf(p);
+  const struct swat3_vec3 grip = {
+    sockets->r_hand_gsm.x - 1.2f,
+    sockets->r_hand_gsm.y - 0.5f,
+    sockets->r_hand_gsm.z - 1.0f
+  };
+  for (uint32_t i = 0; i < wpn_ue2->npos; i++) {
+    struct swat3_vec3 pt = wpn_ue2->pos[i];
+    out_pos[i] = (struct swat3_vec3){
+      grip.x + pt.x * s,
+      grip.y + (pt.z * cp - pt.y * sp) * s,
+      grip.z + (pt.y * cp + pt.z * sp) * s
+    };
+  }
+  *out_gsm = *wpn_ue2;
+  out_gsm->pos = out_pos;
+  out_gsm->bmin = char_posed->bmin;
+  out_gsm->bmax = char_posed->bmax;
+  return 0;
+}
+
+int swat4_ukx_transform_floor_drop(const struct swat3_gsm *wpn_ue2,
+                                   struct swat3_vec3 *out_pos,
+                                   size_t max_pos,
+                                   struct swat3_gsm *out_gsm)
+{
+  if (!wpn_ue2 || !out_pos || !out_gsm || wpn_ue2->npos == 0 || wpn_ue2->npos > max_pos)
+    return -1;
+  const float s = SWAT4_UU_TO_INCHES;
+  for (uint32_t i = 0; i < wpn_ue2->npos; i++) {
+    struct swat3_vec3 pt = wpn_ue2->pos[i];
+    out_pos[i] = (struct swat3_vec3){ pt.z * s, pt.x * s, pt.y * s };
+  }
+  *out_gsm = *wpn_ue2;
+  out_gsm->pos = out_pos;
+  out_gsm->bmin = out_gsm->bmax = out_pos[0];
+  for (uint32_t i = 1; i < wpn_ue2->npos; i++) {
     struct swat3_vec3 v = out_pos[i];
     if (v.x < out_gsm->bmin.x) out_gsm->bmin.x = v.x;
     if (v.y < out_gsm->bmin.y) out_gsm->bmin.y = v.y;

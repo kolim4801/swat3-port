@@ -2452,6 +2452,11 @@ static int floor_surface(const struct swat3_scn *scn, const struct swat3_scn_pol
       p->first_corner > scn->ncorners || p->num_verts > scn->ncorners - p->first_corner ||
       fabsf(scn->planes[p->plane_idx].ny) < 0.65f)
     return 0;
+  const char *tn = p->tex_name;
+  if (sm_ieq(tn, "portal") || sm_ieq(tn, "hint") || sm_ieq(tn, "skip") ||
+      sm_ieq(tn, "origin") || sm_ieq(tn, "null") || sm_ieq(tn, "nodraw") ||
+      sm_icontains(tn, "trigger"))
+    return 0;
   float x0 = 1e30f, z0 = 1e30f, x1 = -1e30f, z1 = -1e30f, py_avg = 0.f;
   for (uint16_t k = 0; k < p->num_verts; k++) {
     const uint32_t vertex = scn->indices[p->first_corner + k];
@@ -6752,6 +6757,27 @@ int swat3_sim_walk(const struct swat3_sim *sim, struct swat3_vec3 *pos,
   return 1;
 }
 
+static int floor_drops_at(const struct swat3_sim *sim, float x, float z, float surface_y)
+{
+  float y = surface_y;
+  return !find_floor_probe_opt(sim, x, surface_y, z, NULL, &y) ||
+         (surface_y - y) > 16.0f;
+}
+
+static int is_narrow_elevated_rail(const struct swat3_sim *sim, float x, float z, float surface_y)
+{
+  static const float pairs[3][2] = { {-16.f, 16.f}, {-24.f, 8.f}, {-8.f, 24.f} };
+  for (int i = 0; i < 3; i++) {
+    if (floor_drops_at(sim, x + pairs[i][0], z, surface_y) &&
+        floor_drops_at(sim, x + pairs[i][1], z, surface_y))
+      return 1;
+    if (floor_drops_at(sim, x, z + pairs[i][0], surface_y) &&
+        floor_drops_at(sim, x, z + pairs[i][1], surface_y))
+      return 1;
+  }
+  return 0;
+}
+
 int swat3_sim_walk_ai(const struct swat3_sim *sim, struct swat3_vec3 *pos,
                        float delta_x, float delta_z, float max_step_down)
 {
@@ -6767,14 +6793,28 @@ int swat3_sim_walk_ai(const struct swat3_sim *sim, struct swat3_vec3 *pos,
          sim->scn.verts != NULL && sim->scn.indices != NULL);
     if (has_floor_geom) {
       float next_y = pos->y;
-      const int next_ok = find_floor_probe_opt(sim, next.x, pos->y, next.z, NULL, &next_y);
+      int next_ok = find_floor_probe_opt(sim, next.x, pos->y, next.z, NULL, &next_y);
       float cur_y = pos->y;
       const int cur_ok = find_floor_probe_opt(sim, pos->x, pos->y, pos->z, NULL, &cur_y);
+      const float base_y = cur_ok ? cur_y : pos->y;
+      if (next_ok && (next_y - base_y) > 2.0f &&
+          is_narrow_elevated_rail(sim, next.x, next.z, next_y)) {
+        /* Overhanging handrail/banister/post cap (< 24" ridge with > 16" sheer drop on
+         * both opposite sides): stay on the floor underneath if present, else block. */
+        float under_y = base_y;
+        if (find_floor_probe_opt(sim, next.x, base_y - 14.0f, next.z, NULL, &under_y))
+          next_y = under_y;
+        else
+          return 0;
+      }
       if (!next_ok) {
         if (cur_ok)
           return 0;
       } else if (cur_ok && max_step_down > 0.0f && (cur_y - next_y) > max_step_down) {
         /* Keep officers on porches, balconies, and stair landings instead of stepping off ledges. */
+        return 0;
+      } else if ((next_y - pos->y) > 20.0f || (cur_ok && (next_y - cur_y) > 20.0f)) {
+        /* Prevent AI from climbing onto waist-high railings, counters, or tables (>20" rise). */
         return 0;
       }
       next.y = next_ok ? next_y : cur_y;
@@ -8197,7 +8237,7 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
     n->human_controlled = n->human_controlled ? 1 : 0;
     const int player_officer = n->active && n->role == SWAT3_ROLE_OFFICER && n->human_controlled;
     n->flashlight_on = player_officer && n->flashlight_on;
-    n->crouched = (player_officer ||
+    n->crouched = ((n->active && n->role == SWAT3_ROLE_OFFICER) ||
                    (n->role != SWAT3_ROLE_OFFICER &&
                     (n->ai_mode == SWAT3_AI_MODE_HIDING ||
                      n->ai_mode == SWAT3_AI_MODE_BARRICADED))) && n->crouched;
