@@ -80,7 +80,7 @@ if(SWAT3_USE_VORBISFILE)
 endif()
 target_sources(swat3_fmt PRIVATE
   src/fmt/jpeg.c src/fmt/ogg.c src/fmt/stream.c src/fmt/mission.c src/fmt/shell.c
-  src/fmt/swat4_ini.c src/fmt/ue2pkg.c src/fmt/swat4_s4m.c)
+  src/fmt/swat4_ini.c src/fmt/ue2pkg.c src/fmt/swat4_s4m.c src/fmt/swat4_ukx.c)
 target_link_libraries(swat3_platform PUBLIC PkgConfig::SDL2 swat3_core)
 
 target_sources(swat3_render PRIVATE

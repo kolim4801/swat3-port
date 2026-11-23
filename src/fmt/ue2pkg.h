@@ -125,5 +125,13 @@ int swat4_ue2_load_sound(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
                          struct swat3_pcm *out);
 int swat4_ue2_load_texture(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
                            struct swat3_image *out);
+int swat4_ue2_load_texture_resolved(const char *s4_root,
+                                    const struct swat4_ue2_pkg *pkg,
+                                    size_t exp_idx,
+                                    struct swat3_image *out,
+                                    unsigned max_dim);
+int swat4_ue2_resolve_material_name(const struct swat4_ue2_pkg *pkg,
+                                    int32_t obj_ref,
+                                    char *out, size_t out_sz);
 
 #endif

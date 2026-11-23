@@ -8,6 +8,7 @@
 #include "render/sky.h"
 #include "core/loop.h"
 #include "fmt/swat4_ini.h"
+#include "fmt/swat4_ukx.h"
 #include "fmt/ue2pkg.h"
 
 #include <math.h>
@@ -208,12 +209,24 @@ struct swat4_tex_pkg {
   uint64_t last_use;
 };
 
+enum { SWAT4_UTX_CACHE = 32, SWAT4_UKX_CACHE = 32 };
+
+struct swat4_ukx_slot {
+  char pkg[48];
+  char obj[48];
+  int is_viewmodel;
+  int failed;
+  struct swat4_ukx_mesh mesh;
+};
+
 struct swat4_tex_source {
   char map_name[48];
   struct swat4_ue2_pkg map_pkg;
   int map_tried;
-  struct swat4_tex_pkg utx[8];
+  struct swat4_tex_pkg utx[SWAT4_UTX_CACHE];
   size_t nutx;
+  struct swat4_ukx_slot ukx[SWAT4_UKX_CACHE];
+  size_t nukx;
   uint64_t clock;
 };
 
@@ -225,6 +238,8 @@ static void tex_cache_free_s4(struct swat3_tex_cache *tc)
   swat4_ue2_close(&s->map_pkg);
   for (size_t i = 0; i < s->nutx; i++)
     swat4_ue2_close(&s->utx[i].pkg);
+  for (size_t i = 0; i < s->nukx; i++)
+    swat4_ukx_free_mesh(&s->ukx[i].mesh);
   free(s);
   tc->s4_src = NULL;
 }
@@ -248,9 +263,9 @@ static const struct swat4_ue2_pkg *get_s4_pkg(struct swat3_tex_cache *tc,
     }
   }
   size_t slot = s->nutx;
-  if (slot == 8u) {
+  if (slot == SWAT4_UTX_CACHE) {
     slot = 0u;
-    for (size_t i = 1; i < 8u; i++) {
+    for (size_t i = 1; i < SWAT4_UTX_CACHE; i++) {
       if (s->utx[i].last_use < s->utx[slot].last_use)
         slot = i;
     }
@@ -271,7 +286,8 @@ static const struct swat4_ue2_pkg *get_s4_pkg(struct swat3_tex_cache *tc,
 }
 
 static int try_load_swat4_tex(struct swat3_tex_cache *tc, const char *name,
-                              const char *mission, struct swat3_image *out)
+                              const char *mission, unsigned max_dim,
+                              struct swat3_image *out)
 {
   if (!tc || !tc->swat4_root[0] || !name || !*name || !out)
     return -1;
@@ -285,7 +301,7 @@ static int try_load_swat4_tex(struct swat3_tex_cache *tc, const char *name,
     const struct swat4_ue2_pkg *p = get_s4_pkg(tc, pkg);
     size_t ei = 0;
     if (p && swat4_ue2_find_export(p, dot + 1, NULL, &ei) == 0 &&
-        swat4_ue2_load_texture(p, ei, out) == 0)
+        swat4_ue2_load_texture_resolved(tc->swat4_root, p, ei, out, max_dim) == 0)
       return 0;
     return -1;
   }
@@ -316,7 +332,7 @@ static int try_load_swat4_tex(struct swat3_tex_cache *tc, const char *name,
 
   size_t ei = 0;
   if (swat4_ue2_find_export(mp, name, NULL, &ei) == 0 &&
-      swat4_ue2_load_texture(mp, ei, out) == 0)
+      swat4_ue2_load_texture_resolved(tc->swat4_root, mp, ei, out, max_dim) == 0)
     return 0;
 
   for (size_t ii = 0; ii < mp->nimports; ii++) {
@@ -333,7 +349,7 @@ static int try_load_swat4_tex(struct swat3_tex_cache *tc, const char *name,
     const char *rp = swat4_ue2_obj_package(mp, -(int32_t)ii - 1);
     const struct swat4_ue2_pkg *up = rp ? get_s4_pkg(tc, rp) : NULL;
     if (up && swat4_ue2_find_export(up, name, NULL, &ei) == 0 &&
-        swat4_ue2_load_texture(up, ei, out) == 0)
+        swat4_ue2_load_texture_resolved(tc->swat4_root, up, ei, out, max_dim) == 0)
       return 0;
   }
   return -1;
@@ -419,8 +435,9 @@ static const struct swat3_tex_entry *get_texture(struct swat3_tex_cache *tc, con
   struct swat3_image image = {0};
   uint8_t is_wal = 0;
   uint32_t wal_flags = 0, wal_contents = 0, wal_value = 0;
+  const int is_s4_ui = (scope == TEXTURE_EXACT && strncmp(name, "@s4ui:", 6) == 0);
   const int has_path = strchr(name, '/') || strchr(name, '\\');
-  if (tc->vfs) {
+  if (tc->vfs && !is_s4_ui) {
     uint8_t *buf = NULL;
     size_t len = 0;
     int ok = -1;
@@ -450,8 +467,12 @@ static const struct swat3_tex_entry *get_texture(struct swat3_tex_cache *tc, con
     }
   }
   const int decoded = image.px != NULL;
-  if (!image.px && tc->swat4_root[0] && !has_path)
-    (void)try_load_swat4_tex(tc, name, mission, &image);
+  if (!image.px && tc->swat4_root[0]) {
+    if (is_s4_ui)
+      (void)try_load_swat4_tex(tc, name + 6, NULL, 0u, &image);
+    else if (!has_path)
+      (void)try_load_swat4_tex(tc, name, mission, 256u, &image);
+  }
   if (!image.px && scope == TEXTURE_EXACT)
     return NULL;
   if (!image.px && !has_path)
@@ -513,6 +534,113 @@ const struct swat3_image *swat3_tex_cache_get_asset(struct swat3_tex_cache *tc,
                                      const char *mission, const char *path, int colorkey_mode)
 {
   return entry_image(get_texture(tc, path, colorkey_mode, TEXTURE_EXACT, mission));
+}
+
+const struct swat3_image *swat3_tex_cache_get_swat4_ui(struct swat3_tex_cache *tc,
+                                                       const char *pkg,
+                                                       const char *obj)
+{
+  if (!tc || !tc->swat4_root[0] || !pkg || !*pkg || !obj || !*obj)
+    return NULL;
+  char key[128];
+  int n = snprintf(key, sizeof key, "@s4ui:%s.%s", pkg, obj);
+  if (n <= 0 || (size_t)n >= sizeof key)
+    return NULL;
+  return entry_image(get_texture(tc, key, 0, TEXTURE_EXACT, NULL));
+}
+
+static const struct swat4_ukx_mesh *get_or_load_s4_ukx(struct swat3_tex_cache *tc,
+                                                       const char *pkg,
+                                                       const char *obj,
+                                                       int is_viewmodel)
+{
+  if (!tc || !tc->swat4_root[0] || !pkg || !*pkg)
+    return NULL;
+  if (!tc->s4_src) {
+    tc->s4_src = calloc(1, sizeof *tc->s4_src);
+    if (!tc->s4_src)
+      return NULL;
+  }
+  struct swat4_tex_source *s = tc->s4_src;
+  const char *on = (obj && *obj) ? obj : "";
+  for (size_t i = 0; i < s->nukx; i++) {
+    if (s->ukx[i].is_viewmodel == is_viewmodel &&
+        r_ieq(s->ukx[i].pkg, pkg) && r_ieq(s->ukx[i].obj, on))
+      return s->ukx[i].failed ? NULL : &s->ukx[i].mesh;
+  }
+  if (s->nukx >= SWAT4_UKX_CACHE)
+    return NULL;
+  struct swat4_ukx_slot *sl = &s->ukx[s->nukx++];
+  memset(sl, 0, sizeof *sl);
+  snprintf(sl->pkg, sizeof sl->pkg, "%s", pkg);
+  snprintf(sl->obj, sizeof sl->obj, "%s", on);
+  sl->is_viewmodel = is_viewmodel;
+  if (swat4_ukx_load_mesh(tc->swat4_root, pkg, on[0] ? on : NULL,
+                          is_viewmodel, &sl->mesh) != 0) {
+    sl->failed = 1;
+    return NULL;
+  }
+  return &sl->mesh;
+}
+
+const struct swat4_ukx_mesh *swat3_tex_cache_get_swat4_weapon_ukx(
+    struct swat3_tex_cache *tc, const char *weapon_key)
+{
+  const char *pkg = "FP_M4A1mg";
+  if (weapon_key && *weapon_key) {
+    static const struct { const char *key; const char *ukx; } k_map[] = {
+      { "M4A1MG", "FP_M4A1mg" }, { "M4MG", "FP_M4A1mg" }, { "coltm4a1", "FP_M4A1mg" },
+      { "ColtAccurizedRifle", "FP_AR_15SD" }, { "AK47MG", "FP_AK47" }, { "AK74MG", "FP_AK47" },
+      { "AK74suMG", "FP_AK47" }, { "G36kMG", "FP_G36k" }, { "BadGuyG36kMG", "FP_G36k" },
+      { "SAWMG", "fp_SAW" }, { "BadguySAWMG", "fp_SAW" }, { "FNP90SMG", "fp_fnp90" },
+      { "UZISMG", "FP_uzi" }, { "IngramHG", "FP_uzi" }, { "TEC9SMG", "fp_tec9" },
+      { "SilencedMP5SMG", "FP_mp5SMGsilenced" }, { "BadguySilencedMP5SMG", "FP_mp5SMGsilenced" },
+      { "mp5sd", "FP_mp5SMGsilenced" }, { "MP5SMG", "FP_mp5SMG" }, { "BadguyMP5SMG", "FP_mp5SMG" },
+      { "HK53SMG", "FP_mp5SMG" }, { "mp5a4", "FP_mp5SMG" },
+      { "UMP45SMG", "FP_UMPsmg" }, { "BadguyUMP45SMG", "FP_UMPsmg" }, { "ump45", "FP_UMPsmg" },
+      { "M1Super90SG", "FP_m1super90" }, { "m1super90", "FP_m1super90" },
+      { "M4Super90SG", "FP_m4super90sg" }, { "BadguyM4Super90SG", "FP_m4super90sg" },
+      { "NovaPumpSG", "FP_NovaPumpShotgun" }, { "Pump1SG", "FP_NovaPumpShotgun" },
+      { "Pump2RifleGripSG", "FP_NovaPumpShotgun" }, { "LessLethalSG", "FP_NovaPumpShotgun" },
+      { "benellim4", "FP_NovaPumpShotgun" }, { "BreachingSG", "FP_BreachingSG" },
+      { "CSBallLauncher", "FP_paintball" }, { "HK69GrenadeLauncher", "FP_HK69" },
+      { "ColtM1911HG", "FP_coltHG" }, { "BadguyColtM1911HG", "FP_coltHG" },
+      { "VIPColtM1911HG", "FP_coltHG" }, { "m1911", "FP_coltHG" },
+      { "Glock9mmHG", "FP_9mmPistol" }, { "BerettaM9HG", "FP_9mmPistol" },
+      { "USP40HG", "FP_9mmPistol" }, { "ScorpionHG", "FP_9mmPistol" },
+      { "PythonRevolverHG", "FP_Revolver" }, { "DesertEagleHG", "fp_deserteagle" },
+      { "Taser", "FP_taser" }, { "Stingray", "FP_taser" }
+    };
+    for (size_t i = 0; i < sizeof k_map / sizeof k_map[0]; i++) {
+      if (r_ieq(weapon_key, k_map[i].key)) {
+        pkg = k_map[i].ukx;
+        break;
+      }
+    }
+  }
+  const struct swat4_ukx_mesh *m = get_or_load_s4_ukx(tc, pkg, NULL, 1);
+  if (!m && !r_ieq(pkg, "FP_M4A1mg"))
+    m = get_or_load_s4_ukx(tc, "FP_M4A1mg", NULL, 1);
+  return m;
+}
+
+const struct swat4_ukx_mesh *swat3_tex_cache_get_swat4_char_ukx(
+    struct swat3_tex_cache *tc, int role, int variant)
+{
+  static const char *const k_civs[] = { "MaleCasual1", "MaleCasual2", "MaleCasual3", "MaleDoctor" };
+  static const char *const k_susp[] = { "MaleGang1", "MaleCasualArmor" };
+  const char *mesh = "SwatOfficer";
+  if (role == 0 /* SWAT3_ROLE_OFFICER */) {
+    mesh = (variant == 99) ? "SWATheavy" : "SwatOfficer";
+  } else if (role == 1 /* SWAT3_ROLE_SUSPECT */) {
+    mesh = k_susp[(unsigned)variant % 2u];
+  } else {
+    mesh = k_civs[(unsigned)variant % 4u];
+  }
+  const struct swat4_ukx_mesh *m = get_or_load_s4_ukx(tc, "SWATMaleAnimation", mesh, 0);
+  if (!m)
+    m = get_or_load_s4_ukx(tc, "SWATMaleAnimation", "SwatOfficer", 0);
+  return m;
 }
 
 /* ---- 3D Camera & Perspective-Correct Span Rasterizer -------------------- */
@@ -2052,6 +2180,13 @@ void swat3_canvas_draw_gsm_world_skinned(struct swat3_canvas *c,
     if (cb.ndlights > 0u)
       eval_dlights(&cb, (struct swat3_vec3){foot_pos.x, foot_pos.y + 32.f, foot_pos.z},
                    &dlr, &dlg, &dlb);
+    float mr = 1.0f, mg = 1.0f, mb = 1.0f;
+    if (!tex) {
+      uint32_t flat = (mid < 64u && gsm->mat_rgba[mid]) ? gsm->mat_rgba[mid] : 0x384048ffu;
+      mr = (float)((flat >> 24) & 0xffu) / 255.0f;
+      mg = (float)((flat >> 16) & 0xffu) / 255.0f;
+      mb = (float)((flat >> 8)  & 0xffu) / 255.0f;
+    }
     struct cvtx cv[3];
     for (int k = 0; k < 3; k++) {
       const struct swat3_gsm_corner *corner = &gsm->corners[cs[k]];
@@ -2059,9 +2194,9 @@ void swat3_canvas_draw_gsm_world_skinned(struct swat3_canvas *c,
           ? gsm->uvs[corner->uv_idx] : (struct swat3_vec2){0};
       const struct swat3_vec3 pos = vertex[k].pos;
       const float shade = vertex[k].shade;
-      float sr = (shade + dlr) * tr;
-      float sg = (shade + dlg) * tg;
-      float sb_v = (shade + dlb) * tb;
+      float sr = (shade + dlr) * tr * mr;
+      float sg = (shade + dlg) * tg * mg;
+      float sb_v = (shade + dlb) * tb * mb;
       if (sr > 255.f) sr = 255.f;
       if (sg > 255.f) sg = 255.f;
       if (sb_v > 255.f) sb_v = 255.f;
@@ -2132,7 +2267,15 @@ void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
       }
       float sh = 195.f + gp.z * 5.f + 60.f * muzzle_flash;
       if (sh < 110.f) sh = 110.f; else if (sh > 255.f) sh = 255.f;
-      cv[k].r = sh; cv[k].g = sh; cv[k].b = sh * 1.02f > 255.f ? 255.f : sh * 1.02f;
+      if (!tex) {
+        uint32_t flat = (tri->mat_id < 64u && gsm->mat_rgba[tri->mat_id])
+                      ? gsm->mat_rgba[tri->mat_id] : 0x383d44ffu;
+        cv[k].r = sh * (float)((flat >> 24) & 0xffu) / 255.0f;
+        cv[k].g = sh * (float)((flat >> 16) & 0xffu) / 255.0f;
+        cv[k].b = sh * (float)((flat >> 8)  & 0xffu) / 255.0f;
+      } else {
+        cv[k].r = sh; cv[k].g = sh; cv[k].b = sh * 1.02f > 255.f ? 255.f : sh * 1.02f;
+      }
     }
     draw_cam_poly(c, &cb, cv, 3, tex, NULL, UINT32_MAX, NULL, 0, 0.f);
   }

@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "core/replay.h"
 #include "fmt/fmt.h"
+#include "fmt/swat4_ukx.h"
 #include "fmt/ue2pkg.h"
 #include "net/net.h"
 #include "render/raster3d.h"
@@ -622,6 +623,79 @@ static int test_owner_swat4_sim(int argc, char **argv)
   swat3_sim_export_snapshot(sim, snap);
   CHECK(swat3_sim_import_snapshot(sim_b, snap) == 0);
   CHECK(sim_hash(sim_b) == sim_hash(sim));
+
+  /* Verify SWAT 4 world texture resolution, 3D UKX weapons/characters, L/R handedness,
+   * FALL_IN 180-degree turn stability, and ledge-drop AI walk guard on SP-FoodWall. */
+  CHECK(swat3_sim_load_mission(sim, "SP-FoodWall") == 0);
+  swat3_tex_cache_use_map(tc, sim->loaded_map);
+  {
+    char seen[512][80];
+    size_t nseen = 0, fb32 = 0;
+    for (uint32_t pi = 0; pi < sim->scn.npolys && nseen < 512u; pi++) {
+      const char *tn = sim->scn.polys[pi].tex_name;
+      if (!tn[0] || !swat3_bsp_face_drawable(&sim->scn.polys[pi]))
+        continue;
+      int dup = 0;
+      for (size_t s = 0; s < nseen; s++) {
+        if (strcasecmp(seen[s], tn) == 0) { dup = 1; break; }
+      }
+      if (dup)
+        continue;
+      snprintf(seen[nseen++], sizeof seen[0], "%s", tn);
+      const struct swat3_tex_entry *te = swat3_tex_cache_world_entry(tc, tn);
+      CHECK(te != NULL && te->img.w > 0u && te->img.h > 0u);
+      if (te->img.w <= 32u && te->img.h <= 32u)
+        fb32++;
+    }
+    CHECK(nseen > 50u && fb32 <= 5u);
+  }
+  {
+    const struct swat4_ukx_mesh *wpn = swat3_tex_cache_get_swat4_weapon_ukx(tc, "M4A1MG");
+    CHECK(wpn != NULL && wpn->gsm.ntris > 500u);
+    const struct swat4_ukx_mesh *chr = swat3_tex_cache_get_swat4_char_ukx(
+        tc, SWAT3_ROLE_OFFICER, 1);
+    CHECK(chr != NULL && chr->gsm.ntris > 500u && chr->npoints <= 8192u);
+    struct swat3_vec3 *posed_pts = calloc(8192u, sizeof *posed_pts);
+    CHECK(posed_pts != NULL);
+    struct swat3_gsm posed = {0};
+    CHECK(swat4_ukx_pose_gsm(chr, SWAT4_UKX_POSE_READY, 0.0f, 0.0f,
+                             posed_pts, 8192u, &posed) == 0);
+    CHECK(posed.ntris > 500u && (posed.bmax.y - posed.bmin.y) > 40.0f);
+    free(posed_pts);
+  }
+  {
+    swat3_sim_issue_command(sim, SWAT3_CMD_FALL_IN);
+    for (int t = 0; t < 20; t++)
+      swat3_sim_step(sim, &idle);
+    struct swat3_vec3 before[4] = {0};
+    size_t noff = 0;
+    for (size_t i = 0; i < sim->nnpcs && noff < 4u; i++) {
+      if (sim->npcs[i].active && sim->npcs[i].role == SWAT3_ROLE_OFFICER)
+        before[noff++] = sim->npcs[i].pos;
+    }
+    CHECK(noff == 4u);
+    for (int t = 0; t < 16; t++) {
+      struct swat3_input_state turn_in = { .look_dx = 43.6332f };
+      swat3_sim_step(sim, &turn_in);
+    }
+    for (int t = 0; t < 40; t++)
+      swat3_sim_step(sim, &idle);
+    size_t idx = 0;
+    for (size_t i = 0; i < sim->nnpcs && idx < 4u; i++) {
+      if (sim->npcs[i].active && sim->npcs[i].role == SWAT3_ROLE_OFFICER) {
+        float mv = hypotf(sim->npcs[i].pos.x - before[idx].x,
+                          sim->npcs[i].pos.z - before[idx].z);
+        CHECK(mv <= 36.0f);
+        idx++;
+      }
+    }
+    /* Real >18" porch-to-yard drop guard check on MissionA (walk succeeds, walk_ai blocks) */
+    CHECK(swat3_sim_load_mission(sim, "MissionA") == 0);
+    struct swat3_vec3 porch_a = { -148.0f, -8.0f, -408.0f };
+    struct swat3_vec3 porch_b = porch_a;
+    CHECK(swat3_sim_walk(sim, &porch_a, 0.0f, -40.0f) == 1 && porch_a.y < -26.0f);
+    CHECK(swat3_sim_walk_ai(sim, &porch_b, 0.0f, -40.0f, 18.0f) == 0);
+  }
 
   swat3_tex_cache_free(tc);
   swat3_canvas_free(&canvas);

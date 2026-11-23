@@ -79,7 +79,9 @@ static const struct sky_cube *get_cube(struct swat3_tex_cache *textures, const c
   while (isspace((unsigned char)*name)) name++;
   size_t len = strlen(name);
   while (len && isspace((unsigned char)name[len - 1])) len--;
-  if (!len || len >= SKY_NAME_CAP || strcspn(name, "/\\:.") < len)
+  const char *dot = memchr(name, '.', len);
+  if (!len || len >= SKY_NAME_CAP || strcspn(name, "/\\:") < len ||
+      (dot && !textures->swat4_root[0]))
     return NULL;
 
   if (!textures->sky_cache) {
@@ -100,22 +102,70 @@ static const struct sky_cube *get_cube(struct swat3_tex_cache *textures, const c
   }
 
   clear_cube(oldest);
-  static const char *const labels[SKY_SIDES] = {"fr", "bk", "rt", "lf", "up", "dn"};
-  const char *separator = name[len - 1] == '_' ? "" : "_";
   int loaded = 1;
-  for (size_t i = 0; i < SKY_SIDES; i++) {
-    char path[128];
-    const int count = snprintf(path, sizeof path, "mission/textures/skybox/%.*s%s%s",
-                               (int)len, name, separator, labels[i]);
-    uint8_t *raw = NULL;
-    size_t bytes = 0;
-    loaded = count > 0 && (size_t)count < sizeof path &&
-      !swat3_vfs_slurp_world_texture(textures->vfs, textures->active_map, path, &raw, &bytes) &&
-      !swat3_fmt_load_image(raw, bytes, 0, &oldest->faces[i]);
-    free(raw);
-    if (!loaded) {
-      clear_cube(oldest);
-      break;
+  if (dot && dot > name && (size_t)(dot - name) + 1u < len) {
+    char pkg[64], obj[64];
+    size_t pl = (size_t)(dot - name);
+    size_t ol = len - pl - 1u;
+    if (pl >= sizeof pkg || ol >= sizeof obj) {
+      loaded = 0;
+    } else {
+      memcpy(pkg, name, pl); pkg[pl] = '\0';
+      memcpy(obj, dot + 1, ol); obj[ol] = '\0';
+      const struct swat3_image *sky_im = swat3_tex_cache_get_swat4_ui(textures, pkg, obj);
+      if (!sky_im || !sky_im->px || !sky_im->w || !sky_im->h) {
+        loaded = 0;
+      } else {
+        const struct swat3_image *top_im = swat3_tex_cache_get_swat4_ui(textures, pkg, "sky_top01");
+        const int dark_sky = strstr(obj, "dark") != NULL || strstr(obj, "Dark") != NULL;
+        for (size_t s = 0; s < SKY_SIDES; s++) {
+          const struct swat3_image *src = (s == SKY_UP && top_im && top_im->px) ? top_im
+                                        : (s == SKY_DOWN) ? NULL : sky_im;
+          if (src) {
+            size_t nb = (size_t)src->w * src->h * sizeof(uint32_t);
+            uint32_t *copy = malloc(nb);
+            if (!copy) { loaded = 0; break; }
+            memcpy(copy, src->px, nb);
+            if (s == SKY_UP && dark_sky && top_im == src) {
+              size_t npx = (size_t)src->w * src->h;
+              for (size_t p = 0; p < npx; p++) {
+                uint32_t c = copy[p];
+                uint32_t r = ((c >> 24) & 0xffu) / 5u;
+                uint32_t g = ((c >> 16) & 0xffu) / 4u;
+                uint32_t b = ((c >> 8)  & 0xffu) / 3u;
+                copy[p] = (r << 24) | (g << 16) | (b << 8) | 0xffu;
+              }
+            }
+            oldest->faces[s] = (struct swat3_image){ src->w, src->h, copy };
+          } else {
+            uint32_t *solid = malloc(4u * sizeof(uint32_t));
+            if (!solid) { loaded = 0; break; }
+            uint32_t col = dark_sky ? 0x0e1218ffu : 0x262e38ffu;
+            solid[0] = solid[1] = solid[2] = solid[3] = col;
+            oldest->faces[s] = (struct swat3_image){ 2u, 2u, solid };
+          }
+        }
+        if (!loaded)
+          clear_cube(oldest);
+      }
+    }
+  } else {
+    static const char *const labels[SKY_SIDES] = {"fr", "bk", "rt", "lf", "up", "dn"};
+    const char *separator = name[len - 1] == '_' ? "" : "_";
+    for (size_t i = 0; i < SKY_SIDES; i++) {
+      char path[128];
+      const int count = snprintf(path, sizeof path, "mission/textures/skybox/%.*s%s%s",
+                                 (int)len, name, separator, labels[i]);
+      uint8_t *raw = NULL;
+      size_t bytes = 0;
+      loaded = textures->vfs && count > 0 && (size_t)count < sizeof path &&
+        !swat3_vfs_slurp_world_texture(textures->vfs, textures->active_map, path, &raw, &bytes) &&
+        !swat3_fmt_load_image(raw, bytes, 0, &oldest->faces[i]);
+      free(raw);
+      if (!loaded) {
+        clear_cube(oldest);
+        break;
+      }
     }
   }
   memcpy(oldest->name, name, len);
@@ -417,8 +467,8 @@ void swat3_canvas_draw_sky(struct swat3_canvas *canvas, const struct swat3_camer
                            const struct swat3_scn *scene, struct swat3_tex_cache *textures)
 {
   const char *const names[] = {canvas->skybox_name, scene->skybox_name, scene->default_skybox_name};
-  if (!textures || !textures->vfs || !textures->active_map[0] ||
-      (!names[0] && !names[1] && !names[2]))
+  if (!textures || (!textures->vfs && !textures->swat4_root[0]) ||
+      !textures->active_map[0] || (!names[0] && !names[1] && !names[2]))
     return;
   const size_t count = (size_t)canvas->w * canvas->h;
   size_t first = 0;

@@ -216,6 +216,7 @@ static const char *subdir_for_ext(const char *ext)
   if (ascii_ieq(ext, ".uax")) return "Sounds";
   if (ascii_ieq(ext, ".s4m")) return "Maps";
   if (ascii_ieq(ext, ".usx")) return "StaticMeshes";
+  if (ascii_ieq(ext, ".ukx")) return "Animations";
   return NULL;
 }
 
@@ -226,8 +227,8 @@ int swat4_ue2_open_named(const char *install_root, const char *pkg_name,
     return -1;
 
   const char *dot = strrchr(pkg_name, '.');
-  const char *exts[4] = { ".utx", ".uax", ".usx", ".s4m" };
-  int nexts = 4;
+  const char *exts[5] = { ".utx", ".uax", ".usx", ".ukx", ".s4m" };
+  int nexts = 5;
   if (dot) {
     exts[0] = "";
     nexts = 1;
@@ -626,7 +627,9 @@ struct tex_props {
   int32_t usize;
   int32_t vsize;
   int32_t palette_ref;
-  int32_t mat_ref;
+  int32_t diffuse_ref;
+  int32_t material_ref;
+  int32_t fallback_ref;
 };
 
 static int tex_prop_cb(const struct swat4_ue2_pkg *pkg,
@@ -645,14 +648,23 @@ static int tex_prop_cb(const struct swat4_ue2_pkg *pkg,
     swat4_ue2_prop_compact_ref(p, &tp->palette_ref);
   } else if (ascii_ieq(p->name, "bMasked")) {
     tp->masked = p->bool_val;
-  } else if (ascii_ieq(p->name, "Diffuse") && !tp->mat_ref) {
-    swat4_ue2_prop_compact_ref(p, &tp->mat_ref);
+  } else if (ascii_ieq(p->name, "Diffuse") && !tp->diffuse_ref) {
+    swat4_ue2_prop_compact_ref(p, &tp->diffuse_ref);
   } else if ((ascii_ieq(p->name, "Material") ||
               ascii_ieq(p->name, "Material1") ||
-              ascii_ieq(p->name, "FallbackMaterial")) && !tp->mat_ref) {
-    swat4_ue2_prop_compact_ref(p, &tp->mat_ref);
+              ascii_ieq(p->name, "BaseMaterial")) && !tp->material_ref) {
+    swat4_ue2_prop_compact_ref(p, &tp->material_ref);
+  } else if (ascii_ieq(p->name, "FallbackMaterial") && !tp->fallback_ref) {
+    swat4_ue2_prop_compact_ref(p, &tp->fallback_ref);
   }
   return 0;
+}
+
+static int32_t tex_props_next_ref(const struct tex_props *tp)
+{
+  if (tp->diffuse_ref) return tp->diffuse_ref;
+  if (tp->material_ref) return tp->material_ref;
+  return tp->fallback_ref;
 }
 
 static uint32_t pack_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a)
@@ -909,30 +921,164 @@ static int decode_tex_export(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
   return 0;
 }
 
-int swat4_ue2_load_texture(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
-                           struct swat3_image *out)
+static int downsample_box_2x(struct swat3_image *img)
+{
+  if (!img || !img->px || (img->w <= 1u && img->h <= 1u))
+    return -1;
+  unsigned nw = (img->w > 1u) ? (img->w / 2u) : 1u;
+  unsigned nh = (img->h > 1u) ? (img->h / 2u) : 1u;
+  uint32_t *np = malloc((size_t)nw * nh * sizeof *np);
+  if (!np)
+    return -1;
+  for (unsigned y = 0; y < nh; y++) {
+    unsigned sy0 = (img->h > 1u) ? (y * 2u) : 0u;
+    unsigned sy1 = (sy0 + 1u < img->h) ? (sy0 + 1u) : sy0;
+    const uint32_t *row0 = img->px + (size_t)sy0 * img->w;
+    const uint32_t *row1 = img->px + (size_t)sy1 * img->w;
+    for (unsigned x = 0; x < nw; x++) {
+      unsigned sx0 = (img->w > 1u) ? (x * 2u) : 0u;
+      unsigned sx1 = (sx0 + 1u < img->w) ? (sx0 + 1u) : sx0;
+      uint32_t c0 = row0[sx0], c1 = row0[sx1], c2 = row1[sx0], c3 = row1[sx1];
+      uint32_t r = (((c0 >> 24) & 0xffu) + ((c1 >> 24) & 0xffu) +
+                    ((c2 >> 24) & 0xffu) + ((c3 >> 24) & 0xffu) + 2u) >> 2;
+      uint32_t g = (((c0 >> 16) & 0xffu) + ((c1 >> 16) & 0xffu) +
+                    ((c2 >> 16) & 0xffu) + ((c3 >> 16) & 0xffu) + 2u) >> 2;
+      uint32_t b = (((c0 >> 8)  & 0xffu) + ((c1 >> 8)  & 0xffu) +
+                    ((c2 >> 8)  & 0xffu) + ((c3 >> 8)  & 0xffu) + 2u) >> 2;
+      uint32_t a = ((c0 & 0xffu) + (c1 & 0xffu) + (c2 & 0xffu) + (c3 & 0xffu) + 2u) >> 2;
+      np[(size_t)y * nw + x] = (r << 24) | (g << 16) | (b << 8) | a;
+    }
+  }
+  free(img->px);
+  img->px = np;
+  img->w = nw;
+  img->h = nh;
+  return 0;
+}
+
+int swat4_ue2_resolve_material_name(const struct swat4_ue2_pkg *pkg,
+                                    int32_t obj_ref,
+                                    char *out, size_t out_sz)
+{
+  if (!pkg || !out || out_sz == 0 || obj_ref == 0)
+    return -1;
+  out[0] = '\0';
+
+  int32_t cur = obj_ref;
+  for (int hop = 0; hop < 6; hop++) {
+    if (cur < 0) {
+      const char *rp = swat4_ue2_obj_package(pkg, cur);
+      const char *on = swat4_ue2_obj_name(pkg, cur);
+      if (!on || !*on)
+        return -1;
+      if (rp && *rp)
+        snprintf(out, out_sz, "%s.%s", rp, on);
+      else
+        snprintf(out, out_sz, "%s", on);
+      return 0;
+    }
+    size_t ei = (size_t)(cur - 1);
+    if (ei >= pkg->nexports)
+      return -1;
+    const char *cname = swat4_ue2_export_class(pkg, ei);
+    const char *oname = swat4_ue2_obj_name(pkg, cur);
+    if (cname && ascii_ieq(cname, "Texture")) {
+      if (!oname || !*oname)
+        return -1;
+      snprintf(out, out_sz, "%s", oname);
+      return 0;
+    }
+    size_t pos = 0, end = 0;
+    struct tex_props tp;
+    memset(&tp, 0, sizeof tp);
+    if (swat4_ue2_export_body(pkg, ei, &pos, &end) != 0 ||
+        swat4_ue2_walk_props(pkg, &pos, end, tex_prop_cb, &tp) != 0)
+      break;
+    int32_t next = tex_props_next_ref(&tp);
+    if (!next)
+      break;
+    cur = next;
+  }
+  const char *fb = swat4_ue2_obj_name(pkg, obj_ref);
+  if (fb && *fb && strcmp(fb, "None") != 0) {
+    snprintf(out, out_sz, "%s", fb);
+    return 0;
+  }
+  return -1;
+}
+
+int swat4_ue2_load_texture_resolved(const char *s4_root,
+                                    const struct swat4_ue2_pkg *pkg,
+                                    size_t exp_idx,
+                                    struct swat3_image *out,
+                                    unsigned max_dim)
 {
   if (!pkg || !out || exp_idx >= pkg->nexports)
     return -1;
   memset(out, 0, sizeof *out);
 
+  const struct swat4_ue2_pkg *cur_pkg = pkg;
+  struct swat4_ue2_pkg owned_pkg = {0};
+  int owns_pkg = 0;
   size_t cur = exp_idx;
-  for (int hop = 0; hop < 4; hop++) {
-    const char *cname = swat4_ue2_export_class(pkg, cur);
+  int rc = -1;
+
+  for (int hop = 0; hop < 6; hop++) {
+    const char *cname = swat4_ue2_export_class(cur_pkg, cur);
     if (!cname)
-      return -1;
-    if (ascii_ieq(cname, "Texture"))
-      return decode_tex_export(pkg, cur, out);
+      break;
+    if (ascii_ieq(cname, "Texture")) {
+      rc = decode_tex_export(cur_pkg, cur, out);
+      break;
+    }
     size_t pos = 0, end = 0;
-    if (swat4_ue2_export_body(pkg, cur, &pos, &end) != 0)
-      return -1;
+    if (swat4_ue2_export_body(cur_pkg, cur, &pos, &end) != 0)
+      break;
     struct tex_props tp;
     memset(&tp, 0, sizeof tp);
-    if (swat4_ue2_walk_props(pkg, &pos, end, tex_prop_cb, &tp) != 0)
-      return -1;
-    if (tp.mat_ref <= 0 || (size_t)(tp.mat_ref - 1) >= pkg->nexports)
-      return -1;
-    cur = (size_t)(tp.mat_ref - 1);
+    if (swat4_ue2_walk_props(cur_pkg, &pos, end, tex_prop_cb, &tp) != 0)
+      break;
+    int32_t next = tex_props_next_ref(&tp);
+    if (next > 0 && (size_t)(next - 1) < cur_pkg->nexports) {
+      cur = (size_t)(next - 1);
+      continue;
+    }
+    if (next < 0 && s4_root && *s4_root) {
+      const char *rp = swat4_ue2_obj_package(cur_pkg, next);
+      const char *on = swat4_ue2_obj_name(cur_pkg, next);
+      if (!rp || !*rp || !on || !*on)
+        break;
+      char pkg_copy[64], obj_copy[64];
+      snprintf(pkg_copy, sizeof pkg_copy, "%s", rp);
+      snprintf(obj_copy, sizeof obj_copy, "%s", on);
+      struct swat4_ue2_pkg next_pkg = {0};
+      if (swat4_ue2_open_named(s4_root, pkg_copy, ".utx", &next_pkg) != 0)
+        break;
+      if (owns_pkg)
+        swat4_ue2_close(&owned_pkg);
+      owned_pkg = next_pkg;
+      owns_pkg = 1;
+      cur_pkg = &owned_pkg;
+      if (swat4_ue2_find_export(cur_pkg, obj_copy, NULL, &cur) != 0)
+        break;
+      continue;
+    }
+    break;
   }
-  return -1;
+
+  if (owns_pkg)
+    swat4_ue2_close(&owned_pkg);
+
+  if (rc == 0 && max_dim > 0u) {
+    while ((out->w > max_dim || out->h > max_dim) &&
+           downsample_box_2x(out) == 0)
+      ;
+  }
+  return rc;
+}
+
+int swat4_ue2_load_texture(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
+                           struct swat3_image *out)
+{
+  return swat4_ue2_load_texture_resolved(NULL, pkg, exp_idx, out, 0u);
 }

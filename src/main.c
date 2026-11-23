@@ -1451,6 +1451,24 @@ int main(int argc, char **argv)
         swat3_tex_cache_set_swat4(&a.tc, swat4_dir);
       swat3_ui_init(&a.ui);
       swat3_ui_set_net(&a.ui, a.net);
+      if (a.sim.swat4_cat != NULL && !mission_name && !scenario_name) {
+        for (size_t mi = 0; mi < a.sim.nmissions; mi++) {
+          if (strcmp(a.sim.missions[mi].map_name, "SP-FoodWall") == 0) {
+            a.ui.mission_cursor = mi;
+            break;
+          }
+        }
+        swat3_weapon_id s4_pri = swat3_weapon_find(&a.sim.weapons, "M4A1MG");
+        if (s4_pri != SWAT3_NO_WEAPON) {
+          a.ui.chosen_primary = s4_pri;
+          a.sim.player.kit.primary_wpn = s4_pri;
+        }
+        swat3_weapon_id s4_sec = swat3_weapon_find(&a.sim.weapons, "ColtM1911HG");
+        if (s4_sec != SWAT3_NO_WEAPON) {
+          a.ui.chosen_sidearm = s4_sec;
+          a.sim.player.kit.sidearm = s4_sec;
+        }
+      }
       if (a.mods.files.count)
         a.ui.mods = &a.mods;
       a.gamedata_dir = gamedata_dir;
@@ -1471,8 +1489,9 @@ int main(int argc, char **argv)
       }
       if (cli_movie) {
         swat3_ui_queue_movie(&a.ui, cli_movie, SWAT3_UI_MAIN_MENU);
-      } else if (!career_prelude && !mission_name && !scenario_name && !screen_arg &&
-                 !host_port && !join_spec && !max_ticks && !replay_ticks && a.vfs) {
+      } else if (!a.sim.swat4_cat && !career_prelude && !mission_name &&
+                 !scenario_name && !screen_arg && !host_port && !join_spec &&
+                 !max_ticks && !replay_ticks && a.vfs) {
         if (swat3_vfs_has_basename(a.vfs, "sierra.avi") &&
             swat3_vfs_has_basename(a.vfs, "swat_intro.avi"))
           swat3_ui_queue_movie_pair(&a.ui, "sierra.avi", "swat_intro.avi", SWAT3_UI_MAIN_MENU);

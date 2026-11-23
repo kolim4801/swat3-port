@@ -1,0 +1,81 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* swat4_ukx: clean-room UE2 SkeletalMesh (.ukx) loader and procedural poser. */
+#ifndef SWAT3_FMT_SWAT4_UKX_H
+#define SWAT3_FMT_SWAT4_UKX_H
+
+#include "fmt/fmt.h"
+#include "fmt/ue2pkg.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+enum swat4_ukx_pose_kind {
+  SWAT4_UKX_POSE_READY = 0,
+  SWAT4_UKX_POSE_WALK = 1,
+  SWAT4_UKX_POSE_CROUCH = 2,
+  SWAT4_UKX_POSE_SURRENDER = 3,
+  SWAT4_UKX_POSE_CUFFED = 4,
+  SWAT4_UKX_POSE_PRONE = 5
+};
+
+struct swat4_ukx_bone {
+  char name[40];
+  float quat[4]; /* UE2 local bone quat x,y,z,w */
+  float pos[3];  /* UE2 local bone pos */
+  int32_t parent_idx;
+};
+
+struct swat4_ukx_infl {
+  float weight;
+  uint16_t pt_idx;
+  uint16_t bone_idx;
+};
+
+struct swat4_ukx_wedge {
+  uint16_t pt_idx;
+  float u, v;
+};
+
+struct swat4_ukx_face {
+  uint16_t w[3];
+  uint16_t mat_idx;
+};
+
+struct swat4_ukx_mesh {
+  struct swat4_ukx_bone *bones;
+  size_t nbones;
+  struct swat4_ukx_infl *infls;
+  size_t ninfls;
+  struct swat4_ukx_wedge *wedges;
+  size_t nwedges;
+  struct swat4_ukx_face *faces;
+  size_t nfaces;
+  struct swat3_vec3 *points; /* raw UE2 bind-pose positions */
+  size_t npoints;
+  uint8_t is_viewmodel;
+  struct swat3_gsm gsm;      /* static/bind-pose GSM ready for raster3d */
+};
+
+/* Load a USkeletalMesh from <install_root>/Content[Expansion]/Animations/<pkg_name>.ukx.
+ * If mesh_name is NULL or not found, loads the first SkeletalMesh export in the package.
+ * Set is_viewmodel=1 for FP_*.ukx first-person weapons, 0 for world characters. */
+int swat4_ukx_load_mesh(const char *install_root,
+                        const char *pkg_name,
+                        const char *mesh_name,
+                        int is_viewmodel,
+                        struct swat4_ukx_mesh *out);
+
+void swat4_ukx_free_mesh(struct swat4_ukx_mesh *m);
+
+/* Evaluate a procedural Bip01 character pose and write transformed SWAT 3 inch
+ * positions into out_pos[0..ukx->npoints-1] (without allocating).
+ * Sets out_gsm to a shallow view of ukx->gsm using out_pos and updated bounds. */
+int swat4_ukx_pose_gsm(const struct swat4_ukx_mesh *ukx,
+                       enum swat4_ukx_pose_kind pose,
+                       float walk_phase,
+                       float aim_pitch_rad,
+                       struct swat3_vec3 *out_pos,
+                       size_t max_pos,
+                       struct swat3_gsm *out_gsm);
+
+#endif

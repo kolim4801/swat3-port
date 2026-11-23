@@ -83,6 +83,7 @@ struct swat3_decal_materials;
 struct swat3_sky_cache;
 struct swat3_translucent_scene;
 struct swat4_tex_source;
+struct swat4_ukx_mesh;
 
 struct swat3_tex_cache {
   struct swat3_vfs *vfs;
@@ -122,6 +123,13 @@ int swat3_bsp_face_writes_depth(const struct swat3_scn_poly *poly, const struct 
  * when mission is NULL. Missing images do not take a texture cache slot. */
 const struct swat3_image *swat3_tex_cache_get_asset(struct swat3_tex_cache *tc,
                                          const char *mission, const char *path, int colorkey_mode);
+const struct swat3_image *swat3_tex_cache_get_swat4_ui(struct swat3_tex_cache *tc,
+                                                       const char *pkg,
+                                                       const char *obj);
+const struct swat4_ukx_mesh *swat3_tex_cache_get_swat4_weapon_ukx(
+    struct swat3_tex_cache *tc, const char *weapon_key);
+const struct swat4_ukx_mesh *swat3_tex_cache_get_swat4_char_ukx(
+    struct swat3_tex_cache *tc, int role, int variant);
 
 /* Low-level 3D convex polygon draw (used by SCN, GSM, and unit tests) */
 struct swat3_vtx3d {

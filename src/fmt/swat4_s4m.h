@@ -13,7 +13,7 @@
 #define SWAT4_UU_TO_INCHES (70.0f / 128.0f)
 
 struct swat4_usx_section {
-  char material_name[64];
+  char material_name[80];
   uint16_t first_index;
   uint16_t min_vertex;
   uint16_t max_vertex;

@@ -12,7 +12,7 @@
 #define SWAT4_SA_MAX_CELLS 96u
 #define SWAT4_SA_MAX_PORTALS 192u
 #define SWAT4_SA_MAX_DOORS 160u
-#define SWAT4_MAX_WORLD_POLYS 32768u
+#define SWAT4_MAX_WORLD_POLYS 65000u
 
 static uint16_t rd16(const uint8_t *p)
 {
@@ -86,7 +86,7 @@ static struct swat3_vec3 ue2_to_s3_pos(float ux, float uy, float uz)
   return (struct swat3_vec3){
     ux * SWAT4_UU_TO_INCHES,
     uz * SWAT4_UU_TO_INCHES,
-    uy * SWAT4_UU_TO_INCHES
+    -uy * SWAT4_UU_TO_INCHES
   };
 }
 
@@ -131,7 +131,7 @@ static struct swat3_vec3 apply_ue2_xfm(struct swat3_vec3 p,
 /* ---- .usx StaticMesh Loader --------------------------------------------- */
 
 struct usx_props {
-  char mat_names[32][64];
+  char mat_names[32][80];
   size_t n_mats;
 };
 
@@ -188,7 +188,9 @@ static int usx_prop_cb(const struct swat4_ue2_pkg *pkg,
       if (ieq(nm, "Material") && tp == SWAT4_PROP_OBJECT && i < 32) {
         size_t x = q;
         int32_t r = 0;
-        if (swat4_ue2_read_compact_index(pr->data, q + sz, &x, &r) == 0) {
+        if (swat4_ue2_read_compact_index(pr->data, q + sz, &x, &r) == 0 &&
+            swat4_ue2_resolve_material_name(pkg, r, up->mat_names[i],
+                                            sizeof up->mat_names[i]) != 0) {
           const char *mn = swat4_ue2_obj_name(pkg, r);
           if (mn)
             copy_str(up->mat_names[i], sizeof up->mat_names[i], mn);
@@ -442,13 +444,14 @@ static int geom_add_poly(struct geom_builder *g, const struct swat3_vec3 *v,
     g->cap_corners = nc;
   }
 
-  struct swat3_vec3 e1 = { v[1].x - v[0].x, v[1].y - v[0].y, v[1].z - v[0].z };
-  struct swat3_vec3 e2 = { v[2].x - v[0].x, v[2].y - v[0].y, v[2].z - v[0].z };
-  struct swat3_vec3 n = {
-    e1.y * e2.z - e1.z * e2.y,
-    e1.z * e2.x - e1.x * e2.z,
-    e1.x * e2.y - e1.y * e2.x
-  };
+  struct swat3_vec3 n = { 0.0f, 0.0f, 0.0f };
+  for (uint16_t k = 0; k < nv; k++) {
+    struct swat3_vec3 a = v[k];
+    struct swat3_vec3 b = v[(k + 1u) % nv];
+    n.x += (a.y - b.y) * (a.z + b.z);
+    n.y += (a.z - b.z) * (a.x + b.x);
+    n.z += (a.x - b.x) * (a.y + b.y);
+  }
   float len = sqrtf(n.x * n.x + n.y * n.y + n.z * n.z);
   if (len < 1e-5f)
     return 0;
@@ -599,7 +602,7 @@ struct bsp_node_rec {
 struct bsp_surf_rec {
   uint32_t poly_flags;
   uint32_t p_base, v_n, v_u, v_v;
-  char mat_name[32];
+  char mat_name[80];
 };
 
 static int load_world_bsp(const struct swat4_ue2_pkg *pkg, size_t model_idx,
@@ -708,8 +711,11 @@ static int load_world_bsp(const struct swat4_ue2_pkg *pkg, size_t model_idx,
     surfs[i].v_n = (vn >= 0) ? (uint32_t)vn : UINT32_MAX;
     surfs[i].v_u = (vu >= 0) ? (uint32_t)vu : UINT32_MAX;
     surfs[i].v_v = (vv >= 0) ? (uint32_t)vv : UINT32_MAX;
-    const char *mname = swat4_ue2_obj_name(pkg, mat);
-    copy_str(surfs[i].mat_name, sizeof surfs[i].mat_name, mname ? mname : "swat4_wall");
+    if (swat4_ue2_resolve_material_name(pkg, mat, surfs[i].mat_name,
+                                        sizeof surfs[i].mat_name) != 0) {
+      const char *mname = swat4_ue2_obj_name(pkg, mat);
+      copy_str(surfs[i].mat_name, sizeof surfs[i].mat_name, mname ? mname : "swat4_wall");
+    }
     mp += 20u;
   }
 
@@ -769,10 +775,10 @@ static int load_world_bsp(const struct swat4_ue2_pkg *pkg, size_t model_idx,
     struct swat3_vec3 vu = (sf->v_u < (uint32_t)nvec) ? vecs[sf->v_u] : (struct swat3_vec3){1,0,0};
     struct swat3_vec3 vv = (sf->v_v < (uint32_t)nvec) ? vecs[sf->v_v] : (struct swat3_vec3){0,1,0};
 
-    /* Reverse corner winding so UE2 Y<->Z axis swap preserves front-face culling. */
+    /* UE2 +Y (Right) maps to SWAT 3 -Z (Right), preserving winding and normals. */
     struct swat3_vec3 pmin = { 1e30f, 1e30f, 1e30f }, pmax = { -1e30f, -1e30f, -1e30f };
     for (uint8_t k = 0; k < nd->num_verts; k++) {
-      struct swat3_vec3 up = pts[vert_pts[nd->vert_pool + (nd->num_verts - 1u - k)]];
+      struct swat3_vec3 up = pts[vert_pts[nd->vert_pool + k]];
       struct swat3_vec3 sp = ue2_to_s3_pos(up.x, up.y, up.z);
       poly_v[k] = sp;
       float dx = up.x - base.x, dy = up.y - base.y, dz = up.z - base.z;
@@ -808,7 +814,7 @@ static int load_world_bsp(const struct swat4_ue2_pkg *pkg, size_t model_idx,
           pr->cell_a = ca;
           pr->cell_b = cb;
           struct swat3_vec3 nrm = {
-            nd->pnorm[0], nd->pnorm[2], nd->pnorm[1]
+            nd->pnorm[0], nd->pnorm[2], -nd->pnorm[1]
           };
           float nl = sqrtf(nrm.x * nrm.x + nrm.y * nrm.y + nrm.z * nrm.z);
           if (nl > 1e-5f) { nrm.x /= nl; nrm.y /= nl; nrm.z /= nl; }
@@ -855,8 +861,12 @@ static int load_world_bsp(const struct swat4_ue2_pkg *pkg, size_t model_idx,
 struct actor_props {
   uint8_t has_loc, has_rot, has_scale3d, has_hinge_l, has_hinge_r, has_knob_l;
   uint8_t is_locked, initially_open, is_exit, b_hidden;
+  uint8_t has_light_bright, has_light_rad, has_light_hue, has_light_sat;
+  uint8_t has_amb_vec, has_amb_bright, use_flashlight, b_corona;
+  uint8_t light_hue, light_sat, amb_bright, amb_hue, amb_sat;
   float loc[3], scale3d[3], draw_scale;
   float hinge_l[3], hinge_r[3], knob_l[3];
+  float light_bright, light_rad, amb_vec[3];
   int32_t rot[3];
   int32_t sm_ref;
   char room_name[48], left_room[48], right_room[48], group_name[64], label[48];
@@ -876,6 +886,45 @@ static int actor_prop_cb(const struct swat4_ue2_pkg *pkg,
     ap->has_scale3d = 1u;
   } else if (ieq(pr->name, "StaticMesh") && pr->type == SWAT4_PROP_OBJECT) {
     (void)swat4_ue2_prop_compact_ref(pr, &ap->sm_ref);
+  } else if (ieq(pr->name, "LightBrightness")) {
+    if (swat4_ue2_prop_f32(pr, &ap->light_bright) == 0) {
+      ap->has_light_bright = 1u;
+    } else {
+      uint8_t b = 0;
+      if (swat4_ue2_prop_u8(pr, &b) == 0) {
+        ap->light_bright = (float)b;
+        ap->has_light_bright = 1u;
+      }
+    }
+  } else if (ieq(pr->name, "LightRadius")) {
+    if (swat4_ue2_prop_f32(pr, &ap->light_rad) == 0) {
+      ap->has_light_rad = 1u;
+    } else {
+      uint8_t b = 0;
+      if (swat4_ue2_prop_u8(pr, &b) == 0) {
+        ap->light_rad = (float)b;
+        ap->has_light_rad = 1u;
+      }
+    }
+  } else if (ieq(pr->name, "LightHue")) {
+    if (swat4_ue2_prop_u8(pr, &ap->light_hue) == 0)
+      ap->has_light_hue = 1u;
+  } else if (ieq(pr->name, "LightSaturation")) {
+    if (swat4_ue2_prop_u8(pr, &ap->light_sat) == 0)
+      ap->has_light_sat = 1u;
+  } else if (ieq(pr->name, "bCorona")) {
+    ap->b_corona = pr->bool_val;
+  } else if (ieq(pr->name, "AmbientVector") && swat4_ue2_prop_vec3(pr, ap->amb_vec) == 0) {
+    ap->has_amb_vec = 1u;
+  } else if (ieq(pr->name, "AmbientBrightness")) {
+    if (swat4_ue2_prop_u8(pr, &ap->amb_bright) == 0)
+      ap->has_amb_bright = 1u;
+  } else if (ieq(pr->name, "AmbientHue")) {
+    (void)swat4_ue2_prop_u8(pr, &ap->amb_hue);
+  } else if (ieq(pr->name, "AmbientSaturation")) {
+    (void)swat4_ue2_prop_u8(pr, &ap->amb_sat);
+  } else if (ieq(pr->name, "bUseFlashlight")) {
+    ap->use_flashlight = pr->bool_val;
   } else if (ieq(pr->name, "LeftSideHingeBreachPoint") &&
              swat4_ue2_prop_vec3(pr, ap->hinge_l) == 0) {
     ap->has_hinge_l = 1u;
@@ -1065,7 +1114,7 @@ static int build_door_submodel(struct swat3_vec3 hinge, struct swat3_vec3 latch,
     out->planes[f] = (struct swat3_plane){
       n.x, n.y, n.z, n.x * a.x + n.y * a.y + n.z * a.z
     };
-    uint32_t rgba = 0x705842ffu;
+    uint32_t rgba = 0xd0ccc2ffu;
     for (int k = 0; k < 4; k++) {
       uint32_t ci = (uint32_t)(f * 4 + k);
       out->indices[ci] = quads[f][k];
@@ -1073,7 +1122,7 @@ static int build_door_submodel(struct swat3_vec3 hinge, struct swat3_vec3 latch,
       out->corner_rgba[ci] = rgba;
     }
     struct swat3_scn_poly *p = &out->polys[f];
-    copy_str(p->tex_name, sizeof p->tex_name, "swat4_door");
+    copy_str(p->tex_name, sizeof p->tex_name, "Doors_Tex.door_door01");
     p->alpha = 255u;
     p->tex_w = 64u;
     p->tex_h = 64u;
@@ -1081,8 +1130,8 @@ static int build_door_submodel(struct swat3_vec3 hinge, struct swat3_vec3 latch,
     p->plane_idx = (uint16_t)f;
     p->num_verts = 4u;
     p->has_vcolor = 1u;
-    p->vcolor_rgba[0] = 0x70u; p->vcolor_rgba[1] = 0x58u;
-    p->vcolor_rgba[2] = 0x42u; p->vcolor_rgba[3] = 0xffu;
+    p->vcolor_rgba[0] = 0xd0u; p->vcolor_rgba[1] = 0xccu;
+    p->vcolor_rgba[2] = 0xc2u; p->vcolor_rgba[3] = 0xffu;
   }
   return 0;
 }
@@ -1255,6 +1304,229 @@ static void populate_archetypes(const char *root, struct swat4_s4m_mission *out)
   }
 }
 
+/* ---- UE2 Static Lighting Baker & Skybox Selector ------------------------- */
+
+enum { SWAT4_MAX_LIGHTS = 512 };
+
+struct s4_light {
+  struct swat3_vec3 pos;
+  struct swat3_vec3 dir;
+  float radius_in;
+  float intensity;
+  float r, g, b;
+  uint8_t is_sun;
+};
+
+struct s4_lighting_info {
+  struct s4_light lights[SWAT4_MAX_LIGHTS];
+  size_t nlights;
+  float amb_r, amb_g, amb_b;
+  float avg_bright;
+  uint8_t use_flashlight;
+  char skybox[64];
+};
+
+static void ue2_hsv_to_rgb(uint8_t hue, uint8_t sat_inv, float *r, float *g, float *b)
+{
+  /* In UE2 LightSaturation 0 = pure color, 255 = pure white. */
+  float s = 1.0f - (float)sat_inv / 255.0f;
+  if (s < 0.0f) s = 0.0f;
+  if (s > 1.0f) s = 1.0f;
+  float h = ((float)hue / 256.0f) * 6.0f;
+  int sec = (int)h % 6;
+  float f = h - (float)((int)h);
+  float p = 1.0f - s;
+  float q = 1.0f - s * f;
+  float t = 1.0f - s * (1.0f - f);
+  switch (sec) {
+  case 0: *r = 1.0f; *g = t;    *b = p;    break;
+  case 1: *r = q;    *g = 1.0f; *b = p;    break;
+  case 2: *r = p;    *g = 1.0f; *b = t;    break;
+  case 3: *r = p;    *g = q;    *b = 1.0f; break;
+  case 4: *r = t;    *g = p;    *b = 1.0f; break;
+  default:*r = 1.0f; *g = p;    *b = q;    break;
+  }
+}
+
+static void collect_lights_and_zones(const struct swat4_ue2_pkg *pkg,
+                                     const char *map_name,
+                                     struct s4_lighting_info *li)
+{
+  memset(li, 0, sizeof *li);
+  float ar_sum = 0.0f, ag_sum = 0.0f, ab_sum = 0.0f, br_sum = 0.0f;
+  unsigned namb = 0u, nbright = 0u;
+
+  for (size_t i = 0; i < pkg->nexports; i++) {
+    const char *cn = swat4_ue2_export_class(pkg, i);
+    if (!cn || pkg->exports[i].serial_size <= 0)
+      continue;
+    int is_light = ieq(cn, "Light") || ieq(cn, "SunLight") ||
+                   ieq(cn, "SpotLight") || ieq(cn, "TriggerLight");
+    int is_zone = ieq(cn, "ZoneInfo") || ieq(cn, "LevelInfo");
+    if (!is_light && !is_zone)
+      continue;
+    size_t pos = 0, end = 0;
+    if (swat4_ue2_export_body(pkg, i, &pos, &end) != 0)
+      continue;
+    struct actor_props ap;
+    memset(&ap, 0, sizeof ap);
+    ap.light_bright = 64.0f;
+    ap.light_rad = 18.0f;
+    ap.light_sat = 255u;
+    ap.amb_sat = 255u;
+    if (swat4_ue2_walk_props(pkg, &pos, end, actor_prop_cb, &ap) != 0)
+      continue;
+
+    if (is_zone) {
+      if (ap.use_flashlight)
+        li->use_flashlight = 1u;
+      if (ap.has_amb_bright) {
+        br_sum += (float)ap.amb_bright;
+        nbright++;
+      }
+      if (ap.has_amb_vec || ap.has_amb_bright) {
+        float lr = 1.0f, lg = 1.0f, lb = 1.0f;
+        ue2_hsv_to_rgb(ap.amb_hue, ap.amb_sat, &lr, &lg, &lb);
+        float k = ap.has_amb_bright ? ((float)ap.amb_bright / 64.0f) : 0.25f;
+        if (ap.has_amb_vec) {
+          ar_sum += fmaxf(ap.amb_vec[0], lr * k);
+          ag_sum += fmaxf(ap.amb_vec[1], lg * k);
+          ab_sum += fmaxf(ap.amb_vec[2], lb * k);
+        } else {
+          ar_sum += lr * k;
+          ag_sum += lg * k;
+          ab_sum += lb * k;
+        }
+        namb++;
+      }
+    } else if (ap.has_loc && !ap.b_corona && ap.light_bright > 1.0f &&
+               li->nlights < SWAT4_MAX_LIGHTS) {
+      struct s4_light *l = &li->lights[li->nlights++];
+      l->pos = ue2_to_s3_pos(ap.loc[0], ap.loc[1], ap.loc[2]);
+      l->is_sun = (uint8_t)ieq(cn, "SunLight");
+      float rad = ap.has_light_rad ? ap.light_rad : 22.0f;
+      l->radius_in = rad * 26.0f * SWAT4_UU_TO_INCHES;
+      if (l->radius_in < 110.0f) l->radius_in = 110.0f;
+      if (l->radius_in > 1200.0f) l->radius_in = 1200.0f;
+      l->intensity = ap.light_bright / 128.0f;
+      if (l->intensity > 1.8f) l->intensity = 1.8f;
+      ue2_hsv_to_rgb(ap.light_hue, ap.light_sat, &l->r, &l->g, &l->b);
+      if (l->is_sun && ap.has_rot) {
+        float pitch = (float)ap.rot[0] * (SWAT4_PI / 32768.0f);
+        float yaw = rot_yaw_rad(ap.rot[1]);
+        float cp = cosf(pitch);
+        l->dir = (struct swat3_vec3){ cosf(yaw) * cp, sinf(pitch), -sinf(yaw) * cp };
+      } else {
+        l->dir = (struct swat3_vec3){ 0.35f, -0.82f, 0.45f };
+      }
+    }
+  }
+
+  li->avg_bright = nbright ? (br_sum / (float)nbright) : 20.0f;
+  if (namb > 0u) {
+    li->amb_r = ar_sum / (float)namb;
+    li->amb_g = ag_sum / (float)namb;
+    li->amb_b = ab_sum / (float)namb;
+  } else {
+    li->amb_r = 0.28f;
+    li->amb_g = 0.30f;
+    li->amb_b = 0.34f;
+  }
+  if (li->amb_r < 0.25f) li->amb_r = 0.25f;
+  if (li->amb_g < 0.27f) li->amb_g = 0.27f;
+  if (li->amb_b < 0.31f) li->amb_b = 0.31f;
+
+  int is_day = (li->avg_bright >= 28.0f) ||
+               (map_name && (icontains(map_name, "Training") ||
+                             icontains(map_name, "Hospital") ||
+                             icontains(map_name, "Casino")));
+  copy_str(li->skybox, sizeof li->skybox,
+           is_day ? "Sky.sky_cityblue01" : "Sky.sky_arms_darksky01");
+}
+
+static void bake_s4_lighting(struct geom_builder *gb, const struct s4_lighting_info *li)
+{
+  if (!gb || !li || gb->npolys == 0u || gb->ncorners == 0u)
+    return;
+  for (size_t pi = 0; pi < gb->npolys; pi++) {
+    struct swat3_scn_poly *p = &gb->polys[pi];
+    struct swat3_vec3 n = (p->plane_idx < gb->nplanes)
+        ? (struct swat3_vec3){ gb->planes[p->plane_idx].nx,
+                               gb->planes[p->plane_idx].ny,
+                               gb->planes[p->plane_idx].nz }
+        : (struct swat3_vec3){ 0.0f, 1.0f, 0.0f };
+    float hemi = 0.80f + 0.20f * (0.5f + 0.5f * (n.x * 0.35f + n.y * 0.78f + n.z * 0.42f));
+    float base_r = li->amb_r * hemi;
+    float base_g = li->amb_g * hemi;
+    float base_b = li->amb_b * hemi;
+
+    uint32_t avg_r = 0, avg_g = 0, avg_b = 0;
+    for (uint16_t k = 0; k < p->num_verts; k++) {
+      uint32_t ci = p->first_corner + (uint32_t)k;
+      if (ci >= gb->ncorners)
+        break;
+      uint32_t vi = gb->indices[ci];
+      if (vi >= gb->nverts)
+        continue;
+      struct swat3_vec3 v = gb->verts[vi];
+      float lr = base_r, lg = base_g, lb = base_b;
+
+      for (size_t li_idx = 0; li_idx < li->nlights; li_idx++) {
+        const struct s4_light *l = &li->lights[li_idx];
+        if (l->is_sun) {
+          float nd = -(n.x * l->dir.x + n.y * l->dir.y + n.z * l->dir.z);
+          if (nd < 0.15f) nd = 0.15f;
+          float c = l->intensity * nd * 0.55f;
+          lr += c * l->r;
+          lg += c * l->g;
+          lb += c * l->b;
+          continue;
+        }
+        float dx = l->pos.x - v.x;
+        if (fabsf(dx) > l->radius_in) continue;
+        float dy = l->pos.y - v.y;
+        if (fabsf(dy) > l->radius_in) continue;
+        float dz = l->pos.z - v.z;
+        if (fabsf(dz) > l->radius_in) continue;
+        float d2 = dx * dx + dy * dy + dz * dz;
+        float r2 = l->radius_in * l->radius_in;
+        if (d2 >= r2)
+          continue;
+        float dist = sqrtf(d2);
+        float att = 1.0f - dist / l->radius_in;
+        att *= att;
+        float nd = (dist > 1.0f) ? ((n.x * dx + n.y * dy + n.z * dz) / dist) : 1.0f;
+        if (nd < 0.35f) nd = 0.35f;
+        float c = l->intensity * att * nd;
+        lr += c * l->r;
+        lg += c * l->g;
+        lb += c * l->b;
+      }
+
+      lr = lr / (1.0f + 0.25f * lr);
+      lg = lg / (1.0f + 0.25f * lg);
+      lb = lb / (1.0f + 0.25f * lb);
+      int ir = (int)(lr * 255.0f + 0.5f);
+      int ig = (int)(lg * 255.0f + 0.5f);
+      int ib = (int)(lb * 255.0f + 0.5f);
+      if (ir < 22) ir = 22; else if (ir > 255) ir = 255;
+      if (ig < 22) ig = 22; else if (ig > 255) ig = 255;
+      if (ib < 24) ib = 24; else if (ib > 255) ib = 255;
+      gb->crgba[ci] = ((uint32_t)ir << 24) | ((uint32_t)ig << 16) |
+                      ((uint32_t)ib << 8) | (uint32_t)p->alpha;
+      avg_r += (uint32_t)ir;
+      avg_g += (uint32_t)ig;
+      avg_b += (uint32_t)ib;
+    }
+    if (p->num_verts > 0) {
+      p->vcolor_rgba[0] = (uint8_t)(avg_r / p->num_verts);
+      p->vcolor_rgba[1] = (uint8_t)(avg_g / p->num_verts);
+      p->vcolor_rgba[2] = (uint8_t)(avg_b / p->num_verts);
+      p->vcolor_rgba[3] = p->alpha;
+    }
+  }
+}
+
 /* ---- Main .s4m Mission Loader -------------------------------------------- */
 
 static int add_spawner(struct swat4_s4m_mission *out, size_t *cap,
@@ -1337,12 +1609,19 @@ int swat4_s4m_load_mission(const char *install_root,
   /* Extract actors & rosters. */
   struct sm_cache smc = { .root = install_root, .map_pkg = &pkg };
   size_t sp_cap = 0, rg_cap = 0;
+  struct s4_lighting_info *lighting = calloc(1, sizeof *lighting);
+  if (!lighting)
+    goto fail;
+  collect_lights_and_zones(&pkg, out->map_name, lighting);
+  const char *light_level = (lighting->avg_bright < 20.0f) ? "0" : "1";
+  const char *use_fl = (lighting->use_flashlight || lighting->avg_bright < 20.0f) ? "1" : "0";
 
   /* 1) worldspawn entity first */
   size_t ws_e = 0;
   if (ent_begin(&eb, 0, &ws_e) != 0 ||
       ent_kv(&eb, ws_e, "classname", "worldspawn") != 0 ||
-      ent_kv(&eb, ws_e, "message", out->title) != 0)
+      ent_kv(&eb, ws_e, "message", out->title) != 0 ||
+      ent_kv(&eb, ws_e, "sky", lighting->skybox) != 0)
     goto fail;
 
   /* 2) cell entities for SA zone IDs */
@@ -1358,7 +1637,9 @@ int swat4_s4m_load_mission(const char *install_root,
         ent_kv(&eb, ce, "targetname", cname) != 0 ||
         ent_kv(&eb, ce, "cell_index", cidx) != 0 ||
         ent_kv(&eb, ce, "origin", corg) != 0 ||
-        ent_kv(&eb, ce, "LightLevel", "1") != 0 ||
+        ent_kv(&eb, ce, "LightLevel", light_level) != 0 ||
+        ent_kv(&eb, ce, "UseFlashlight", use_fl) != 0 ||
+        ent_kv(&eb, ce, "SkyboxName", lighting->skybox) != 0 ||
         ent_kv(&eb, ce, "NoiseLevel", "1") != 0)
       goto fail;
   }
@@ -1411,7 +1692,7 @@ int swat4_s4m_load_mission(const char *install_root,
         copy_str(ep->label, sizeof ep->label, ap.label[0] ? ap.label : on);
         copy_str(ep->room_name, sizeof ep->room_name, ap.room_name);
         ep->pos = ue2_to_s3_pos(ap.loc[0], ap.loc[1], ap.loc[2] - 64.0f);
-        ep->yaw_rad = rot_yaw_rad(ap.rot[1]);
+        ep->yaw_rad = -rot_yaw_rad(ap.rot[1]);
         if (is_ps) {
           size_t ee = 0;
           char org[64], ang[32];
@@ -1432,7 +1713,7 @@ int swat4_s4m_load_mission(const char *install_root,
               : ieq(cn, "HostageSpawner") ? SWAT4_SPAWN_HOSTAGE : SWAT4_SPAWN_INANIMATE;
       float dz = (sp.kind == SWAT4_SPAWN_INANIMATE) ? 0.0f : 64.0f;
       sp.pos = ue2_to_s3_pos(ap.loc[0], ap.loc[1], ap.loc[2] - dz);
-      sp.yaw_rad = rot_yaw_rad(ap.rot[1]);
+      sp.yaw_rad = -rot_yaw_rad(ap.rot[1]);
       copy_str(sp.group_name, sizeof sp.group_name, ap.group_name[0] ? ap.group_name : on);
       if (add_spawner(out, &sp_cap, sp) == 0 && sp.kind != SWAT4_SPAWN_INANIMATE) {
         size_t se = 0;
@@ -1537,9 +1818,15 @@ int swat4_s4m_load_mission(const char *install_root,
     }
   }
 
+  bake_s4_lighting(&gb, lighting);
+  free(lighting);
+  lighting = NULL;
+
   if (ent_finalize(&eb, &out->scn) != 0)
     goto fail;
   ent_builder_free(&eb);
+  out->scn.skybox_name = swat3_scn_ent_get(&out->scn.entities[0], "sky");
+  out->scn.default_skybox_name = out->scn.skybox_name;
 
   out->scn.npolys = (uint32_t)gb.npolys;
   out->scn.nplanes = (uint32_t)gb.nplanes;
@@ -1575,6 +1862,7 @@ int swat4_s4m_load_mission(const char *install_root,
   return 0;
 
 fail:
+  free(lighting);
   cache_free(&smc);
   free(portals);
   ent_builder_free(&eb);
