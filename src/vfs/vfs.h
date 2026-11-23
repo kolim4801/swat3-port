@@ -79,6 +79,9 @@ int swat3_vfs_slurp_basename(struct swat3_vfs *v, const char *basename,
                              uint8_t **out_buf, size_t *out_len);
 /* Check for an indexed basename (with extension) without reading its payload. */
 int swat3_vfs_has_basename(struct swat3_vfs *v, const char *basename);
+/* Resolve a normalized basename to a readable filesystem path inside loose mounts. */
+int swat3_vfs_resolve_loose_basename(const struct swat3_vfs *v, const char *basename,
+                                     char *out_path, size_t out_cap);
 /* World materials use enabled/loose overrides, the active mission archive,
  * then its classic directory and shared archives. Other mission archives
  * supply legacy cross-mission references only as a last resort. */

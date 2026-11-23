@@ -7,15 +7,19 @@ Targets **Linux x86_64** and **Linux ARM64** (plus macOS development builds), wi
 first-class handheld support (**MSI Claw**) and the **Khadas VIM1S** as the verified
 minimum hardware target.
 
-> **Status:** `v0.1.0` — **Vertical slice** across all **28 GOG missions** (`L0`–`L5`:
-> VFS, `.scn`/`.gsm`/`.cmp`/`.dat`/`.sse`/`.bmp` clean-room readers,
-> perspective-correct Z-buffered 3D renderer + `opengles2` streaming backend,
-> cell-and-portal Spatial Awareness, 4-man LAPD SWAT Element AI & command tree,
-> suspect/civilian compliance & RoE scoring, Shell/HUD with menus-only touch and
-> mapping-layer controller Aim Assist, and pure self-hosted Co-op/LAN multiplayer).
-> **Parity with the original is open** — hardcoded substitutes and unmeasured
-> behaviour remain; the binding gap queue and L6 gate live in
-> [`docs/plan/PARITY-GAPS-AGY-20261118.md`](docs/plan/PARITY-GAPS-AGY-20261118.md).
+> **Status:** Code parity complete across all **28 GOG SWAT 3 TGOTY missions** + optional
+> **SWAT 4 Gold / Stetchkov** campaign & asset bridge (`L0`–`L6` C11 engine: VFS,
+> clean-room `.scn`/`.gsm`/`.cmp`/`.dat`/`.sse`/`.bmp`/`.tga`/`.jpg`/`.ogg`/`.wav`/`.uax`/`.s4m`
+> readers, runtime `dlopen` Indeo 5 `.avi` video/audio with non-libav static fallback,
+> perspective-correct Z-buffered 3D renderer + `opengles2` streaming backend, cell-and-portal
+> Spatial Awareness, 5-officer SWAT Element AI & data-driven contextual command menus,
+> Education/`MissionW` training, Credits & Career Medals, suspect/civilian compliance & RoE
+> scoring, Shell/HUD with menus-only touch and mapping-layer controller Aim Assist, and
+> self-hosted 5/10-player Co-op, Team Co-op, Deathmatch, Team DM & LMS with dual-team
+> Observer PiP). **74/74** tests pass in Release & ASan+UBSan+LSan plus ARM64 QEMU builds;
+> only external hardware verification on offline Khadas VIM1S/MSI Claw (`PAR-V1/V2`) and the
+> live Wine `swat.exe` CD-key prompt (`PAR-R1/R2`) remain outside automated CI (see
+> [`ROADMAP.md`](ROADMAP.md) & [`docs/plan/PARITY-GAPS-AGY-20261118.md`](docs/plan/PARITY-GAPS-AGY-20261118.md)).
 
 ## Binding requirements (owner, 2026-11-17)
 

@@ -27,11 +27,15 @@ struct swat3_career {
   struct swat3_career_loadout loadout;
   char path[SWAT3_CAREER_PATH_SIZE];
   int save_failed;
+  uint8_t medals_mask;        /* bits 0..3 = Medal of Valor .. Police Commission */
+  uint8_t last_awarded_medal; /* 1..4 if earned on last finish, else 0 */
 };
 
 int swat3_career_load(struct swat3_career *career, const struct swat3_sim *sim,
                       const char *path);
 void swat3_career_finish(struct swat3_career *career, const struct swat3_sim *sim);
+const char *swat3_career_medal_name(int medal_1based);
+const char *swat3_career_medal_movie(int medal_1based);
 int swat3_career_can_finish_training(const struct swat3_career *career,
                                      const struct swat3_sim *sim);
 void swat3_career_finish_training(struct swat3_career *career, const struct swat3_sim *sim);

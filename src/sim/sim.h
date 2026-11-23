@@ -9,6 +9,7 @@
 
 #include "core/replay.h"
 #include "fmt/fmt.h"
+#include "fmt/shell.h"
 #include "input/input.h"
 #include "sa/sa.h"
 #include "sim/ballistics.h"
@@ -669,6 +670,8 @@ struct swat3_sim {
   size_t ninv_anims, cap_inv_anims;
   struct swat3_tactical_hud_catalog *hud_cat;
   struct swat3_anim_catalog *anim_cat;
+  struct swat3_credits credits;
+  int has_credits;
 };
 
 const struct swat3_inv_anim *swat3_sim_find_inv_anim(const struct swat3_sim *sim,

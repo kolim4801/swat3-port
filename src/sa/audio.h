@@ -73,6 +73,10 @@ int swat3_audio_import_scene(struct swat3_audio *a, const struct swat3_sim *sim,
                              const struct swat3_scene_checkpoint *checkpoint, size_t length);
 /* Current spoken radio subtitle, valid until the next update. */
 const char *swat3_audio_caption(const struct swat3_audio *a);
+/* Streaming movie audio ring buffer mixed gently into main stereo output. */
+void swat3_audio_movie_push(struct swat3_audio *a, const int16_t *pcm,
+                            size_t frames, unsigned rate, unsigned channels);
+void swat3_audio_movie_clear(struct swat3_audio *a);
 /* Device callback/offline renderer. Do not call concurrently with an open device. */
 void swat3_audio_mix(struct swat3_audio *a, int16_t *lr, size_t frames);
 

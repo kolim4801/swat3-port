@@ -1129,6 +1129,25 @@ int swat3_vfs_has_basename(struct swat3_vfs *v, const char *basename)
   return norm[0] && try_basename_once(v, base_part(norm), NULL, NULL) == 0;
 }
 
+int swat3_vfs_resolve_loose_basename(const struct swat3_vfs *v, const char *basename,
+                                     char *out_path, size_t out_cap)
+{
+  char norm[128];
+  if (!v || !basename || !*basename || !out_path || out_cap == 0 ||
+      strlen(basename) >= sizeof norm)
+    return -1;
+  norm_path(norm, sizeof norm, basename, strlen(basename));
+  const char *base = base_part(norm);
+  if (!*base)
+    return -1;
+  for (size_t mi = v->nmounts; mi > 0; mi--) {
+    const struct vfs_mount *m = &v->mounts[mi - 1];
+    if (m->kind == MOUNT_DIR && loose_child(m->root, base, out_path, out_cap) == 0)
+      return 0;
+  }
+  return -1;
+}
+
 static int visit_files(struct swat3_vfs *v, const char *path, int by_basename,
                         int (*visit)(const char *, size_t, void *), void *ctx)
 {

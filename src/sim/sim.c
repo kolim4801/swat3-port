@@ -1486,6 +1486,17 @@ int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs)
   }
   (void)swat3_tactical_hud_load(sim->hud_cat, vfs);
 
+  {
+    uint8_t *cbuf = NULL;
+    size_t clen = 0;
+    if (swat3_vfs_slurp(vfs, "SWATDATA/Data/Global/credits.dat", &cbuf, &clen) == 0 ||
+        swat3_vfs_slurp_basename(vfs, "credits.dat", &cbuf, &clen) == 0) {
+      if (swat3_fmt_parse_credits((const char *)cbuf, clen, &sim->credits, NULL) == 0)
+        sim->has_credits = 1;
+      free(cbuf);
+    }
+  }
+
   return 0;
 }
 
@@ -2400,6 +2411,10 @@ void swat3_sim_shutdown(struct swat3_sim *sim)
   sim->ninv_anims = sim->cap_inv_anims = 0;
   free(sim->hud_cat);
   sim->hud_cat = NULL;
+  if (sim->has_credits) {
+    swat3_fmt_free_credits(&sim->credits);
+    sim->has_credits = 0;
+  }
   if (sim->mp_cat) {
     swat3_mp_catalog_free(sim->mp_cat);
     sim->mp_cat = NULL;

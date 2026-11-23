@@ -215,6 +215,55 @@ static int can_finish_assignment(const struct swat3_career *career, const struct
          !sim->score.mission_failed && sim->player.health > 0;
 }
 
+static void award_career_medals(struct swat3_career *career, const struct swat3_sim *sim)
+{
+  if (!career || !sim)
+    return;
+  career->last_awarded_medal = 0u;
+  const int sc = career->last_score;
+  const uint8_t prev = career->medals_mask;
+  if (sc == 100 && sim->score.officers_injured == 0 && sim->score.officers_down == 0)
+    career->medals_mask |= 1u;
+  if (sc >= 95)
+    career->medals_mask |= 2u;
+  if (sc >= 85 && sim->score.suspects_total > 0 &&
+      sim->score.suspects_arrested >= sim->score.suspects_total)
+    career->medals_mask |= 4u;
+  size_t total_m = swat3_sim_career_count(sim);
+  if (total_m > 0u && career->next >= total_m &&
+      (size_t)career->total_score >= 75u * total_m)
+    career->medals_mask |= 8u;
+  uint8_t added = (uint8_t)(career->medals_mask & ~prev);
+  for (int b = 0; b < 4; b++) {
+    if (added & (1u << b)) {
+      career->last_awarded_medal = (uint8_t)(b + 1);
+      break;
+    }
+  }
+}
+
+const char *swat3_career_medal_name(int medal_1based)
+{
+  switch (medal_1based) {
+  case 1: return "Medal of Valor";
+  case 2: return "Police Medal";
+  case 3: return "Police Star";
+  case 4: return "Police Commission Unit Citation";
+  default: return "";
+  }
+}
+
+const char *swat3_career_medal_movie(int medal_1based)
+{
+  switch (medal_1based) {
+  case 1: return "medal1_crop_final.avi";
+  case 2: return "medal2_crop_final.avi";
+  case 3: return "medal3_crop_final.avi";
+  case 4: return "medal4_crop_final.avi";
+  default: return NULL;
+  }
+}
+
 static void finish_assignment(struct swat3_career *career, const struct swat3_sim *sim)
 {
   int score = sim->score.total_score;
@@ -225,6 +274,7 @@ static void finish_assignment(struct swat3_career *career, const struct swat3_si
     career->total_score = career->total_score > INT_MAX - score
                         ? INT_MAX : career->total_score + score;
   career->next++;
+  award_career_medals(career, sim);
   career->save_failed = !career->path[0] || save_progress(career, sim) != 0;
 }
 

@@ -17,6 +17,7 @@
 #include "core/log.h"
 #include "core/lsan.h"
 #include "core/loop.h"
+#include "core/movie.h"
 #include "core/replay.h"
 #include "core/settings.h"
 #include "input/input.h"
@@ -63,6 +64,8 @@ struct app {
   struct swat3_tex_cache tc;
   struct swat3_net *net;
   struct swat3_audio *audio;
+  struct swat3_movie *movie;
+  uint64_t movie_next_ms;
   int dirty;
   int loading_scene;
   enum swat3_ui_screen drawn_screen;
@@ -562,6 +565,88 @@ static void redeploy_coop_host(struct app *a)
   swat3_log(SWAT3_LOG_INFO, "net", "hosting next deployment in %s", a->sim.loaded_map);
 }
 
+static void movie_audio_push_cb(void *ctx, const int16_t *pcm, size_t frames,
+                                unsigned sample_rate, unsigned channels)
+{
+  struct swat3_audio *audio = ctx;
+  swat3_audio_movie_push(audio, pcm, frames, sample_rate, channels);
+}
+
+static void step_movie(struct app *a)
+{
+  if (!a || !a->has_game)
+    return;
+  if (a->ui.screen != SWAT3_UI_MOVIE_PLAYING) {
+    if (a->movie) {
+      swat3_ui_set_movie_frame(&a->ui, NULL, 0, 0);
+      swat3_movie_close(a->movie);
+      a->movie = NULL;
+      swat3_audio_movie_clear(a->audio);
+    }
+    return;
+  }
+  if (a->ui.movie_skip_requested) {
+    swat3_ui_set_movie_frame(&a->ui, NULL, 0, 0);
+    if (a->movie) {
+      swat3_movie_close(a->movie);
+      a->movie = NULL;
+    }
+    swat3_audio_movie_clear(a->audio);
+    a->ui.movie_skip_requested = 0u;
+    swat3_ui_advance_movie(&a->ui);
+    a->movie_next_ms = 0u;
+    a->dirty = 1;
+    if (a->ui.screen != SWAT3_UI_MOVIE_PLAYING)
+      return;
+  }
+  if (a->ui.movie_pending_open) {
+    swat3_ui_set_movie_frame(&a->ui, NULL, 0, 0);
+    if (a->movie) {
+      swat3_movie_close(a->movie);
+      a->movie = NULL;
+    }
+    swat3_audio_movie_clear(a->audio);
+    a->ui.movie_pending_open = 0u;
+    char movie_path[1024];
+    if (!swat3_movie_available() || !a->vfs ||
+        swat3_vfs_resolve_loose_basename(a->vfs, a->ui.movie_name,
+                                         movie_path, sizeof movie_path) != 0) {
+      swat3_ui_movie_unavailable(&a->ui, a->ui.movie_name, a->ui.movie_return);
+      a->dirty = 1;
+      return;
+    }
+    a->movie = swat3_movie_open(movie_path);
+    if (!a->movie) {
+      swat3_ui_movie_unavailable(&a->ui, a->ui.movie_name, a->ui.movie_return);
+      a->dirty = 1;
+      return;
+    }
+    swat3_audio_shell_music(a->audio, "");
+    a->movie_next_ms = 0u;
+  }
+  if (!a->movie)
+    return;
+  const uint32_t now = SDL_GetTicks();
+  if (a->movie_next_ms != 0u && (int32_t)(now - (uint32_t)a->movie_next_ms) < 0)
+    return;
+  struct swat3_movie_frame mf;
+  const int r = swat3_movie_next_frame(a->movie, &mf, movie_audio_push_cb, a->audio);
+  if (r == 1) {
+    swat3_ui_set_movie_frame(&a->ui, mf.rgba, mf.w, mf.h);
+    const uint32_t dur = mf.duration_ms ? mf.duration_ms : 66u;
+    a->movie_next_ms = (uint64_t)(now + dur);
+    a->dirty = 1;
+  } else {
+    swat3_ui_set_movie_frame(&a->ui, NULL, 0, 0);
+    swat3_movie_close(a->movie);
+    a->movie = NULL;
+    swat3_audio_movie_clear(a->audio);
+    swat3_ui_advance_movie(&a->ui);
+    a->movie_next_ms = 0u;
+    a->dirty = 1;
+  }
+}
+
 static void on_tick(void *ctx, uint64_t tickno)
 {
   struct app *a = ctx;
@@ -597,6 +682,11 @@ static void on_tick(void *ctx, uint64_t tickno)
     if (want_rel != a->last_rel_mouse) {
       swat3_platform_set_relative_mouse(want_rel);
       a->last_rel_mouse = want_rel;
+    }
+    if (a->ui.screen == SWAT3_UI_MOVIE_PLAYING) {
+      step_movie(a);
+      swat3_audio_set_paused(a->audio, 0);
+      return;
     }
 
     const int mission_menu = swat3_ui_in_mission_menu(&a->ui);
@@ -746,6 +836,7 @@ static void on_tick(void *ctx, uint64_t tickno)
     }
     if (!a->replay && a->ui.screen != SWAT3_UI_IN_GAME && !mission_menu &&
         a->ui.screen != SWAT3_UI_LOADING_MISSION &&
+        a->ui.screen != SWAT3_UI_MOVIE_PLAYING &&
         a->ui.screen != SWAT3_UI_QUIT_REQUESTED) {
       const char *shell_cue = "BriefingDay";
       if (a->ui.screen == SWAT3_UI_DEBRIEF)
@@ -793,6 +884,9 @@ static int on_render(void *ctx, double alpha)
 {
   (void)alpha;
   struct app *a = ctx;
+  if (a->has_game && a->ui.screen == SWAT3_UI_MOVIE_PLAYING &&
+      (a->ui.movie_pending_open || a->ui.movie_skip_requested))
+    step_movie(a);
   if (a->ui.screen != SWAT3_UI_IN_GAME)
     a->profile.last_game_present = 0;
   const int new_scene = a->has_game && a->ui.screen == SWAT3_UI_IN_GAME &&
@@ -948,6 +1042,8 @@ static enum swat3_ui_screen parse_screen_name(const char *s)
   if (!strcmp(s, "multiplayer")) return SWAT3_UI_MULTIPLAYER;
   if (!strcmp(s, "options"))     return SWAT3_UI_OPTIONS;
   if (!strcmp(s, "mods"))        return SWAT3_UI_MODS;
+  if (!strcmp(s, "education"))   return SWAT3_UI_EDUCATION;
+  if (!strcmp(s, "credits"))     return SWAT3_UI_CREDITS;
   if (!strcmp(s, "debrief"))     return SWAT3_UI_DEBRIEF;
   if (!strcmp(s, "ingame"))      return SWAT3_UI_IN_GAME;
   return SWAT3_UI_MAIN_MENU;
@@ -1025,6 +1121,7 @@ int main(int argc, char **argv)
   const char *mission_name = NULL;
   const char *scenario_name = NULL;
   const char *screen_arg = NULL;
+  const char *cli_movie = NULL;
   const char *screenshot_path = NULL;
   const char *script_spec = NULL;
   const char *join_spec = NULL;
@@ -1131,6 +1228,8 @@ int main(int argc, char **argv)
       has_seed = 1;
     } else if (!strcmp(argv[i], "--screen") && i + 1 < argc) {
       screen_arg = argv[++i];
+    } else if (!strcmp(argv[i], "--movie") && i + 1 < argc) {
+      cli_movie = argv[++i];
     } else if (!strcmp(argv[i], "--weapon") && i + 1 < argc) {
       weapon_key = argv[++i];
     } else if (!strcmp(argv[i], "--mission-pack")) {
@@ -1370,9 +1469,16 @@ int main(int argc, char **argv)
           swat3_log(SWAT3_LOG_WARN, "career", "progress save is unavailable");
         }
       }
-      if (!career_prelude && !mission_name && !host_port && !join_spec && !max_ticks &&
-          !replay_ticks && a.vfs && swat3_vfs_has_basename(a.vfs, "swat_intro.avi"))
-        swat3_ui_movie_unavailable(&a.ui, "swat_intro.avi", SWAT3_UI_MAIN_MENU);
+      if (cli_movie) {
+        swat3_ui_queue_movie(&a.ui, cli_movie, SWAT3_UI_MAIN_MENU);
+      } else if (!career_prelude && !mission_name && !scenario_name && !screen_arg &&
+                 !host_port && !join_spec && !max_ticks && !replay_ticks && a.vfs) {
+        if (swat3_vfs_has_basename(a.vfs, "sierra.avi") &&
+            swat3_vfs_has_basename(a.vfs, "swat_intro.avi"))
+          swat3_ui_queue_movie_pair(&a.ui, "sierra.avi", "swat_intro.avi", SWAT3_UI_MAIN_MENU);
+        else if (swat3_vfs_has_basename(a.vfs, "swat_intro.avi"))
+          swat3_ui_queue_movie(&a.ui, "swat_intro.avi", SWAT3_UI_MAIN_MENU);
+      }
       a.start_mission = mission_name;
       a.start_scenario = scenario_name;
       a.start_entry = cli_entry;
@@ -1654,6 +1760,10 @@ int main(int argc, char **argv)
     }
   }
 
+  if (a.movie) {
+    swat3_movie_close(a.movie);
+    a.movie = NULL;
+  }
   swat3_audio_destroy(a.audio);
   swat3_gpu_world_destroy(a.gpu_world);
   swat3_canvas_free(&a.world_canvas);

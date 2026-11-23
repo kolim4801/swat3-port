@@ -38,7 +38,10 @@ enum swat3_ui_screen {
   SWAT3_UI_MODS,
   SWAT3_UI_JOIN_ADDRESS,
   SWAT3_UI_HOST_SETUP,
-  SWAT3_UI_HOST_PORT
+  SWAT3_UI_HOST_PORT,
+  SWAT3_UI_MOVIE_PLAYING,
+  SWAT3_UI_EDUCATION,
+  SWAT3_UI_CREDITS
 };
 
 struct swat3_ui_btn {
@@ -100,6 +103,13 @@ struct swat3_ui {
   struct swat3_career career;
   enum swat3_ui_screen movie_return;
   char movie_name[96];
+  char movie_queue[4][64];
+  int movie_queue_len, movie_queue_idx;
+  uint8_t movie_pending_open, movie_skip_requested;
+  const uint32_t *movie_rgba;
+  unsigned movie_w, movie_h;
+  int educ_cursor, educ_scroll, educ_scroll_max;
+  int credits_scroll;
   char mp_join_address[SWAT3_NET_ENDPOINT_TEXT];
   char mp_port_text[6];
   uint16_t mp_port;
@@ -120,6 +130,8 @@ struct swat3_ui {
   uint8_t scoreboard_open;  /* Tab scoreboard overlay toggle */
   uint8_t mp_observing;     /* Observing alive player */
   uint8_t mp_observe_slot;  /* Target slot while observing */
+  uint8_t mp_observe_team;  /* 0 = Team A (0..4), 1 = Team B (5..9) in 10p */
+  uint8_t mp_observe_dual;  /* 1 = show secondary entry-team PiP viewport */
   enum swat3_ui_coop_action coop_action;
   char radio_caption[512]; /* Spoken asset text; presentation-only lifetime. */
   int last_w, last_h;
@@ -176,6 +188,20 @@ const char *swat3_ui_loading_cue(const struct swat3_ui *ui, const struct swat3_s
 /* Honest continuation while native movie decoding is unavailable. */
 void swat3_ui_movie_unavailable(struct swat3_ui *ui, const char *name,
                                 enum swat3_ui_screen return_to);
+void swat3_ui_queue_movie(struct swat3_ui *ui, const char *name,
+                          enum swat3_ui_screen return_to);
+void swat3_ui_queue_movie_pair(struct swat3_ui *ui, const char *first,
+                               const char *second,
+                               enum swat3_ui_screen return_to);
+void swat3_ui_set_movie_frame(struct swat3_ui *ui, const uint32_t *rgba,
+                              unsigned w, unsigned h);
+void swat3_ui_advance_movie(struct swat3_ui *ui);
+void swat3_ui_open_education(struct swat3_ui *ui);
+void swat3_ui_open_credits(struct swat3_ui *ui);
+size_t swat3_ui_education_count(void);
+const char *swat3_ui_education_title(size_t idx);
+const char *swat3_ui_education_text_key(size_t idx);
+const char *swat3_ui_education_movie(size_t idx);
 void swat3_ui_set_net(struct swat3_ui *ui, struct swat3_net *net);
 void swat3_ui_note_join(struct swat3_ui *ui, const char *ip, uint16_t port);
 void swat3_ui_return_to_lobby(struct swat3_ui *ui, const char *notice);

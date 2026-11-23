@@ -149,6 +149,10 @@ struct swat3_audio {
   struct swat3_dialog s4_dialog;
   struct swat3_dialog_cue s4_single_cues[RADIO_CAP];
   uint8_t s4_single_next;
+  int16_t *movie_ring;
+  size_t movie_ring_cap;
+  size_t movie_ring_r;
+  size_t movie_ring_count;
 };
 
 static void lock(struct swat3_audio *a)
@@ -1707,6 +1711,54 @@ static void mix_music_scaled(struct swat3_music *m, int16_t *lr, size_t frames, 
   }
 }
 
+void swat3_audio_movie_clear(struct swat3_audio *a)
+{
+  if (!a) return;
+  lock(a);
+  a->movie_ring_r = 0;
+  a->movie_ring_count = 0;
+  unlock(a);
+}
+
+void swat3_audio_movie_push(struct swat3_audio *a, const int16_t *pcm,
+                            size_t frames, unsigned rate, unsigned channels)
+{
+  if (!a || !pcm || !frames || !rate || (channels != 1u && channels != 2u))
+    return;
+  lock(a);
+  if (!a->movie_ring) {
+    const size_t cap = 32768u;
+    a->movie_ring = malloc(cap * 2u * sizeof *a->movie_ring);
+    if (!a->movie_ring) {
+      unlock(a);
+      return;
+    }
+    a->movie_ring_cap = cap;
+  }
+  const size_t cap = a->movie_ring_cap;
+  const size_t out_frames = (rate == (unsigned)SWAT3_AUDIO_RATE)
+      ? frames
+      : (size_t)(((uint64_t)frames * (uint64_t)SWAT3_AUDIO_RATE + rate / 2u) / rate);
+  for (size_t i = 0; i < out_frames; i++) {
+    size_t si = (rate == (unsigned)SWAT3_AUDIO_RATE)
+              ? i
+              : (size_t)(((uint64_t)i * rate) / (unsigned)SWAT3_AUDIO_RATE);
+    if (si >= frames)
+      si = frames - 1u;
+    int16_t l = pcm[si * channels];
+    int16_t r = (channels == 2u) ? pcm[si * channels + 1u] : l;
+    if (a->movie_ring_count == cap) {
+      a->movie_ring_r = (a->movie_ring_r + 1u) % cap;
+      a->movie_ring_count--;
+    }
+    size_t wpos = (a->movie_ring_r + a->movie_ring_count) % cap;
+    a->movie_ring[wpos * 2u + 0u] = l;
+    a->movie_ring[wpos * 2u + 1u] = r;
+    a->movie_ring_count++;
+  }
+  unlock(a);
+}
+
 void swat3_audio_mix(struct swat3_audio *a, int16_t *lr, size_t frames)
 {
   if (!lr) return;
@@ -1716,6 +1768,25 @@ void swat3_audio_mix(struct swat3_audio *a, int16_t *lr, size_t frames)
   } else if (a && !a->paused) {
     swat3_sa_mix_stereo(&a->mixer, lr, frames);
     mix_music_scaled(&a->music, lr, frames, a->music_gain);
+    if (a->movie_ring && a->movie_ring_count > 0u) {
+      size_t n = frames < a->movie_ring_count ? frames : a->movie_ring_count;
+      const float mgain = a->sfx_gain;
+      for (size_t i = 0; i < n; i++) {
+        size_t rpos = (a->movie_ring_r + i) % a->movie_ring_cap;
+        float ml = (float)a->movie_ring[rpos * 2u + 0u] * mgain;
+        float mr = (float)a->movie_ring[rpos * 2u + 1u] * mgain;
+        float l = (float)lr[i * 2u + 0u] + ml;
+        float r = (float)lr[i * 2u + 1u] + mr;
+        if (l > 32767.0f) l = 32767.0f;
+        else if (l < -32768.0f) l = -32768.0f;
+        if (r > 32767.0f) r = 32767.0f;
+        else if (r < -32768.0f) r = -32768.0f;
+        lr[i * 2u + 0u] = (int16_t)l;
+        lr[i * 2u + 1u] = (int16_t)r;
+      }
+      a->movie_ring_r = (a->movie_ring_r + n) % a->movie_ring_cap;
+      a->movie_ring_count -= n;
+    }
   }
 }
 
@@ -1800,6 +1871,7 @@ void swat3_audio_destroy(struct swat3_audio *a)
   swat3_dialog_free(&a->s4_dialog);
   free(a->s4_specs);
   free(a->s4_convs);
+  free(a->movie_ring);
   clear_scene_sprite_states(a);
   free_audio_sound_tables(a);
   swat3_fmt_free_dat(&a->global_sounds);
