@@ -6184,6 +6184,8 @@ int swat4_sim_execute_go_code(struct swat3_sim *sim)
     sim->cmd_target.x = (float)sim->swat4.hold_target_xz[0];
     sim->cmd_target.y = sim->player.pos.y;
     sim->cmd_target.z = (float)sim->swat4.hold_target_xz[1];
+    sim->cmd_state.team_flags[0] = 0u;
+    sim->cmd_state.team_flags[1] = 0u;
     sim->swat4.hold_cmd[0] = 0u;
     sim->swat4.team_cmd[0] = sim->swat4.team_cmd[1] = 0u;
     fired++;
@@ -6191,6 +6193,7 @@ int swat4_sim_execute_go_code(struct swat3_sim *sim)
   for (int t = 0; t < 2; t++) {
     uint8_t hc = sim->swat4.hold_cmd[1 + t];
     if (hc >= 1u && hc <= (uint8_t)SWAT3_CMD_COUNT) {
+      sim->cmd_state.team_flags[t] = 0u;
       sim->swat4.team_cmd[t] = hc;
       sim->swat4.team_target_xz[t][0] = sim->swat4.hold_target_xz[0];
       sim->swat4.team_target_xz[t][1] = sim->swat4.hold_target_xz[1];

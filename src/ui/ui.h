@@ -165,7 +165,8 @@ struct swat3_ui {
     char clip_name[40];
     char prev_clip_name[40];
     char upper_clip_name[40];
-    uint8_t clip_loop, prev_clip_loop, comply_done, clip_pad;
+    uint8_t clip_loop, prev_clip_loop, comply_done, s4_move_dir;
+    float stride_dist;
     unsigned death_bones;
     struct swat3_bone_pose death_pose[SWAT3_MAX_BONES];
   } anim[SWAT3_MAX_NPCS];

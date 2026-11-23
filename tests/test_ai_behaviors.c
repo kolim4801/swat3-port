@@ -390,6 +390,49 @@ static int test_hide_flee_hostage_rearm(void)
   step_n(sim, 6);
   CHECK(cosf(sim->npcs[0].yaw_rad) > 0.90f);
 
+  /* Door-based OPEN_CLEAR must:
+   * 1) NOT announce 'Room clear' while a peer is still on the approach side,
+   * 2) Preserve the latched approach side even when 10-David walks through the doorway,
+   * 3) Set completion flags ONLY on settled teams when the other team has an override. */
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  sim->npcs[2].active = 0;
+  sim->npcs[3].active = 0;
+  sim->ndoors = 1;
+  memset(&sim->doors[0], 0, sizeof sim->doors[0]);
+  sim->doors[0].hinge = (struct swat3_vec3){ 100.f, 0.f, -20.f };
+  sim->doors[0].latch = (struct swat3_vec3){ 100.f, 0.f,  20.f };
+  sim->doors[0].max_deg = 90.f;
+  sim->doors[0].open_deg = 90.f;
+  sim->doors[0].target_deg = 90.f;
+  sim->player.pos = (struct swat3_vec3){ 20.f, 0.f, 0.f }; /* approach side (-X of door) */
+  sim->player.yaw_rad = 0.0f;
+  swat3_sim_issue_tactical_order(sim, SWAT3_TEAM_ELEMENT, SWAT3_ORDER_OPEN_CLEAR);
+  /* Officer 0 (Red 1) is already at its interior entry goal (+X), Officer 1 (Blue 1) is far on approach (-X) */
+  sim->npcs[0].pos = (struct swat3_vec3){ 168.f, 0.f, -26.f };
+  sim->npcs[1].pos = (struct swat3_vec3){ -60.f, 0.f,  26.f };
+  step_n(sim, 4);
+  CHECK((sim->cmd_state.team_flags[0] & 2u) == 0u);
+  /* 10-David follows Red 1 inside (+X): latched approach side must NOT flip! */
+  sim->player.pos = (struct swat3_vec3){ 155.f, 0.f, 0.f };
+  step_n(sim, 70);
+  CHECK(sim->npcs[0].pos.x > 140.f && sim->npcs[1].pos.x > 140.f);
+  CHECK((sim->cmd_state.team_flags[0] & 2u) != 0u &&
+        (sim->cmd_state.team_flags[1] & 2u) != 0u);
+
+  /* Split override: Red follows Element OPEN_CLEAR at door 0; Blue has its own
+   * MOVE_CLEAR far away -> Red settling must NOT mark Blue complete. */
+  sim->player.pos = (struct swat3_vec3){ 20.f, 0.f, 0.f };
+  swat3_sim_issue_tactical_order(sim, SWAT3_TEAM_ELEMENT, SWAT3_ORDER_OPEN_CLEAR);
+  sim->cmd_state.team_order[1] = (uint8_t)SWAT3_ORDER_MOVE_CLEAR;
+  sim->cmd_state.team_target_xz[1][0] = 350;
+  sim->cmd_state.team_target_xz[1][1] = 0;
+  sim->cmd_state.team_flags[1] = 0u;
+  sim->npcs[0].pos = (struct swat3_vec3){ 168.f, 0.f, -26.f };
+  sim->npcs[1].pos = (struct swat3_vec3){ -40.f, 0.f,  26.f };
+  step_n(sim, 4);
+  CHECK((sim->cmd_state.team_flags[0] & 2u) != 0u);
+  CHECK((sim->cmd_state.team_flags[1] & 2u) == 0u);
+
   swat3_sim_shutdown(sim);
   free(sim);
   return 0;

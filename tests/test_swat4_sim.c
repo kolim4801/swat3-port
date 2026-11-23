@@ -741,6 +741,36 @@ static int test_owner_swat4_sim(int argc, char **argv)
       CHECK(g_posed.ntris == w3_m4->ntris);
       CHECK(swat4_ukx_transform_floor_drop(w3_ak, g_pts, 4096u, &g_posed) == 0);
       CHECK((g_posed.bmax.y - g_posed.bmin.y) < 12.0f);
+
+      const struct swat4_ukx_anim_set *anims = swat3_tex_cache_get_swat4_char_anims(tc);
+      CHECK(anims != NULL && anims->nseqs >= 40u);
+      struct swat3_vec3 *w0_pts = calloc(8192u, sizeof *w0_pts);
+      struct swat3_vec3 *w1_pts = calloc(8192u, sizeof *w1_pts);
+      CHECK(w0_pts && w1_pts);
+      struct swat4_ukx_mocap_params mp0 = {
+        .role = SWAT3_ROLE_OFFICER, .state = SWAT3_NPC_IDLE,
+        .moving = 1, .move_dir = SWAT4_UKX_DIR_FWD,
+        .stride_cycles = 0.0f, .weapon_key = "m4"
+      };
+      struct swat4_ukx_mocap_params mp1 = mp0;
+      mp1.stride_cycles = 0.45f;
+      struct swat3_gsm m_posed0 = {0}, m_posed1 = {0};
+      struct swat4_ukx_sockets msocks = {0};
+      CHECK(swat4_ukx_pose_mocap_gsm(off_chr, anims, &mp0, w0_pts, 8192u, &m_posed0, &msocks) == 0);
+      CHECK(msocks.valid == 1 && msocks.has_grip_q == 1);
+      CHECK(swat4_ukx_pose_mocap_gsm(off_chr, anims, &mp1, w1_pts, 8192u, &m_posed1, &msocks) == 0);
+      float max_stride_delta = 0.0f;
+      for (uint32_t vi = 0; vi < off_chr->npoints; vi++) {
+        float dv = hypotf(w0_pts[vi].z - w1_pts[vi].z, w0_pts[vi].y - w1_pts[vi].y);
+        if (dv > max_stride_delta) max_stride_delta = dv;
+      }
+      CHECK(max_stride_delta > 8.0f);
+      CHECK(swat4_ukx_transform_hand_weapon(w3_m4, &msocks, 0.0f, &m_posed1,
+                                            g_pts, 4096u, &g_posed) == 0);
+      CHECK((g_posed.bmax.z - g_posed.bmin.z) > 16.0f);
+      free(w1_pts);
+      free(w0_pts);
+
       free(g_pts);
       free(c_pts);
     }

@@ -634,6 +634,7 @@ int swat4_ukx_pose_gsm_ex(const struct swat4_ukx_mesh *ukx,
     int hi = (b_head >= 0) ? b_head : 0;
     memcpy(out_sockets->head_wq, wq_pose[hi], sizeof out_sockets->head_wq);
     memcpy(out_sockets->head_wp, wp_pose[hi], sizeof out_sockets->head_wp);
+    out_sockets->has_grip_q = 0;
     float hx = -9.5f, hy = 18.0f, hz = 86.0f;
     if (b_grip >= 0 && b_r_hd >= 0) {
       hx = 0.5f * (wp_pose[b_grip][0] + wp_pose[b_r_hd][0]);
@@ -652,6 +653,790 @@ int swat4_ukx_pose_gsm_ex(const struct swat4_ukx_mesh *ukx,
   return 0;
 }
 
+/* ---- UE2 MeshAnimation Motion-Capture Loader & Layered Sampler ----------- */
+
+struct swat4_ukx_track_ref {
+  uint32_t q_ofs;
+  uint32_t p_ofs;
+  uint32_t t_ofs;
+  uint16_t nq;
+  uint16_t np;
+  uint16_t nt;
+};
+
+struct swat4_ukx_anim_seq {
+  char name[40];
+  uint16_t nframes;
+  float rate;
+  float track_time;
+  struct swat4_ukx_track_ref tracks[64];
+};
+
+static int want_s4_anim_seq(const char *nm)
+{
+  static const char *const k_keep[] = {
+    "sWalkFWD_stealth", "sWalkBWD_stealth", "sWalkLEFT_stealth", "sWalkRIGHT_stealth",
+    "sWalkFWD_dynamic", "sWalkBWD_dynamic", "sWalkLEFT_dynamic", "sWalkRIGHT_dynamic",
+    "sWalkFWD_normal1", "sWalkBWD_normal", "sRunFWD_normal1",
+    "cWalkFWD_stealth", "cWalkBWD_stealth", "cWalkLEFT_stealth", "cWalkRIGHT_stealth",
+    "sWalkFWDlimp", "sWalkBWDlimp", "cWalkFWDlimp", "cWalkBWDlimp",
+    "sFlashbangWalkFWD1", "sGasWalkFWD1", "sStunnedWalkFWD1",
+    "sGangRunFWD", "sGangRunFWDsmg", "sGangRunFWDsg", "sGangRunFWDhg", "sCrouch",
+    "AimCenter_M4", "AimCenter_SMG", "AimCenter_SG", "AimCenter_HG",
+    "AimCenter_MG", "AimCenter_UMP", "AimCenter_PB", "AimCenter_TA",
+    "cAimCenter_M4", "cAimCenter_SMG", "cAimCenter_SG", "cAimCenter_HG",
+    "cAimCenter_MG", "cAimCenter_UMP",
+    "AimCenter_Comply", "AimCenter_Cuffed",
+    "sStackUpLowReadyM4A1", "sStackUpLowReadySMG", "sStackUpLowReadySG",
+    "sStackUpLowReadyHG", "sStackUpLowReadyUMP",
+    "sStand1", "cEnemyFidgetNoGun", "cHostageFidget1",
+    "sCuffSP", "sGetCuffedMP", "cComply", "cArmsUp"
+  };
+  if (!nm || !*nm)
+    return 0;
+  for (size_t i = 0; i < sizeof k_keep / sizeof k_keep[0]; i++) {
+    if (ieq(nm, k_keep[i]))
+      return 1;
+  }
+  return 0;
+}
+
+static int skip_s4_analog_track(const uint8_t *b, size_t e, size_t *q,
+                                int32_t *out_nq, int32_t *out_np, int32_t *out_nt,
+                                size_t *out_pq, size_t *out_pp, size_t *out_pt)
+{
+  if (*q > e || e - *q < 4u)
+    return -1;
+  *q += 4u;
+  int32_t nq = 0, np = 0, nt = 0;
+  if (swat4_ue2_read_compact_index(b, e, q, &nq) != 0 || nq < 0 ||
+      *q > e || (size_t)nq > (e - *q) / 16u)
+    return -1;
+  if (out_pq) *out_pq = *q;
+  *q += (size_t)nq * 16u;
+  if (swat4_ue2_read_compact_index(b, e, q, &np) != 0 || np < 0 ||
+      *q > e || (size_t)np > (e - *q) / 12u)
+    return -1;
+  if (out_pp) *out_pp = *q;
+  *q += (size_t)np * 12u;
+  if (swat4_ue2_read_compact_index(b, e, q, &nt) != 0 || nt < 0 ||
+      *q > e || (size_t)nt > (e - *q) / 4u)
+    return -1;
+  if (out_pt) *out_pt = *q;
+  *q += (size_t)nt * 4u;
+  if (out_nq) *out_nq = nq;
+  if (out_np) *out_np = np;
+  if (out_nt) *out_nt = nt;
+  return 0;
+}
+
+static int scan_s4_mesh_anim_export(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
+                                    struct swat4_ukx_anim_set *out,
+                                    size_t *io_seq_idx, size_t *io_blob_ofs,
+                                    int store_pass)
+{
+  size_t p = 0, e = 0;
+  if (swat4_ue2_export_body(pkg, exp_idx, &p, &e) != 0)
+    return -1;
+  const uint8_t *b = pkg->buf;
+  size_t q = p;
+  if (swat4_ue2_walk_props(pkg, &q, e, NULL, NULL) != 0 || q > e || e - q < 8u)
+    return -1;
+  uint32_t ver = rd32(b + q);
+  q += 4u;
+  int32_t nbones = 0;
+  if (swat4_ue2_read_compact_index(b, e, &q, &nbones) != 0 || nbones <= 0 || nbones > 128)
+    return -1;
+  for (int32_t i = 0; i < nbones; i++) {
+    int32_t ni = 0;
+    if (swat4_ue2_read_compact_index(b, e, &q, &ni) != 0 || q > e || e - q < 8u)
+      return -1;
+    q += 8u;
+  }
+  int32_t nmoves = 0;
+  if (swat4_ue2_read_compact_index(b, e, &q, &nmoves) != 0 || nmoves <= 0 || nmoves > 2048)
+    return -1;
+  size_t *move_ofs = calloc((size_t)nmoves, sizeof *move_ofs);
+  if (!move_ofs)
+    return -1;
+  for (int32_t m = 0; m < nmoves; m++) {
+    move_ofs[m] = q;
+    if (q > e || e - q < 24u) { free(move_ofs); return -1; }
+    q += 24u;
+    int32_t nbi = 0, ntr = 0;
+    if (swat4_ue2_read_compact_index(b, e, &q, &nbi) != 0 || nbi < 0 || nbi > 128 ||
+        q > e || (size_t)nbi > (e - q) / 4u) { free(move_ofs); return -1; }
+    q += (size_t)nbi * 4u;
+    if (swat4_ue2_read_compact_index(b, e, &q, &ntr) != 0 || ntr < 0 || ntr > 128) {
+      free(move_ofs);
+      return -1;
+    }
+    for (int32_t t = 0; t < ntr; t++) {
+      if (skip_s4_analog_track(b, e, &q, NULL, NULL, NULL, NULL, NULL, NULL) != 0) {
+        free(move_ofs);
+        return -1;
+      }
+    }
+    if (skip_s4_analog_track(b, e, &q, NULL, NULL, NULL, NULL, NULL, NULL) != 0) {
+      free(move_ofs);
+      return -1;
+    }
+    if (ver >= 6u) {
+      if (q >= e) { free(move_ofs); return -1; }
+      q += 1u;
+    }
+  }
+  int32_t nseqs = 0;
+  if (swat4_ue2_read_compact_index(b, e, &q, &nseqs) != 0 || nseqs != nmoves) {
+    free(move_ofs);
+    return -1;
+  }
+  for (int32_t s = 0; s < nseqs; s++) {
+    if (q > e || e - q < 4u) break;
+    q += 4u;
+    int32_t sname = 0, ngrp = 0, nnot = 0;
+    if (swat4_ue2_read_compact_index(b, e, &q, &sname) != 0 ||
+        swat4_ue2_read_compact_index(b, e, &q, &ngrp) != 0 || ngrp < 0 || ngrp > 16)
+      break;
+    int ok_g = 1;
+    for (int32_t g = 0; g < ngrp; g++) {
+      int32_t gi = 0;
+      if (swat4_ue2_read_compact_index(b, e, &q, &gi) != 0) { ok_g = 0; break; }
+    }
+    if (!ok_g || q > e || e - q < 8u) break;
+    int32_t nf = (int32_t)rd32(b + q + 4u);
+    q += 8u;
+    if (swat4_ue2_read_compact_index(b, e, &q, &nnot) != 0 || nnot < 0 || nnot > 64)
+      break;
+    int ok_n = 1;
+    for (int32_t n = 0; n < nnot; n++) {
+      if (q > e || e - q < 4u) { ok_n = 0; break; }
+      q += 4u;
+      int32_t fn = 0, ob = 0;
+      if (swat4_ue2_read_compact_index(b, e, &q, &fn) != 0) { ok_n = 0; break; }
+      if (ver >= 2u && swat4_ue2_read_compact_index(b, e, &q, &ob) != 0) { ok_n = 0; break; }
+    }
+    if (!ok_n || q > e || e - q < 4u) break;
+    float rate = rdf32(b + q);
+    q += 4u;
+    const char *nm = swat4_ue2_name(pkg, sname);
+    if (!want_s4_anim_seq(nm) || nf <= 0 || nf > 1024)
+      continue;
+
+    float track_time = rdf32(b + move_ofs[s] + 12u);
+    if (!(track_time > 0.0f))
+      track_time = (float)nf;
+    size_t mq = move_ofs[s] + 24u;
+    int32_t nbi = 0, ntr = 0;
+    if (swat4_ue2_read_compact_index(b, e, &mq, &nbi) != 0 || nbi < 0 || nbi > 128 ||
+        mq > e || (size_t)nbi > (e - mq) / 4u)
+      continue;
+    const uint8_t *pbi = b + mq;
+    mq += (size_t)nbi * 4u;
+    if (swat4_ue2_read_compact_index(b, e, &mq, &ntr) != 0 || ntr < 0 || ntr > 128)
+      continue;
+
+    struct swat4_ukx_anim_seq *dst = store_pass ? &out->seqs[*io_seq_idx] : NULL;
+    if (dst) {
+      memset(dst, 0, sizeof *dst);
+      copy_str(dst->name, sizeof dst->name, nm);
+      dst->nframes = (uint16_t)nf;
+      dst->rate = (rate > 1.0f) ? rate : 30.0f;
+      dst->track_time = track_time;
+    }
+    for (int32_t t = 0; t < ntr; t++) {
+      uint32_t raw_bi = (t < nbi) ? rd32(pbi + (size_t)t * 4u) : (uint32_t)t;
+      int32_t nq_t = 0, np_t = 0, nt_t = 0;
+      size_t pq = 0, pp = 0, pt = 0;
+      if (skip_s4_analog_track(b, e, &mq, &nq_t, &np_t, &nt_t, &pq, &pp, &pt) != 0)
+        break;
+      if (raw_bi >= 64u || nq_t > 2048 || np_t > 2048 || nt_t > 2048)
+        continue;
+      size_t bidx = (size_t)raw_bi;
+      size_t qbytes = (size_t)nq_t * 16u;
+      size_t pbytes = (size_t)np_t * 12u;
+      size_t tbytes = (size_t)nt_t * 4u;
+      size_t add = qbytes + pbytes + tbytes;
+      if (SIZE_MAX - *io_blob_ofs < add) {
+        free(move_ofs);
+        return -1;
+      }
+      if (dst) {
+        if (add > out->blob_len - *io_blob_ofs) {
+          free(move_ofs);
+          return -1;
+        }
+        dst->tracks[bidx].nq = (uint16_t)nq_t;
+        dst->tracks[bidx].np = (uint16_t)np_t;
+        dst->tracks[bidx].nt = (uint16_t)nt_t;
+        dst->tracks[bidx].q_ofs = (uint32_t)(*io_blob_ofs);
+        if (qbytes > 0)
+          memcpy(out->blob + *io_blob_ofs, b + pq, qbytes);
+        *io_blob_ofs += qbytes;
+        dst->tracks[bidx].p_ofs = (uint32_t)(*io_blob_ofs);
+        if (pbytes > 0)
+          memcpy(out->blob + *io_blob_ofs, b + pp, pbytes);
+        *io_blob_ofs += pbytes;
+        dst->tracks[bidx].t_ofs = (uint32_t)(*io_blob_ofs);
+        if (tbytes > 0)
+          memcpy(out->blob + *io_blob_ofs, b + pt, tbytes);
+        *io_blob_ofs += tbytes;
+      } else {
+        *io_blob_ofs += add;
+      }
+    }
+    if (*io_seq_idx == SIZE_MAX) {
+      free(move_ofs);
+      return -1;
+    }
+    (*io_seq_idx)++;
+  }
+  free(move_ofs);
+  return 0;
+}
+
+int swat4_ukx_load_anim_set(const char *install_root,
+                            const char *pkg_name,
+                            struct swat4_ukx_anim_set *out)
+{
+  if (!install_root || !*install_root || !pkg_name || !*pkg_name || !out)
+    return -1;
+  memset(out, 0, sizeof *out);
+  struct swat4_ue2_pkg pkg = {0};
+  if (swat4_ue2_open_named(install_root, pkg_name, ".ukx", &pkg) != 0)
+    return -1;
+
+  size_t nseqs = 0, blob_sz = 0;
+  for (size_t i = 0; i < pkg.nexports; i++) {
+    const char *cn = swat4_ue2_export_class(&pkg, i);
+    if (cn && ieq(cn, "MeshAnimation") && pkg.exports[i].serial_size > 0) {
+      if (scan_s4_mesh_anim_export(&pkg, i, NULL, &nseqs, &blob_sz, 0) != 0) {
+        swat4_ue2_close(&pkg);
+        return -1;
+      }
+    }
+  }
+  if (nseqs == 0 || blob_sz == 0 || blob_sz > (size_t)UINT32_MAX ||
+      nseqs > SIZE_MAX / sizeof *out->seqs) {
+    swat4_ue2_close(&pkg);
+    return -1;
+  }
+  out->seqs = calloc(nseqs, sizeof *out->seqs);
+  out->blob = malloc(blob_sz);
+  if (!out->seqs || !out->blob) {
+    swat4_ue2_close(&pkg);
+    swat4_ukx_free_anim_set(out);
+    return -1;
+  }
+  out->blob_len = blob_sz;
+  size_t wseq = 0, wofs = 0;
+  for (size_t i = 0; i < pkg.nexports; i++) {
+    const char *cn = swat4_ue2_export_class(&pkg, i);
+    if (cn && ieq(cn, "MeshAnimation") && pkg.exports[i].serial_size > 0) {
+      if (scan_s4_mesh_anim_export(&pkg, i, out, &wseq, &wofs, 1) != 0) {
+        swat4_ue2_close(&pkg);
+        swat4_ukx_free_anim_set(out);
+        return -1;
+      }
+    }
+  }
+  out->nseqs = wseq;
+  out->blob_len = wofs;
+  swat4_ue2_close(&pkg);
+  return wseq > 0 ? 0 : -1;
+}
+
+void swat4_ukx_free_anim_set(struct swat4_ukx_anim_set *set)
+{
+  if (!set)
+    return;
+  free(set->seqs);
+  free(set->blob);
+  memset(set, 0, sizeof *set);
+}
+
+static const struct swat4_ukx_anim_seq *find_s4_seq(const struct swat4_ukx_anim_set *set,
+                                                    const char *name)
+{
+  if (!set || !name || !*name)
+    return NULL;
+  for (size_t i = 0; i < set->nseqs; i++) {
+    if (ieq(set->seqs[i].name, name))
+      return &set->seqs[i];
+  }
+  return NULL;
+}
+
+static void qnlerp(const float a[4], const float b[4], float t, float out[4])
+{
+  float dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+  float s = (dot < 0.0f) ? -1.0f : 1.0f;
+  float x = a[0] + (b[0] * s - a[0]) * t;
+  float y = a[1] + (b[1] * s - a[1]) * t;
+  float z = a[2] + (b[2] * s - a[2]) * t;
+  float w = a[3] + (b[3] * s - a[3]) * t;
+  float inv = 1.0f / sqrtf(fmaxf(1e-12f, x * x + y * y + z * z + w * w));
+  out[0] = x * inv;
+  out[1] = y * inv;
+  out[2] = z * inv;
+  out[3] = w * inv;
+}
+
+static void eval_s4_track_span(const struct swat4_ukx_anim_set *set,
+                               const struct swat4_ukx_anim_seq *seq,
+                               const struct swat4_ukx_track_ref *tr,
+                               uint16_t nkeys, float frame_f, int loop,
+                               int *out_i0, int *out_i1, float *out_alpha)
+{
+  if (nkeys <= 1u) {
+    *out_i0 = 0;
+    *out_i1 = 0;
+    *out_alpha = 0.0f;
+    return;
+  }
+  const float seq_frames = (seq->nframes > 0u) ? (float)seq->nframes : 1.0f;
+  const float tt = (seq->track_time > 0.0f) ? seq->track_time : seq_frames;
+  float phase = frame_f / seq_frames;
+  if (loop) {
+    phase = fmodf(phase, 1.0f);
+    if (phase < 0.0f) phase += 1.0f;
+  } else {
+    phase = fmaxf(0.0f, fminf(phase, 1.0f));
+  }
+  const float t = phase * tt;
+
+  if (tr->nt == nkeys && tr->t_ofs <= set->blob_len &&
+      (size_t)tr->nt <= (set->blob_len - tr->t_ofs) / 4u) {
+    const uint8_t *pt = set->blob + tr->t_ofs;
+    float t_first = rdf32(pt);
+    float t_last = rdf32(pt + (size_t)(nkeys - 1u) * 4u);
+    if (t <= t_first) {
+      *out_i0 = 0;
+      *out_i1 = 0;
+      *out_alpha = 0.0f;
+      return;
+    }
+    if (t >= t_last) {
+      if (loop && tt > t_last + 1e-5f) {
+        *out_i0 = (int)nkeys - 1;
+        *out_i1 = 0;
+        *out_alpha = (t - t_last) / (tt - t_last);
+      } else {
+        *out_i0 = (int)nkeys - 1;
+        *out_i1 = (int)nkeys - 1;
+        *out_alpha = 0.0f;
+      }
+      return;
+    }
+    int lo = 0, hi = (int)nkeys - 1;
+    while (lo + 1 < hi) {
+      int mid = (lo + hi) / 2;
+      if (rdf32(pt + (size_t)mid * 4u) <= t)
+        lo = mid;
+      else
+        hi = mid;
+    }
+    float t0 = rdf32(pt + (size_t)lo * 4u);
+    float t1 = rdf32(pt + (size_t)hi * 4u);
+    *out_i0 = lo;
+    *out_i1 = hi;
+    *out_alpha = (t1 > t0 + 1e-6f) ? ((t - t0) / (t1 - t0)) : 0.0f;
+    return;
+  }
+
+  /* Uniform fallback scaled across the full sequence duration [0, 1]. */
+  float u = phase * (float)(loop ? nkeys : (nkeys - 1u));
+  int i0 = (int)floorf(u);
+  if (i0 < 0) i0 = 0;
+  if (i0 >= (int)nkeys) i0 = (int)nkeys - 1;
+  int i1 = loop ? ((i0 + 1) % (int)nkeys) : (i0 + 1 < (int)nkeys ? i0 + 1 : i0);
+  *out_i0 = i0;
+  *out_i1 = i1;
+  *out_alpha = fmaxf(0.0f, fminf(1.0f, u - (float)i0));
+}
+
+static void sample_s4_track_bone(const struct swat4_ukx_anim_set *set,
+                                 const struct swat4_ukx_anim_seq *seq,
+                                 const struct swat4_ukx_bone *ref_bone,
+                                 size_t bi, float frame_f, int loop,
+                                 float out_q[4], float out_p[3])
+{
+  memcpy(out_q, ref_bone->quat, 16u);
+  memcpy(out_p, ref_bone->pos, 12u);
+  if (!set || !seq || bi >= 64u)
+    return;
+  const struct swat4_ukx_track_ref *tr = &seq->tracks[bi];
+  if (tr->nq > 0 && tr->q_ofs <= set->blob_len &&
+      (size_t)tr->nq <= (set->blob_len - tr->q_ofs) / 16u) {
+    const uint8_t *pq = set->blob + tr->q_ofs;
+    if (tr->nq == 1u) {
+      out_q[0] = rdf32(pq); out_q[1] = rdf32(pq + 4u);
+      out_q[2] = rdf32(pq + 8u); out_q[3] = rdf32(pq + 12u);
+    } else {
+      int i0 = 0, i1 = 0;
+      float t = 0.0f;
+      eval_s4_track_span(set, seq, tr, tr->nq, frame_f, loop, &i0, &i1, &t);
+      const uint8_t *p0 = pq + (size_t)i0 * 16u;
+      const uint8_t *p1 = pq + (size_t)i1 * 16u;
+      float q0[4] = { rdf32(p0), rdf32(p0 + 4u), rdf32(p0 + 8u), rdf32(p0 + 12u) };
+      float q1[4] = { rdf32(p1), rdf32(p1 + 4u), rdf32(p1 + 8u), rdf32(p1 + 12u) };
+      qnlerp(q0, q1, t, out_q);
+    }
+  }
+  if (tr->np > 0 && tr->p_ofs <= set->blob_len &&
+      (size_t)tr->np <= (set->blob_len - tr->p_ofs) / 12u) {
+    const uint8_t *pp = set->blob + tr->p_ofs;
+    if (tr->np == 1u) {
+      out_p[0] = rdf32(pp); out_p[1] = rdf32(pp + 4u); out_p[2] = rdf32(pp + 8u);
+    } else {
+      int i0 = 0, i1 = 0;
+      float t = 0.0f;
+      eval_s4_track_span(set, seq, tr, tr->np, frame_f, loop, &i0, &i1, &t);
+      const uint8_t *p0 = pp + (size_t)i0 * 12u;
+      const uint8_t *p1 = pp + (size_t)i1 * 12u;
+      out_p[0] = rdf32(p0) + (rdf32(p1) - rdf32(p0)) * t;
+      out_p[1] = rdf32(p0 + 4u) + (rdf32(p1 + 4u) - rdf32(p0 + 4u)) * t;
+      out_p[2] = rdf32(p0 + 8u) + (rdf32(p1 + 8u) - rdf32(p0 + 8u)) * t;
+    }
+    if (bi == 0u) {
+      out_p[0] = 0.0f;
+      out_p[1] = 0.0f;
+    }
+  }
+}
+
+static const char *classify_s4_aim_suffix(const char *wkey)
+{
+  if (!wkey || !*wkey)
+    return "SMG";
+  if (icontains_str(wkey, "1911") || icontains_str(wkey, "glock") ||
+      (icontains_str(wkey, "colt") && !icontains_str(wkey, "m4") && !icontains_str(wkey, "accur")))
+    return "HG";
+  if (icontains_str(wkey, "beretta") || icontains_str(wkey, "usp") ||
+      icontains_str(wkey, "python") || icontains_str(wkey, "revolver") ||
+      icontains_str(wkey, "desert") || icontains_str(wkey, "hg"))
+    return "HG";
+  if (icontains_str(wkey, "taser") || icontains_str(wkey, "stingray"))
+    return "TA";
+  if (icontains_str(wkey, "paint") || icontains_str(wkey, "csball"))
+    return "PB";
+  if (icontains_str(wkey, "super90") || icontains_str(wkey, "benelli") ||
+      icontains_str(wkey, "nova") || icontains_str(wkey, "pump") ||
+      icontains_str(wkey, "1187") || icontains_str(wkey, "lesslethal") ||
+      icontains_str(wkey, "breachingsg") || icontains_str(wkey, "sg"))
+    return "SG";
+  if (icontains_str(wkey, "ump"))
+    return "UMP";
+  if (icontains_str(wkey, "mp5") || icontains_str(wkey, "smg") ||
+      icontains_str(wkey, "uzi") || icontains_str(wkey, "p90") ||
+      icontains_str(wkey, "scorpion") || icontains_str(wkey, "ingram") ||
+      icontains_str(wkey, "tec9") || icontains_str(wkey, "hk53"))
+    return "SMG";
+  if (icontains_str(wkey, "ak47") || icontains_str(wkey, "ak74") ||
+      icontains_str(wkey, "saw"))
+    return "MG";
+  return "M4";
+}
+
+int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
+                             const struct swat4_ukx_anim_set *anims,
+                             const struct swat4_ukx_mocap_params *mp,
+                             struct swat3_vec3 *out_pos,
+                             size_t max_pos,
+                             struct swat3_gsm *out_gsm,
+                             struct swat4_ukx_sockets *out_sockets)
+{
+  if (!ukx || !anims || !mp || ukx->nbones < 48u || ukx->nbones > 64u)
+    return -1;
+  /* Incapacitated falls back to flat prone pose on floor. */
+  if (mp->state == 4 /* SWAT3_NPC_INCAPACITATED */) {
+    return swat4_ukx_pose_gsm_ex(ukx, SWAT4_UKX_POSE_PRONE, 0.0f, 0.0f,
+                                 out_pos, max_pos, out_gsm, out_sockets);
+  }
+
+  const char *sfx = classify_s4_aim_suffix(mp->weapon_key);
+  const char *lo_name = "sStand1";
+  char up_buf[40] = "";
+  const char *up_name = NULL;
+  int lo_loop = 1, up_loop = 1;
+  float lo_frame = 0.0f, up_frame = 0.0f;
+  int calibrate_aim_yaw = 0;
+
+  if (mp->state == 3 /* SWAT3_NPC_CUFFED */) {
+    lo_name = "sGetCuffedMP";
+    lo_loop = 0;
+    lo_frame = 90.0f;
+    up_name = "AimCenter_Cuffed";
+  } else if (mp->state == 2 /* SWAT3_NPC_SURRENDERING */) {
+    if (mp->state_sec < 1.30f) {
+      lo_name = "cComply";
+      lo_loop = 0;
+      lo_frame = mp->state_sec * 30.0f;
+    } else {
+      lo_name = "sStand1";
+      lo_frame = mp->idle_sec * 18.0f;
+      up_name = "AimCenter_Comply";
+      up_frame = mp->state_sec * 24.0f;
+    }
+  } else if (mp->cuffing) {
+    lo_name = "sCuffSP";
+    lo_loop = 0;
+    lo_frame = mp->state_sec * 30.0f;
+  } else {
+    const int has_wpn = (mp->role == 0 || (mp->weapon_key && mp->weapon_key[0]));
+    if (mp->moving) {
+      const int bwd = (mp->move_dir == SWAT4_UKX_DIR_BWD);
+      const int lft = (mp->move_dir == SWAT4_UKX_DIR_LEFT);
+      const int rgt = (mp->move_dir == SWAT4_UKX_DIR_RIGHT);
+      if (mp->stunned) {
+        lo_name = "sFlashbangWalkFWD1";
+      } else if (mp->gassed) {
+        lo_name = "sGasWalkFWD1";
+      } else if (mp->limping) {
+        lo_name = mp->crouched ? (bwd ? "cWalkBWDlimp" : "cWalkFWDlimp")
+                               : (bwd ? "sWalkBWDlimp" : "sWalkFWDlimp");
+      } else if (mp->crouched) {
+        lo_name = bwd ? "cWalkBWD_stealth" : lft ? "cWalkLEFT_stealth"
+                : rgt ? "cWalkRIGHT_stealth" : "cWalkFWD_stealth";
+      } else if (mp->role == 0) {
+        if (mp->roe_dynamic || mp->running) {
+          lo_name = bwd ? "sWalkBWD_dynamic" : lft ? "sWalkLEFT_dynamic"
+                  : rgt ? "sWalkRIGHT_dynamic" : "sWalkFWD_dynamic";
+        } else {
+          lo_name = bwd ? "sWalkBWD_stealth" : lft ? "sWalkLEFT_stealth"
+                  : rgt ? "sWalkRIGHT_stealth" : "sWalkFWD_stealth";
+        }
+      } else if (mp->running) {
+        lo_name = (mp->role == 1 && ieq(sfx, "SMG")) ? "sGangRunFWDsmg"
+                : (mp->role == 1 && ieq(sfx, "SG"))  ? "sGangRunFWDsg"
+                : (mp->role == 1 && ieq(sfx, "HG"))  ? "sGangRunFWDhg"
+                : (mp->role == 1)                    ? "sGangRunFWD"
+                                                     : "sRunFWD_normal1";
+      } else {
+        lo_name = bwd ? "sWalkBWD_normal" : "sWalkFWD_normal1";
+      }
+      if (has_wpn && !mp->stunned && !mp->gassed) {
+        snprintf(up_buf, sizeof up_buf, "%sAimCenter_%s",
+                 mp->crouched ? "c" : "",
+                 (mp->crouched && (ieq(sfx, "PB") || ieq(sfx, "TA"))) ? "SMG" : sfx);
+        up_name = up_buf;
+        calibrate_aim_yaw = 1;
+      }
+    } else {
+      /* Stationary idle */
+      if (mp->stunned || mp->gassed) {
+        lo_name = "sStunnedWalkFWD1";
+        lo_frame = mp->idle_sec * 24.0f;
+      } else if (mp->crouched) {
+        lo_name = "sCrouch";
+        lo_frame = mp->idle_sec * 14.0f;
+      } else if (mp->role == 0) {
+        lo_name = ieq(sfx, "M4")  ? "sStackUpLowReadyM4A1"
+                : ieq(sfx, "SG")  ? "sStackUpLowReadySG"
+                : ieq(sfx, "HG")  ? "sStackUpLowReadyHG"
+                : ieq(sfx, "UMP") ? "sStackUpLowReadyUMP"
+                                  : "sStackUpLowReadySMG";
+        lo_frame = mp->idle_sec * 22.0f;
+      } else if (has_wpn) {
+        lo_name = "sStand1";
+        lo_frame = mp->idle_sec * 18.0f;
+      } else {
+        lo_name = (mp->role == 1) ? "cEnemyFidgetNoGun" : "cHostageFidget1";
+        lo_frame = mp->idle_sec * 20.0f;
+      }
+      if (has_wpn && !mp->stunned && !mp->gassed) {
+        snprintf(up_buf, sizeof up_buf, "%sAimCenter_%s",
+                 mp->crouched ? "c" : "",
+                 (mp->crouched && (ieq(sfx, "PB") || ieq(sfx, "TA"))) ? "SMG" : sfx);
+        up_name = up_buf;
+        calibrate_aim_yaw = 1;
+      }
+    }
+  }
+
+  const struct swat4_ukx_anim_seq *lo_seq = find_s4_seq(anims, lo_name);
+  if (!lo_seq)
+    lo_seq = find_s4_seq(anims, "sStand1");
+  if (!lo_seq)
+    return -1;
+  if (mp->moving && mp->state != 2 && mp->state != 3 && !mp->cuffing)
+    lo_frame = mp->stride_cycles * (float)lo_seq->nframes;
+
+  const struct swat4_ukx_anim_seq *up_seq = up_name ? find_s4_seq(anims, up_name) : NULL;
+  if (!up_seq && up_name && calibrate_aim_yaw)
+    up_seq = find_s4_seq(anims, mp->crouched ? "cAimCenter_M4" : "AimCenter_M4");
+
+  float wq_bind[128][4], wp_bind[128][3];
+  float wq_pose[128][4], wp_pose[128][3];
+  float wq_up[128][4], lq_up[128][4], lp_up[128][3];
+
+  int b_head = find_bone(ukx, "Bip01_Head");
+  int b_r_hd = find_bone(ukx, "Bip01_R_Hand");
+  int b_grip = find_bone(ukx, "GripRhand");
+
+  if (up_seq) {
+    for (size_t i = 0; i < ukx->nbones; i++) {
+      const struct swat4_ukx_bone *b = &ukx->bones[i];
+      float aq[4], ap[3];
+      sample_s4_track_bone(anims, up_seq, b, i, up_frame, up_loop, aq, ap);
+      float s = (i == 0u) ? 1.0f : -1.0f;
+      lq_up[i][0] = aq[0] * s; lq_up[i][1] = aq[1] * s;
+      lq_up[i][2] = aq[2] * s; lq_up[i][3] = aq[3];
+      memcpy(lp_up[i], ap, 12u);
+      if (i == 0u) {
+        memcpy(wq_up[0], lq_up[0], 16u);
+      } else {
+        qmul(wq_up[b->parent_idx], lq_up[i], wq_up[i]);
+      }
+    }
+  }
+
+  float q_spine_corr[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+  if (up_seq) {
+    float yaw_corr = 0.0f;
+    if (calibrate_aim_yaw && b_grip >= 0 && (size_t)b_grip < ukx->nbones) {
+      float gf[3] = { 1.0f, 0.0f, 0.0f };
+      qrot(wq_up[b_grip], gf);
+      yaw_corr = atan2f(gf[0], gf[1]);
+    }
+    float pitch_clamped = fmaxf(-0.50f, fminf(0.50f, mp->aim_pitch_rad));
+    float qy[4], qp[4];
+    qaxis(0.0f, 0.0f, 1.0f, yaw_corr, qy);
+    qaxis(1.0f, 0.0f, 0.0f, pitch_clamped, qp);
+    qmul(qp, qy, q_spine_corr);
+  }
+
+  for (size_t i = 0; i < ukx->nbones; i++) {
+    const struct swat4_ukx_bone *b = &ukx->bones[i];
+    float s = (i == 0u) ? 1.0f : -1.0f;
+    float cq[4] = { b->quat[0] * s, b->quat[1] * s, b->quat[2] * s, b->quat[3] };
+    if (i == 0u) {
+      memcpy(wq_bind[0], cq, 16u);
+      memcpy(wp_bind[0], b->pos, 12u);
+    } else {
+      int par = b->parent_idx;
+      qmul(wq_bind[par], cq, wq_bind[i]);
+      float rp[3] = { b->pos[0], b->pos[1], b->pos[2] };
+      qrot(wq_bind[par], rp);
+      wp_bind[i][0] = wp_bind[par][0] + rp[0];
+      wp_bind[i][1] = wp_bind[par][1] + rp[1];
+      wp_bind[i][2] = wp_bind[par][2] + rp[2];
+    }
+
+    const int use_up = (up_seq != NULL && i >= 2u && i <= 47u &&
+                        up_seq->tracks[i].nq > 0u);
+    if (use_up) {
+      int par = b->parent_idx;
+      float rp[3] = { lp_up[i][0], lp_up[i][1], lp_up[i][2] };
+      qrot(wq_pose[par], rp);
+      wp_pose[i][0] = wp_pose[par][0] + rp[0];
+      wp_pose[i][1] = wp_pose[par][1] + rp[1];
+      wp_pose[i][2] = wp_pose[par][2] + rp[2];
+      if (i == 2u) {
+        /* Weld upper-body world aim orientation at Bip01_Spine (bone 2) so legs
+         * walk/crouch/strafe independently while muzzle aims straight along yaw. */
+        qmul(q_spine_corr, wq_up[2], wq_pose[2]);
+      } else {
+        qmul(wq_pose[par], lq_up[i], wq_pose[i]);
+      }
+    } else {
+      float aq[4], ap[3];
+      sample_s4_track_bone(anims, lo_seq, b, i, lo_frame, lo_loop, aq, ap);
+      float pq[4] = { aq[0] * s, aq[1] * s, aq[2] * s, aq[3] };
+      if (i == 0u) {
+        memcpy(wq_pose[0], pq, 16u);
+        memcpy(wp_pose[0], ap, 12u);
+      } else {
+        int par = b->parent_idx;
+        qmul(wq_pose[par], pq, wq_pose[i]);
+        float rp[3] = { ap[0], ap[1], ap[2] };
+        qrot(wq_pose[par], rp);
+        wp_pose[i][0] = wp_pose[par][0] + rp[0];
+        wp_pose[i][1] = wp_pose[par][1] + rp[1];
+        wp_pose[i][2] = wp_pose[par][2] + rp[2];
+      }
+    }
+  }
+
+  float dq[128][4];
+  for (size_t b = 0; b < ukx->nbones; b++) {
+    float inv[4] = { -wq_bind[b][0], -wq_bind[b][1], -wq_bind[b][2], wq_bind[b][3] };
+    qmul(wq_pose[b], inv, dq[b]);
+  }
+
+  enum { SWAT4_UKX_MAX_POSE = 8192 };
+  if (!out_pos || !out_gsm || ukx->npoints == 0 || ukx->npoints > max_pos ||
+      ukx->npoints > SWAT4_UKX_MAX_POSE)
+    return -1;
+  float wsum[SWAT4_UKX_MAX_POSE];
+  struct swat3_vec3 accum[SWAT4_UKX_MAX_POSE];
+  memset(wsum, 0, ukx->npoints * sizeof wsum[0]);
+  memset(accum, 0, ukx->npoints * sizeof accum[0]);
+
+  for (size_t k = 0; k < ukx->ninfls; k++) {
+    const struct swat4_ukx_infl *inf = &ukx->infls[k];
+    if (inf->pt_idx >= ukx->npoints || inf->bone_idx >= ukx->nbones || inf->weight <= 0.0f)
+      continue;
+    uint16_t pi = inf->pt_idx, bi = inf->bone_idx;
+    float d[3] = {
+      ukx->points[pi].x - wp_bind[bi][0],
+      ukx->points[pi].y - wp_bind[bi][1],
+      ukx->points[pi].z - wp_bind[bi][2]
+    };
+    qrot(dq[bi], d);
+    float w = inf->weight;
+    accum[pi].x += (wp_pose[bi][0] + d[0]) * w;
+    accum[pi].y += (wp_pose[bi][1] + d[1]) * w;
+    accum[pi].z += (wp_pose[bi][2] + d[2]) * w;
+    wsum[pi] += w;
+  }
+
+  float sc = SWAT4_UU_TO_INCHES;
+  for (size_t i = 0; i < ukx->npoints; i++) {
+    struct swat3_vec3 pt = ukx->points[i];
+    if (wsum[i] > 1e-4f) {
+      pt.x = accum[i].x / wsum[i];
+      pt.y = accum[i].y / wsum[i];
+      pt.z = accum[i].z / wsum[i];
+    }
+    out_pos[i] = (struct swat3_vec3){ -pt.x * sc, pt.z * sc, -pt.y * sc };
+  }
+
+  *out_gsm = ukx->gsm;
+  out_gsm->pos = out_pos;
+  out_gsm->bmin = out_gsm->bmax = out_pos[0];
+  for (size_t i = 1; i < ukx->npoints; i++) {
+    struct swat3_vec3 v = out_pos[i];
+    if (v.x < out_gsm->bmin.x) out_gsm->bmin.x = v.x;
+    if (v.y < out_gsm->bmin.y) out_gsm->bmin.y = v.y;
+    if (v.z < out_gsm->bmin.z) out_gsm->bmin.z = v.z;
+    if (v.x > out_gsm->bmax.x) out_gsm->bmax.x = v.x;
+    if (v.y > out_gsm->bmax.y) out_gsm->bmax.y = v.y;
+    if (v.z > out_gsm->bmax.z) out_gsm->bmax.z = v.z;
+  }
+
+  if (out_sockets) {
+    memset(out_sockets, 0, sizeof *out_sockets);
+    int hi = (b_head >= 0) ? b_head : 0;
+    memcpy(out_sockets->head_wq, wq_pose[hi], 16u);
+    memcpy(out_sockets->head_wp, wp_pose[hi], 12u);
+    if (b_grip >= 0 && (size_t)b_grip < ukx->nbones) {
+      memcpy(out_sockets->grip_wq, wq_pose[b_grip], 16u);
+      memcpy(out_sockets->grip_wp, wp_pose[b_grip], 12u);
+      out_sockets->has_grip_q = 1;
+      out_sockets->r_hand_gsm = (struct swat3_vec3){
+        -wp_pose[b_grip][0] * sc, wp_pose[b_grip][2] * sc, -wp_pose[b_grip][1] * sc
+      };
+    } else if (b_r_hd >= 0 && (size_t)b_r_hd < ukx->nbones) {
+      out_sockets->r_hand_gsm = (struct swat3_vec3){
+        -wp_pose[b_r_hd][0] * sc, wp_pose[b_r_hd][2] * sc, -wp_pose[b_r_hd][1] * sc
+      };
+    }
+    out_sockets->valid = 1;
+  }
+  return 0;
+}
+
 int swat4_ukx_pose_gsm(const struct swat4_ukx_mesh *ukx,
                        enum swat4_ukx_pose_kind pose,
                        float walk_phase,
@@ -662,6 +1447,35 @@ int swat4_ukx_pose_gsm(const struct swat4_ukx_mesh *ukx,
 {
   return swat4_ukx_pose_gsm_ex(ukx, pose, walk_phase, aim_pitch_rad,
                                out_pos, max_pos, out_gsm, NULL);
+}
+
+/* swat3_canvas_draw_gsm_world_skinned anchors world placement at
+ * (0.5*(bmin.x+bmax.x), bmin.y, 0.5*(bmin.z+bmax.z)) = character foot_pos.
+ * Expand half-extents symmetrically around the character anchor so bmin..bmax
+ * conservatively encloses every transformed attachment vertex without shifting
+ * the attachment relative to the character skeleton. */
+static void bound_attached_gear_gsm(const struct swat3_gsm *char_posed,
+                                    struct swat3_vec3 *out_pos,
+                                    uint32_t npos,
+                                    struct swat3_gsm *out_gsm)
+{
+  const float cx = 0.5f * (char_posed->bmin.x + char_posed->bmax.x);
+  const float cz = 0.5f * (char_posed->bmin.z + char_posed->bmax.z);
+  const float base_y = char_posed->bmin.y;
+  float hx = 0.5f * (char_posed->bmax.x - char_posed->bmin.x);
+  float hz = 0.5f * (char_posed->bmax.z - char_posed->bmin.z);
+  float max_y = char_posed->bmax.y;
+  for (uint32_t i = 0; i < npos; i++) {
+    if (out_pos[i].y < base_y)
+      out_pos[i].y = base_y;
+    float dx = fabsf(out_pos[i].x - cx);
+    float dz = fabsf(out_pos[i].z - cz);
+    if (dx > hx) hx = dx;
+    if (dz > hz) hz = dz;
+    if (out_pos[i].y > max_y) max_y = out_pos[i].y;
+  }
+  out_gsm->bmin = (struct swat3_vec3){ cx - hx, base_y, cz - hz };
+  out_gsm->bmax = (struct swat3_vec3){ cx + hx, max_y,  cz + hz };
 }
 
 int swat4_ukx_transform_head_gear(const struct swat3_gsm *gear_ue2,
@@ -685,8 +1499,7 @@ int swat4_ukx_transform_head_gear(const struct swat3_gsm *gear_ue2,
   }
   *out_gsm = *gear_ue2;
   out_gsm->pos = out_pos;
-  out_gsm->bmin = char_posed->bmin;
-  out_gsm->bmax = char_posed->bmax;
+  bound_attached_gear_gsm(char_posed, out_pos, gear_ue2->npos, out_gsm);
   return 0;
 }
 
@@ -701,6 +1514,22 @@ int swat4_ukx_transform_hand_weapon(const struct swat3_gsm *wpn_ue2,
   if (!wpn_ue2 || !sockets || !sockets->valid || !char_posed ||
       !out_pos || !out_gsm || wpn_ue2->npos == 0 || wpn_ue2->npos > max_pos)
     return -1;
+  if (sockets->has_grip_q) {
+    const float sc = SWAT4_UU_TO_INCHES;
+    for (uint32_t i = 0; i < wpn_ue2->npos; i++) {
+      struct swat3_vec3 pt = wpn_ue2->pos[i];
+      float v[3] = { pt.y * 1.04f, -pt.z * 1.04f, pt.x * 1.04f };
+      qrot(sockets->grip_wq, v);
+      float px = sockets->grip_wp[0] + v[0];
+      float py = sockets->grip_wp[1] + v[1];
+      float pz = sockets->grip_wp[2] + v[2];
+      out_pos[i] = (struct swat3_vec3){ -px * sc, pz * sc, -py * sc };
+    }
+    *out_gsm = *wpn_ue2;
+    out_gsm->pos = out_pos;
+    bound_attached_gear_gsm(char_posed, out_pos, wpn_ue2->npos, out_gsm);
+    return 0;
+  }
   const float s = SWAT4_UU_TO_INCHES * 1.05f;
   const float p = fmaxf(-0.55f, fminf(0.55f, aim_pitch_rad));
   const float cp = cosf(p), sp = sinf(p);
@@ -719,8 +1548,7 @@ int swat4_ukx_transform_hand_weapon(const struct swat3_gsm *wpn_ue2,
   }
   *out_gsm = *wpn_ue2;
   out_gsm->pos = out_pos;
-  out_gsm->bmin = char_posed->bmin;
-  out_gsm->bmax = char_posed->bmax;
+  bound_attached_gear_gsm(char_posed, out_pos, wpn_ue2->npos, out_gsm);
   return 0;
 }
 

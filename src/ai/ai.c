@@ -595,7 +595,7 @@ static struct swat3_vec3 squad_move_goal(const struct swat3_sim *sim,
           if (v < 0 || v >= nc || used[v])
             continue;
           struct swat3_vec3 ppos = sa_portal_floor_pos(sim, pr, u_ref.y);
-          if (fabsf(ppos.y - u_ref.y) > 96.f)
+          if (fabsf(ppos.y - u_ref.y) > 168.f)
             continue;
           float w = dist_xz(u_ref, ppos) +
                     dist_xz(ppos, v == c_goal ? goal : sim->sa.cells[v].center);
@@ -759,6 +759,124 @@ static int ai_valid_door_idx(const struct swat3_sim *sim, int idx)
   return !swat3_door_is_deleted(d) && !swat3_door_is_trigger_only(d);
 }
 
+static int ai_resolve_order_door(const struct swat3_sim *sim,
+                                 struct swat3_vec3 cmd_tgt,
+                                 int hint_door)
+{
+  if (ai_valid_door_idx(sim, hint_door))
+    return hint_door;
+  struct swat3_vec3 p_eye_d = {
+    sim->player.pos.x, sim->player.pos.y + 58.f, sim->player.pos.z
+  };
+  float best_d2 = 165.f * 165.f;
+  int found = -1;
+  for (size_t di = 0; di < sim->ndoors; di++) {
+    const struct swat3_door *cand_d = &sim->doors[di];
+    if (swat3_door_is_deleted(cand_d) || swat3_door_is_trigger_only(cand_d) ||
+        fabsf(cand_d->hinge.y - sim->player.pos.y) > 72.f)
+      continue;
+    struct swat3_vec3 cmid = swat3_door_midpoint(sim, cand_d);
+    float ddx = cmid.x - cmd_tgt.x, ddz = cmid.z - cmd_tgt.z;
+    float d2 = ddx * ddx + ddz * ddz;
+    if (d2 < best_d2 &&
+        ai_door_los(sim, p_eye_d,
+                    (struct swat3_vec3){ cmid.x, cmid.y + 40.f, cmid.z },
+                    (int)di)) {
+      best_d2 = d2;
+      found = (int)di;
+    }
+  }
+  return found;
+}
+
+static int ai_team_follows_elem(const struct swat3_sim *sim, int team_idx)
+{
+  return sim->cmd_state.team_order[team_idx] == SWAT3_ORDER_NONE &&
+         sim->swat4.team_cmd[team_idx] == 0u &&
+         !((sim->swat4.flags & SWAT4_SIM_ACTIVE) &&
+           sim->swat4.hold_cmd[1 + team_idx] != 0u);
+}
+
+static void ai_door_axes(const struct swat3_sim *sim,
+                         const struct swat3_door *dd,
+                         struct swat3_vec3 *out_dmid,
+                         float *out_tx, float *out_tz,
+                         float *out_nx, float *out_nz)
+{
+  *out_dmid = swat3_door_midpoint(sim, dd);
+  float tx = dd->latch.x - dd->hinge.x, tz = dd->latch.z - dd->hinge.z;
+  float tlen = hypotf(tx, tz);
+  if (tlen > 1.f) { tx /= tlen; tz /= tlen; }
+  else { tx = 1.f; tz = 0.f; }
+  *out_tx = tx;
+  *out_tz = tz;
+  *out_nx = -tz;
+  *out_nz = tx;
+}
+
+static float ai_door_approach_sgn(const struct swat3_sim *sim,
+                                  const struct swat3_door *dd,
+                                  int team_idx,
+                                  struct swat3_vec3 fallback_pos,
+                                  float nx, float nz,
+                                  struct swat3_vec3 dmid)
+{
+  if (team_idx >= 0 && team_idx <= 1 &&
+      (sim->cmd_state.team_flags[team_idx] & 4u) != 0u) {
+    return (sim->cmd_state.team_flags[team_idx] & 8u) ? -1.f : 1.f;
+  }
+  (void)dd;
+  float p_dot = (sim->player.pos.x - dmid.x) * nx + (sim->player.pos.z - dmid.z) * nz;
+  if (fabsf(p_dot) < 1.f)
+    p_dot = (fallback_pos.x - dmid.x) * nx + (fallback_pos.z - dmid.z) * nz;
+  return (p_dot >= 0.f) ? 1.f : -1.f;
+}
+
+static struct swat3_vec3 ai_door_entry_goal(const struct swat3_sim *sim,
+                                            const struct swat3_door *dd,
+                                            int team_idx,
+                                            struct swat3_vec3 fallback_pos,
+                                            int officer_slot,
+                                            float *out_nx, float *out_nz,
+                                            float *out_sgn)
+{
+  struct swat3_vec3 dmid;
+  float tx = 1.f, tz = 0.f, nx = 0.f, nz = 1.f;
+  ai_door_axes(sim, dd, &dmid, &tx, &tz, &nx, &nz);
+  float sgn = ai_door_approach_sgn(sim, dd, team_idx, fallback_pos, nx, nz, dmid);
+  if (out_nx) *out_nx = nx;
+  if (out_nz) *out_nz = nz;
+  if (out_sgn) *out_sgn = sgn;
+  float lat = ((officer_slot & 1) ? 26.f : -26.f);
+  float depth = 68.f + (officer_slot >= 2 ? 26.f : 0.f);
+  struct swat3_vec3 dmid_eye = { dmid.x, dmid.y + 44.f, dmid.z };
+  struct swat3_vec3 into = {
+    dmid.x - nx * (sgn * depth) + tx * lat,
+    dmid.y + 38.f,
+    dmid.z - nz * (sgn * depth) + tz * lat
+  };
+  struct swat3_vec3 clamped = swat3_items_clamp_los(sim, dmid_eye, into);
+  return (struct swat3_vec3){ clamped.x, dmid.y, clamped.z };
+}
+
+static int ai_officer_room_hot(const struct swat3_sim *sim,
+                               const struct swat3_npc *off)
+{
+  struct swat3_vec3 o_eye = { off->pos.x, off->pos.y + 56.f, off->pos.z };
+  for (size_t k = 0; k < sim->nnpcs; k++) {
+    const struct swat3_npc *th = &sim->npcs[k];
+    if (!th->active || th->role != SWAT3_ROLE_SUSPECT || th->friendly || !th->armed ||
+        th->state == SWAT3_NPC_SURRENDERING || th->state == SWAT3_NPC_CUFFED ||
+        th->state == SWAT3_NPC_INCAPACITATED)
+      continue;
+    if (fabsf(th->pos.y - off->pos.y) <= 72.f && dist_xz(off->pos, th->pos) <= 300.f &&
+        ai_door_los(sim, o_eye,
+                    (struct swat3_vec3){ th->pos.x, th->pos.y + 52.f, th->pos.z }, -1))
+      return 1;
+  }
+  return 0;
+}
+
 static int ai_find_nearest_door(const struct swat3_sim *sim, struct swat3_vec3 ref,
                                 float max_dist, int closed_only)
 {
@@ -909,6 +1027,12 @@ static void step_ai_element_lead(struct swat3_sim *sim)
   sim->cmd_state.team_order[1] = 0u;
   sim->cmd_state.team_door_idx[0] = (int16_t)door_idx;
   sim->cmd_state.team_door_idx[1] = (int16_t)door_idx;
+  if (next != prev) {
+    for (int t = 0; t < 2; t++) {
+      if (ai_team_follows_elem(sim, t))
+        sim->cmd_state.team_flags[t] = 0u;
+    }
+  }
   if (next == SWAT3_ORDER_BANG_CLEAR || next == SWAT3_ORDER_BREACH_BANG)
     sim->active_cmd = SWAT3_CMD_BANG_CLEAR;
   else if (next == SWAT3_ORDER_COVER_HOLD)
@@ -938,6 +1062,45 @@ static int order_is_door_tactic(enum swat3_tac_order ocmd)
          ocmd == SWAT3_ORDER_GAS_CLEAR || ocmd == SWAT3_ORDER_BREACH_CLEAR ||
          ocmd == SWAT3_ORDER_BREACH_BANG || ocmd == SWAT3_ORDER_BREACH_GAS ||
          ocmd == SWAT3_ORDER_DEPLOY_C2 || ocmd == SWAT3_ORDER_DEPLOY_SLUG;
+}
+
+static int order_is_active_clear(enum swat3_tac_order ocmd)
+{
+  return ocmd == SWAT3_ORDER_MOVE_CLEAR || ocmd == SWAT3_ORDER_OPEN_CLEAR ||
+         ocmd == SWAT3_ORDER_BANG_CLEAR || ocmd == SWAT3_ORDER_GAS_CLEAR ||
+         ocmd == SWAT3_ORDER_BREACH_CLEAR || ocmd == SWAT3_ORDER_BREACH_BANG ||
+         ocmd == SWAT3_ORDER_BREACH_GAS;
+}
+
+static int ai_officer_clear_can_restrain(const struct swat3_sim *sim,
+                                         const struct swat3_npc *off,
+                                         int team_idx,
+                                         int officer_slot,
+                                         enum swat3_tac_order ocmd,
+                                         struct swat3_vec3 cmd_tgt,
+                                         int hint_door,
+                                         struct swat3_vec3 cn_pos)
+{
+  if (!order_is_active_clear(ocmd) || ai_officer_room_hot(sim, off))
+    return 0;
+  if (order_is_door_tactic(ocmd)) {
+    int eff_door = ai_resolve_order_door(sim, cmd_tgt, hint_door);
+    if (ai_valid_door_idx(sim, eff_door)) {
+      const struct swat3_door *dd = &sim->doors[eff_door];
+      if (dd->locked || (dd->door_flags & SWAT3_DOOR_WEDGED) ||
+          fabsf(dd->open_deg) < 35.f || dd->bang_pending != 0u)
+        return 0;
+      float nx = 0.f, nz = 0.f, sgn = 1.f;
+      (void)ai_door_entry_goal(sim, dd, team_idx, off->pos, officer_slot,
+                               &nx, &nz, &sgn);
+      struct swat3_vec3 dmid = swat3_door_midpoint(sim, dd);
+      float off_side = ((off->pos.x - dmid.x) * nx + (off->pos.z - dmid.z) * nz) * sgn;
+      float cn_side = ((cn_pos.x - dmid.x) * nx + (cn_pos.z - dmid.z) * nz) * sgn;
+      if (off_side > -8.0f || cn_side > -4.0f)
+        return 0;
+    }
+  }
+  return 1;
 }
 
 static void ai_breach_door_open(struct swat3_sim *sim, struct swat3_door *d_door,
@@ -1119,6 +1282,8 @@ static void ai_officer_door_action(struct swat3_sim *sim, struct swat3_npc *off,
     const int use_gas = (ocmd == SWAT3_ORDER_GAS_CLEAR || ocmd == SWAT3_ORDER_BREACH_GAS);
     if (fabsf(d_door->max_deg) >= 10.0f && fabsf(d_door->target_deg) < 10.0f) {
       d_door->target_deg = d_door->max_deg;
+      if (order_is_active_clear(ocmd))
+        sim->cmd_state.team_flags[tidx] &= (uint8_t)~2u;
       if (use_bang || use_gas)
         d_door->bang_pending = (uint8_t)(use_gas ? 2u : 1u);
     }
@@ -1548,6 +1713,40 @@ void swat3_ai_step(struct swat3_sim *sim)
 
   step_ai_element_lead(sim);
 
+  /* Latch the approach side of door-clearing orders on their initial tick so
+   * if 10-David later follows the element through the doorway, entry goals,
+   * post-entry restraint, and room-clear completion never flip sides. */
+  for (int t = 0; t < 2; t++) {
+    int lt_idx = 0, lt_door = -1;
+    struct swat3_vec3 lt_tgt = sim->cmd_target;
+    enum swat3_tac_order lt_cmd = officer_effective_order(
+        sim, t == 0 ? 1 : 3, &lt_idx, &lt_tgt, &lt_door);
+    if (order_is_active_clear(lt_cmd) && order_is_door_tactic(lt_cmd) &&
+        !(sim->cmd_state.team_flags[t] & 4u)) {
+      int eff_d = ai_resolve_order_door(sim, lt_tgt, lt_door);
+      if (ai_valid_door_idx(sim, eff_d)) {
+        struct swat3_vec3 dmid, fb = sim->player.pos;
+        int m_ord = 0;
+        for (size_t m = 0; m < sim->nnpcs; m++) {
+          const struct swat3_npc *po = &sim->npcs[m];
+          if (!po->active || po->role != SWAT3_ROLE_OFFICER ||
+              po->state == SWAT3_NPC_INCAPACITATED || po->human_controlled)
+            continue;
+          m_ord++;
+          int ps = swat3_sim_officer_slot_of_npc(sim, m);
+          if (ps < 1) ps = m_ord;
+          int pt = ((ps == 3 || ps == 4) || (ps > 4 && ((ps - 1) & 2))) ? 1 : 0;
+          if (pt == t) { fb = po->pos; break; }
+        }
+        float tx = 1.f, tz = 0.f, nx = 0.f, nz = 1.f;
+        ai_door_axes(sim, &sim->doors[eff_d], &dmid, &tx, &tz, &nx, &nz);
+        float sgn = ai_door_approach_sgn(sim, &sim->doors[eff_d], -1, fb, nx, nz, dmid);
+        sim->cmd_state.team_flags[t] = (uint8_t)(
+            (sim->cmd_state.team_flags[t] & ~8u) | 4u | (sgn < 0.f ? 8u : 0u));
+      }
+    }
+  }
+
   int any_bang = (sim->active_cmd == SWAT3_CMD_BANG_CLEAR) ||
                  (sim->cmd_state.elem_order == SWAT3_ORDER_BANG_CLEAR ||
                   sim->cmd_state.elem_order == SWAT3_ORDER_BREACH_BANG ||
@@ -1645,6 +1844,66 @@ void swat3_ai_step(struct swat3_sim *sim)
       has_disable_tgt = ai_find_nearest_device(sim, off->pos, 640.0f, &disable_pos, &disable_ord);
       if (has_disable_tgt)
         goal = disable_pos;
+    } else if (sim->loaded != 0 && order_is_active_clear(ocmd)) {
+      /* Smart post-entry room security: once the officer has entered past any
+       * target doorway and no armed hostile threat is in LOS, assign ONLY the
+       * single nearest eligible AI officer within the 320" room-clear radius
+       * to cuff an interior surrendering contact while peers hold overwatch. */
+      struct swat3_vec3 o_eye_r = { off->pos.x, off->pos.y + 56.f, off->pos.z };
+      if (!ai_officer_room_hot(sim, off)) {
+        float best_sd = 320.0f;
+        for (size_t k = 0; k < sim->nnpcs; k++) {
+          const struct swat3_npc *cn = &sim->npcs[k];
+          if (!cn->active || cn->role == SWAT3_ROLE_OFFICER ||
+              cn->state != SWAT3_NPC_SURRENDERING || cn->stun_sec > 0.0f ||
+              fabsf(cn->pos.y - off->pos.y) > 48.f)
+            continue;
+          if (!ai_officer_clear_can_restrain(sim, off, tidx, officer_slot, ocmd,
+                                             cmd_tgt, hint_door, cn->pos))
+            continue;
+          float cd = dist_xz(off->pos, cn->pos);
+          struct swat3_vec3 cn_eye = { cn->pos.x, cn->pos.y + 44.f, cn->pos.z };
+          if (cd >= best_sd || !ai_door_los(sim, o_eye_r, cn_eye, -1))
+            continue;
+          size_t nearest = SIZE_MAX;
+          float nd = 320.0f;
+          int peer_ord = 0;
+          for (size_t m = 0; m < sim->nnpcs; m++) {
+            const struct swat3_npc *peer = &sim->npcs[m];
+            if (!peer->active || peer->role != SWAT3_ROLE_OFFICER ||
+                peer->state == SWAT3_NPC_INCAPACITATED || peer->human_controlled)
+              continue;
+            int cur_p_slot = peer_ord++;
+            if (peer->stun_sec > 0.0f || peer->inj.gas_ticks > 0 ||
+                fabsf(peer->pos.y - cn->pos.y) > 48.f)
+              continue;
+            float pd = dist_xz(peer->pos, cn->pos);
+            if (pd >= 320.0f)
+              continue;
+            int p_slot = swat3_sim_officer_slot_of_npc(sim, m);
+            if (p_slot < 1) p_slot = cur_p_slot + 1;
+            int p_tidx = 0, p_door = -1;
+            struct swat3_vec3 p_tgt = sim->cmd_target;
+            enum swat3_tac_order p_cmd = officer_effective_order(sim, p_slot, &p_tidx, &p_tgt, &p_door);
+            if (!ai_officer_clear_can_restrain(sim, peer, p_tidx, cur_p_slot, p_cmd,
+                                               p_tgt, p_door, cn->pos))
+              continue;
+            struct swat3_vec3 peer_eye = { peer->pos.x, peer->pos.y + 56.f, peer->pos.z };
+            if (!ai_door_los(sim, peer_eye, cn_eye, -1))
+              continue;
+            if (pd < nd || (pd == nd && m < nearest)) {
+              nearest = m;
+              nd = pd;
+            }
+          }
+          if (nearest == i) {
+            best_sd = cd;
+            restrain_idx = (int)k;
+          }
+        }
+        if (restrain_idx >= 0)
+          goal = sim->npcs[restrain_idx].pos;
+      }
     }
 
     if (restrain_idx < 0 && !has_disable_tgt) {
@@ -1712,40 +1971,15 @@ void swat3_ai_step(struct swat3_sim *sim)
           }
         }
       } else if (order_is_door_tactic(ocmd)) {
-        if (!ai_valid_door_idx(sim, hint_door)) {
-          struct swat3_vec3 p_eye_d = {
-            sim->player.pos.x, sim->player.pos.y + 58.f, sim->player.pos.z
-          };
-          float best_d2 = 165.f * 165.f;
-          for (size_t di = 0; di < sim->ndoors; di++) {
-            const struct swat3_door *cand_d = &sim->doors[di];
-            if (swat3_door_is_deleted(cand_d) || swat3_door_is_trigger_only(cand_d) ||
-                fabsf(cand_d->hinge.y - sim->player.pos.y) > 72.f)
-              continue;
-            struct swat3_vec3 cmid = swat3_door_midpoint(sim, cand_d);
-            float ddx = cmid.x - cmd_tgt.x, ddz = cmid.z - cmd_tgt.z;
-            float d2 = ddx * ddx + ddz * ddz;
-            if (d2 < best_d2 &&
-                ai_door_los(sim, p_eye_d,
-                            (struct swat3_vec3){ cmid.x, cmid.y + 40.f, cmid.z },
-                            (int)di)) {
-              best_d2 = d2;
-              hint_door = (int)di;
-            }
-          }
-        }
+        hint_door = ai_resolve_order_door(sim, cmd_tgt, hint_door);
         if (ai_valid_door_idx(sim, hint_door)) {
           const struct swat3_door *dd = &sim->doors[hint_door];
-          struct swat3_vec3 dmid = swat3_door_midpoint(sim, dd);
-          float tx = dd->latch.x - dd->hinge.x, tz = dd->latch.z - dd->hinge.z;
-          float tlen = hypotf(tx, tz);
-          if (tlen > 1.f) { tx /= tlen; tz /= tlen; }
-          else { tx = 1.f; tz = 0.f; }
-          float nx = -tz, nz = tx;
-          float p_dot = (sim->player.pos.x - dmid.x) * nx + (sim->player.pos.z - dmid.z) * nz;
-          if (fabsf(p_dot) < 1.f)
-            p_dot = (off->pos.x - dmid.x) * nx + (off->pos.z - dmid.z) * nz;
-          float sgn = (p_dot >= 0.f) ? 1.f : -1.f;
+          struct swat3_vec3 dmid;
+          float tx = 1.f, tz = 0.f, nx = 0.f, nz = 1.f;
+          ai_door_axes(sim, dd, &dmid, &tx, &tz, &nx, &nz);
+          float sgn = ai_door_approach_sgn(
+              sim, dd, order_is_active_clear(ocmd) ? tidx : -1,
+              off->pos, nx, nz, dmid);
           int hold_outside = (ocmd == SWAT3_ORDER_STACK ||
                               ocmd == SWAT3_ORDER_TRY_DOOR ||
                               ocmd == SWAT3_ORDER_PICK_LOCK ||
@@ -1775,15 +2009,7 @@ void swat3_ai_step(struct swat3_sim *sim)
             }
           } else {
             /* Buttonhook / cross dynamic room entry once doorway is open & clear of bang */
-            float lat = ((officer_slot & 1) ? 26.f : -26.f);
-            float depth = 68.f + (officer_slot >= 2 ? 26.f : 0.f);
-            struct swat3_vec3 into = {
-              dmid.x - nx * (sgn * depth) + tx * lat,
-              dmid.y + 38.f,
-              dmid.z - nz * (sgn * depth) + tz * lat
-            };
-            struct swat3_vec3 clamped = swat3_items_clamp_los(sim, dmid_eye, into);
-            goal = (struct swat3_vec3){ clamped.x, dmid.y, clamped.z };
+            goal = ai_door_entry_goal(sim, dd, tidx, off->pos, officer_slot, NULL, NULL, NULL);
           }
         } else {
           float side = ((float)officer_slot - 1.5f) * 22.0f;
@@ -1799,6 +2025,7 @@ void swat3_ai_step(struct swat3_sim *sim)
       }
     }
 
+    struct swat3_vec3 final_goal = goal;
     float stop_radius = (ocmd == SWAT3_ORDER_DISABLE) ? 42.f : 18.f;
     if (ocmd != SWAT3_ORDER_COVER_HOLD &&
         !(ocmd == SWAT3_ORDER_FALL_IN &&
@@ -1854,7 +2081,13 @@ void swat3_ai_step(struct swat3_sim *sim)
           !swat3_sim_walk_ai(sim, &off->pos, step_x, 0, 18.0f))
         swat3_sim_walk_ai(sim, &off->pos, 0, step_z, 18.0f);
       moved_this_tick = hypotf(off->pos.x - pre_pos.x, off->pos.z - pre_pos.z) > 0.05f;
-      off->yaw_rad = direction_angle(dz, dx);
+      /* Keep weapon pointed downrange when side-stepping / back-stepping < 38" to yield space */
+      if (!(ocmd == SWAT3_ORDER_FALL_IN && d < 38.0f &&
+            dist_xz(off->pos, sim->player.pos) < 58.0f)) {
+        off->yaw_rad = direction_angle(dz, dx);
+      } else if (moved_this_tick) {
+        ai_orient_officer_sector(sim, off, officer_slot, ocmd, hint_door);
+      }
       off->pitch_rad = 0.0f;
     }
 
@@ -2040,8 +2273,134 @@ void swat3_ai_step(struct swat3_sim *sim)
         }
       }
     }
-    if (!engaged_hostile && !spotted_contact && !moved_this_tick)
+    if (!engaged_hostile && !spotted_contact && !moved_this_tick) {
       ai_orient_officer_sector(sim, off, officer_slot, ocmd, hint_door);
+      if (is_active_clear && restrain_idx < 0 &&
+          d <= stop_radius + 4.0f &&
+          dist_xz(off->pos, final_goal) <= 32.0f &&
+          fabsf(off->pos.y - final_goal.y) <= 48.0f &&
+          !(sim->cmd_state.team_flags[tidx] & 2u)) {
+        const int both_elem = ai_team_follows_elem(sim, 0) &&
+                              ai_team_follows_elem(sim, 1);
+        int door_ok = 1;
+        if (order_is_door_tactic(ocmd) && ai_valid_door_idx(sim, hint_door)) {
+          const struct swat3_door *dc = &sim->doors[hint_door];
+          door_ok = (!dc->locked && !(dc->door_flags & SWAT3_DOOR_WEDGED) &&
+                     fabsf(dc->open_deg) >= 35.f && dc->bang_pending == 0u);
+        }
+        int team_settled = door_ok;
+        int p_off_slot = 0;
+        for (size_t m = 0; team_settled && m < sim->nnpcs; m++) {
+          const struct swat3_npc *peer = &sim->npcs[m];
+          if (!peer->active || peer->role != SWAT3_ROLE_OFFICER ||
+              peer->state == SWAT3_NPC_INCAPACITATED || peer->human_controlled)
+            continue;
+          int cur_p_slot = p_off_slot++;
+          int p_eff_slot = swat3_sim_officer_slot_of_npc(sim, m);
+          if (p_eff_slot < 1)
+            p_eff_slot = cur_p_slot + 1;
+          int p_tidx = 0, p_door = -1;
+          struct swat3_vec3 p_tgt = sim->cmd_target;
+          enum swat3_tac_order p_cmd = officer_effective_order(sim, p_eff_slot, &p_tidx, &p_tgt, &p_door);
+          int in_group = both_elem ? (p_cmd == ocmd)
+                                   : (p_tidx == tidx && order_is_active_clear(p_cmd));
+          if (!in_group)
+            continue;
+          if (peer->stun_sec > 0.0f || peer->inj.gas_ticks > 0 ||
+              ai_officer_room_hot(sim, peer)) {
+            team_settled = 0;
+            break;
+          }
+          int has_p_door = 0;
+          float p_nx = 0.f, p_nz = 0.f, p_sgn = 1.f;
+          struct swat3_vec3 p_dmid = {0};
+          if (order_is_door_tactic(p_cmd)) {
+            int eff_p_door = ai_resolve_order_door(sim, p_tgt, p_door);
+            if (ai_valid_door_idx(sim, eff_p_door)) {
+              const struct swat3_door *pdc = &sim->doors[eff_p_door];
+              if (pdc->locked || (pdc->door_flags & SWAT3_DOOR_WEDGED) ||
+                  fabsf(pdc->open_deg) < 35.f || pdc->bang_pending != 0u) {
+                team_settled = 0;
+                break;
+              }
+              has_p_door = 1;
+              struct swat3_vec3 p_goal = ai_door_entry_goal(
+                  sim, pdc, p_tidx, peer->pos, cur_p_slot, &p_nx, &p_nz, &p_sgn);
+              p_dmid = swat3_door_midpoint(sim, pdc);
+              float p_side = ((peer->pos.x - p_dmid.x) * p_nx +
+                              (peer->pos.z - p_dmid.z) * p_nz) * p_sgn;
+              float g_side = ((p_goal.x - p_dmid.x) * p_nx +
+                              (p_goal.z - p_dmid.z) * p_nz) * p_sgn;
+              float need_side = fminf(-8.0f, 0.45f * g_side);
+              if (p_side > need_side ||
+                  fabsf(peer->pos.y - p_goal.y) > 48.f ||
+                  dist_xz(peer->pos, p_goal) > 36.f) {
+                team_settled = 0;
+                break;
+              }
+            } else {
+              struct swat3_vec3 p_goal = p_tgt;
+              p_goal.x += ((float)cur_p_slot - 1.5f) * 22.0f;
+              if (fabsf(peer->pos.y - p_goal.y) > 48.f ||
+                  dist_xz(peer->pos, p_goal) > 36.f) {
+                team_settled = 0;
+                break;
+              }
+            }
+          } else {
+            struct swat3_vec3 p_goal = p_tgt;
+            p_goal.x += ((float)cur_p_slot - 1.5f) * 22.0f;
+            if (fabsf(peer->pos.y - p_goal.y) > 48.f ||
+                dist_xz(peer->pos, p_goal) > 36.f) {
+              team_settled = 0;
+              break;
+            }
+          }
+          struct swat3_vec3 peer_eye = { peer->pos.x, peer->pos.y + 58.f, peer->pos.z };
+          struct swat3_vec3 peer_eye_r = { peer->pos.x, peer->pos.y + 56.f, peer->pos.z };
+          for (size_t k = 0; team_settled && k < sim->nnpcs; k++) {
+            const struct swat3_npc *cn = &sim->npcs[k];
+            if (!cn->active || cn->role == SWAT3_ROLE_OFFICER ||
+                cn->state == SWAT3_NPC_CUFFED || cn->state == SWAT3_NPC_INCAPACITATED)
+              continue;
+            float cd_p = dist_xz(peer->pos, cn->pos);
+            if (cd_p >= 320.0f)
+              continue;
+            if (has_p_door) {
+              float cn_side = ((cn->pos.x - p_dmid.x) * p_nx +
+                               (cn->pos.z - p_dmid.z) * p_nz) * p_sgn;
+              if (cn_side > -4.0f)
+                continue;
+            }
+            if (cn->state == SWAT3_NPC_SURRENDERING) {
+              if (fabsf(cn->pos.y - peer->pos.y) <= 48.f &&
+                  ai_door_los(sim, peer_eye_r,
+                              (struct swat3_vec3){ cn->pos.x, cn->pos.y + 44.f, cn->pos.z },
+                              -1))
+                team_settled = 0;
+              continue;
+            }
+            if (cn->friendly || fabsf(cn->pos.y - peer->pos.y) > 84.f)
+              continue;
+            struct swat3_vec3 c_eye = { cn->pos.x, cn->pos.y + 52.f, cn->pos.z };
+            if (swat3_sa_can_see(&sim->sa, sim->loaded == 1 ? &sim->scn : NULL,
+                                 peer_eye, peer->yaw_rad, 190.0f, c_eye, 1))
+              team_settled = 0;
+          }
+        }
+        if (team_settled) {
+          if (both_elem) {
+            sim->cmd_state.team_flags[0] |= 2u;
+            sim->cmd_state.team_flags[1] |= 2u;
+            swat3_sim_push_radio(sim, "Element: Room clear, standing by.");
+          } else {
+            sim->cmd_state.team_flags[tidx] |= 2u;
+            swat3_sim_push_radio(sim, tidx ? "Blue Team: Room clear, standing by."
+                                           : "Red Team: Room clear, standing by.");
+          }
+        }
+      }
+    }
 
     /* PAR-G2 AI Auto-Secure Initiative: during Move & Clear / Search,
      * subordinate AI-lead operations, or explicit tactical team orders once

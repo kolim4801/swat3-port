@@ -23,8 +23,46 @@ enum swat4_ukx_pose_kind {
 struct swat4_ukx_sockets {
   float head_wq[4];
   float head_wp[3];
+  float grip_wq[4];
+  float grip_wp[3];
+  int has_grip_q;
   struct swat3_vec3 r_hand_gsm;
   int valid;
+};
+
+enum swat4_ukx_move_dir {
+  SWAT4_UKX_DIR_NONE = 0,
+  SWAT4_UKX_DIR_FWD = 1,
+  SWAT4_UKX_DIR_BWD = 2,
+  SWAT4_UKX_DIR_LEFT = 3,
+  SWAT4_UKX_DIR_RIGHT = 4
+};
+
+struct swat4_ukx_mocap_params {
+  int role;              /* 0=Officer, 1=Suspect, 2=Civilian */
+  int state;             /* enum swat3_npc_state */
+  int roe_dynamic;       /* 1=Dynamic, 0=Stealth */
+  int crouched;          /* 0/1 */
+  int moving;            /* 0/1 */
+  int running;           /* 0/1 */
+  int cuffing;           /* 0/1 officer performing restraint */
+  int limping;           /* 0/1 leg injury */
+  int stunned;           /* 0/1 flashbang/taser stun */
+  int gassed;            /* 0/1 CS gas reaction */
+  enum swat4_ukx_move_dir move_dir;
+  float stride_cycles;   /* continuous distance-locked stride cycle count */
+  float idle_sec;        /* continuous idle time in seconds */
+  float state_sec;       /* elapsed seconds in current state/action */
+  float aim_pitch_rad;   /* vertical aim pitch in radians */
+  const char *weapon_key;/* equipped weapon key ("m4", "mp5", "benelli", "1911", ...) */
+};
+
+struct swat4_ukx_anim_seq;
+struct swat4_ukx_anim_set {
+  struct swat4_ukx_anim_seq *seqs;
+  size_t nseqs;
+  uint8_t *blob;
+  size_t blob_len;
 };
 
 struct swat4_ukx_bone {
@@ -95,6 +133,22 @@ int swat4_ukx_pose_gsm_ex(const struct swat4_ukx_mesh *ukx,
                           size_t max_pos,
                           struct swat3_gsm *out_gsm,
                           struct swat4_ukx_sockets *out_sockets);
+
+/* Load motion-captured UE2 MeshAnimation sequences from <pkg_name>.ukx
+ * (e.g. "SWATMaleAnimation" -> SWATmovement, SWATaimPoses, SWATfidgets,
+ * SWATaction, SwatHostage). */
+int swat4_ukx_load_anim_set(const char *install_root,
+                            const char *pkg_name,
+                            struct swat4_ukx_anim_set *out);
+void swat4_ukx_free_anim_set(struct swat4_ukx_anim_set *set);
+
+int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
+                             const struct swat4_ukx_anim_set *anims,
+                             const struct swat4_ukx_mocap_params *mp,
+                             struct swat3_vec3 *out_pos,
+                             size_t max_pos,
+                             struct swat3_gsm *out_gsm,
+                             struct swat4_ukx_sockets *out_sockets);
 
 int swat4_ukx_transform_head_gear(const struct swat3_gsm *gear_ue2,
                                   const struct swat4_ukx_sockets *sockets,

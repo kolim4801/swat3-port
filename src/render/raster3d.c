@@ -238,6 +238,9 @@ struct swat4_tex_source {
   size_t nukx;
   struct swat4_gear_slot gear[SWAT4_GEAR_CACHE];
   size_t ngear;
+  struct swat4_ukx_anim_set char_anims;
+  int char_anims_tried;
+  int char_anims_ok;
   uint64_t clock;
 };
 
@@ -254,6 +257,8 @@ static void tex_cache_free_s4(struct swat3_tex_cache *tc)
     swat4_ukx_free_mesh(&s->ukx[i].mesh);
   for (size_t i = 0; i < s->ngear; i++)
     swat3_fmt_free_gsm(&s->gear[i].gsm);
+  if (s->char_anims_ok)
+    swat4_ukx_free_anim_set(&s->char_anims);
   free(s);
   tc->s4_src = NULL;
 }
@@ -953,6 +958,26 @@ const struct swat4_ukx_mesh *swat3_tex_cache_get_swat4_char_ukx(
   if (!m)
     m = get_or_load_s4_ukx(tc, "SWATMaleAnimation", "SwatOfficer", 0);
   return m;
+}
+
+const struct swat4_ukx_anim_set *swat3_tex_cache_get_swat4_char_anims(
+    struct swat3_tex_cache *tc)
+{
+  if (!tc || !tc->swat4_root[0])
+    return NULL;
+  if (!tc->s4_src) {
+    tc->s4_src = calloc(1, sizeof *tc->s4_src);
+    if (!tc->s4_src)
+      return NULL;
+  }
+  struct swat4_tex_source *s = tc->s4_src;
+  if (!s->char_anims_tried) {
+    s->char_anims_tried = 1;
+    s->char_anims_ok = (swat4_ukx_load_anim_set(tc->swat4_root,
+                                                "SWATMaleAnimation",
+                                                &s->char_anims) == 0);
+  }
+  return s->char_anims_ok ? &s->char_anims : NULL;
 }
 
 const struct swat3_gsm *swat3_tex_cache_get_swat4_gear_gsm(

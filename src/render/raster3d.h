@@ -84,6 +84,7 @@ struct swat3_sky_cache;
 struct swat3_translucent_scene;
 struct swat4_tex_source;
 struct swat4_ukx_mesh;
+struct swat4_ukx_anim_set;
 
 struct swat3_tex_cache {
   struct swat3_vfs *vfs;
@@ -130,6 +131,8 @@ const struct swat4_ukx_mesh *swat3_tex_cache_get_swat4_weapon_ukx(
     struct swat3_tex_cache *tc, const char *weapon_key);
 const struct swat4_ukx_mesh *swat3_tex_cache_get_swat4_char_ukx(
     struct swat3_tex_cache *tc, int role, int variant);
+const struct swat4_ukx_anim_set *swat3_tex_cache_get_swat4_char_anims(
+    struct swat3_tex_cache *tc);
 const struct swat3_gsm *swat3_tex_cache_get_swat4_gear_gsm(
     struct swat3_tex_cache *tc, const char *mesh_name);
 const struct swat3_gsm *swat3_tex_cache_get_swat4_3p_weapon_gsm(
