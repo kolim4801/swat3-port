@@ -18,6 +18,7 @@
 #include "fmt/ue2pkg.h"
 #include "sa/dialog.h"
 #include "sa/music.h"
+#include "sim/char_anim.h"
 #include "sim/items.h"
 
 #define CLIP_CAP 128
@@ -58,6 +59,8 @@ struct dialog_entry {
   struct swat3_dialog *table;
   size_t index;
   unsigned depth;
+  uint8_t priority;
+  struct swat3_vec3 origin;
 };
 
 struct swat3_audio {
@@ -83,8 +86,13 @@ struct swat3_audio {
   size_t nmusic_routes;
   char cell_music[SWAT3_SA_MAX_CELLS][2][64],default_music[2][64];
   char failed_music[64];
-  struct swat3_dat_table mod_sounds;
+  struct swat3_dat_table global_sounds;
+  struct swat3_dat_table sound_tables[SWAT3_SOUND_TABLE_COUNT];
+  int has_sound_tables;
   int next_sound_variant;
+  unsigned next_dialog_variant;
+  uint64_t combat_music_until;
+  int radio_actor_npc;
   struct { char name[64]; struct swat3_pcm pcm; int pinned; } clips[CLIP_CAP];
   size_t nclips;
   size_t cached_samples;
@@ -583,7 +591,9 @@ int swat3_audio_swat4_conversation(struct swat3_audio *a, const char *conv_name)
       uint32_t ci = a->s4_convs[i].first_cue + k;
       if (ci >= a->s4_dialog.count) break;
       a->radio[a->nradio++] = (struct dialog_entry){
-        &a->s4_dialog.cues[ci], &a->s4_dialog, ci, 0u
+        .cue = &a->s4_dialog.cues[ci],
+        .table = &a->s4_dialog,
+        .index = ci
       };
       a->dialog_stats.queued++;
       q++;
@@ -607,7 +617,10 @@ int swat3_audio_swat4_conversation(struct swat3_audio *a, const char *conv_name)
     else
       snprintf(c->text, sizeof c->text, "%s",
                a->s4_specs[i].caption[0] ? a->s4_specs[i].caption : a->s4_specs[i].name);
-    a->radio[a->nradio++] = (struct dialog_entry){ c, &a->s4_dialog, 0u, 0u };
+    a->radio[a->nradio++] = (struct dialog_entry){
+      .cue = c,
+      .table = &a->s4_dialog
+    };
     a->dialog_stats.queued++;
     return 1;
   }
@@ -776,16 +789,33 @@ static int music_route_from_row(const struct swat3_dat_row *row, struct music_ro
   return 1;
 }
 
+static int is_sounds_row(const struct swat3_dat_row *row, int allow_flat_legacy)
+{
+  return row->ncols >= 6 &&
+         ((allow_flat_legacy && !row->block[0]) || !SDL_strcasecmp(row->block, "Sounds"));
+}
+
+static void free_audio_sound_tables(struct swat3_audio *a)
+{
+  if (!a || !a->has_sound_tables)
+    return;
+  for (int t = 0; t < SWAT3_SOUND_TABLE_COUNT; t++)
+    swat3_fmt_free_dat(&a->sound_tables[t]);
+  memset(a->sound_tables, 0, sizeof a->sound_tables);
+  a->has_sound_tables = 0;
+}
+
 static void load_music_routes(struct swat3_audio *a,const struct swat3_sim *sim,
                                const struct swat3_dat_table tables[SWAT3_SOUND_TABLE_COUNT])
 {
   a->nmusic_routes=0;a->failed_music[0]=0;
   memset(a->cell_music,0,sizeof a->cell_music);memset(a->default_music,0,sizeof a->default_music);
+  int has_worldspawn = 0;
   for(uint32_t i=0;i<sim->scn.nentities;i++) {
     const struct swat3_scn_entity *e=&sim->scn.entities[i];
     const char *cls=swat3_scn_ent_get(e,"classname");if(!cls)continue;
     char (*keys)[64]=NULL;
-    if(!SDL_strcasecmp(cls,"worldspawn"))keys=a->default_music;
+    if(!SDL_strcasecmp(cls,"worldspawn")){keys=a->default_music;has_worldspawn=1;}
     else if(!SDL_strcasecmp(cls,"cell")) {
       const char *name=swat3_scn_ent_get(e,"targetname");
       for(int c=0;name&&c<sim->sa.ncells;c++)if(!SDL_strcasecmp(name,sim->sa.cells[c].name)) {
@@ -797,9 +827,19 @@ static void load_music_routes(struct swat3_audio *a,const struct swat3_sim *sim,
       if(key&&strlen(key)<64)snprintf(keys[mode],64,"%s",key);
     }
   }
+  if (has_worldspawn && sim->current_mission < sim->nmissions &&
+      sim->missions[sim->current_mission].nentrypoints > 0u) {
+    const struct swat3_mission_entry *me = &sim->missions[sim->current_mission];
+    const size_t ei = sim->selected_entry < me->nentrypoints ? sim->selected_entry : 0u;
+    const struct swat3_entrypoint_def *ep = &me->entrypoints[ei];
+    if (!a->default_music[0][0] && ep->stealth_music[0])
+      snprintf(a->default_music[0], sizeof a->default_music[0], "%s", ep->stealth_music);
+    if (!a->default_music[1][0] && ep->dynamic_music[0])
+      snprintf(a->default_music[1], sizeof a->default_music[1], "%s", ep->dynamic_music);
+  }
   for(int t=0;t<SWAT3_SOUND_TABLE_COUNT;t++)for(size_t r=0;r<tables[t].nrows;r++) {
     const struct swat3_dat_row *row=&tables[t].rows[r];
-    if(SDL_strcasecmp(row->block,"Sounds")||row->ncols<6||
+    if(!is_sounds_row(row, t == SWAT3_SOUND_TABLE_LEGACY)||
        strlen(row->cols[0])>=64||strlen(row->cols[1])>=64)continue;
     int needed=0;
     for(int mode=0;mode<2;mode++) {
@@ -817,29 +857,48 @@ static void load_music_routes(struct swat3_audio *a,const struct swat3_sim *sim,
   }
 }
 
+static void select_and_pump_music(struct swat3_audio *a, const char *name,
+                                  const struct music_route *route,
+                                  const char *map_ctx, int raw_fallback)
+{
+  lock(a);
+  swat3_music_collect(&a->music);
+  int select = swat3_music_can_select(&a->music, name);
+  unlock(a);
+  if (select && (!*a->failed_music || strcmp(a->failed_music, name))) {
+    struct swat3_music_track *next = NULL;
+    if (*name) {
+      if (route)
+        next = swat3_music_load(a->vfs, map_ctx, route->wave,
+                                route->volume, route->loop, route->fade_in, route->fade_out);
+      else if (raw_fallback)
+        next = swat3_music_load(a->vfs, map_ctx, name, 0.85f, 1, 0.5f, 0.5f);
+    }
+    if (!*name || next) {
+      lock(a);
+      swat3_music_select(&a->music, next, name);
+      unlock(a);
+      a->failed_music[0] = 0;
+    } else {
+      snprintf(a->failed_music, sizeof a->failed_music, "%s", name);
+    }
+  }
+  swat3_music_pump(&a->music);
+}
+
 static void update_music(struct swat3_audio *a,const struct swat3_sim *sim,struct swat3_vec3 ear)
 {
   if(a->virtual_clock)return;
-  int mode=sim->roe_mode==SWAT3_ROE_DYNAMIC;
+  int mode=sim->roe_mode==SWAT3_ROE_DYNAMIC || a->combat_music_until > sim->tick;
   int cell=swat3_sa_perception_cell_at(&sim->sa,ear);
   const char *name=cell>=0?a->cell_music[cell][mode]:"";
   if(!*name)name=a->default_music[mode];
   if(!SDL_strcasecmp(name,"none")||!strcmp(name,"0"))name="";
-  lock(a);swat3_music_collect(&a->music);
-  int select=swat3_music_can_select(&a->music,name);unlock(a);
-  if(select&&(!*a->failed_music||strcmp(a->failed_music,name))) {
-    const struct music_route *route=NULL;
-    for(size_t i=0;i<a->nmusic_routes;i++)if(!SDL_strcasecmp(a->music_routes[i].name,name)) {
-      route=&a->music_routes[i];break;
-    }
-    struct swat3_music_track *next=route?swat3_music_load(a->vfs,a->map,route->wave,
-        route->volume,route->loop,route->fade_in,route->fade_out):NULL;
-    if(!*name||next) {
-      lock(a);swat3_music_select(&a->music,next,name);unlock(a);
-      a->failed_music[0]=0;
-    } else snprintf(a->failed_music,sizeof a->failed_music,"%s",name);
+  const struct music_route *route=NULL;
+  for(size_t i=0;i<a->nmusic_routes;i++)if(!SDL_strcasecmp(a->music_routes[i].name,name)) {
+    route=&a->music_routes[i];break;
   }
-  swat3_music_pump(&a->music);
+  select_and_pump_music(a, name, route, a->map, 0);
 }
 
 static const struct swat3_dat_row *find_sound_row(const struct swat3_dat_table tables[SWAT3_SOUND_TABLE_COUNT],
@@ -849,13 +908,34 @@ static const struct swat3_dat_row *find_sound_row(const struct swat3_dat_table t
   for (int t = SWAT3_SOUND_TABLE_COUNT - 1; t >= 0; t--) {
     for (size_t r = tables[t].nrows; r > 0; r--) {
       const struct swat3_dat_row *row = &tables[t].rows[r - 1];
-      const int flat = allow_flat_legacy && t == SWAT3_SOUND_TABLE_LEGACY && !row->block[0];
-      if (row->ncols >= 6 && (flat || !SDL_strcasecmp(row->block, "Sounds")) &&
+      if (is_sounds_row(row, allow_flat_legacy && t == SWAT3_SOUND_TABLE_LEGACY) &&
           !SDL_strcasecmp(row->cols[0], name))
         return row;
     }
   }
   return NULL;
+}
+
+void swat3_audio_shell_music(struct swat3_audio *a, const char *cue)
+{
+  if (!a || a->virtual_clock || a->playing || a->loading)
+    return;
+  const char *name = cue ? cue : "";
+  if (!SDL_strcasecmp(name, "none") || !strcmp(name, "0"))
+    name = "";
+  struct music_route route = {0};
+  const struct music_route *rptr = NULL;
+  if (*name) {
+    for (size_t r = a->global_sounds.nrows; r > 0; r--) {
+      const struct swat3_dat_row *row = &a->global_sounds.rows[r - 1];
+      if (is_sounds_row(row, 1) && !SDL_strcasecmp(row->cols[0], name) &&
+          music_route_from_row(row, &route)) {
+        rptr = &route;
+        break;
+      }
+    }
+  }
+  select_and_pump_music(a, name, rptr, "Music", 1);
 }
 
 static int pump_loading(void *opaque)
@@ -938,6 +1018,7 @@ static void load_ambient(struct swat3_audio *a, const struct swat3_sim *sim)
   a->nroom_ambient = 0;
   a->nmusic_routes=0;a->failed_music[0]=0;
   memset(a->cell_music,0,sizeof a->cell_music);memset(a->default_music,0,sizeof a->default_music);
+  free_audio_sound_tables(a);
   if (!a->vfs || sim->loaded != 1 || sim->current_mission >= sim->nmissions) return;
   struct swat3_dat_table tables[SWAT3_SOUND_TABLE_COUNT] = {{0}};
   swat3_sim_read_sound_tables(a->vfs, sim->missions[sim->current_mission].map_name, tables);
@@ -945,7 +1026,7 @@ static void load_ambient(struct swat3_audio *a, const struct swat3_sim *sim)
   for (int cell = 0; cell < sim->sa.ncells; cell++) {
     const struct swat3_sa_cell *room = &sim->sa.cells[cell];
     if (room->has_reverb_preset) continue;
-    const struct swat3_dat_row *row = find_sound_row(tables, room->sound_environment, 0);
+    const struct swat3_dat_row *row = find_sound_row(tables, room->sound_environment, 1);
     struct ambient_source b = {.cell_slot = cell};
     if (!row || !read_ambient_settings(&b, row) || b.volume == 0.0f) continue;
     b.min_range = b.max_range = 0.0f;
@@ -961,7 +1042,7 @@ static void load_ambient(struct swat3_audio *a, const struct swat3_sim *sim)
     const char *name = swat3_scn_ent_get(ent, "SoundName");
     const char *origin = swat3_scn_ent_get(ent, "origin");
     if (!cls || SDL_strcasecmp(cls, "soundent") || !(asset_int(flags,0,INT_MAX,0) & 1) || !name || !origin) continue;
-    const struct swat3_dat_row *row = find_sound_row(tables, name, 0);
+    const struct swat3_dat_row *row = find_sound_row(tables, name, 1);
     struct ambient_source b = {.cell_slot = -1};
     if (!row || !read_ambient_settings(&b, row)) continue;
     if (sscanf(origin, "%f %f %f", &b.pos.x, &b.pos.y, &b.pos.z) != 3 ||
@@ -977,10 +1058,8 @@ static void load_ambient(struct swat3_audio *a, const struct swat3_sim *sim)
     b.pcm = clip(a, row->cols[1]);
     if (b.pcm) a->ambient[a->nambient++] = b;
   }
-  a->mod_sounds = tables[SWAT3_SOUND_TABLE_MODS];
-  for (int t = 0; t < SWAT3_SOUND_TABLE_COUNT; t++)
-    if (t != SWAT3_SOUND_TABLE_MODS)
-      swat3_fmt_free_dat(&tables[t]);
+  memcpy(a->sound_tables, tables, sizeof a->sound_tables);
+  a->has_sound_tables = 1;
 }
 
 /* A slot number alone ceases to identify a source as soon as it is recycled.
@@ -1045,9 +1124,10 @@ static void update_ambient(struct swat3_audio *a, const struct swat3_sa_world *a
   }
 }
 
-static size_t queue_variants(struct swat3_audio *a, const char *noun,
-                              const char *verb, const char *const *variants,
-                              size_t nvariants, unsigned depth, int prepend)
+static size_t queue_variants_opts(struct swat3_audio *a, const char *noun,
+                                   const char *verb, const char *const *variants,
+                                   size_t nvariants, unsigned depth, int prepend,
+                                   int dedup, uint8_t priority, struct swat3_vec3 origin)
 {
   if (!a) return 0;
   struct swat3_dialog *tables[] = {&a->mission_dialog, &a->shared_dialog, &a->dialog};
@@ -1056,24 +1136,62 @@ static size_t queue_variants(struct swat3_audio *a, const char *noun,
     for (size_t v = 0; v < nvariants; v++) {
       const char *variant = variants[v];
       size_t found = 0;
-      for (size_t i = 0; i < table->count; i++)
-        found += swat3_dialog_matches(&table->cues[i], noun, verb, variant) != 0;
+      const struct swat3_dialog_cue *first_cue = NULL;
+      for (size_t i = 0; i < table->count; i++) {
+        if (swat3_dialog_matches(&table->cues[i], noun, verb, variant)) {
+          if (!first_cue) first_cue = &table->cues[i];
+          found++;
+        }
+      }
       if (!found)
         continue;
+      if (dedup && priority < 2 && first_cue) {
+        for (size_t q = 0; q < a->nradio; q++) {
+          if (a->radio[q].priority <= priority &&
+              !SDL_strcasecmp(a->radio[q].cue->noun, first_cue->noun) &&
+              !SDL_strcasecmp(a->radio[q].cue->verb, first_cue->verb))
+            return found;
+        }
+      }
+      if (priority == 2 && !prepend) {
+        size_t keep = 0;
+        for (size_t q = 0; q < a->nradio; q++) {
+          if (a->radio[q].priority > 0 || a->radio[q].depth > 0)
+            a->radio[keep++] = a->radio[q];
+        }
+        a->nradio = keep;
+      }
       if (found > RADIO_CAP - a->nradio)
         return 0;
-      if (prepend)
-        memmove(a->radio + found, a->radio, a->nradio * sizeof a->radio[0]);
       size_t at = prepend ? 0 : a->nradio;
-      for (size_t i = 0; i < table->count; i++)
+      if (priority == 2 && !prepend) {
+        at = 0;
+        while (at < a->nradio && a->radio[at].priority >= 2)
+          at++;
+        if (at < a->nradio)
+          memmove(a->radio + at + found, a->radio + at,
+                  (a->nradio - at) * sizeof a->radio[0]);
+      } else if (prepend && a->nradio) {
+        memmove(a->radio + found, a->radio, a->nradio * sizeof a->radio[0]);
+      }
+      for (size_t i = 0; i < table->count; i++) {
         if (swat3_dialog_matches(&table->cues[i], noun, verb, variant))
-          a->radio[at++] = (struct dialog_entry){&table->cues[i], table, i, depth};
+          a->radio[at++] = (struct dialog_entry){&table->cues[i], table, i, depth, priority, origin};
+      }
       a->nradio += found;
       a->dialog_stats.queued += found;
       return found;
     }
   }
   return 0;
+}
+
+static size_t queue_variants(struct swat3_audio *a, const char *noun,
+                              const char *verb, const char *const *variants,
+                              size_t nvariants, unsigned depth, int prepend)
+{
+  return queue_variants_opts(a, noun, verb, variants, nvariants, depth, prepend, 0, 0,
+                             (struct swat3_vec3){0});
 }
 
 static size_t queue_dialog(struct swat3_audio *a, const char *noun, const char *verb,
@@ -1106,16 +1224,49 @@ static void finish_dialog(struct swat3_audio *a)
   }
 }
 
-static int dialog_actor(const struct swat3_dialog_cue *cue,
-                          const struct swat3_sim *sim, struct swat3_vec3 *pos)
+static int dialog_actor(const struct swat3_dialog_cue *cue, struct swat3_vec3 origin,
+                        const struct swat3_sim *sim, struct swat3_vec3 *pos, int *out_npc)
 {
+  if (out_npc)
+    *out_npc = -1;
   /* R is the table's radio delivery marker. Other delivery variants still
-   * need original behavioral probes; route only an exact named actor. */
-  if (cue->delivery[0]=='R' && (!cue->delivery[1] || cue->delivery[1]==' ' || cue->delivery[1]=='.')) return 0;
+   * need original behavioral probes; route only a live world speaker. */
+  if (cue->delivery[0]=='R' && (!cue->delivery[1] || cue->delivery[1]==' ' || cue->delivery[1]=='.'))
+    return 0;
   for (size_t i=0;i<sim->nnpcs;i++) {
     const struct swat3_npc *n=&sim->npcs[i];
     if (n->active && n->state!=SWAT3_NPC_INCAPACITATED &&
-        !SDL_strcasecmp(cue->speaker,n->name)) { *pos=n->pos; return 1; }
+        !SDL_strcasecmp(cue->speaker,n->name)) {
+      *pos=n->pos;
+      if (out_npc) *out_npc = (int)i;
+      return 1;
+    }
+  }
+  if (strlen(cue->speaker) == 3u) {
+    int best = -1;
+    float best_d2 = 1e30f;
+    for (size_t i = 0; i < sim->nnpcs; i++) {
+      const struct swat3_npc *n = &sim->npcs[i];
+      if (!n->active || n->state == SWAT3_NPC_INCAPACITATED ||
+          n->skin_idx < 0 || (uint32_t)n->skin_idx >= sim->roster.nskins)
+        continue;
+      const struct swat3_skin_def *sk = &sim->roster.skins[n->skin_idx];
+      const char *src = sk->lod0[0] ? sk->lod0 : sk->id;
+      if (SDL_strncasecmp(src, cue->speaker, 3u) != 0 ||
+          (src[3] != '_' && src[3] != '.' && src[3] != '\0'))
+        continue;
+      float dx = n->pos.x - origin.x, dy = n->pos.y - origin.y, dz = n->pos.z - origin.z;
+      float d2 = dx * dx + dy * dy + dz * dz;
+      if (best < 0 || d2 < best_d2) {
+        best = (int)i;
+        best_d2 = d2;
+      }
+    }
+    if (best >= 0) {
+      *pos = sim->npcs[best].pos;
+      if (out_npc) *out_npc = best;
+      return 1;
+    }
   }
   return 0;
 }
@@ -1509,11 +1660,16 @@ struct swat3_audio *swat3_audio_create(struct swat3_vfs *vfs)
   if (!a) return NULL;
   a->vfs = vfs;
   a->radio_voice = -1;
+  a->radio_actor_npc = -1;
   a->sfx_gain = 1.0f;
   a->music_gain = 1.0f;
   a->dialog_gain = 1.0f;
   uint8_t *buf = NULL;
   size_t len = 0;
+  if (vfs && swat3_vfs_slurp(vfs, "SWATDATA/Data/Global/SOUNDS.DAT", &buf, &len) == 0) {
+    (void)swat3_fmt_parse_dat((const char *)buf, len, &a->global_sounds);
+    free(buf);
+  }
   if (vfs && swat3_vfs_slurp(vfs, "SWATDATA/Data/Global/dialog.dat", &buf, &len) == 0) {
     (void)swat3_dialog_parse((char *)buf,len,&a->dialog);free(buf);
   }
@@ -1645,7 +1801,8 @@ void swat3_audio_destroy(struct swat3_audio *a)
   free(a->s4_specs);
   free(a->s4_convs);
   clear_scene_sprite_states(a);
-  swat3_fmt_free_dat(&a->mod_sounds);
+  free_audio_sound_tables(a);
+  swat3_fmt_free_dat(&a->global_sounds);
   free(a);
 }
 
@@ -1659,37 +1816,55 @@ void swat3_audio_event(void *ctx, enum swat3_sa_event_kind kind,
   snprintf(e->message, sizeof e->message, "%s", message ? message : "");
 }
 
-static const struct swat3_dat_row *find_mod_event_row(struct swat3_audio *a, const char *name)
+static const struct swat3_dat_row *find_table_event_row(struct swat3_audio *a,
+                                                        const struct swat3_dat_table *tables,
+                                                        size_t ntables, int flat_idx,
+                                                        const char *name)
 {
-  const size_t len = strlen(name);
-  if (!len)
+  if (!name || !*name)
     return NULL;
-  const int wildcard = len > 1 && name[len - 1] == '*';
-  const size_t prefix = len - 1;
+  const char *star = strchr(name, '*');
+  const size_t prefix = star ? (size_t)(star - name) : 0u;
+  const char *suffix = star ? star + 1 : NULL;
   const struct swat3_dat_row *first = NULL, *next = NULL;
   int first_number = 0, next_number = 0;
 
-  /* Visit newer definitions first so duplicate IDs keep their load priority. */
-  for (size_t i = a->mod_sounds.nrows; i > 0; i--) {
-    const struct swat3_dat_row *row = &a->mod_sounds.rows[i - 1];
-    if (row->ncols < 6 || SDL_strcasecmp(row->block, "Sounds"))
-      continue;
-    const char *key = row->cols[0];
-    if (!SDL_strcasecmp(key, name))
-      return row;
-    if (!wildcard || SDL_strncasecmp(key, name, prefix) ||
-        !isdigit((unsigned char)key[prefix]))
-      continue;
-    const int number = asset_int(key + prefix, 0, INT_MAX, -1);
-    if (number < 0)
-      continue;
-    if (!first || number < first_number) {
-      first = row;
-      first_number = number;
-    }
-    if (number >= a->next_sound_variant && (!next || number < next_number)) {
-      next = row;
-      next_number = number;
+  for (size_t t = ntables; t > 0; t--) {
+    const int ti = (int)(t - 1u);
+    const struct swat3_dat_table *tbl = &tables[ti];
+    for (size_t i = tbl->nrows; i > 0; i--) {
+      const struct swat3_dat_row *row = &tbl->rows[i - 1];
+      if (!is_sounds_row(row, ti == flat_idx))
+        continue;
+      const char *key = row->cols[0];
+      if (!star) {
+        if (!SDL_strcasecmp(key, name))
+          return row;
+        continue;
+      }
+      if (SDL_strncasecmp(key, name, prefix) || !isdigit((unsigned char)key[prefix]))
+        continue;
+      const char *d = key + prefix;
+      char digits[16];
+      size_t nd = 0;
+      while (isdigit((unsigned char)d[nd]) && nd < sizeof digits - 1) {
+        digits[nd] = d[nd];
+        nd++;
+      }
+      if (isdigit((unsigned char)d[nd]) || SDL_strcasecmp(d + nd, suffix))
+        continue;
+      digits[nd] = '\0';
+      const int number = asset_int(digits, 0, INT_MAX, -1);
+      if (number < 0)
+        continue;
+      if (!first || number < first_number) {
+        first = row;
+        first_number = number;
+      }
+      if (number >= a->next_sound_variant && (!next || number < next_number)) {
+        next = row;
+        next_number = number;
+      }
     }
   }
   if (!first)
@@ -1699,34 +1874,212 @@ static const struct swat3_dat_row *find_mod_event_row(struct swat3_audio *a, con
   return next ? next : first;
 }
 
-static const struct swat3_pcm *event_clip(struct swat3_audio *a,
-                                         const struct audio_event *e, int stealth, float *gain)
+static const struct swat3_dat_row *find_event_sound_row(struct swat3_audio *a, const char *name)
+{
+  if (a->has_sound_tables)
+    return find_table_event_row(a, a->sound_tables, SWAT3_SOUND_TABLE_COUNT,
+                                SWAT3_SOUND_TABLE_LEGACY, name);
+  return find_table_event_row(a, &a->global_sounds, 1u, 0, name);
+}
+
+static const struct swat3_pcm *resolve_table_clip(struct swat3_audio *a, const char *name,
+                                                  float *gain, int *muted)
+{
+  if (muted)
+    *muted = 0;
+  const struct swat3_dat_row *row = find_event_sound_row(a, name);
+  if (!row)
+    return NULL;
+  const float volume = asset_float(row->cols[2], -1);
+  if (volume == 0.f) {
+    *gain = 0.f;
+    if (muted)
+      *muted = 1;
+    return NULL;
+  }
+  if (volume > 0.f && volume <= 100.f) {
+    const struct swat3_pcm *alias = clip(a, row->cols[1]);
+    if (alias) {
+      *gain = volume / 100.f;
+      return alias;
+    }
+  }
+  return NULL;
+}
+
+static const struct swat3_pcm *resolve_sound_clip(struct swat3_audio *a, const char *name,
+                                                  float *gain)
+{
+  if (!name || !*name)
+    return NULL;
+  int muted = 0;
+  const struct swat3_pcm *row_pcm = resolve_table_clip(a, name, gain, &muted);
+  if (row_pcm || muted)
+    return row_pcm;
+  return strchr(name, '*') ? NULL : clip(a, name);
+}
+
+static const struct swat3_pcm *footstep_clip(struct swat3_audio *a, enum swat3_mat_class mat,
+                                             int run, float *gain)
+{
+  const char *pat = NULL;
+  const char *sec = NULL;
+  const char *direct = NULL;
+  switch (mat) {
+  case SWAT3_MAT_CARPET:
+    pat = run ? "Movement_carpet*_Run" : "Movement_carpet*";
+    sec = "Movement_RugOverWood_*";
+    direct = "Movement_carpet1";
+    break;
+  case SWAT3_MAT_LIQUID:
+    pat = "Movement_Water_*";
+    direct = "Movement_Water_1";
+    break;
+  case SWAT3_MAT_MUD:
+    pat = "Movement_Mud_*";
+    direct = "Movement_Mud_1";
+    break;
+  case SWAT3_MAT_GRAVEL:
+    pat = "Movement_gravel*";
+    direct = "Movement_gravel1";
+    break;
+  case SWAT3_MAT_CREAKY_WOOD:
+    pat = "Movement_CrappyWoodFloor_*";
+    direct = "Movement_CrappyWoodFloor_1";
+    break;
+  case SWAT3_MAT_BRICK:
+    pat = "Movement_Brick*";
+    direct = "Movement_Brick1";
+    break;
+  case SWAT3_MAT_SHEET_METAL:
+    pat = "Movement_metalgrate*";
+    sec = "Movement_metal_*";
+    direct = "Movement_metalgrate1";
+    break;
+  case SWAT3_MAT_STEEL:
+    pat = "Movement_metal_*";
+    direct = "Movement_metal_1";
+    break;
+  default:
+    pat = run ? "Movement_HardwoodFloor_*" : "Movement_RugOverWood_*";
+    break;
+  }
+  int muted = 0;
+  const struct swat3_pcm *pcm = pat ? resolve_table_clip(a, pat, gain, &muted) : NULL;
+  if (pcm || muted)
+    return pcm;
+  if (sec) {
+    pcm = resolve_table_clip(a, sec, gain, &muted);
+    if (pcm || muted)
+      return pcm;
+  }
+  if (direct && (a->has_sound_tables || a->global_sounds.nrows)) {
+    pcm = clip(a, direct);
+    if (pcm)
+      return pcm;
+  }
+  return clip(a, run ? "Movement_HardwoodFloor_1" : "Movement_RugOverWood_1");
+}
+
+static const struct swat3_pcm *sfx_message_clip(struct swat3_audio *a, const char *msg, float *gain)
+{
+  const struct swat3_pcm *pcm = resolve_sound_clip(a, msg, gain);
+  if (pcm)
+    return pcm;
+  if (a->has_sound_tables || a->global_sounds.nrows) {
+    if (!SDL_strncasecmp(msg, "MagOut_", 7u))
+      return resolve_sound_clip(a, "MagOut_AR15", gain);
+    if (!SDL_strncasecmp(msg, "MagIn_", 6u))
+      return resolve_sound_clip(a, "MagIn_AR15", gain);
+    if (!SDL_strncasecmp(msg, "Rack_", 5u))
+      return resolve_sound_clip(a, "Rack_1187", gain);
+  }
+  return NULL;
+}
+
+static uint8_t dlg_priority(const char *verb)
+{
+  if (!verb || !*verb)
+    return 0;
+  if (!SDL_strcasecmp(verb, "OFFICER_DOWN") || !SDL_strcasecmp(verb, "SUSPECT_DOWN") ||
+      !SDL_strcasecmp(verb, "BOMB_DETONATED") || !SDL_strcasecmp(verb, "OFFICER_INJURED") ||
+      !SDL_strcasecmp(verb, "HOSTAGE_DOWN"))
+    return 2;
+  if (!SDL_strcasecmp(verb, "NO_AMMO") || !SDL_strcasecmp(verb, "FF_WARN") ||
+      !SDL_strcasecmp(verb, "SHOT_OFFICER") || !SDL_strcasecmp(verb, "ABORT"))
+    return 1;
+  return 0;
+}
+
+static const struct swat3_pcm *event_clip(struct swat3_audio *a, const struct swat3_sim *sim,
+                                          const struct audio_event *e, int stealth, float *gain)
 {
   switch (e->kind) {
   case SWAT3_SA_GUNSHOT_UNSUPPRESSED:
   case SWAT3_SA_GUNSHOT_SUPPRESSED: {
-    const struct swat3_dat_row *row = find_mod_event_row(a, e->message);
-    if (row) {
-      const float volume = asset_float(row->cols[2], -1);
-      if (volume == 0)
-        return NULL;
-      if (volume > 0 && volume <= 100) {
-        const struct swat3_pcm *alias = clip(a, row->cols[1]);
-        if (alias) {
-          *gain = volume / 100;
-          return alias;
-        }
-      }
+    const struct swat3_weapon *gun = (e->weapon >= 0) ?
+        swat3_weapon_get(&sim->weapons, (swat3_weapon_id)e->weapon) : NULL;
+    if (e->message[0]) {
+      const struct swat3_pcm *pcm = resolve_sound_clip(a, e->message, gain);
+      if (pcm || *gain == 0.f)
+        return pcm;
+    } else if (gun && gun->shot[0][0] &&
+               (e->kind == SWAT3_SA_GUNSHOT_UNSUPPRESSED || gun->suppressed)) {
+      const struct swat3_pcm *pcm = resolve_sound_clip(a, gun->shot[0], gain);
+      if (pcm || *gain == 0.f)
+        return pcm;
     }
-    const struct swat3_pcm *shot = e->message[0] ? clip(a, e->message) : NULL;
-    return shot ? shot : clip(a, e->kind == SWAT3_SA_GUNSHOT_SUPPRESSED
-                              ? "Gunshot_MP5_SUP" : "Gunshot_AR15");
+    return clip(a, e->kind == SWAT3_SA_GUNSHOT_SUPPRESSED
+                   ? "Gunshot_MP5_SUP" : "Gunshot_AR15");
   }
-  case SWAT3_SA_BREACH_C2: return clip(a, "Gunshot_Semtex");
-  case SWAT3_SA_FLASHBANG: return clip(a, "Gunshot_Flashbang");
-  case SWAT3_SA_DOOR: return clip(a, "Structural_FrontDoorOpen_1");
-  case SWAT3_SA_FOOTSTEP_RUN: return clip(a, "Movement_HardwoodFloor_1");
-  case SWAT3_SA_FOOTSTEP_STEALTH: return clip(a, "Movement_RugOverWood_1");
+  case SWAT3_SA_BREACH_C2: {
+    if (e->message[0]) {
+      const struct swat3_pcm *pcm = resolve_sound_clip(a, e->message, gain);
+      if (pcm || *gain == 0.f)
+        return pcm;
+    }
+    int muted = 0;
+    const struct swat3_pcm *pcm = resolve_table_clip(a, "Semtex", gain, &muted);
+    if (pcm || muted)
+      return pcm;
+    return clip(a, "Gunshot_Semtex");
+  }
+  case SWAT3_SA_FLASHBANG: {
+    if (e->message[0]) {
+      const struct swat3_pcm *pcm = resolve_sound_clip(a, e->message, gain);
+      if (pcm || *gain == 0.f)
+        return pcm;
+    }
+    int muted = 0;
+    const struct swat3_pcm *pcm = resolve_table_clip(a, "fb_explode", gain, &muted);
+    if (pcm || muted)
+      return pcm;
+    return clip(a, "Gunshot_Flashbang");
+  }
+  case SWAT3_SA_DOOR: {
+    const char *suffix = "startopening";
+    if (!strcmp(e->message, "@DOOR:cantopen"))
+      suffix = "cantopen";
+    else if (!strcmp(e->message, "@DOOR:close"))
+      suffix = "startclosing";
+    else if (e->message[0] && strncmp(e->message, "@DOOR:", 6u) != 0)
+      return resolve_sound_clip(a, e->message, gain);
+    const char *dtype = swat3_sim_door_sound_type(sim, e->pos);
+    if (dtype && *dtype) {
+      char key[72];
+      snprintf(key, sizeof key, "%.48s_%s", dtype, suffix);
+      const struct swat3_pcm *pcm = resolve_sound_clip(a, key, gain);
+      if (pcm || *gain == 0.f)
+        return pcm;
+    }
+    return clip(a, "Structural_FrontDoorOpen_1");
+  }
+  case SWAT3_SA_FOOTSTEP_RUN:
+  case SWAT3_SA_FOOTSTEP_STEALTH:
+    if (e->message[0])
+      return sfx_message_clip(a, e->message, gain);
+    return footstep_clip(a, swat3_sim_floor_material(sim, e->pos),
+                         e->kind == SWAT3_SA_FOOTSTEP_RUN, gain);
   case SWAT3_SA_SHOUT: return dialog(a, "PLAYER", "SUS_COMPLY_1", stealth);
   case SWAT3_SA_RADIO: {
     const char *m = e->message;
@@ -1737,16 +2090,24 @@ static const struct swat3_pcm *event_clip(struct swat3_audio *a,
     if (strncmp(m, "@DLG:", 5) == 0) {
       char noun[32] = "", verb[32] = "", var[32] = "";
       if (sscanf(m + 5, "%31[^:]:%31[^:]:%31s", noun, verb, var) == 3) {
-        const char *star_vars[2] = {stealth ? "STEALTH" : "DYNAMIC", "ALL"};
+        const uint8_t prio = dlg_priority(verb);
+        static const char *const rand_names[3] = {"RANDOM_1", "RANDOM_2", "RANDOM_3"};
+        const unsigned rot = a->next_dialog_variant++ % 3u;
+        const char *star_vars[5] = {
+          stealth ? "STEALTH" : "DYNAMIC", "ALL",
+          rand_names[rot], rand_names[(rot + 1u) % 3u], rand_names[(rot + 2u) % 3u]
+        };
         const char *exact_vars[2] = {var, "ALL"};
-        const char *const *vars = (strcmp(var, "*") == 0) ? star_vars : exact_vars;
-        size_t queued = queue_variants(a, noun, verb, vars, 2, 0, 0);
+        const int is_star = strcmp(var, "*") == 0;
+        const char *const *vars = is_star ? star_vars : exact_vars;
+        const size_t nvars = is_star ? 5u : 2u;
+        size_t queued = queue_variants_opts(a, noun, verb, vars, nvars, 0, 0, 1, prio, e->pos);
         if (!queued && (!strcmp(noun, "RED_TEAM1") || !strcmp(noun, "RED_TEAM2")))
-          queued = queue_variants(a, "RED_TEAM", verb, vars, 2, 0, 0);
+          queued = queue_variants_opts(a, "RED_TEAM", verb, vars, nvars, 0, 0, 1, prio, e->pos);
         else if (!queued && (!strcmp(noun, "BLUE_TEAM1") || !strcmp(noun, "BLUE_TEAM2")))
-          queued = queue_variants(a, "BLUE_TEAM", verb, vars, 2, 0, 0);
-        if (!queued && strcmp(noun, "ELEMENT") != 0)
-          (void)queue_variants(a, "ELEMENT", verb, vars, 2, 0, 0);
+          queued = queue_variants_opts(a, "BLUE_TEAM", verb, vars, nvars, 0, 0, 1, prio, e->pos);
+        if (!queued && strcmp(noun, "ELEMENT") != 0 && strlen(noun) != 3u)
+          (void)queue_variants_opts(a, "ELEMENT", verb, vars, nvars, 0, 0, 1, prio, e->pos);
       }
       return NULL;
     }
@@ -1765,11 +2126,12 @@ static const struct swat3_pcm *event_clip(struct swat3_audio *a,
     else if (strstr(m, "stacked and ready")) key = "FALL_IN_REPLY";
     if (key) {
       const char *const variants[] = {stealth ? "STEALTH" : "DYNAMIC", "ALL", "ARMED"};
+      const uint8_t prio = dlg_priority(key);
       if (a->shared_dialog.count)
-        (void)queue_variants(a, actor, key, variants, 3, 0, 0);
+        (void)queue_variants_opts(a, actor, key, variants, 3, 0, 0, 1, prio, e->pos);
       else
         for (size_t v = 0; v < 3; v++)
-          if (swat3_audio_dialog(a, actor, key, variants[v]))
+          if (queue_variants_opts(a, actor, key, &variants[v], 1, 0, 0, 1, prio, e->pos))
             break;
     }
     return NULL;
@@ -1786,14 +2148,16 @@ static void reset_audio_scene(struct swat3_audio *a, const struct swat3_sim *sim
   for(size_t i=0;i<a->s4_dialog.count;i++)a->s4_dialog.cues[i].failed=0;
   lock(a);
   swat3_music_reset(&a->music);
-  swat3_sa_init(&a->mixer); a->nradio = 0; a->radio_voice = -1;
+  swat3_sa_init(&a->mixer); a->nradio = 0; a->radio_voice = -1; a->radio_actor_npc = -1;
   a->has_completed=0;memset(&a->completed,0,sizeof a->completed);
   unlock(a);
   for (size_t i = 0; i < a->nclips; i++) swat3_fmt_free_pcm(&a->clips[i].pcm);
   swat3_fmt_free_pcm(&a->radio_pcm);
   a->nclips = 0; a->cached_samples = 0; a->nambient = 0;
-  swat3_fmt_free_dat(&a->mod_sounds);
+  free_audio_sound_tables(a);
   a->next_sound_variant = 0;
+  a->next_dialog_variant = 0;
+  a->combat_music_until = 0;
   a->nnegative=0;a->negative_next=0;a->radio_retry=0;a->radio_attempts=0;
   snprintf(a->map,sizeof a->map,"%s",sim->current_mission<sim->nmissions?sim->missions[sim->current_mission].map_name:"");
   if (playing) {load_mission_dialog(a, sim, restoring);load_ambient(a, sim);}
@@ -1970,7 +2334,18 @@ void swat3_audio_update(struct swat3_audio *a, const struct swat3_sim *sim,
     }
   }
   if (changed) reset_audio_scene(a, sim, playing, 0);
-  if(playing){update_music(a,sim,ear);update_dialog_triggers(a,sim,local_slot);}
+  if (playing) {
+    for (size_t i = 0; i < a->nevents; i++) {
+      enum swat3_sa_event_kind k = a->events[i].kind;
+      if (k == SWAT3_SA_GUNSHOT_UNSUPPRESSED || k == SWAT3_SA_GUNSHOT_SUPPRESSED ||
+          k == SWAT3_SA_BREACH_C2 || k == SWAT3_SA_FLASHBANG) {
+        a->combat_music_until = sim->tick + 15u * SWAT3_TICK_RATE_HZ;
+        break;
+      }
+    }
+    update_music(a,sim,ear);
+    update_dialog_triggers(a,sim,local_slot);
+  }
   a->nactivations=0;
   lock(a);
   int finished=!owned_voice(a,a->radio_voice,a->radio_generation);
@@ -1980,7 +2355,7 @@ void swat3_audio_update(struct swat3_audio *a, const struct swat3_sim *sim,
   float gains[EVENT_CAP];
   for (size_t i = 0; i < a->nevents; i++) {
     gains[i] = 1.f;
-    ready[i] = playing ? event_clip(a, &a->events[i], sim->roe_mode == SWAT3_ROE_STEALTH, &gains[i]) : NULL;
+    ready[i] = playing ? event_clip(a, sim, &a->events[i], sim->roe_mode == SWAT3_ROE_STEALTH, &gains[i]) : NULL;
   }
   /* Loading the next line is main-thread work. The callback only reads PCM. */
   const struct swat3_pcm *next_radio=NULL;
@@ -2024,7 +2399,8 @@ void swat3_audio_update(struct swat3_audio *a, const struct swat3_sim *sim,
     }
     if (radio_ready && !owned_voice(a, a->radio_voice, a->radio_generation)) {
       struct swat3_vec3 source=ear;
-      int actor=dialog_actor(a->radio[0].cue,sim,&source);
+      int actor_npc = -1;
+      int actor=dialog_actor(a->radio[0].cue, a->radio[0].origin, sim, &source, &actor_npc);
       a->radio_voice = swat3_sa_trigger_voice_in_world(&a->mixer, &sim->sa, next_radio,
                                                        actor ? SWAT3_SA_SHOUT : SWAT3_SA_RADIO,
                                                        source, ear, yaw);
@@ -2032,16 +2408,43 @@ void swat3_audio_update(struct swat3_audio *a, const struct swat3_sim *sim,
         a->mixer.voices[a->radio_voice].gain_l *= a->dialog_gain;
         a->mixer.voices[a->radio_voice].gain_r *= a->dialog_gain;
         a->radio_generation = a->mixer.voices[a->radio_voice].generation;
+        a->radio_actor_npc = actor_npc;
         a->dialog_stats.started++;
         if (actor) a->dialog_stats.actor_lines++;
         snprintf(a->caption,sizeof a->caption,"%s",a->radio[0].cue->text);
+      } else {
+        a->radio_actor_npc = -1;
       }
       a->completed=a->radio[0];a->has_completed=1;
       memmove(a->radio, a->radio + 1, (--a->nradio) * sizeof a->radio[0]);
       a->radio_retry=0;
       a->radio_attempts=0;
     }
-    if(!owned_voice(a,a->radio_voice,a->radio_generation))a->caption[0]=0;
+    struct swat3_sa_voice *rv = owned_voice(a, a->radio_voice, a->radio_generation);
+    if (rv && a->radio_actor_npc >= 0 && (size_t)a->radio_actor_npc < sim->nnpcs) {
+      const struct swat3_npc *spk = &sim->npcs[a->radio_actor_npc];
+      if (spk->active && spk->state != SWAT3_NPC_INCAPACITATED) {
+        struct swat3_sa_hearing h;
+        swat3_sa_propagate(&sim->sa, SWAT3_SA_SHOUT, spk->pos, ear, 0, &h);
+        float gain = (h.perceived_db - 22.0f) / 78.0f;
+        if (gain < 0.05f) gain = 0.05f;
+        if (gain > 1.0f) gain = 1.0f;
+        gain *= a->dialog_gain;
+        float rx = sinf(yaw), rz = -cosf(yaw);
+        float pan = h.arrival_dir.x * rx + h.arrival_dir.z * rz;
+        if (pan < -1.0f) pan = -1.0f;
+        if (pan > 1.0f) pan = 1.0f;
+        rv->gain_l = gain * (0.5f * (1.0f - pan) + 0.25f);
+        rv->gain_r = gain * (0.5f * (1.0f + pan) + 0.25f);
+        rv->lowpass_cutoff = h.lowpass_cutoff;
+        rv->reverb_send = h.reverb_mix * 0.35f;
+        rv->echo = h.echo;
+      }
+    }
+    if(!rv) {
+      a->radio_actor_npc = -1;
+      a->caption[0]=0;
+    }
   }
   unlock(a);
   a->nevents = 0;

@@ -1244,6 +1244,7 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
     t->state = SWAT3_NPC_INCAPACITATED;
     t->inj.incap_lethal = (uint8_t)lethal;
     swat3_sim_drop_npc_weapons(sim, t);
+    swat3_sim_emit_sound(sim, SWAT3_SA_FOOTSTEP_STEALTH, t->pos, -1, "Bodyfall_*");
     if (swat3_role_is_noncombatant(t->role)) {
       if (lethal == 2) {
         sim->score.hostages_killed++;
@@ -1949,6 +1950,11 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
       } else if (hit.kind == SEG_WALL) {
         swat3_ballistics_push_decal(sim, ammo->mat[hit.mat].entry_decal,
                                     hit.mat, 0, hit.pos, hit.normal);
+        const char *imp_key = hit.mat == SWAT3_MAT_GLASS ? "bullet_glass*"
+                            : (hit.mat == SWAT3_MAT_SHEET_METAL || hit.mat == SWAT3_MAT_STEEL)
+                                ? "bullet_metal*"
+                                : "ric*";
+        swat3_sim_emit_sound(sim, SWAT3_SA_FOOTSTEP_STEALTH, hit.pos, -1, imp_key);
       }
 
       /* Compute material attenuation and potential penetration. */

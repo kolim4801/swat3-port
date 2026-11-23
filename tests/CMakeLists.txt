@@ -386,3 +386,13 @@ set_tests_properties(char_anims PROPERTIES
 add_test(NAME char_anims_owner COMMAND test_char_anims --owner)
 set_tests_properties(char_anims_owner PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
   ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy;SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+
+add_executable(test_audio_parity test_audio_parity.c)
+target_include_directories(test_audio_parity PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_audio_parity PRIVATE swat3_audio swat3_sim swat3_sa swat3_vfs swat3_fmt swat3_core PkgConfig::SDL2 m)
+add_test(NAME audio_parity COMMAND test_audio_parity)
+set_tests_properties(audio_parity PROPERTIES
+  ENVIRONMENT "SDL_AUDIODRIVER=dummy;TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+add_test(NAME audio_parity_owner COMMAND test_audio_parity --owner)
+set_tests_properties(audio_parity_owner PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+  ENVIRONMENT "SDL_AUDIODRIVER=dummy;SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")

@@ -616,6 +616,7 @@ void swat3_items_spawn_gas(struct swat3_sim *sim, struct swat3_vec3 pos)
   if (sim->ngas_clouds <= slot) sim->ngas_clouds = slot + 1;
   swat3_ballistics_push_decal(sim, "cs_smoke", SWAT3_MAT_DEFAULT, 0, pos,
                               (struct swat3_vec3){0.f, 1.f, 0.f});
+  swat3_sim_emit_sound(sim, SWAT3_SA_FLASHBANG, pos, -1, "csg_explode");
 }
 
 void swat3_items_spawn_pepper_cloud(struct swat3_sim *sim, struct swat3_vec3 pos)
@@ -1169,6 +1170,7 @@ void swat3_items_step_actor(struct swat3_sim *sim, int owner_slot,
           sim->doors[tgt].door_flags &= (uint8_t)~SWAT3_DOOR_WEDGED;
           if (was_wedged && (kit->wedges & 0x7fu) < 16u)
             kit->wedges++;
+          swat3_sim_emit_sound(sim, SWAT3_SA_FOOTSTEP_STEALTH, pos, -1, "PickLockDone");
           if (owner_slot == 0) {
             swat3_sim_push_radio(sim, was_wedged
                                       ? "10-David: Door wedge removed."
@@ -1185,6 +1187,7 @@ void swat3_items_step_actor(struct swat3_sim *sim, int owner_slot,
               swat3_sim_notify_trigger_entity(sim, ent_idx, 32u);
               if (sim->scene_sink)
                 sim->scene_sink(sim->scene_ctx, ent_idx, 32u);
+              swat3_sim_emit_sound(sim, SWAT3_SA_FOOTSTEP_STEALTH, pos, -1, "disarmed");
               if (owner_slot == 0) swat3_sim_push_radio(sim, "10-David: Device disarmed.");
             }
           }
@@ -1219,6 +1222,7 @@ void swat3_items_step_actor(struct swat3_sim *sim, int owner_slot,
         spawn_thrown_item(sim, SWAT3_UTIL_FLASHBANG, owner_slot, eye, yaw, pitch) == 0) {
       kit->util_counts[SWAT3_UTIL_FLASHBANG]--;
       kit->flashbangs = (int)kit->util_counts[SWAT3_UTIL_FLASHBANG];
+      swat3_sim_emit_sound(sim, SWAT3_SA_FOOTSTEP_STEALTH, eye, -1, "fb_throw");
       if (owner_slot == 0) swat3_sim_push_radio(sim, "10-David: Frag/Flash out!");
     }
     break;
@@ -1277,6 +1281,7 @@ void swat3_items_step_actor(struct swat3_sim *sim, int owner_slot,
       kit->channel_ticks = clamp_ticks_u16(
           (double)sim->ballistics.cfg.toolkit_time * (double)SWAT3_TICK_RATE_HZ,
           1u, 1800u, 150u);
+      swat3_sim_emit_sound(sim, SWAT3_SA_FOOTSTEP_STEALTH, pos, -1, "Picklock");
     } else {
       int ei = find_nearest_device(sim, pos, eye, 96.f);
       if (ei >= 0 && kit->channel_kind == SWAT3_CHAN_NONE) {
@@ -1285,6 +1290,7 @@ void swat3_items_step_actor(struct swat3_sim *sim, int owner_slot,
         kit->channel_ticks = clamp_ticks_u16(
             (double)sim->ballistics.cfg.toolkit_time * (double)SWAT3_TICK_RATE_HZ,
             1u, 1800u, 150u);
+        swat3_sim_emit_sound(sim, SWAT3_SA_FOOTSTEP_STEALTH, pos, -1, "Picklock");
       }
     }
     break;

@@ -35,6 +35,8 @@ void swat3_audio_set_paused(struct swat3_audio *a, int paused);
 /* Scale sound effects (0..100), music (0..100), and radio/dialog (0..100). */
 void swat3_audio_set_volumes(struct swat3_audio *a, int sound_vol, int music_vol, int dialog_vol);
 void swat3_audio_menu(struct swat3_audio *a, int activate);
+/* Select looping shell/briefing/debrief music when not in gameplay ("" = silence). */
+void swat3_audio_shell_music(struct swat3_audio *a, const char *cue);
 /* Loading audio runs independently while the main thread prepares a mission.
  * An absent cue gives a silent loading interval. Returns 1 if a cue opens. */
 int swat3_audio_begin_loading(struct swat3_audio *a, const char *map, const char *cue);

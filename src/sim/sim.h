@@ -649,6 +649,10 @@ const struct swat3_inv_anim *swat3_sim_find_inv_anim(const struct swat3_sim *sim
 
 void swat3_sim_emit_sound(struct swat3_sim *sim, enum swat3_sa_event_kind kind,
                            struct swat3_vec3 pos, int weapon, const char *radio);
+enum swat3_mat_class swat3_sim_floor_material(const struct swat3_sim *sim,
+                                              struct swat3_vec3 pos);
+const char *swat3_sim_door_sound_type(const struct swat3_sim *sim,
+                                      struct swat3_vec3 pos);
 
 int swat3_sim_load_campaign(struct swat3_sim *sim);
 /* Before deployment, place the unlisted catalog before the explicit chapters. */

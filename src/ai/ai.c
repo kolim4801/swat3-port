@@ -451,6 +451,24 @@ void swat3_ai_notify_gunshot(struct swat3_sim *sim, const struct swat3_kit *kit,
   }
 }
 
+static void emit_npc_class_dlg(struct swat3_sim *sim, const struct swat3_npc *n,
+                               const char *verb, const char *var)
+{
+  if (!sim || !sim->sound_sink || !n || n->role == SWAT3_ROLE_OFFICER ||
+      n->skin_idx < 0 || (uint32_t)n->skin_idx >= sim->roster.nskins)
+    return;
+  const struct swat3_skin_def *sk = &sim->roster.skins[n->skin_idx];
+  const char *src = sk->lod0[0] ? sk->lod0 : sk->id;
+  if (!src[0] || !src[1] || !src[2])
+    return;
+  if (src[3] != '_' && src[3] != '.' && src[3] != '\0')
+    return;
+  char cue[80];
+  snprintf(cue, sizeof cue, "@DLG:%c%c%c:%.24s:%.24s",
+           src[0], src[1], src[2], verb, var ? var : "*");
+  swat3_sim_emit_sound(sim, SWAT3_SA_RADIO, n->pos, -1, cue);
+}
+
 static void emit_ai_gunshot(struct swat3_sim *sim, swat3_weapon_id weapon, struct swat3_vec3 pos)
 {
   const struct swat3_weapon *gun = swat3_weapon_get(&sim->weapons, weapon);
@@ -1569,6 +1587,8 @@ void swat3_ai_step(struct swat3_sim *sim)
         n->ai_mode = (uint8_t)SWAT3_AI_MODE_NORMAL;
         n->crouched = 0u;
         n->state = SWAT3_NPC_SURRENDERING;
+        swat3_sim_emit_sound(sim, SWAT3_SA_FOOTSTEP_STEALTH, n->pos, -1, "Closetexit");
+        emit_npc_class_dlg(sim, n, "SURRENDER", "RANDOM");
         continue;
       }
       if (n->ai_mode == SWAT3_AI_MODE_FLEEING) {
@@ -1578,6 +1598,7 @@ void swat3_ai_step(struct swat3_sim *sim)
           n->ai_mode = (uint8_t)SWAT3_AI_MODE_NORMAL;
           n->ai_timer = 0u;
           n->state = SWAT3_NPC_SURRENDERING;
+          emit_npc_class_dlg(sim, n, "SURRENDER", "RANDOM");
           continue;
         }
         if (ai_walk_away(sim, n, swat_pos, 3.6f)) {
@@ -1585,6 +1606,7 @@ void swat3_ai_step(struct swat3_sim *sim)
           if (swat_d > 520.0f) {
             n->ai_mode = (uint8_t)SWAT3_AI_MODE_HIDING;
             n->crouched = 1u;
+            emit_npc_class_dlg(sim, n, "HIDE", "RANDOM");
           }
         } else {
           if (decitick && n->ai_timer < 250u) n->ai_timer++;
@@ -1592,6 +1614,7 @@ void swat3_ai_step(struct swat3_sim *sim)
             n->ai_mode = (uint8_t)SWAT3_AI_MODE_HIDING;
             n->crouched = 1u;
             n->ai_timer = 0u;
+            emit_npc_class_dlg(sim, n, "HIDE", "RANDOM");
           }
         }
         continue;
@@ -1862,6 +1885,7 @@ void swat3_ai_step(struct swat3_sim *sim)
           n->ai_timer = 40u;
           n->ai_flags |= SWAT3_AI_FLAG_WARNED;
           n->state = SWAT3_NPC_ALERTED;
+          emit_npc_class_dlg(sim, n, "HOSTAGE", "RANDOM");
           swat3_sim_push_radio(sim, "Suspect: Stay back or the hostage gets it!");
           continue;
         }

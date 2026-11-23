@@ -708,6 +708,14 @@ static void on_tick(void *ctx, uint64_t tickno)
       snprintf(a->ui.radio_caption, sizeof a->ui.radio_caption, "%s",
                swat3_audio_caption(a->audio));
     }
+    if (!a->replay && a->ui.screen != SWAT3_UI_IN_GAME && !mission_menu &&
+        a->ui.screen != SWAT3_UI_LOADING_MISSION &&
+        a->ui.screen != SWAT3_UI_QUIT_REQUESTED) {
+      const char *shell_cue = "BriefingDay";
+      if (a->ui.screen == SWAT3_UI_DEBRIEF)
+        shell_cue = a->sim.score.mission_complete ? "MedalMusic" : "BriefingNight";
+      swat3_audio_shell_music(a->audio, shell_cue);
+    }
   }
 
   if (a->replay) {

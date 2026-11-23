@@ -111,12 +111,21 @@ order, waiting for completion, missing cues, bounded cycles, rewind and unchange
 canonical state. HUD captions now measure the actual font-atlas advances when
 wrapping, including explicit newlines and long unbroken words.
 
-**Full dialog parity is still open:** actor gameplay directives, switches/random
-triggers, non-dialog target effects, toolkit gameplay, profile-based identities,
-moving speaker updates and state-event routing, original script completion/order
-rules, and exact original radio timing/mix. Table coverage is not evidence that every cue's
-original gameplay condition is implemented. Music, the remaining shell/HUD
-pages and full weapon/animation parity are separate, still-open blocks.
+**Eighth-pass radio & speaker parity updates (`PAR-H5`):** `@DLG:` radio and
+shouting cues now cover RoE switches (`@DLG:PLAYER:DYNAMIC:ALL` / `STEALTH`),
+dryfire empty-reserve alerts (`@DLG:ELEMENT:NO_AMMO:*`), weapon/door/breach/utility
+state cues, and suspect/hostage class prefixes (`@DLG:SS1:SURRENDER:*`, `HIDE`,
+`HOSTAGE` mapped from character skin IDs without falling back to `ELEMENT`).
+Radio event queues deduplicate redundant routine `(noun, verb)` entries, rotate
+`RANDOM_1..3` variants across star cues, and allow priority-2 casualty/bomb
+reports (`OFFICER_DOWN`, `SUSPECT_DOWN`, `BOMB_DETONATED`, `OFFICER_INJURED`,
+`HOSTAGE_DOWN`) to preempt queued routine priority-0 chatter. Live non-radio
+actor lines track moving NPC speakers each frame via updated spatial hearing
+(`gain_l`/`gain_r`, low-pass cutoff, reverb send, and echo). Direct
+`swat3_audio_dialog()` calls retain FIFO whole-sequence behavior.
+
+**Open items:** actor gameplay directives outside dialog tables, exact original
+radio timing/mix curves, and VIM1S cold-load performance measurements remain open.
 
 Synthetic tests cover sequence order/text, delayed and mode-dependent triggers,
 one-shot latching, whole-sequence queue rejection, archive isolation, rewind

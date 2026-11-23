@@ -112,4 +112,25 @@ no table row, it can name the audio file directly. Missing or explicitly silent 
 A producer fills the existing bounded PCM ring while the main thread loads
 and renders the scene. The cue stops when the first gameplay frame is
 presented, or when deployment fails. The mission's cell and worldspawn
-music rules then apply. Shell and debrief tracks still need verified cues.
+music rules then apply, with `maps.dat` entrypoint music (`entrypoints[0].stealth_music` /
+`dynamic_music`) filling missing `worldspawn` defaults across classic maps and flat
+legacy rows resolved alongside `[Sounds]` blocks. Gunfire, C2 charges, and
+flashbangs hold a 15-second dynamic combat music escalation hysteresis while
+playing. Outside gameplay/loading (`SWAT3_UI_DEBRIEF`, `SWAT3_UI_MAIN_MENU`,
+briefing screens), `swat3_audio_shell_music` streams menu/debrief music
+(`MedalMusic` on mission complete, `BriefingNight` on failed debrief, and
+`BriefingDay` in the shell) through `SOUNDS.DAT` global rows or raw clip fallback.
+
+### Data-Driven Effect, Footstep, Weapon, and Door Resolution
+
+Gameplay audio events retain the active mission's layered sound tables
+(`global -> shared -> mission -> legacy -> mods`) plus `Global/SOUNDS.DAT`
+for exact and wildcard prefix matching (`DropPistol*`, `DropRifle*`, `Bodyfall_*`,
+`bullet_glass*`, `bullet_metal*`, `ric*`, `Picklock`, `PickLockDone`,
+`disarmed`, `cuff`, `Closetexit`, `fb_throw`, `csg_explode`). Weapons resolve
+`guns.dat` `Sound` / `DrySound` and reload `MagOut_*`, `MagIn_*`, `Load_1187`,
+`Magin_Benelli`, `Rack_*` keys. Doors query nearest door `SoundType` (`_startopening`,
+`_startclosing`, `_cantopen`) with `Structural_FrontDoorOpen_1` fallback, and
+footsteps classify standing floor polygons (`carpet`, `water`, `mud`, `gravel`,
+`creaky wood`, `brick`, `metal grate`, `metal`, `hardwood`/`rug`) via
+`swat3_sim_floor_material`.
