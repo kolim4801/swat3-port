@@ -128,6 +128,30 @@ struct swat3_ballistics_config {
   float blow_open_door;
   float shoot_open_door;
   float gas_damage;
+  /* PAR-G3 / PAR-D6 AI & difficulty parameters from config.dat */
+  float fire_delay_mult[3];
+  float suspect_fire_delay[3];
+  float suspect_react_range_short;
+  float suspect_react_range_med;
+  float can_escape_now_sec;
+  float stress_delay_ms;
+  float not_seen_delay_ms;
+  float seen_delay_ms;
+  float warn_delay_ms;
+  float state_change_delay_ms;
+  float restraint_wait_ms;
+  float wait_for_evac_ms;
+  float warning_drop_delay_ms;
+  float firing_blind_range;
+  float max_view_range;
+  float warning_strength;
+  float officer_presence_strength;
+  int8_t easy_officer_stress_mod, easy_officer_mark_mod;
+  int8_t hard_officer_stress_mod, hard_officer_mark_mod;
+  int8_t easy_suspect_agg_mod, easy_suspect_stress_mod, easy_suspect_mark_mod;
+  int8_t hard_suspect_agg_mod, hard_suspect_stress_mod, hard_suspect_mark_mod;
+  int8_t easy_civilian_agg_mod, easy_civilian_stress_mod;
+  int8_t hard_civilian_agg_mod, hard_civilian_stress_mod;
 };
 
 struct swat3_roster_catalog;

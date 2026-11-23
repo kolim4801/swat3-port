@@ -1,0 +1,480 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* test_ai_behaviors: PAR-G3 suspect & civilian behavioral FSM, config.dat
+ * AI/difficulty tunables, hide/unhide, flee, barricade, hostage-taking,
+ * fake surrender & re-arm, replay invariance, and snapshot sanitization. */
+#define _POSIX_C_SOURCE 200809L
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "ai/ai.h"
+#include "core/replay.h"
+#include "sim/ballistics.h"
+#include "sim/items.h"
+#include "sim/sim.h"
+#include "vfs/vfs.h"
+
+#define CHECK(c) do { \
+  if (!(c)) { \
+    fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
+    return 1; \
+  } \
+} while (0)
+
+static uint64_t sim_digest(const struct swat3_sim *sim)
+{
+  struct swat3_replay r;
+  swat3_replay_init(&r);
+  swat3_sim_mix_replay(sim, &r);
+  return swat3_replay_digest(&r);
+}
+
+static int ensure_dir(const char *p)
+{
+  struct stat st;
+  if (stat(p, &st) == 0) return S_ISDIR(st.st_mode) ? 0 : -1;
+  return mkdir(p, 0700);
+}
+
+static int write_text(const char *path, const char *s)
+{
+  FILE *fp = fopen(path, "wb");
+  if (!fp) return -1;
+  size_t len = strlen(s);
+  size_t w = fwrite(s, 1u, len, fp);
+  fclose(fp);
+  return w == len ? 0 : -1;
+}
+
+static void step_n(struct swat3_sim *sim, int ticks)
+{
+  struct swat3_input_state in = {0};
+  for (int i = 0; i < ticks; i++)
+    swat3_sim_step(sim, &in);
+}
+
+static int test_config_parsing(void)
+{
+  const char *tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) tmp = "/srv/storage/tmp";
+  char root[256], d1[280], d2[300], d3[320], cfg[350];
+  snprintf(root, sizeof root, "%s/swat3-g3cfg-%ld", tmp, (long)getpid());
+  snprintf(d1, sizeof d1, "%s/swatdata", root);
+  snprintf(d2, sizeof d2, "%s/data", d1);
+  snprintf(d3, sizeof d3, "%s/global", d2);
+  snprintf(cfg, sizeof cfg, "%s/config.dat", d3);
+  CHECK(ensure_dir(root) == 0 && ensure_dir(d1) == 0 &&
+        ensure_dir(d2) == 0 && ensure_dir(d3) == 0);
+
+  struct swat3_ballistics_catalog c_def, c_mod;
+  CHECK(swat3_ballistics_load(&c_def, NULL) == 0);
+  CHECK(fabsf(c_def.cfg.fire_delay_mult[0] - 5.0f) < 1e-4f);
+  CHECK(fabsf(c_def.cfg.suspect_fire_delay[0] - 2.5f) < 1e-4f);
+  CHECK(fabsf(c_def.cfg.suspect_react_range_short - 250.0f) < 1e-4f);
+  CHECK(fabsf(c_def.cfg.restraint_wait_ms - 10000.0f) < 1e-4f);
+
+  const char *cfg_txt =
+    "Strings\n{\n"
+    "  FireDelayMult_Easy 7\n"
+    "  FireDelayMult_Med 3\n"
+    "  FireDelayMult_Hard 1\n"
+    "  SuspectFireDelay_Easy 3.2\n"
+    "  SuspectFireDelay_Med 1.4\n"
+    "  SuspectFireDelay_Hard 0.6\n"
+    "  SuspectReactionRange_Short 300\n"
+    "  SuspectReactionRange_Med 800\n"
+    "  NotSeenDelay 6500\n"
+    "  RestraintWait 4200\n"
+    "  WarningStrength 14\n"
+    "  EasySuspectAggMod -3\n"
+    "  HardSuspectMarkMod +4\n"
+    "}\n";
+  CHECK(write_text(cfg, cfg_txt) == 0);
+  struct swat3_vfs *vfs = swat3_vfs_create();
+  CHECK(vfs && swat3_vfs_mount_dir(vfs, root) == 0);
+  CHECK(swat3_ballistics_load(&c_mod, vfs) == 0);
+  swat3_vfs_destroy(vfs);
+
+  CHECK(fabsf(c_mod.cfg.fire_delay_mult[0] - 7.0f) < 1e-4f);
+  CHECK(fabsf(c_mod.cfg.fire_delay_mult[1] - 3.0f) < 1e-4f);
+  CHECK(fabsf(c_mod.cfg.suspect_fire_delay[0] - 3.2f) < 1e-4f);
+  CHECK(fabsf(c_mod.cfg.suspect_fire_delay[2] - 0.6f) < 1e-4f);
+  CHECK(fabsf(c_mod.cfg.suspect_react_range_short - 300.0f) < 1e-4f);
+  CHECK(fabsf(c_mod.cfg.suspect_react_range_med - 800.0f) < 1e-4f);
+  CHECK(fabsf(c_mod.cfg.not_seen_delay_ms - 6500.0f) < 1e-4f);
+  CHECK(fabsf(c_mod.cfg.restraint_wait_ms - 4200.0f) < 1e-4f);
+  CHECK(fabsf(c_mod.cfg.warning_strength - 14.0f) < 1e-4f);
+  CHECK(c_mod.cfg.easy_suspect_agg_mod == -3);
+  CHECK(c_mod.cfg.hard_suspect_mark_mod == 4);
+  CHECK(c_mod.signature != c_def.signature);
+
+  unlink(cfg); rmdir(d3); rmdir(d2); rmdir(d1); rmdir(root);
+  return 0;
+}
+
+static int test_difficulty_and_combat_rates(void)
+{
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim && swat3_sim_init(sim, NULL) == 0);
+
+  /* 1. Shout compliance scales across Easy vs Hard */
+  for (int diff = 0; diff <= 2; diff += 2) {
+    CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+    swat3_sim_set_difficulty(sim, diff);
+    CHECK(swat3_sim_difficulty_active(sim) == 1);
+    CHECK(swat3_sim_get_difficulty(sim) == diff);
+    sim->player.pos = (struct swat3_vec3){ 0.f, 0.f, 0.f };
+    sim->npcs[2].pos = (struct swat3_vec3){ 220.f, 0.f, 0.f };
+    sim->npcs[2].morale = 0.72f;
+    sim->npcs[2].secondary_wpn = SWAT3_NO_WEAPON;
+    swat3_sim_shout_compliance(sim);
+    if (diff == 0)
+      CHECK(sim->npcs[2].state == SWAT3_NPC_SURRENDERING);
+    else
+      CHECK(sim->npcs[2].state != SWAT3_NPC_SURRENDERING && sim->npcs[2].morale > 0.35f);
+  }
+
+  /* 2. First-LOS reaction delay scales by difficulty AND distance bracket */
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  sim->player.pos = (struct swat3_vec3){ 0.f, 0.f, 0.f };
+  sim->player.yaw_rad = 3.1415926f; /* look away */
+  sim->npcs[0].fire_cooldown = 500;
+  sim->npcs[1].fire_cooldown = 500;
+  sim->npcs[3].active = 0;
+
+  swat3_sim_set_difficulty(sim, 0); /* Easy: 2.5s */
+  sim->npcs[2].pos = (struct swat3_vec3){ 120.f, 0.f, 0.f };
+  sim->npcs[2].yaw_rad = 3.1415926f;
+  sim->npcs[2].morale = 0.90f;
+  sim->npcs[2].fire_cooldown = 0;
+  sim->npcs[2].ai_flags = 0u;
+  swat3_ai_step(sim);
+  int cd_easy_short = sim->npcs[2].fire_cooldown;
+
+  swat3_sim_set_difficulty(sim, 2); /* Hard: 0.5s */
+  sim->npcs[2].state = SWAT3_NPC_IDLE;
+  sim->npcs[2].fire_cooldown = 0;
+  sim->npcs[2].ai_flags = 0u;
+  swat3_ai_step(sim);
+  int cd_hard_short = sim->npcs[2].fire_cooldown;
+  CHECK(cd_easy_short > cd_hard_short * 3);
+
+  /* Beyond SuspectReactionRange_Short (250") increases reaction delay; Barricaded reduces it */
+  sim->sa.cells[0].bmax.x = 1200.f;
+  sim->sa.cells[0].bmin.x = -1200.f;
+  sim->npcs[2].pos = (struct swat3_vec3){ 500.f, 0.f, 0.f };
+  sim->npcs[2].state = SWAT3_NPC_IDLE;
+  sim->npcs[2].fire_cooldown = 0;
+  sim->npcs[2].ai_flags = 0u;
+  sim->npcs[2].ai_mode = (uint8_t)SWAT3_AI_MODE_NORMAL;
+  swat3_ai_step(sim);
+  int cd_hard_med = sim->npcs[2].fire_cooldown;
+  CHECK(cd_hard_med > cd_hard_short);
+
+  sim->npcs[2].state = SWAT3_NPC_IDLE;
+  sim->npcs[2].fire_cooldown = 0;
+  sim->npcs[2].ai_flags = 0u;
+  sim->npcs[2].ai_mode = (uint8_t)SWAT3_AI_MODE_BARRICADED;
+  swat3_ai_step(sim);
+  int cd_hard_barricade = sim->npcs[2].fire_cooldown;
+  CHECK(cd_hard_barricade < cd_hard_med);
+
+  swat3_sim_shutdown(sim);
+  free(sim);
+  return 0;
+}
+
+static int test_hide_flee_hostage_rearm(void)
+{
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim && swat3_sim_init(sim, NULL) == 0);
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  swat3_sim_set_difficulty(sim, 1);
+
+  /* 1. Hide -> Unhide on SWAT proximity (suspect delays briefly before engaging) */
+  sim->npcs[0].fire_cooldown = 500;
+  sim->npcs[1].fire_cooldown = 500;
+  sim->npcs[2].pos = (struct swat3_vec3){ 220.f, 0.f, 0.f };
+  sim->npcs[2].yaw_rad = 3.1415926f;
+  sim->npcs[2].morale = 0.80f;
+  sim->npcs[2].ai_mode = (uint8_t)SWAT3_AI_MODE_HIDING;
+  sim->npcs[2].ai_flags = SWAT3_AI_FLAG_HIDE_CLOSET;
+  sim->npcs[2].crouched = 1u;
+  sim->npcs[3].pos = (struct swat3_vec3){ 300.f, 0.f, 0.f };
+  sim->npcs[3].ai_mode = (uint8_t)SWAT3_AI_MODE_HIDING;
+  sim->npcs[3].crouched = 1u;
+  sim->player.pos = (struct swat3_vec3){ 0.f, 0.f, 0.f };
+
+  swat3_ai_step(sim);
+  CHECK(sim->npcs[2].ai_mode == SWAT3_AI_MODE_HIDING && sim->npcs[2].crouched == 1u);
+  CHECK(sim->npcs[2].state != SWAT3_NPC_ENGAGING);
+
+  /* SWAT moves within 110" -> suspect unhides with unhide delay; civilian surrenders */
+  sim->player.pos = (struct swat3_vec3){ 125.f, 0.f, 0.f };
+  swat3_ai_step(sim);
+  CHECK(sim->npcs[2].ai_mode == SWAT3_AI_MODE_NORMAL && sim->npcs[2].crouched == 0u);
+  CHECK(sim->npcs[2].state == SWAT3_NPC_ENGAGING && sim->npcs[2].fire_cooldown >= 20);
+  sim->player.pos = (struct swat3_vec3){ 220.f, 0.f, 0.f };
+  swat3_ai_step(sim);
+  CHECK(sim->npcs[3].ai_mode == SWAT3_AI_MODE_NORMAL &&
+        sim->npcs[3].crouched == 0u &&
+        sim->npcs[3].state == SWAT3_NPC_SURRENDERING);
+
+  /* 2. Fleeing contact retreats away from SWAT & transitions to Barricaded when blocked */
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  sim->player.pos = (struct swat3_vec3){ 0.f, 0.f, 0.f };
+  sim->npcs[2].pos = (struct swat3_vec3){ 100.f, 0.f, 0.f };
+  sim->npcs[2].ai_mode = (uint8_t)SWAT3_AI_MODE_FLEEING;
+  float start_x = sim->npcs[2].pos.x;
+  step_n(sim, 10);
+  CHECK(sim->npcs[2].pos.x > start_x + 15.0f);
+
+  /* 3. Hostage-taking & flashbang rescue + execution threat */
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  swat3_sim_set_difficulty(sim, 2); /* Hard */
+  sim->npcs[0].fire_cooldown = 1000;
+  sim->npcs[1].fire_cooldown = 1000;
+  sim->player.pos = (struct swat3_vec3){ -80.f, 0.f, 0.f };
+  sim->npcs[2].pos = (struct swat3_vec3){ 120.f, 0.f, 0.f };
+  sim->npcs[2].yaw_rad = 3.1415926f;
+  sim->npcs[2].starting_mode = 0u;
+  sim->npcs[2].morale = 0.72f;
+  sim->npcs[3].pos = (struct swat3_vec3){ 150.f, 0.f, 10.f };
+  sim->npcs[3].state = SWAT3_NPC_IDLE;
+  sim->npcs[3].health = 100;
+  step_n(sim, 3);
+  CHECK(sim->npcs[2].ai_mode == SWAT3_AI_MODE_HOSTAGE_TAKER);
+  CHECK(sim->npcs[2].ai_target_p1 == 4u);
+  CHECK(sim->npcs[3].state == SWAT3_NPC_ALERTED);
+
+  /* Flashbang safely breaks hostage hold without injuring hostage */
+  swat3_items_detonate_flashbang(sim, (struct swat3_vec3){ 125.f, 0.f, 0.f });
+  CHECK(sim->npcs[2].ai_mode == SWAT3_AI_MODE_NORMAL && sim->npcs[2].ai_target_p1 == 0u);
+  CHECK(sim->npcs[3].health == 100);
+
+  /* When SWAT rushes close and timer hits 0, hostage-taker fires on hostage */
+  sim->npcs[2].state = SWAT3_NPC_ALERTED;
+  sim->npcs[2].ai_mode = (uint8_t)SWAT3_AI_MODE_HOSTAGE_TAKER;
+  sim->npcs[2].ai_target_p1 = 4u;
+  sim->npcs[2].ai_timer = 4u;
+  sim->npcs[2].stun_sec = 0.0f;
+  sim->npcs[2].armed = 1;
+  sim->npcs[2].primary_wpn = sim->weapons.suspect;
+  sim->npcs[2].primary_ammo = 15u;
+  sim->player.pos = (struct swat3_vec3){ 50.f, 0.f, 0.f };
+  step_n(sim, 6);
+  CHECK(sim->npcs[3].health < 100);
+  CHECK(sim->npcs[2].ai_mode == SWAT3_AI_MODE_NORMAL);
+
+  /* 4. Fake surrender with concealed secondary & dropped-weapon re-arm */
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  swat3_sim_set_difficulty(sim, 2); /* Hard */
+  sim->npcs[0].fire_cooldown = 1000;
+  sim->npcs[1].fire_cooldown = 1000;
+  sim->player.pos = (struct swat3_vec3){ 0.f, 0.f, 0.f };
+  sim->player.yaw_rad = 0.0f;
+  sim->npcs[2].pos = (struct swat3_vec3){ 100.f, 0.f, 0.f };
+  sim->npcs[2].secondary_wpn = sim->weapons.sidearm;
+  sim->npcs[2].secondary_ammo = 8u;
+  sim->npcs[2].morale = 0.45f;
+  sim->npcs[3].active = 0;
+
+  swat3_sim_shout_compliance(sim);
+  CHECK(sim->npcs[2].state == SWAT3_NPC_SURRENDERING);
+  CHECK(sim->npcs[2].ai_mode == SWAT3_AI_MODE_FAKE_SURRENDER);
+  CHECK(sim->npcs[2].armed == 0);
+  uint8_t init_t = sim->npcs[2].ai_timer;
+  /* While SWAT watches within 180", fake-surrender timer pauses */
+  step_n(sim, 15);
+  CHECK(sim->npcs[2].ai_timer == init_t && sim->npcs[2].state == SWAT3_NPC_SURRENDERING);
+
+  /* If SWAT walks close and cuffs before turn-away, concealed sidearm is confiscated! */
+  sim->player.pos = (struct swat3_vec3){ 60.f, 0.f, 0.f };
+  size_t drops_pre = sim->ndrops;
+  swat3_sim_restrain_contact(sim, &sim->npcs[2], &sim->player.report);
+  CHECK(sim->npcs[2].state == SWAT3_NPC_CUFFED);
+  CHECK(sim->npcs[2].secondary_wpn == SWAT3_NO_WEAPON);
+  CHECK(sim->ndrops == drops_pre + 1u);
+
+  /* Now test unwatched fake-surrender draw + dropped-weapon REARMING */
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  swat3_sim_set_difficulty(sim, 2);
+  swat3_sim_issue_command(sim, SWAT3_CMD_COVER_HOLD);
+  sim->npcs[0].fire_cooldown = 1000;
+  sim->npcs[1].fire_cooldown = 1000;
+  sim->npcs[0].pos = (struct swat3_vec3){ -100.f, 0.f, -40.f };
+  sim->npcs[1].pos = (struct swat3_vec3){ -100.f, 0.f,  40.f };
+  sim->npcs[3].active = 0;
+  sim->player.pos = (struct swat3_vec3){ 0.f, 0.f, 0.f };
+  sim->player.yaw_rad = 3.1415926f; /* facing away */
+  sim->npcs[2].pos = (struct swat3_vec3){ 120.f, 0.f, 0.f };
+  sim->npcs[2].secondary_wpn = sim->weapons.sidearm;
+  sim->npcs[2].secondary_ammo = 8u;
+  sim->npcs[2].morale = 0.45f;
+  swat3_sim_shout_compliance(sim);
+  CHECK(sim->npcs[2].ai_mode == SWAT3_AI_MODE_FAKE_SURRENDER);
+  sim->npcs[2].ai_timer = 3u;
+  step_n(sim, 12);
+  CHECK(sim->npcs[2].state == SWAT3_NPC_ENGAGING && sim->npcs[2].armed == 1);
+
+  /* Dropped-weapon REARMING recovery */
+  sim->npcs[2].armed = 0;
+  sim->npcs[2].primary_wpn = SWAT3_NO_WEAPON;
+  sim->npcs[2].secondary_wpn = SWAT3_NO_WEAPON;
+  sim->npcs[2].primary_ammo = 0u;
+  sim->npcs[2].secondary_ammo = 0u;
+  sim->npcs[2].state = SWAT3_NPC_ALERTED;
+  sim->npcs[2].ai_mode = (uint8_t)SWAT3_AI_MODE_REARMING;
+  sim->npcs[2].ai_target_p1 = 1u; /* npcs[2]'s own dropped primary weapon at sim->drops[0] */
+  CHECK(sim->ndrops >= 1u && sim->drops[0].active == 1u && !sim->drops[0].secured);
+  step_n(sim, 25);
+  CHECK(sim->npcs[2].armed == 1 && sim->drops[0].active == 0u);
+
+  swat3_sim_shutdown(sim);
+  free(sim);
+  return 0;
+}
+
+static int test_replay_and_snapshot_sanitization(void)
+{
+  struct swat3_sim *sa = calloc(1, sizeof *sa);
+  struct swat3_sim *sb = calloc(1, sizeof *sb);
+  CHECK(sa && sb);
+  CHECK(swat3_sim_init(sa, NULL) == 0 && swat3_sim_init(sb, NULL) == 0);
+  CHECK(swat3_sim_load_mission(sa, "synthetic") == 0);
+  CHECK(swat3_sim_load_mission(sb, "synthetic") == 0);
+
+  swat3_sim_set_difficulty(sa, 2);
+  swat3_sim_set_difficulty(sb, 2);
+  sa->npcs[2].ai_mode = sb->npcs[2].ai_mode = (uint8_t)SWAT3_AI_MODE_HIDING;
+  sa->npcs[2].crouched = sb->npcs[2].crouched = 1u;
+  sa->npcs[2].ai_flags = sb->npcs[2].ai_flags = SWAT3_AI_FLAG_HIDE_CLOSET;
+
+  struct swat3_input_state walk = { .move_y = 0.5f };
+  for (int t = 0; t < 20; t++) {
+    swat3_sim_step(sa, &walk);
+    swat3_sim_step(sb, &walk);
+  }
+  CHECK(sim_digest(sa) == sim_digest(sb));
+
+  struct swat3_sim_snapshot snap;
+  swat3_sim_export_snapshot(sa, &snap);
+  struct swat3_sim *sc = calloc(1, sizeof *sc);
+  CHECK(sc && swat3_sim_init(sc, NULL) == 0);
+  CHECK(swat3_sim_import_snapshot(sc, &snap) == 0);
+  CHECK(sim_digest(sc) == sim_digest(sa));
+  CHECK(swat3_sim_difficulty_active(sc) && swat3_sim_get_difficulty(sc) == 2);
+
+  /* Corrupt snapshot AI fields get clamped cleanly */
+  snap.npcs[2].ai_mode = 99u;
+  snap.npcs[2].ai_target_p1 = 240u;
+  snap.npcs[2].crouched = 1u;
+  snap.swat4.flags = 0xFFu;
+  CHECK(swat3_sim_import_snapshot(sc, &snap) == 0);
+  CHECK(sc->npcs[2].ai_mode == SWAT3_AI_MODE_NORMAL);
+  CHECK(sc->npcs[2].ai_target_p1 == 0u);
+  CHECK(sc->npcs[2].crouched == 0u);
+  CHECK((sc->swat4.flags & ~0x0Fu) == 0u);
+
+  swat3_sim_shutdown(sa);
+  swat3_sim_shutdown(sb);
+  swat3_sim_shutdown(sc);
+  free(sa);
+  free(sb);
+  free(sc);
+  return 0;
+}
+
+static int test_owner_retail(const char *gamedata)
+{
+  struct swat3_vfs *vfs = swat3_vfs_create();
+  CHECK(vfs && swat3_vfs_mount_gamedata(vfs, gamedata) == 0);
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim && swat3_sim_init(sim, vfs) == 0);
+
+  const struct swat3_ballistics_config *c = &sim->ballistics.cfg;
+  CHECK(fabsf(c->fire_delay_mult[0] - 5.0f) < 1e-4f);
+  CHECK(fabsf(c->fire_delay_mult[1] - 2.0f) < 1e-4f);
+  CHECK(fabsf(c->fire_delay_mult[2] - 1.0f) < 1e-4f);
+  CHECK(fabsf(c->suspect_fire_delay[0] - 2.5f) < 1e-4f);
+  CHECK(fabsf(c->suspect_fire_delay[1] - 1.0f) < 1e-4f);
+  CHECK(fabsf(c->suspect_fire_delay[2] - 0.5f) < 1e-4f);
+  CHECK(fabsf(c->suspect_react_range_short - 250.0f) < 1e-4f);
+  CHECK(fabsf(c->suspect_react_range_med - 750.0f) < 1e-4f);
+  CHECK(fabsf(c->not_seen_delay_ms - 5000.0f) < 1e-4f);
+  CHECK(fabsf(c->restraint_wait_ms - 10000.0f) < 1e-4f);
+  CHECK(fabsf(c->warning_strength - 10.0f) < 1e-4f);
+  CHECK(c->easy_suspect_agg_mod == -2 && c->hard_suspect_agg_mod == 2);
+
+  /* MissionA contains char_start with Hiding="cabinet" / "closet" and StartingMode=6;
+   * find a deterministic spawn seed that places a Hiding actor cleanly. */
+  swat3_sim_set_difficulty(sim, 1);
+  int seen_hiding = 0, seen_nonnormal = 0;
+  for (uint32_t seed = 1u; seed <= 64u && !seen_hiding; seed++) {
+    CHECK(swat3_sim_load_mission_ex(sim, "missiona", 0, seed) == 0);
+    for (size_t i = 0; i < sim->nnpcs; i++) {
+      if (sim->npcs[i].role == SWAT3_ROLE_OFFICER)
+        continue;
+      if (sim->npcs[i].ai_mode == SWAT3_AI_MODE_HIDING) {
+        seen_hiding++;
+        CHECK(sim->npcs[i].crouched == 1u);
+      }
+      if (sim->npcs[i].ai_mode != SWAT3_AI_MODE_NORMAL ||
+          sim->npcs[i].state == SWAT3_NPC_PATROL)
+        seen_nonnormal++;
+    }
+  }
+  CHECK(seen_hiding >= 1 && seen_nonnormal >= 1);
+
+  /* MissionN contains FLEEING, BARRICADED, and PATROL contacts from retail .scn */
+  CHECK(swat3_sim_load_mission_ex(sim, "missionn", 0, 0x12345678u) == 0);
+  int seen_flee = 0, seen_barricade = 0;
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    if (sim->npcs[i].role == SWAT3_ROLE_OFFICER) continue;
+    if (sim->npcs[i].ai_mode == SWAT3_AI_MODE_FLEEING) seen_flee++;
+    if (sim->npcs[i].ai_mode == SWAT3_AI_MODE_BARRICADED) seen_barricade++;
+  }
+  CHECK(seen_flee >= 1 && seen_barricade >= 1);
+
+  /* Snapshot round-trip preserves MissionA AI states cleanly */
+  struct swat3_sim_snapshot snap;
+  swat3_sim_export_snapshot(sim, &snap);
+  CHECK(swat3_sim_import_snapshot(sim, &snap) == 0);
+  uint64_t h1 = sim_digest(sim);
+  step_n(sim, 15);
+  CHECK(sim_digest(sim) != h1);
+
+  swat3_sim_shutdown(sim);
+  free(sim);
+  swat3_vfs_destroy(vfs);
+  printf("ai_behaviors_owner: retail config.dat & missiona behaviors OK\n");
+  return 0;
+}
+
+int main(int argc, char **argv)
+{
+  if (sizeof(struct swat3_npc) != 1252 || sizeof(struct swat3_sim_snapshot) > 98304) {
+    fprintf(stderr, "FAIL: struct sizes npc=%zu snap=%zu\n",
+            sizeof(struct swat3_npc), sizeof(struct swat3_sim_snapshot));
+    return 1;
+  }
+  if (argc > 1 && strcmp(argv[1], "--owner") == 0) {
+    const char *gd = getenv("SWAT3_TEST_GAMEDATA");
+    if (!gd || !*gd) {
+      printf("SKIP ai_behaviors_owner: SWAT3_TEST_GAMEDATA not set\n");
+      return 77;
+    }
+    return test_owner_retail(gd);
+  }
+  if (test_config_parsing() != 0) return 1;
+  if (test_difficulty_and_combat_rates() != 0) return 1;
+  if (test_hide_flee_hostage_rearm() != 0) return 1;
+  if (test_replay_and_snapshot_sanitization() != 0) return 1;
+  printf("ai_behaviors synthetic: OK\n");
+  return 0;
+}

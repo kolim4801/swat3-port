@@ -27,6 +27,8 @@ _Static_assert(sizeof(struct swat3_command_state) == 24,
                "swat3_command_state must remain exactly 24 bytes");
 _Static_assert(sizeof(struct swat3_command_snap) == 8,
                "swat3_command_snap must remain 8 bytes");
+_Static_assert(sizeof(struct swat3_npc) == 1252,
+               "swat3_npc must stay 1252 bytes to fit 96 KiB snapshot");
 _Static_assert(SWAT3_ORDER_COUNT <= 32,
                "tactical orders must fit in 5 bits");
 _Static_assert(SWAT3_SUB_RESP_COUNT <= 8,
@@ -3211,15 +3213,32 @@ static void finalize_npc_spawn(struct swat3_sim *sim, struct swat3_npc *n,
                                const char *explicit_display,
                                enum swat3_npc_role role,
                                int health, int friendly, int gas_immune,
-                               int start_mode, unsigned spawn_flags,
+                               int start_mode, int resolved_mode,
+                               unsigned spawn_flags, const char *hiding,
                                const char *w1_raw, int pct1,
                                const char *w2_raw, int pct2)
 {
+  int eff_mode = (resolved_mode >= 0 && resolved_mode <= 5) ? resolved_mode : 0;
   n->active = 1;
   n->role = role;
-  n->state = (start_mode == 2) ? SWAT3_NPC_PATROL : SWAT3_NPC_IDLE;
+  n->state = (eff_mode == 2) ? SWAT3_NPC_PATROL : SWAT3_NPC_IDLE;
   n->starting_mode = (start_mode >= 0 && start_mode <= 6) ? (uint8_t)start_mode : 0u;
   n->spawn_flags = (uint8_t)(spawn_flags & 0xffu);
+  n->ai_target_p1 = 0u;
+  n->ai_timer = 0u;
+  n->ai_flags = 0u;
+  if (hiding && *hiding) {
+    n->ai_mode = (uint8_t)SWAT3_AI_MODE_HIDING;
+    n->crouched = 1u;
+    if (sm_icontains(hiding, "closet"))
+      n->ai_flags |= SWAT3_AI_FLAG_HIDE_CLOSET;
+  } else if (eff_mode == 1 || eff_mode == 5) {
+    n->ai_mode = (uint8_t)SWAT3_AI_MODE_BARRICADED;
+  } else if (eff_mode == 4) {
+    n->ai_mode = (uint8_t)SWAT3_AI_MODE_FLEEING;
+  } else {
+    n->ai_mode = (uint8_t)SWAT3_AI_MODE_NORMAL;
+  }
   snprintf(n->char_id, sizeof n->char_id, "%s", char_id ? char_id : "");
 
   const char *fb_name = (role == SWAT3_ROLE_HOSTAGE) ? "Hostage"
@@ -3261,9 +3280,11 @@ static void finalize_npc_spawn(struct swat3_sim *sim, struct swat3_npc *n,
   }
   n->gas_immune = gas_immune ? 1u : 0u;
 
+  const int diff_on = swat3_sim_difficulty_active(sim);
+  const int diff = swat3_sim_get_difficulty(sim);
   if (swat3_role_is_noncombatant(role)) {
     n->friendly = 1u;
-    n->morale = 0.15f;
+    n->morale = (diff_on && diff >= 2) ? 0.28f : (diff_on && diff == 0) ? 0.10f : 0.15f;
     n->primary_wpn = SWAT3_NO_WEAPON;
     n->secondary_wpn = SWAT3_NO_WEAPON;
     n->primary_ammo = 0;
@@ -3289,13 +3310,22 @@ static void finalize_npc_spawn(struct swat3_sim *sim, struct swat3_npc *n,
     } else {
       n->friendly = friendly ? 1u : 0u;
       n->morale = 0.62f;
-      if (cd && (cd->aggression > 0 || cd->stress > 0)) {
-        float ag = (float)(cd->aggression > 10 ? 10 : cd->aggression);
-        float st = (float)(cd->stress > 10 ? 10 : cd->stress);
-        float m = 0.40f + 0.04f * ag - 0.015f * st;
+      if (cd && (cd->aggression > 0 || cd->stress > 0 || diff_on)) {
+        int agg_mod = !diff_on ? 0 : (diff == 0) ? sim->ballistics.cfg.easy_suspect_agg_mod
+                    : (diff >= 2) ? sim->ballistics.cfg.hard_suspect_agg_mod : 0;
+        int str_mod = !diff_on ? 0 : (diff == 0) ? sim->ballistics.cfg.easy_suspect_stress_mod
+                    : (diff >= 2) ? sim->ballistics.cfg.hard_suspect_stress_mod : 0;
+        int ag_i = (int)cd->aggression + agg_mod;
+        int st_i = (int)cd->stress + str_mod;
+        if (ag_i < 0) ag_i = 0; else if (ag_i > 10) ag_i = 10;
+        if (st_i < 0) st_i = 0; else if (st_i > 10) st_i = 10;
+        float m = 0.40f + 0.04f * (float)ag_i - 0.015f * (float)st_i;
+        if (eff_mode == 3) m += 0.08f;
         if (m < 0.25f) m = 0.25f;
-        else if (m > 0.90f) m = 0.90f;
+        else if (m > 0.95f) m = 0.95f;
         n->morale = m;
+      } else if (eff_mode == 3) {
+        n->morale = 0.70f;
       }
     }
   }
@@ -3395,6 +3425,17 @@ static void spawn_standard_chars(struct swat3_sim *sim, uint32_t *rng)
     int st_mode = (sm_s && *sm_s) ? atoi(sm_s) : 0;
     const char *sf_s = swat3_scn_ent_get(ent, "spawnflags");
     unsigned sf = sf_s ? (unsigned)strtoul(sf_s, NULL, 10) : 0u;
+    int resolved_mode = st_mode;
+    if (st_mode == 6) {
+      int allowed[6], nallow = 0;
+      for (int m = 0; m < 6; m++) {
+        if ((sf & (1u << (1 + m))) == 0u)
+          allowed[nallow++] = m;
+      }
+      uint32_t mode_rng = *rng ^ (chosen_e + 1u);
+      resolved_mode = (nallow > 0) ? allowed[next_spawn_rng(&mode_rng) % (uint32_t)nallow] : 0;
+    }
+    const char *hide_s = swat3_scn_ent_get(ent, "Hiding");
     const char *w1 = swat3_scn_ent_get(ent, "Weapon");
     const char *ap1 = swat3_scn_ent_get(ent, "AmmoPercent");
     const char *w2 = swat3_scn_ent_get(ent, "Weapon2");
@@ -3410,7 +3451,7 @@ static void spawn_standard_chars(struct swat3_sim *sim, uint32_t *rng)
     n->pos.y = find_floor_y(sim, org.x, org.y - 24.f, org.z);
     n->yaw_rad = ((ang && *ang) ? (float)atof(ang) : 270.0f) * (3.14159265f / 180.0f);
     finalize_npc_spawn(sim, n, char_id, sk_key, NULL, role, hp, fr, gas_im,
-                       st_mode, sf, w1, pct1, w2, pct2);
+                       st_mode, resolved_mode, sf, hide_s, w1, pct1, w2, pct2);
   }
 
   free(cs_ent);
@@ -3562,7 +3603,7 @@ static void spawn_sse_scenario(struct swat3_sim *sim,
       n->pos = cands[pick];
       n->yaw_rad = cand_yaws[pick];
       finalize_npc_spawn(sim, n, f[1], f[0], disp, role, hp, fr, gas_im,
-                         0, 0u, f[4], pct1, f[6], pct2);
+                         0, 0, 0u, NULL, f[4], pct1, f[6], pct2);
     }
   }
 
@@ -4057,7 +4098,7 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
   sim->cmd_state.ai_lead_door_idx = -1;
   sim->deployment_roe = sim->roe_mode;
   {
-    uint8_t diff = sim->swat4.flags & 3u;
+    uint8_t diff = sim->swat4.flags & 0x0Bu;
     memset(&sim->swat4, 0, sizeof sim->swat4);
     sim->swat4.flags = (uint8_t)(SWAT4_SIM_ACTIVE | diff);
     sim->sniper_sighted_idx = -1;
@@ -4611,7 +4652,7 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
   sim->cmd_state.ai_lead_door_idx = -1;
   sim->deployment_roe = sim->roe_mode;
   {
-    uint8_t diff = sim->swat4.flags & 3u;
+    uint8_t diff = sim->swat4.flags & 0x0Bu;
     memset(&sim->swat4, 0, sizeof sim->swat4);
     sim->swat4.flags = diff;
     sim->sniper_sighted_idx = -1;
@@ -5463,6 +5504,14 @@ void swat3_sim_restrain_contact(struct swat3_sim *sim, struct swat3_npc *contact
   if (contact->state != SWAT3_NPC_SURRENDERING)
     return;
   contact->state = SWAT3_NPC_CUFFED;
+  contact->ai_mode = (uint8_t)SWAT3_AI_MODE_NORMAL;
+  contact->ai_target_p1 = 0u;
+  contact->ai_timer = 0u;
+  contact->crouched = 0u;
+  if (contact->role == SWAT3_ROLE_SUSPECT &&
+      (contact->primary_wpn != SWAT3_NO_WEAPON || contact->secondary_wpn != SWAT3_NO_WEAPON ||
+       contact->armed))
+    swat3_sim_drop_npc_weapons(sim, contact);
   contact->reported_toc = 1;
   sim->score.toc_reports++;
   report->custody++;
@@ -5845,6 +5894,30 @@ void swat3_sim_subordinate_respond(struct swat3_sim *sim, enum swat3_sub_respons
   default:
     break;
   }
+}
+
+void swat3_sim_set_difficulty(struct swat3_sim *sim, int difficulty)
+{
+  if (!sim)
+    return;
+  if (difficulty < 0) difficulty = 0;
+  else if (difficulty > 3) difficulty = 3;
+  sim->swat4.flags = (uint8_t)((sim->swat4.flags & ~0x0Bu) | SWAT3_SIM_DIFF_SET |
+                               (uint8_t)difficulty);
+}
+
+int swat3_sim_get_difficulty(const struct swat3_sim *sim)
+{
+  if (!sim)
+    return 1;
+  if (sim->swat4.flags & (SWAT3_SIM_DIFF_SET | SWAT4_SIM_ACTIVE))
+    return (int)(sim->swat4.flags & 3u);
+  return 1;
+}
+
+int swat3_sim_difficulty_active(const struct swat3_sim *sim)
+{
+  return sim && (sim->swat4.flags & SWAT3_SIM_DIFF_SET) != 0u;
 }
 
 static int report_toc_cmd(struct swat3_sim *sim, const char *sent_cmd)
@@ -6913,6 +6986,14 @@ void swat3_sim_mix_replay(const struct swat3_sim *sim, struct swat3_replay *r)
     swat3_replay_mix_i32(r, 0x72, (int32_t)sim->npcs[i].secondary_wpn);
     swat3_replay_mix_u32(r, 0x73, (uint32_t)sim->npcs[i].primary_ammo);
     swat3_replay_mix_u32(r, 0x74, (uint32_t)sim->npcs[i].secondary_ammo);
+    if (sim->npcs[i].ai_mode || (sim->npcs[i].ai_flags & 0x0Fu) ||
+        sim->npcs[i].ai_target_p1 || sim->npcs[i].ai_timer) {
+      uint32_t packed_ai = ((uint32_t)sim->npcs[i].ai_mode << 24) |
+                           ((uint32_t)(sim->npcs[i].ai_flags & 0x0Fu) << 16) |
+                           ((uint32_t)sim->npcs[i].ai_target_p1 << 8) |
+                           (uint32_t)sim->npcs[i].ai_timer;
+      swat3_replay_mix_u32(r, 0x9f, packed_ai);
+    }
   }
   for (size_t d = 0; d < sim->ndoors; d++) {
     swat3_replay_mix_f32(r, 0x2a, sim->doors[d].open_deg);
@@ -7788,12 +7869,28 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
     n->human_controlled = n->human_controlled ? 1 : 0;
     const int player_officer = n->active && n->role == SWAT3_ROLE_OFFICER && n->human_controlled;
     n->flashlight_on = player_officer && n->flashlight_on;
-    n->crouched = player_officer && n->crouched;
+    n->crouched = (player_officer ||
+                   (n->role != SWAT3_ROLE_OFFICER &&
+                    (n->ai_mode == SWAT3_AI_MODE_HIDING ||
+                     n->ai_mode == SWAT3_AI_MODE_BARRICADED))) && n->crouched;
     n->lean = player_officer && isfinite(n->lean)
               ? fmaxf(-1.f, fminf(1.f, n->lean)) : 0.f;
     n->friendly = n->friendly ? 1u : 0u;
     n->gas_immune = n->gas_immune ? 1u : 0u;
     if (n->starting_mode > 6u) n->starting_mode = 0u;
+    if (n->role == SWAT3_ROLE_OFFICER || n->ai_mode >= SWAT3_AI_MODE_COUNT) {
+      n->ai_mode = (uint8_t)SWAT3_AI_MODE_NORMAL;
+      n->ai_target_p1 = 0u;
+      n->ai_timer = 0u;
+    } else if (n->ai_mode == SWAT3_AI_MODE_HOSTAGE_TAKER &&
+               (n->ai_target_p1 == 0u || (size_t)(n->ai_target_p1 - 1u) >= sim->nnpcs)) {
+      n->ai_mode = (uint8_t)SWAT3_AI_MODE_NORMAL;
+      n->ai_target_p1 = 0u;
+    } else if (n->ai_mode == SWAT3_AI_MODE_REARMING &&
+               (n->ai_target_p1 == 0u || n->ai_target_p1 > SWAT3_MAX_DROPS)) {
+      n->ai_mode = (uint8_t)SWAT3_AI_MODE_NORMAL;
+      n->ai_target_p1 = 0u;
+    }
     if ((unsigned)n->state > SWAT3_NPC_INCAPACITATED)
       n->state = SWAT3_NPC_IDLE;
     if (n->health < 0) n->health = 0;
@@ -7925,7 +8022,7 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
   sim->score.mission_complete = sim->score.mission_complete ? 1 : 0;
   sim->score.mission_failed = sim->score.mission_failed ? 1 : 0;
   sim->swat4 = snap->swat4;
-  sim->swat4.flags &= 0x07u;
+  sim->swat4.flags &= 0x0Fu;
   if (sim->swat4.team_cmd[0] > SWAT3_CMD_COUNT) sim->swat4.team_cmd[0] = 0u;
   if (sim->swat4.team_cmd[1] > SWAT3_CMD_COUNT) sim->swat4.team_cmd[1] = 0u;
   for (int c = 0; c < 3; c++) {

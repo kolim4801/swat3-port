@@ -82,6 +82,26 @@ enum swat3_npc_state {
   SWAT3_NPC_INCAPACITATED
 };
 
+enum swat3_npc_ai_mode {
+  SWAT3_AI_MODE_NORMAL = 0,
+  SWAT3_AI_MODE_HIDING,
+  SWAT3_AI_MODE_FLEEING,
+  SWAT3_AI_MODE_BARRICADED,
+  SWAT3_AI_MODE_HOSTAGE_TAKER,
+  SWAT3_AI_MODE_FAKE_SURRENDER,
+  SWAT3_AI_MODE_REARMING,
+  SWAT3_AI_MODE_COUNT
+};
+
+#define SWAT3_AI_FLAG_HAD_LOS       0x01u
+#define SWAT3_AI_FLAG_HIDE_CLOSET   0x02u
+#define SWAT3_AI_FLAG_WARNED        0x04u
+#define SWAT3_AI_FLAG_FAKE_USED     0x08u
+#define SWAT3_AI_FLAG_HIT_DIR_SHIFT 4u
+#define SWAT3_AI_FLAG_HIT_DIR_MASK  0x30u
+#define SWAT3_AI_FLAG_ANIM_EV_SHIFT 6u
+#define SWAT3_AI_FLAG_ANIM_EV_MASK  0xC0u
+
 enum swat3_character_anim {
   SWAT3_CHAR_IDLE, SWAT3_CHAR_WALK, SWAT3_CHAR_AIM_HIGH, SWAT3_CHAR_AIM_LOW,
   SWAT3_CHAR_CUFF, SWAT3_CHAR_COMPLY, SWAT3_CHAR_SECURED, SWAT3_CHAR_DIE,
@@ -231,7 +251,8 @@ enum swat4_elem_team {
   SWAT4_TEAM_BLUE = 2
 };
 
-#define SWAT4_SIM_ACTIVE 0x04u
+#define SWAT4_SIM_ACTIVE    0x04u
+#define SWAT3_SIM_DIFF_SET  0x08u
 
 /* 20-byte POD lockstep extension for SWAT 4 / Stetchkov teams, Zulu Go-Code,
  * Sierra sniper overwatch, RoE force violations, and difficulty gate. */
@@ -286,6 +307,7 @@ struct swat3_npc {
   int fire_cooldown;
   int human_controlled;
   struct swat3_officer_report report;
+  uint8_t ai_flags; /* packed in existing alignment padding (off=99) */
   /* Each co-op officer owns its kit; lead inventory is never used for HUD. */
   struct swat3_kit kit;
   struct swat3_injury_state inj;
@@ -296,7 +318,10 @@ struct swat3_npc {
   uint8_t spawn_flags;
   uint8_t flashlight_on;
   uint8_t crouched;
+  uint8_t ai_mode;      /* packed in existing alignment padding (off=1203) */
   int16_t skin_idx;
+  uint8_t ai_target_p1; /* packed in existing alignment padding (off=1206) */
+  uint8_t ai_timer;     /* packed in existing alignment padding (off=1207), 0.1s units */
   swat3_weapon_id primary_wpn;
   swat3_weapon_id secondary_wpn;
   uint16_t primary_ammo;
@@ -690,6 +715,9 @@ int swat3_sim_exec_menu_row(struct swat3_sim *sim,
                             uint8_t selected_team);
 void swat3_sim_set_subordinate_mode(struct swat3_sim *sim, int enabled);
 void swat3_sim_subordinate_respond(struct swat3_sim *sim, enum swat3_sub_response resp);
+void swat3_sim_set_difficulty(struct swat3_sim *sim, int difficulty);
+int swat3_sim_get_difficulty(const struct swat3_sim *sim);
+int swat3_sim_difficulty_active(const struct swat3_sim *sim);
 int swat3_sim_mount_swat4(struct swat3_sim *sim, const char *swat4_root);
 void swat4_sim_issue_team_command(struct swat3_sim *sim,
                                   enum swat4_elem_team team,

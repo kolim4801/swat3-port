@@ -207,6 +207,7 @@ static void apply_pending_options(struct app *a)
     return;
   }
   a->st = *draft;
+  swat3_sim_set_difficulty(&a->sim, a->st.difficulty);
   swat3_audio_set_volumes(a->audio, a->st.sound_volume, a->st.music_volume, a->st.dialog_volume);
   swat3_ui_finish_options(&a->ui, NULL);
 }
@@ -241,6 +242,8 @@ static void apply_pending_mods(struct app *a)
     a->vfs = NULL;
     ok = (mount_base_game(a, a->gamedata_dir, a->pack_paths, a->pack_count) == 0 &&
           swat3_sim_init(&a->sim, a->vfs) == 0);
+    if (ok)
+      swat3_sim_set_difficulty(&a->sim, a->st.difficulty);
     if (ok && a->swat4_dir && a->swat4_dir[0])
       (void)swat3_sim_mount_swat4(&a->sim, a->swat4_dir);
     if (ok && a->career_prelude && a->career_prelude[0])
@@ -265,6 +268,7 @@ static void apply_pending_mods(struct app *a)
 
   if (a->swat4_dir && a->swat4_dir[0])
     (void)swat3_sim_mount_swat4(&a->sim, a->swat4_dir);
+  swat3_sim_set_difficulty(&a->sim, a->st.difficulty);
   if (a->career_prelude && a->career_prelude[0])
     (void)swat3_sim_prepend_campaign(&a->sim, a->career_prelude);
   swat3_tex_cache_init(&a->tc, a->vfs);
@@ -1228,6 +1232,7 @@ int main(int argc, char **argv)
       }
     }
     if (game_ok) {
+      swat3_sim_set_difficulty(&a.sim, a.st.difficulty);
       if (career_prelude) {
         if (swat3_sim_prepend_campaign(&a.sim, career_prelude) != 0) {
           fprintf(stderr, "swat3port: --career-prelude requires unlisted missions, an explicit campaign, and a valid title\n");

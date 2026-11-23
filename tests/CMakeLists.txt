@@ -365,3 +365,13 @@ set_tests_properties(command_tree PROPERTIES
 add_test(NAME command_tree_owner COMMAND test_command_tree --owner)
 set_tests_properties(command_tree_owner PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
   ENVIRONMENT "SDL_AUDIODRIVER=dummy;SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp;HOME=${CMAKE_BINARY_DIR}/test-tmp")
+
+add_executable(test_ai_behaviors test_ai_behaviors.c)
+target_include_directories(test_ai_behaviors PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_ai_behaviors PRIVATE swat3_sim swat3_ai swat3_sa swat3_vfs swat3_fmt swat3_core m)
+add_test(NAME ai_behaviors COMMAND test_ai_behaviors)
+set_tests_properties(ai_behaviors PROPERTIES
+  ENVIRONMENT "TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")
+add_test(NAME ai_behaviors_owner COMMAND test_ai_behaviors --owner)
+set_tests_properties(ai_behaviors_owner PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+  ENVIRONMENT "SWAT3_TEST_GAMEDATA=${SWAT3_TEST_GAMEDATA};TMPDIR=${CMAKE_BINARY_DIR}/test-tmp")

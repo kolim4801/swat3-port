@@ -559,6 +559,16 @@ void swat3_items_detonate_flashbang(struct swat3_sim *sim, struct swat3_vec3 pos
       n->stun_sec = fmaxf(n->stun_sec, 4.5f);
       n->morale -= 0.45f;
       if (n->morale < 0.f) n->morale = 0.f;
+      n->ai_flags = (uint8_t)((n->ai_flags & ~SWAT3_AI_FLAG_ANIM_EV_MASK) |
+                              (2u << SWAT3_AI_FLAG_ANIM_EV_SHIFT));
+      if (n->ai_mode == SWAT3_AI_MODE_HOSTAGE_TAKER ||
+          n->ai_mode == SWAT3_AI_MODE_HIDING ||
+          n->ai_mode == SWAT3_AI_MODE_FAKE_SURRENDER) {
+        n->ai_mode = (uint8_t)SWAT3_AI_MODE_NORMAL;
+        n->ai_target_p1 = 0u;
+        n->ai_timer = 0u;
+        n->crouched = 0u;
+      }
       if (n->morale < 0.35f) {
         n->state = SWAT3_NPC_SURRENDERING;
         swat3_sim_drop_npc_weapons(sim, n);
@@ -659,6 +669,16 @@ void swat3_items_detonate_stinger(struct swat3_sim *sim, struct swat3_vec3 pos)
       n->stun_sec = fmaxf(n->stun_sec, 6.0f);
       n->morale -= 0.45f;
       if (n->morale < 0.f) n->morale = 0.f;
+      n->ai_flags = (uint8_t)((n->ai_flags & ~SWAT3_AI_FLAG_ANIM_EV_MASK) |
+                              (2u << SWAT3_AI_FLAG_ANIM_EV_SHIFT));
+      if (n->ai_mode == SWAT3_AI_MODE_HOSTAGE_TAKER ||
+          n->ai_mode == SWAT3_AI_MODE_HIDING ||
+          n->ai_mode == SWAT3_AI_MODE_FAKE_SURRENDER) {
+        n->ai_mode = (uint8_t)SWAT3_AI_MODE_NORMAL;
+        n->ai_target_p1 = 0u;
+        n->ai_timer = 0u;
+        n->crouched = 0u;
+      }
       if (n->morale < 0.40f) {
         n->state = SWAT3_NPC_SURRENDERING;
         swat3_sim_drop_npc_weapons(sim, n);
@@ -1551,6 +1571,16 @@ void swat3_items_step_world(struct swat3_sim *sim)
         n->stun_sec = fmaxf(n->stun_sec, (gc->pad0[0] == 1u) ? 2.5f : 1.5f);
         n->morale -= (gc->pad0[0] == 1u) ? 0.06f : 0.025f;
         if (n->morale < 0.f) n->morale = 0.f;
+        n->ai_flags = (uint8_t)((n->ai_flags & ~SWAT3_AI_FLAG_ANIM_EV_MASK) |
+                                (3u << SWAT3_AI_FLAG_ANIM_EV_SHIFT));
+        if (n->ai_mode == SWAT3_AI_MODE_HOSTAGE_TAKER ||
+            n->ai_mode == SWAT3_AI_MODE_HIDING ||
+            n->ai_mode == SWAT3_AI_MODE_FAKE_SURRENDER) {
+          n->ai_mode = (uint8_t)SWAT3_AI_MODE_NORMAL;
+          n->ai_target_p1 = 0u;
+          n->ai_timer = 0u;
+          n->crouched = 0u;
+        }
         if (n->morale < 0.35f && n->state != SWAT3_NPC_SURRENDERING) {
           n->state = SWAT3_NPC_SURRENDERING;
           swat3_sim_drop_npc_weapons(sim, n);

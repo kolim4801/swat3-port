@@ -297,6 +297,14 @@ static int load_one_armor(struct swat3_ballistics_catalog *cat, struct swat3_vfs
   return rc;
 }
 
+static int8_t clamp_cfg_i8(float v, int lo, int hi)
+{
+  int r = (int)lroundf(v);
+  if (r < lo) r = lo;
+  else if (r > hi) r = hi;
+  return (int8_t)r;
+}
+
 static void load_config_file(struct swat3_ballistics_catalog *cat, struct swat3_vfs *vfs)
 {
   uint8_t *buf = NULL;
@@ -323,6 +331,41 @@ static void load_config_file(struct swat3_ballistics_catalog *cat, struct swat3_
       else if (b_ieq(k, "BlowOpenDoor")) cat->cfg.blow_open_door = v;
       else if (b_ieq(k, "ShootOpenDoor")) cat->cfg.shoot_open_door = v;
       else if (b_ieq(k, "Gas")) cat->cfg.gas_damage = v;
+      else if (b_ieq(k, "FireDelayMult_Easy")) cat->cfg.fire_delay_mult[0] = v;
+      else if (b_ieq(k, "FireDelayMult_Med")) cat->cfg.fire_delay_mult[1] = v;
+      else if (b_ieq(k, "FireDelayMult_Hard")) cat->cfg.fire_delay_mult[2] = v;
+      else if (b_ieq(k, "SuspectFireDelay_Easy")) cat->cfg.suspect_fire_delay[0] = v;
+      else if (b_ieq(k, "SuspectFireDelay_Med")) cat->cfg.suspect_fire_delay[1] = v;
+      else if (b_ieq(k, "SuspectFireDelay_Hard")) cat->cfg.suspect_fire_delay[2] = v;
+      else if (b_ieq(k, "SuspectReactionRange_Short")) cat->cfg.suspect_react_range_short = v;
+      else if (b_ieq(k, "SuspectReactionRange_Med")) cat->cfg.suspect_react_range_med = v;
+      else if (b_ieq(k, "CanEscapeNow")) cat->cfg.can_escape_now_sec = v;
+      else if (b_ieq(k, "StressDelay")) cat->cfg.stress_delay_ms = v;
+      else if (b_ieq(k, "NotSeenDelay")) cat->cfg.not_seen_delay_ms = v;
+      else if (b_ieq(k, "SeenDelay")) cat->cfg.seen_delay_ms = v;
+      else if (b_ieq(k, "WarnDelay")) cat->cfg.warn_delay_ms = v;
+      else if (b_ieq(k, "StateChangeDelay")) cat->cfg.state_change_delay_ms = v;
+      else if (b_ieq(k, "RestraintWait")) cat->cfg.restraint_wait_ms = v;
+      else if (b_ieq(k, "WaitForEvac")) cat->cfg.wait_for_evac_ms = v;
+      else if (b_ieq(k, "WarningDropDelay")) cat->cfg.warning_drop_delay_ms = v;
+      else if (b_ieq(k, "FiringBlindRange")) cat->cfg.firing_blind_range = v;
+      else if (b_ieq(k, "MaxViewRange")) cat->cfg.max_view_range = v;
+      else if (b_ieq(k, "WarningStrength")) cat->cfg.warning_strength = v;
+      else if (b_ieq(k, "OfficerPresenceStrength")) cat->cfg.officer_presence_strength = v;
+      else if (b_ieq(k, "EasyOfficerStressMod")) cat->cfg.easy_officer_stress_mod = clamp_cfg_i8(v, -10, 10);
+      else if (b_ieq(k, "EasyOfficerMarkMod")) cat->cfg.easy_officer_mark_mod = clamp_cfg_i8(v, -10, 10);
+      else if (b_ieq(k, "HardOfficerStressMod")) cat->cfg.hard_officer_stress_mod = clamp_cfg_i8(v, -10, 10);
+      else if (b_ieq(k, "HardOfficerMarkMod")) cat->cfg.hard_officer_mark_mod = clamp_cfg_i8(v, -10, 10);
+      else if (b_ieq(k, "EasySuspectAggMod")) cat->cfg.easy_suspect_agg_mod = clamp_cfg_i8(v, -10, 10);
+      else if (b_ieq(k, "EasySuspectStressMod")) cat->cfg.easy_suspect_stress_mod = clamp_cfg_i8(v, -10, 10);
+      else if (b_ieq(k, "EasySuspectMarkMod")) cat->cfg.easy_suspect_mark_mod = clamp_cfg_i8(v, -10, 10);
+      else if (b_ieq(k, "HardSuspectAggMod")) cat->cfg.hard_suspect_agg_mod = clamp_cfg_i8(v, -10, 10);
+      else if (b_ieq(k, "HardSuspectStressMod")) cat->cfg.hard_suspect_stress_mod = clamp_cfg_i8(v, -10, 10);
+      else if (b_ieq(k, "HardSuspectMarkMod")) cat->cfg.hard_suspect_mark_mod = clamp_cfg_i8(v, -10, 10);
+      else if (b_ieq(k, "EasyCivilianAggMod")) cat->cfg.easy_civilian_agg_mod = clamp_cfg_i8(v, -10, 10);
+      else if (b_ieq(k, "EasyCivilianStressMod")) cat->cfg.easy_civilian_stress_mod = clamp_cfg_i8(v, -10, 10);
+      else if (b_ieq(k, "HardCivilianAggMod")) cat->cfg.hard_civilian_agg_mod = clamp_cfg_i8(v, -10, 10);
+      else if (b_ieq(k, "HardCivilianStressMod")) cat->cfg.hard_civilian_stress_mod = clamp_cfg_i8(v, -10, 10);
     }
     swat3_fmt_free_mission_text(&doc);
   }
@@ -470,6 +513,37 @@ static uint64_t compute_ballistics_signature(const struct swat3_ballistics_catal
   swat3_replay_mix_f32(&r, 0x1a, cat->cfg.blow_open_door);
   swat3_replay_mix_f32(&r, 0x1b, cat->cfg.shoot_open_door);
   swat3_replay_mix_f32(&r, 0x1c, cat->cfg.gas_damage);
+  for (int i = 0; i < 3; i++) {
+    swat3_replay_mix_f32(&r, 0x1f, cat->cfg.fire_delay_mult[i]);
+    swat3_replay_mix_f32(&r, 0x20, cat->cfg.suspect_fire_delay[i]);
+  }
+  swat3_replay_mix_f32(&r, 0x21, cat->cfg.suspect_react_range_short);
+  swat3_replay_mix_f32(&r, 0x22, cat->cfg.suspect_react_range_med);
+  swat3_replay_mix_f32(&r, 0x23, cat->cfg.can_escape_now_sec);
+  swat3_replay_mix_f32(&r, 0x24, cat->cfg.stress_delay_ms);
+  swat3_replay_mix_f32(&r, 0x25, cat->cfg.not_seen_delay_ms);
+  swat3_replay_mix_f32(&r, 0x26, cat->cfg.seen_delay_ms);
+  swat3_replay_mix_f32(&r, 0x27, cat->cfg.warn_delay_ms);
+  swat3_replay_mix_f32(&r, 0x28, cat->cfg.state_change_delay_ms);
+  swat3_replay_mix_f32(&r, 0x29, cat->cfg.restraint_wait_ms);
+  swat3_replay_mix_f32(&r, 0x2a, cat->cfg.wait_for_evac_ms);
+  swat3_replay_mix_f32(&r, 0x2b, cat->cfg.warning_drop_delay_ms);
+  swat3_replay_mix_f32(&r, 0x2c, cat->cfg.firing_blind_range);
+  swat3_replay_mix_f32(&r, 0x2d, cat->cfg.max_view_range);
+  swat3_replay_mix_f32(&r, 0x2e, cat->cfg.warning_strength);
+  swat3_replay_mix_f32(&r, 0x2f, cat->cfg.officer_presence_strength);
+  {
+    int8_t mods[14] = {
+      cat->cfg.easy_officer_stress_mod, cat->cfg.easy_officer_mark_mod,
+      cat->cfg.hard_officer_stress_mod, cat->cfg.hard_officer_mark_mod,
+      cat->cfg.easy_suspect_agg_mod, cat->cfg.easy_suspect_stress_mod,
+      cat->cfg.easy_suspect_mark_mod, cat->cfg.hard_suspect_agg_mod,
+      cat->cfg.hard_suspect_stress_mod, cat->cfg.hard_suspect_mark_mod,
+      cat->cfg.easy_civilian_agg_mod, cat->cfg.easy_civilian_stress_mod,
+      cat->cfg.hard_civilian_agg_mod, cat->cfg.hard_civilian_stress_mod
+    };
+    swat3_replay_mix_mem(&r, mods, sizeof mods);
+  }
   swat3_replay_mix_i32(&r, 0x1d, cat->armor_default);
   swat3_replay_mix_i32(&r, 0x1e, cat->armor_swt);
   return swat3_replay_digest(&r);
@@ -520,6 +594,41 @@ int swat3_ballistics_load(struct swat3_ballistics_catalog *cat, struct swat3_vfs
   cat->cfg.blow_open_door = 300.f;
   cat->cfg.shoot_open_door = 220.f;
   cat->cfg.gas_damage = 30.f;
+  cat->cfg.fire_delay_mult[0] = 5.0f;
+  cat->cfg.fire_delay_mult[1] = 2.0f;
+  cat->cfg.fire_delay_mult[2] = 1.0f;
+  cat->cfg.suspect_fire_delay[0] = 2.5f;
+  cat->cfg.suspect_fire_delay[1] = 1.0f;
+  cat->cfg.suspect_fire_delay[2] = 0.5f;
+  cat->cfg.suspect_react_range_short = 250.f;
+  cat->cfg.suspect_react_range_med = 750.f;
+  cat->cfg.can_escape_now_sec = 600.f;
+  cat->cfg.stress_delay_ms = 4000.f;
+  cat->cfg.not_seen_delay_ms = 5000.f;
+  cat->cfg.seen_delay_ms = 5000.f;
+  cat->cfg.warn_delay_ms = 6000.f;
+  cat->cfg.state_change_delay_ms = 10000.f;
+  cat->cfg.restraint_wait_ms = 10000.f;
+  cat->cfg.wait_for_evac_ms = 20000.f;
+  cat->cfg.warning_drop_delay_ms = 15000.f;
+  cat->cfg.firing_blind_range = 240.f;
+  cat->cfg.max_view_range = 1500.f;
+  cat->cfg.warning_strength = 10.f;
+  cat->cfg.officer_presence_strength = 20.f;
+  cat->cfg.easy_officer_stress_mod = 2;
+  cat->cfg.easy_officer_mark_mod = 2;
+  cat->cfg.hard_officer_stress_mod = -2;
+  cat->cfg.hard_officer_mark_mod = -2;
+  cat->cfg.easy_suspect_agg_mod = -2;
+  cat->cfg.easy_suspect_stress_mod = -2;
+  cat->cfg.easy_suspect_mark_mod = -2;
+  cat->cfg.hard_suspect_agg_mod = 2;
+  cat->cfg.hard_suspect_stress_mod = 2;
+  cat->cfg.hard_suspect_mark_mod = 2;
+  cat->cfg.easy_civilian_agg_mod = -2;
+  cat->cfg.easy_civilian_stress_mod = -2;
+  cat->cfg.hard_civilian_agg_mod = 2;
+  cat->cfg.hard_civilian_stress_mod = 2;
 
   int has_base_ammo = 0;
   if (vfs) {
@@ -1145,6 +1254,25 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
       swat3_sim_note_officer_down(sim, target_slot, t->pos);
     } else if (lethal == 2 && !t->friendly) {
       sim->score.suspects_killed++;
+    }
+  }
+  {
+    float fx = cosf(t->yaw_rad), fz = sinf(t->yaw_rad);
+    float rx = fz, rz = -fx;
+    float df = normal.x * fx + normal.z * fz;
+    float dr = normal.x * rx + normal.z * rz;
+    unsigned hdir = (fabsf(df) >= fabsf(dr)) ? (df >= 0.f ? 0u : 1u) : (dr < 0.f ? 2u : 3u);
+    t->ai_flags = (uint8_t)((t->ai_flags & ~(SWAT3_AI_FLAG_HIT_DIR_MASK | SWAT3_AI_FLAG_ANIM_EV_MASK)) |
+                            (hdir << SWAT3_AI_FLAG_HIT_DIR_SHIFT) |
+                            (1u << SWAT3_AI_FLAG_ANIM_EV_SHIFT));
+    if (t->ai_mode == SWAT3_AI_MODE_HIDING ||
+        t->ai_mode == SWAT3_AI_MODE_FAKE_SURRENDER ||
+        (t->ai_mode == SWAT3_AI_MODE_HOSTAGE_TAKER &&
+         (t->state == SWAT3_NPC_INCAPACITATED || t->state == SWAT3_NPC_SURRENDERING || t->stun_sec > 0.f))) {
+      t->ai_mode = (uint8_t)SWAT3_AI_MODE_NORMAL;
+      t->ai_target_p1 = 0u;
+      t->ai_timer = 0u;
+      t->crouched = 0u;
     }
   }
   if (ff_officer && target_slot >= 0)
