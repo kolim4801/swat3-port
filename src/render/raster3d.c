@@ -562,6 +562,43 @@ void swat3_camera_basis_init(const struct swat3_canvas *c,
   b->focal_y = b->half_h / tan_half;
   b->focal_x = b->focal_y;
   b->flashlight_on = cam->flashlight_on;
+  b->disable_lightmaps = cam->disable_lightmaps;
+  b->brightness = cam->brightness;
+  b->ndlights = cam->ndlights <= SWAT3_MAX_DLIGHTS ? cam->ndlights : SWAT3_MAX_DLIGHTS;
+  if (b->ndlights)
+    memcpy(b->dlights, cam->dlights, b->ndlights * sizeof b->dlights[0]);
+}
+
+static struct swat3_vec3 unproject_world_pt(const struct swat3_camera_basis *cb,
+                                            float px, float py, float z)
+{
+  const float cx = (px - cb->half_w) * (z / cb->focal_x);
+  const float cy = (cb->half_h - py) * (z / cb->focal_y);
+  return (struct swat3_vec3){
+    cb->pos.x + cx * cb->right.x + cy * cb->up.x + z * cb->fwd.x,
+    cb->pos.y + cx * cb->right.y + cy * cb->up.y + z * cb->fwd.y,
+    cb->pos.z + cx * cb->right.z + cy * cb->up.z + z * cb->fwd.z
+  };
+}
+
+static void eval_dlights(const struct swat3_camera_basis *cb, struct swat3_vec3 wp,
+                         float *lr, float *lg, float *lb)
+{
+  for (unsigned i = 0; i < cb->ndlights; i++) {
+    const struct swat3_dlight *dl = &cb->dlights[i];
+    if (dl->radius <= 0.f)
+      continue;
+    const float dx = wp.x - dl->pos.x, dy = wp.y - dl->pos.y, dz = wp.z - dl->pos.z;
+    const float d2 = dx * dx + dy * dy + dz * dz;
+    const float r2 = dl->radius * dl->radius;
+    if (d2 >= r2)
+      continue;
+    float att = 1.0f - sqrtf(d2) / dl->radius;
+    att *= att;
+    *lr += dl->r * 255.0f * att;
+    *lg += dl->g * 255.0f * att;
+    *lb += dl->b * 255.0f * att;
+  }
 }
 
 struct cvtx {
@@ -761,6 +798,21 @@ static void raster_tri_projected(struct swat3_canvas *c,
       float su = (u1 - u0) * inv_c, sv = (v1_c - v0_c) * inv_c;
       float sr = (r1 - r0) * inv_c, sg = (g1 - g0) * inv_c, sb = (b1 - b0) * inv_c;
 
+      float dlr = 0.f, dlg = 0.f, dlb = 0.f, sdlr = 0.f, sdlg = 0.f, sdlb = 0.f;
+      if (cb->ndlights > 0u) {
+        const struct swat3_vec3 wp0 = unproject_world_pt(cb, (float)base + 0.5f, py, z0);
+        eval_dlights(cb, wp0, &dlr, &dlg, &dlb);
+        if (chunk > 1) {
+          const struct swat3_vec3 wp1 = unproject_world_pt(cb, (float)(base + chunk - 1) + 0.5f, py, z1);
+          float dlr1 = 0.f, dlg1 = 0.f, dlb1 = 0.f;
+          eval_dlights(cb, wp1, &dlr1, &dlg1, &dlb1);
+          const float inv_d = 1.0f / (float)(chunk - 1);
+          sdlr = (dlr1 - dlr) * inv_d;
+          sdlg = (dlg1 - dlg) * inv_d;
+          sdlb = (dlb1 - dlb) * inv_d;
+        }
+      }
+
       float u = u0, v = v0_c, r = r0, g = g0, b_col = b0;
       for (int k = 0; k < chunk; k++) {
         int x = base + k;
@@ -798,6 +850,11 @@ static void raster_tri_projected(struct swat3_canvas *c,
           float lr = r, lg = g, lb = b_col;
           if (lightmap)
             sample_lightmap(lightmap, &light, u, v, &lr, &lg, &lb);
+          if (cb->ndlights > 0u) {
+            lr += dlr;
+            lg += dlg;
+            lb += dlb;
+          }
           if (cb->flashlight_on) {
             float dx_c = ((float)x + 0.5f) - cb->half_w;
             float r2 = dx_c * dx_c + dy2;
@@ -836,6 +893,7 @@ static void raster_tri_projected(struct swat3_canvas *c,
         cur_rz += d_rz; cur_gz += d_gz; cur_bz += d_bz;
         u += su; v += sv;
         r += sr; g += sg; b_col += sb;
+        dlr += sdlr; dlg += sdlg; dlb += sdlb;
       }
     }
   }
@@ -1207,7 +1265,7 @@ static void draw_bsp_face(struct swat3_canvas *c, const struct swat3_camera_basi
   }
   if (any_front)
     draw_cam_poly(c, cb, cv, p->num_verts, tex,
-                  p->lightmap_rgb && p->lmap_w && p->lmap_h ? p : NULL,
+                  !cb->disable_lightmaps && p->lightmap_rgb && p->lmap_w && p->lmap_h ? p : NULL,
                   face, occlusion, overlay, p->flowing ? flow_u : 0.f);
 }
 
@@ -1708,11 +1766,21 @@ static int same_translucent_view(const struct translucent_view *view, const stru
                                  const struct swat3_camera *camera)
 {
   const struct swat3_camera *before = &view->camera;
-  return view->w == canvas->w && view->h == canvas->h &&
-         before->pos.x == camera->pos.x && before->pos.y == camera->pos.y &&
-         before->pos.z == camera->pos.z && before->yaw_rad == camera->yaw_rad &&
-         before->pitch_rad == camera->pitch_rad && before->roll_rad == camera->roll_rad &&
-         before->fov_y_deg == camera->fov_y_deg && before->flashlight_on == camera->flashlight_on;
+  if (view->w != canvas->w || view->h != canvas->h ||
+      before->pos.x != camera->pos.x || before->pos.y != camera->pos.y ||
+      before->pos.z != camera->pos.z || before->yaw_rad != camera->yaw_rad ||
+      before->pitch_rad != camera->pitch_rad || before->roll_rad != camera->roll_rad ||
+      before->fov_y_deg != camera->fov_y_deg || before->flashlight_on != camera->flashlight_on ||
+      before->disable_lightmaps != camera->disable_lightmaps ||
+      before->ndlights != camera->ndlights)
+    return 0;
+  for (unsigned i = 0; i < before->ndlights && i < SWAT3_MAX_DLIGHTS; i++) {
+    const struct swat3_dlight *a = &before->dlights[i], *b = &camera->dlights[i];
+    if (a->pos.x != b->pos.x || a->pos.y != b->pos.y || a->pos.z != b->pos.z ||
+        a->radius != b->radius || a->r != b->r || a->g != b->g || a->b != b->b)
+      return 0;
+  }
+  return 1;
 }
 
 static int reserve_translucent_view(struct translucent_view *view, size_t count, size_t transform_count)
@@ -1980,6 +2048,10 @@ void swat3_canvas_draw_gsm_world_skinned(struct swat3_canvas *c,
     /* Preserve material lookup order even when a triangle is off screen. */
     if (hidden || outside)
       continue;
+    float dlr = 0.f, dlg = 0.f, dlb = 0.f;
+    if (cb.ndlights > 0u)
+      eval_dlights(&cb, (struct swat3_vec3){foot_pos.x, foot_pos.y + 32.f, foot_pos.z},
+                   &dlr, &dlg, &dlb);
     struct cvtx cv[3];
     for (int k = 0; k < 3; k++) {
       const struct swat3_gsm_corner *corner = &gsm->corners[cs[k]];
@@ -1987,8 +2059,13 @@ void swat3_canvas_draw_gsm_world_skinned(struct swat3_canvas *c,
           ? gsm->uvs[corner->uv_idx] : (struct swat3_vec2){0};
       const struct swat3_vec3 pos = vertex[k].pos;
       const float shade = vertex[k].shade;
-      cv[k] = (struct cvtx){pos.x, pos.y, pos.z, uv.u, uv.v,
-                            shade * tr, shade * tg, shade * tb};
+      float sr = (shade + dlr) * tr;
+      float sg = (shade + dlg) * tg;
+      float sb_v = (shade + dlb) * tb;
+      if (sr > 255.f) sr = 255.f;
+      if (sg > 255.f) sg = 255.f;
+      if (sb_v > 255.f) sb_v = 255.f;
+      cv[k] = (struct cvtx){pos.x, pos.y, pos.z, uv.u, uv.v, sr, sg, sb_v};
     }
     draw_cam_poly(c, &cb, cv, 3, tex, NULL, UINT32_MAX, NULL, 0, 0.f);
   }
@@ -2067,10 +2144,66 @@ void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
     float z = fmaxf(3.f, 8.f + barrel * 0.82f - recoil * 2.5f);
     int mx = (int)(cb.half_w + x * cb.focal_x / z);
     int my = (int)(cb.half_h - y * cb.focal_y / z);
-    int r = (int)fmaxf(1.f, c->h * 0.055f * fminf(muzzle_flash, 2.f));
-    swat3_canvas_fill_rect(c, mx - r * 2, my - r / 3, r * 4, (r * 2) / 3, 0xffd860c0u);
-    swat3_canvas_fill_rect(c, mx - r / 3, my - r * 2, (r * 2) / 3, r * 4, 0xfff090c0u);
-    swat3_canvas_fill_rect(c, mx - r, my - r, r * 2, r * 2, 0xffffe0d8u);
+    const float flash_mul = fminf(muzzle_flash, 2.f);
+    const struct swat3_image *blast = tc
+        ? swat3_tex_cache_get_asset(tc, NULL, "SWATDATA/Textures/GlobalSprites/9mm_blastB.bmp", 1)
+        : NULL;
+    if (!blast && tc)
+      blast = swat3_tex_cache_get_asset(tc, NULL, "SWATDATA/Textures/GlobalSprites/9mm_blastB.tga", 1);
+    if (blast && blast->px && blast->w && blast->h) {
+      const int dw = (int)fmaxf(4.f, c->h * 0.16f * flash_mul);
+      const int dh = (int)fmaxf(4.f, (float)dw * (float)blast->h / (float)blast->w);
+      const int x0 = mx - dw / 2, y0 = my - dh / 2;
+      const unsigned intensity = (unsigned)(fminf(1.f, 0.75f * flash_mul) * 255.f);
+      for (int py = 0; py < dh; py++) {
+        const int dy = y0 + py;
+        if (dy < 0 || dy >= (int)c->h)
+          continue;
+        const unsigned sy = (unsigned)py * blast->h / (unsigned)dh;
+        uint32_t *drow = c->fb + (size_t)dy * c->w;
+        const uint32_t *srow = blast->px + (size_t)sy * blast->w;
+        for (int px_i = 0; px_i < dw; px_i++) {
+          const int dx = x0 + px_i;
+          if (dx < 0 || dx >= (int)c->w)
+            continue;
+          const uint32_t sp = srow[(unsigned)px_i * blast->w / (unsigned)dw];
+          const unsigned sa = ((sp & 0xffu) * intensity + 127u) / 255u;
+          if (sa)
+            drow[dx] = add_decal_px(drow[dx], (sp >> 24) & 0xffu,
+                                    (sp >> 16) & 0xffu, (sp >> 8) & 0xffu, sa);
+        }
+      }
+    } else {
+      int r = (int)fmaxf(1.f, c->h * 0.055f * flash_mul);
+      swat3_canvas_fill_rect(c, mx - r * 2, my - r / 3, r * 4, (r * 2) / 3, 0xffd860c0u);
+      swat3_canvas_fill_rect(c, mx - r / 3, my - r * 2, (r * 2) / 3, r * 4, 0xfff090c0u);
+      swat3_canvas_fill_rect(c, mx - r, my - r, r * 2, r * 2, 0xffffe0d8u);
+    }
+  }
+}
+
+void swat3_canvas_apply_brightness(struct swat3_canvas *c, int brightness)
+{
+  if (!c || !c->fb || brightness == 0)
+    return;
+  if (brightness < -50) brightness = -50;
+  else if (brightness > 50) brightness = 50;
+  const float gamma = powf(2.0f, -(float)brightness / 50.0f);
+  uint8_t lut[256];
+  lut[0] = 0u;
+  lut[255] = 255u;
+  for (int i = 1; i < 255; i++) {
+    int v = (int)lroundf(255.0f * powf((float)i / 255.0f, gamma));
+    if (v < 0) v = 0; else if (v > 255) v = 255;
+    lut[i] = (uint8_t)v;
+  }
+  const size_t n = (size_t)c->w * c->h;
+  for (size_t i = 0; i < n; i++) {
+    const uint32_t px = c->fb[i];
+    c->fb[i] = ((uint32_t)lut[(px >> 24) & 0xffu] << 24) |
+               ((uint32_t)lut[(px >> 16) & 0xffu] << 16) |
+               ((uint32_t)lut[(px >> 8) & 0xffu] << 8) |
+               (px & 0xffu);
   }
 }
 

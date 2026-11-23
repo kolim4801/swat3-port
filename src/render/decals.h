@@ -15,6 +15,9 @@ struct swat3_decal_material {
 
 int swat3_decal_material(struct swat3_tex_cache *cache, const char *map, uint64_t revision,
                          const char *id, struct swat3_decal_material *out);
+int swat3_decal_sprite_frame(struct swat3_tex_cache *cache, const char *map, uint64_t revision,
+                             const char *id, double age_seconds,
+                             struct swat3_decal_material *out);
 struct swat3_scene_sprite_state;
 /* Optional states have one entry per entity in the specified scene. */
 size_t swat3_canvas_draw_scene_sprites(struct swat3_canvas *canvas,

@@ -476,6 +476,27 @@ struct swat3_tutorial_entry {
 struct swat4_catalog;
 struct swat4_equip_catalog;
 
+#define SWAT3_MAX_VFX_BURSTS 32
+
+enum swat3_vfx_kind {
+  SWAT3_VFX_NONE = 0,
+  SWAT3_VFX_FLASHBANG,
+  SWAT3_VFX_SEMTEX,
+  SWAT3_VFX_CS_DETONATE,
+  SWAT3_VFX_BULLET_SPARK,
+  SWAT3_VFX_BLOOD_SPRAY
+};
+
+/* Presentation-only transient 3D particle/light bursts (excluded from snapshots). */
+struct swat3_vfx_burst {
+  uint8_t active, kind, pad[2];
+  uint16_t duration_ticks;
+  uint64_t start_tick;
+  float radius;
+  struct swat3_vec3 pos, normal;
+  char sprite[32];
+};
+
 struct swat3_sim {
   /* One-way presentation events: excluded from world snapshots and replay hashes.
    * The sink must never modify simulation state. */
@@ -573,9 +594,11 @@ struct swat3_sim {
   struct swat3_gas_cloud gas_clouds[SWAT3_MAX_GAS_CLOUDS];
   size_t nchemlites;
   struct swat3_chemlite chemlites[SWAT3_MAX_CHEMLITES];
-  /* Presentation-only hit decals, excluded from snapshots and replay hashes. */
+  /* Presentation-only hit decals & VFX bursts, excluded from snapshots and replay hashes. */
   size_t ndecals, decal_cursor;
   struct swat3_decal decals[SWAT3_MAX_DECALS];
+  size_t nvfx, vfx_cursor;
+  struct swat3_vfx_burst vfx[SWAT3_MAX_VFX_BURSTS];
 
   float flash_blind;
   uint64_t tick;
@@ -649,6 +672,10 @@ const struct swat3_inv_anim *swat3_sim_find_inv_anim(const struct swat3_sim *sim
 
 void swat3_sim_emit_sound(struct swat3_sim *sim, enum swat3_sa_event_kind kind,
                            struct swat3_vec3 pos, int weapon, const char *radio);
+void swat3_sim_push_vfx(struct swat3_sim *sim, enum swat3_vfx_kind kind,
+                        const char *sprite, struct swat3_vec3 pos,
+                        struct swat3_vec3 normal, float radius,
+                        uint16_t duration_ticks);
 enum swat3_mat_class swat3_sim_floor_material(const struct swat3_sim *sim,
                                               struct swat3_vec3 pos);
 const char *swat3_sim_door_sound_type(const struct swat3_sim *sim,

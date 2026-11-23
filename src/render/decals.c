@@ -117,7 +117,10 @@ static int read_def(const struct swat3_dat_row *row, struct decal_definition *de
 {
   if (row->ncols < 3 || strlen(row->cols[0]) >= sizeof def->id)
     return 0;
-  if (!strcasecmp(row->block, "Effects") && !strcasecmp(row->cols[1], "DecalEffect")) {
+  if (!strcasecmp(row->block, "Effects") &&
+      (!strcasecmp(row->cols[1], "DecalEffect") ||
+       !strcasecmp(row->cols[1], "SmokeEffect") ||
+       !strcasecmp(row->cols[1], "SpriteExp"))) {
     if (!read_alias(row->cols[2], def->name, sizeof def->name))
       return 0;
     def->alias = 1;
@@ -145,7 +148,8 @@ static int read_def(const struct swat3_dat_row *row, struct decal_definition *de
     else if (!strcasecmp(row->cols[3], "volume_c3"))
       def->orientation = SPRITE_VOLUME_C3;
     def->material.opacity = (unsigned)opacity;
-    def->material.additive = !strcasecmp(row->cols[10], "add");
+    def->material.additive = !strcasecmp(row->cols[10], "add") ||
+                             !strcasecmp(row->cols[10], "corona");
     memcpy(def->name, row->cols[1], strlen(row->cols[1]) + 1);
   } else {
     return 0;
@@ -319,6 +323,40 @@ int swat3_decal_material(struct swat3_tex_cache *cache, const char *map, uint64_
   return out->image || !out->opacity;
 }
 
+static int sprite_frame(const struct decal_definition *def, double seconds)
+{
+  if (def->frames <= 1 || def->interval <= 0 || seconds <= 0 || !isfinite(seconds))
+    return 0;
+  if (def->repeat)
+    seconds = fmod(seconds, (double)def->frames * def->interval);
+  const double frame = floor(seconds / def->interval);
+  return frame >= def->frames ? def->frames - 1 : (int)frame;
+}
+
+int swat3_decal_sprite_frame(struct swat3_tex_cache *cache, const char *map, uint64_t revision,
+                             const char *id, double age_seconds, struct swat3_decal_material *out)
+{
+  if (!id || !*id || !out)
+    return 0;
+  struct swat3_decal_materials *defs = current_materials(cache, map, revision);
+  if (!defs)
+    return 0;
+  struct decal_definition *alias = find_def(defs, id, 1);
+  struct decal_definition *def = find_def(defs, alias ? alias->name : id, 0);
+  if (!def)
+    return 0;
+  const int frame = sprite_frame(def, age_seconds);
+  if (def->current_frame != frame) {
+    def->frame_image = read_sprite(cache, map, def, frame, &def->frame_has_alpha);
+    def->current_frame = frame;
+  }
+  *out = def->material;
+  out->image = def->frame_image;
+  if (def->frame_has_alpha)
+    out->opacity = 255u;
+  return out->image != NULL;
+}
+
 static int parse_origin(const char *text, struct swat3_vec3 *pos)
 {
   char extra;
@@ -450,16 +488,6 @@ static int far_to_near(const void *left, const void *right)
   if (a->depth != b->depth)
     return a->depth > b->depth ? -1 : 1;
   return (a->sprite > b->sprite) - (a->sprite < b->sprite);
-}
-
-static int sprite_frame(const struct decal_definition *def, double seconds)
-{
-  if (def->frames <= 1 || def->interval <= 0 || seconds <= 0 || !isfinite(seconds))
-    return 0;
-  if (def->repeat)
-    seconds = fmod(seconds, (double)def->frames * def->interval);
-  const double frame = floor(seconds / def->interval);
-  return frame >= def->frames ? def->frames - 1 : (int)frame;
 }
 
 static void draw_scene_sprite(struct swat3_canvas *canvas, const struct swat3_camera *camera,

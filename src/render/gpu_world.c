@@ -52,6 +52,7 @@ enum {
  X(PFNGLLINKPROGRAMPROC, LinkProgram) X(PFNGLGETPROGRAMIVPROC, GetProgramiv) \
  X(PFNGLGETPROGRAMINFOLOGPROC, GetProgramInfoLog) X(PFNGLUSEPROGRAMPROC, UseProgram) \
  X(PFNGLGETUNIFORMLOCATIONPROC, GetUniformLocation) X(PFNGLUNIFORM3FPROC, Uniform3f) \
+ X(PFNGLUNIFORM4FVPROC, Uniform4fv) \
  X(PFNGLUNIFORM2FPROC, Uniform2f) X(PFNGLUNIFORM1IPROC, Uniform1i) \
  X(PFNGLGENBUFFERSPROC, GenBuffers) X(PFNGLDELETEBUFFERSPROC, DeleteBuffers) X(PFNGLBINDBUFFERPROC, BindBuffer) \
  X(PFNGLBUFFERDATAPROC, BufferData) X(PFNGLVERTEXATTRIBPOINTERPROC, VertexAttribPointer) \
@@ -114,6 +115,7 @@ struct swat3_gpu_world {
   unsigned width, height;
   GLuint framebuffer, results[2], depth, shader, positions, vertices, indices, atlas[2];
   GLint eye, right, up, forward, scale, flashlight, size, diffuse, lightmap;
+  GLint use_lightmaps, ndlights, dlight_pos, dlight_col;
   uint8_t *rgba, *inverse_depth;
   GLuint pack_shader, pack_buffer;
   int pack_checked;
@@ -197,17 +199,18 @@ static const char vs_source[] =
   "layout(location=2) in vec3 shade; layout(location=3) in vec4 tex_rect;\n"
   "layout(location=4) in vec4 lm_rect; layout(location=5) in vec4 lm_transform;\n"
   "uniform vec3 eye, right, up, forward, size; uniform vec2 scale;\n"
-  "out vec2 v_uv; out vec3 v_shade; flat out vec4 v_tex, v_lm, v_lm_transform;\n"
+  "out vec2 v_uv; out vec3 v_shade, v_world_pos; flat out vec4 v_tex, v_lm, v_lm_transform;\n"
   "flat out float v_flow_u;\n"
   "void main(){vec3 at=position-eye; float z=dot(at,forward);\n"
   "gl_Position=vec4(dot(at,right)*scale.x,dot(at,up)*scale.y,z-5.0,z);\n"
-  "v_uv=uv; v_shade=shade; v_tex=tex_rect;\n"
+  "v_uv=uv; v_shade=shade; v_world_pos=position; v_tex=tex_rect;\n"
   "v_flow_u=tex_rect.z<0.0?size.z:0.0; v_lm=lm_rect; v_lm_transform=lm_transform;}\n";
 
 static const char fs_source[] =
   "#version 300 es\nprecision highp float; precision highp int; precision highp sampler2D;\n"
   "uniform sampler2D diffuse, lightmap; uniform vec3 size; uniform bool flashlight;\n"
-  "in vec2 v_uv; in vec3 v_shade; flat in vec4 v_tex, v_lm, v_lm_transform;\n"
+  "uniform int use_lightmaps, ndlights; uniform vec4 dlight_pos[8], dlight_col[8];\n"
+  "in vec2 v_uv; in vec3 v_shade, v_world_pos; flat in vec4 v_tex, v_lm, v_lm_transform;\n"
   "flat in float v_flow_u;\n"
   "layout(location=0) out vec4 color; layout(location=1) out vec4 inverse_depth;\n"
   "void main(){float width=abs(v_tex.z);\n"
@@ -216,8 +219,11 @@ static const char fs_source[] =
   "bool mirror=v_tex.x<0.0; vec2 tile=vec2(mirror?-v_tex.x-1.0:v_tex.x,v_tex.y);\n"
   "vec4 albedo=texelFetch(diffuse,ivec2(tile)+t,0);\n"
   "if(albedo.a<(mirror?15.5:254.5)/255.0) discard; vec3 illumination=v_shade;\n"
-  "if(v_lm.z>0.0){vec2 p=clamp(v_uv*v_lm_transform.xy-v_lm_transform.zw,vec2(0.5),v_lm.zw-0.5);\n"
+  "if(use_lightmaps!=0 && v_lm.z>0.0){vec2 p=clamp(v_uv*v_lm_transform.xy-v_lm_transform.zw,vec2(0.5),v_lm.zw-0.5);\n"
   "illumination=texture(lightmap,(v_lm.xy+p)/vec2(textureSize(lightmap,0))).rgb;}\n"
+  "for(int i=0;i<8;i++){if(i>=ndlights) break; float rad=dlight_pos[i].w;\n"
+  "if(rad>0.0){float d=length(v_world_pos-dlight_pos[i].xyz);\n"
+  "if(d<rad){float att=1.0-d/rad; illumination+=dlight_col[i].rgb*(att*att);}}}\n"
   "if(flashlight){vec2 delta=gl_FragCoord.xy-size.xy*0.5; float radius=size.y*0.22;\n"
   "float spot=max(0.0,1.0-dot(delta,delta)/(radius*radius))*max(0.0,1.0-1.0/(650.0*gl_FragCoord.w));\n"
   "illumination+=spot*vec3(190.0,182.0,155.0)/255.0;}\n"
@@ -267,6 +273,9 @@ static int build_program(struct swat3_gpu_world *g)
 #define UNIFORM(name) g->name = gl->GetUniformLocation(g->shader, #name)
   UNIFORM(eye); UNIFORM(right); UNIFORM(up); UNIFORM(forward); UNIFORM(scale);
   UNIFORM(flashlight); UNIFORM(size); UNIFORM(diffuse); UNIFORM(lightmap);
+  UNIFORM(use_lightmaps); UNIFORM(ndlights);
+  g->dlight_pos = gl->GetUniformLocation(g->shader, "dlight_pos[0]");
+  g->dlight_col = gl->GetUniformLocation(g->shader, "dlight_col[0]");
 #undef UNIFORM
   return 0;
 }
@@ -700,11 +709,21 @@ static int same_position(struct swat3_vec3 a, struct swat3_vec3 b)
 
 static int same_camera(const struct swat3_camera_basis *a, const struct swat3_camera_basis *b)
 {
-  return same_position(a->pos, b->pos) && same_position(a->right, b->right) &&
-         same_position(a->up, b->up) && same_position(a->fwd, b->fwd) &&
-         a->focal_x == b->focal_x && a->focal_y == b->focal_y &&
-         a->half_w == b->half_w && a->half_h == b->half_h &&
-         a->flashlight_on == b->flashlight_on;
+  if (!same_position(a->pos, b->pos) || !same_position(a->right, b->right) ||
+      !same_position(a->up, b->up) || !same_position(a->fwd, b->fwd) ||
+      a->focal_x != b->focal_x || a->focal_y != b->focal_y ||
+      a->half_w != b->half_w || a->half_h != b->half_h ||
+      a->flashlight_on != b->flashlight_on ||
+      a->disable_lightmaps != b->disable_lightmaps ||
+      a->ndlights != b->ndlights)
+    return 0;
+  for (unsigned i = 0; i < a->ndlights && i < SWAT3_MAX_DLIGHTS; i++) {
+    const struct swat3_dlight *da = &a->dlights[i], *db = &b->dlights[i];
+    if (da->pos.x != db->pos.x || da->pos.y != db->pos.y || da->pos.z != db->pos.z ||
+        da->radius != db->radius || da->r != db->r || da->g != db->g || da->b != db->b)
+      return 0;
+  }
+  return 1;
 }
 
 static void prepare_packed_readback(struct swat3_gpu_world *g)
@@ -852,6 +871,23 @@ static int render_world(struct swat3_gpu_world *g, uint64_t revision,
     gl->Uniform2f(g->scale, camera->focal_x / camera->half_w, camera->focal_y / camera->half_h);
     gl->Uniform3f(g->size, (float)g->width, (float)g->height, flow_phase);
     gl->Uniform1i(g->flashlight, camera->flashlight_on);
+    gl->Uniform1i(g->use_lightmaps, camera->disable_lightmaps ? 0 : 1);
+    const unsigned ndl = camera->ndlights <= SWAT3_MAX_DLIGHTS ? camera->ndlights : SWAT3_MAX_DLIGHTS;
+    gl->Uniform1i(g->ndlights, (GLint)ndl);
+    float dl_pos[SWAT3_MAX_DLIGHTS * 4] = {0};
+    float dl_col[SWAT3_MAX_DLIGHTS * 4] = {0};
+    for (unsigned i = 0; i < ndl; i++) {
+      dl_pos[i * 4 + 0] = camera->dlights[i].pos.x;
+      dl_pos[i * 4 + 1] = camera->dlights[i].pos.y;
+      dl_pos[i * 4 + 2] = camera->dlights[i].pos.z;
+      dl_pos[i * 4 + 3] = camera->dlights[i].radius;
+      dl_col[i * 4 + 0] = camera->dlights[i].r;
+      dl_col[i * 4 + 1] = camera->dlights[i].g;
+      dl_col[i * 4 + 2] = camera->dlights[i].b;
+      dl_col[i * 4 + 3] = 1.0f;
+    }
+    gl->Uniform4fv(g->dlight_pos, SWAT3_MAX_DLIGHTS, dl_pos);
+    gl->Uniform4fv(g->dlight_col, SWAT3_MAX_DLIGHTS, dl_col);
     gl->ActiveTexture(GL_TEXTURE0);
     gl->BindTexture(GL_TEXTURE_2D, g->atlas[0]);
     gl->Uniform1i(g->diffuse, 0);

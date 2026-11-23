@@ -1031,6 +1031,20 @@ static const char *wound_sprite(const struct swat3_armor_def *armor,
   return az->small_entry;
 }
 
+static void maybe_push_wound_fx(struct swat3_sim *sim, const struct swat3_armor_def *armor,
+                                enum swat3_body_zone zone, int wound_size, int dmg,
+                                int less_lethal, int eff_armor,
+                                struct swat3_vec3 hit_pos, struct swat3_vec3 normal)
+{
+  const char *ws = wound_sprite(armor, zone, wound_size);
+  swat3_ballistics_push_decal(sim, ws, SWAT3_MAT_DEFAULT, 0, hit_pos, normal);
+  if (b_icontains(ws, "bleed") || b_icontains(ws, "blood") ||
+      (eff_armor < 20 && dmg > 0 && !less_lethal && !b_icontains(ws, "vest"))) {
+    swat3_sim_push_vfx(sim, SWAT3_VFX_BLOOD_SPRAY, "blood_drop_sm0",
+                       hit_pos, normal, 14.f, 10u);
+  }
+}
+
 struct roe_mask {
   uint64_t npc_bits;
   int player;
@@ -1086,8 +1100,8 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
       sim->player.inj.arm_injury = (uint8_t)(ai > 100 ? 100 : ai);
     }
     int pre_hp = sim->player.health;
-    swat3_ballistics_push_decal(sim, wound_sprite(armor, zone, cell->wound_size),
-                                SWAT3_MAT_DEFAULT, 0, hit_pos, normal);
+    maybe_push_wound_fx(sim, armor, zone, cell->wound_size, dmg, ammo->less_lethal,
+                        eff_armor, hit_pos, normal);
     if (ammo->less_lethal) {
       sim->flash_blind = fmaxf(sim->flash_blind, 0.35f);
       if (cell->health_pct > 0 && dmg > 0 && zone <= SWAT3_ZONE_NECK)
@@ -1128,8 +1142,8 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
   int eff_armor = 0, sk = 0;
   int dmg = swat3_ballistics_armor_damage(ammo, armor, zone, dist, energy_scale,
                                           &eff_armor, &sk);
-  swat3_ballistics_push_decal(sim, wound_sprite(armor, zone, cell->wound_size),
-                              SWAT3_MAT_DEFAULT, 0, hit_pos, normal);
+  maybe_push_wound_fx(sim, armor, zone, cell->wound_size, dmg, ammo->less_lethal,
+                      eff_armor, hit_pos, normal);
 
   int can_charge = 1;
   uint64_t target_bit = 0ULL;
@@ -1927,6 +1941,10 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
         struct swat3_door *d = &sim->doors[hit.idx];
         swat3_ballistics_push_decal(sim, ammo->mat[hit.mat].entry_decal,
                                     hit.mat, 0, hit.pos, hit.normal);
+        swat3_sim_push_vfx(sim, SWAT3_VFX_BULLET_SPARK,
+                           (hit.mat == SWAT3_MAT_STEEL || hit.mat == SWAT3_MAT_SHEET_METAL)
+                               ? "bullet_spark" : "smokepuff",
+                           hit.pos, hit.normal, 18.f, 6u);
         if ((d->door_flags & SWAT3_DOOR_TARGET) && !(d->door_flags & SWAT3_DOOR_SCORED)) {
           d->door_flags |= SWAT3_DOOR_SCORED;
           if (d->door_flags & SWAT3_DOOR_NOSHOOT) {
@@ -1950,6 +1968,10 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
       } else if (hit.kind == SEG_WALL) {
         swat3_ballistics_push_decal(sim, ammo->mat[hit.mat].entry_decal,
                                     hit.mat, 0, hit.pos, hit.normal);
+        swat3_sim_push_vfx(sim, SWAT3_VFX_BULLET_SPARK,
+                           (hit.mat == SWAT3_MAT_STEEL || hit.mat == SWAT3_MAT_SHEET_METAL)
+                               ? "bullet_spark" : "smokepuff",
+                           hit.pos, hit.normal, 18.f, 6u);
         const char *imp_key = hit.mat == SWAT3_MAT_GLASS ? "bullet_glass*"
                             : (hit.mat == SWAT3_MAT_SHEET_METAL || hit.mat == SWAT3_MAT_STEEL)
                                 ? "bullet_metal*"

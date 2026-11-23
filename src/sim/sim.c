@@ -250,6 +250,35 @@ void swat3_sim_emit_sound(struct swat3_sim *sim, enum swat3_sa_event_kind kind,
     sim->sound_sink(sim->sound_ctx, kind, pos, weapon, radio);
 }
 
+void swat3_sim_push_vfx(struct swat3_sim *sim, enum swat3_vfx_kind kind,
+                        const char *sprite, struct swat3_vec3 pos,
+                        struct swat3_vec3 normal, float radius,
+                        uint16_t duration_ticks)
+{
+  if (!sim || kind == SWAT3_VFX_NONE)
+    return;
+  size_t idx = sim->vfx_cursor % SWAT3_MAX_VFX_BURSTS;
+  sim->vfx_cursor = (sim->vfx_cursor + 1u) % SWAT3_MAX_VFX_BURSTS;
+  if (sim->nvfx < SWAT3_MAX_VFX_BURSTS)
+    sim->nvfx++;
+  struct swat3_vfx_burst *vb = &sim->vfx[idx];
+  memset(vb, 0, sizeof *vb);
+  vb->active = 1u;
+  vb->kind = (uint8_t)kind;
+  vb->duration_ticks = duration_ticks ? duration_ticks : 1u;
+  vb->start_tick = sim->tick;
+  vb->radius = radius;
+  vb->pos = pos;
+  vb->normal = normal;
+  if (sprite && *sprite) {
+    size_t sl = strlen(sprite);
+    if (sl >= sizeof vb->sprite)
+      sl = sizeof vb->sprite - 1u;
+    memcpy(vb->sprite, sprite, sl);
+    vb->sprite[sl] = '\0';
+  }
+}
+
 static void push_radio_text_only(struct swat3_sim *sim, const char *msg)
 {
   if (!sim || !msg)
@@ -4121,6 +4150,9 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
   sim->ndecals = 0;
   sim->decal_cursor = 0;
   memset(sim->decals, 0, sizeof sim->decals);
+  sim->nvfx = 0;
+  sim->vfx_cursor = 0;
+  memset(sim->vfx, 0, sizeof sim->vfx);
   memset(&sim->score, 0, sizeof sim->score);
   sim->evidence_required = 0;
   sim->required_devices = 0;
@@ -4672,6 +4704,9 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
   sim->ndecals = 0;
   sim->decal_cursor = 0;
   memset(sim->decals, 0, sizeof sim->decals);
+  sim->nvfx = 0;
+  sim->vfx_cursor = 0;
+  memset(sim->vfx, 0, sizeof sim->vfx);
   memset(&sim->score, 0, sizeof sim->score);
   sim->evidence_required = 0;
   sim->required_devices = 0;
@@ -7717,6 +7752,9 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
     memset(sim->decals, 0, sizeof sim->decals);
     sim->ndecals = 0;
     sim->decal_cursor = 0;
+    memset(sim->vfx, 0, sizeof sim->vfx);
+    sim->nvfx = 0;
+    sim->vfx_cursor = 0;
     sim->loaded = 0;
     sim->loaded_map[0] = '\0';
     sim->scenario_path[0] = '\0';

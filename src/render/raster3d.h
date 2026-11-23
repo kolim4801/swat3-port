@@ -28,6 +28,14 @@ int swat3_canvas_init(struct swat3_canvas *c, unsigned w, unsigned h);
 void swat3_canvas_free(struct swat3_canvas *c);
 void swat3_canvas_clear(struct swat3_canvas *c, uint32_t rgba);
 
+#define SWAT3_MAX_DLIGHTS 8
+
+struct swat3_dlight {
+  struct swat3_vec3 pos;
+  float radius;
+  float r, g, b; /* 0..1 additive color scale */
+};
+
 struct swat3_camera {
   struct swat3_vec3 pos;
   float yaw_rad;     /* 0 = +X, pi/2 = +Z (matches .scn angle deg * pi/180) */
@@ -36,6 +44,10 @@ struct swat3_camera {
   float fov_y_deg;   /* default 65 deg */
   int flashlight_on; /* dynamic tactical flashlight cone */
   float flash_blind; /* 0..1 flashbang screen bloom */
+  int disable_lightmaps;
+  int brightness;    /* -50..50 gamma/brightness adjustment */
+  unsigned ndlights;
+  struct swat3_dlight dlights[SWAT3_MAX_DLIGHTS];
 };
 
 struct swat3_camera_basis {
@@ -44,6 +56,10 @@ struct swat3_camera_basis {
   float focal_x, focal_y;
   float half_w, half_h;
   int flashlight_on;
+  int disable_lightmaps;
+  int brightness;
+  unsigned ndlights;
+  struct swat3_dlight dlights[SWAT3_MAX_DLIGHTS];
 };
 void swat3_camera_basis_init(const struct swat3_canvas *c, const struct swat3_camera *camera,
                               struct swat3_camera_basis *basis);
@@ -191,6 +207,7 @@ void swat3_canvas_blit_region_scaled(struct swat3_canvas *c,
                               int dx, int dy, int dw, int dh, int alpha_blend);
 void swat3_canvas_draw_text(struct swat3_canvas *c, int x, int y, int scale,
                             uint32_t rgba, const char *text);
+void swat3_canvas_apply_brightness(struct swat3_canvas *c, int brightness);
 
 /* Lossless PNG writer (pure C11, zero external libraries) */
 #include <stdio.h>

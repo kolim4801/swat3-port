@@ -545,6 +545,10 @@ void swat3_items_detonate_flashbang(struct swat3_sim *sim, struct swat3_vec3 pos
   float r2 = range * range;
   struct swat3_vec3 b_src = { pos.x, pos.y + 12.f, pos.z };
   swat3_ai_notify_event(sim, SWAT3_SA_FLASHBANG, pos);
+  swat3_ballistics_push_decal(sim, "fb_blast", SWAT3_MAT_DEFAULT, 0, pos,
+                              (struct swat3_vec3){0.f, 1.f, 0.f});
+  swat3_sim_push_vfx(sim, SWAT3_VFX_FLASHBANG, "fb_smoke", pos,
+                     (struct swat3_vec3){0.f, 1.f, 0.f}, 120.f, 36u);
   for (size_t i = 0; i < sim->nnpcs; i++) {
     struct swat3_npc *n = &sim->npcs[i];
     if (!n->active || n->state == SWAT3_NPC_INCAPACITATED || n->state == SWAT3_NPC_CUFFED)
@@ -614,8 +618,10 @@ void swat3_items_spawn_gas(struct swat3_sim *sim, struct swat3_vec3 pos)
   gc->radius = (isfinite(gs_r) && gs_r > 10.f && gs_r <= 4096.f) ? gs_r : 256.f;
   gc->ticks_left = 300; /* 10 seconds at 30 Hz */
   if (sim->ngas_clouds <= slot) sim->ngas_clouds = slot + 1;
-  swat3_ballistics_push_decal(sim, "cs_smoke", SWAT3_MAT_DEFAULT, 0, pos,
+  swat3_ballistics_push_decal(sim, "fb_blast", SWAT3_MAT_DEFAULT, 0, pos,
                               (struct swat3_vec3){0.f, 1.f, 0.f});
+  swat3_sim_push_vfx(sim, SWAT3_VFX_CS_DETONATE, "cs_smoke", pos,
+                     (struct swat3_vec3){0.f, 1.f, 0.f}, 120.f, 24u);
   swat3_sim_emit_sound(sim, SWAT3_SA_FLASHBANG, pos, -1, "csg_explode");
 }
 
@@ -867,8 +873,10 @@ static void detonate_c2_door(struct swat3_sim *sim, int door_idx)
   d->breached = 1;
   d->target_deg = d->max_deg;
   swat3_ai_notify_event(sim, SWAT3_SA_BREACH_C2, m);
-  swat3_ballistics_push_decal(sim, "c2_scorch", SWAT3_MAT_WOOD, 0, m,
+  swat3_ballistics_push_decal(sim, "semtex_blast", SWAT3_MAT_WOOD, 0, m,
                               (struct swat3_vec3){0.f, 1.f, 0.f});
+  swat3_sim_push_vfx(sim, SWAT3_VFX_SEMTEX, "semtex_smoke", m,
+                     (struct swat3_vec3){0.f, 1.f, 0.f}, 140.f, 38u);
   int roe_hit = 0;
   for (size_t i = 0; i < sim->nnpcs; i++) {
     struct swat3_npc *n = &sim->npcs[i];
