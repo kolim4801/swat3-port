@@ -96,3 +96,27 @@ same-tick redraw and unchanged sim hashes. Original scheduling, interrupted
 blends, aim transitions, takeout/putaway, holstered items, reload link/unlink
 events, per-NPC loadouts/skins and animation-linked sounds remain open. Static
 table durations and these regressions do not establish original visual timing.
+
+## 12-class animation catalog & bounded LRU GSA cache (`PAR-G11`)
+
+Clean-room parsing covers all 12 character skeleton classes (`BF1`, `BG1`,
+`BG2`, `BG3`, `FH1`, `FH2`, `KID`, `MH1`, `MH2`, `PRH`, `SWT`, `TAC`) from
+`swatdata/data/classes/<cls>_data.dat` plus `mod<cls>_data.dat` overlays, loading
+`Transitions`, `InventoryItems`, `Animations` (region `full`/`lower`/`upper`,
+next-clip chaining), and `StateTable` using case-insensitive lookups.
+`SKINS.DAT` prefixes (`lod0` / `id`) and skeleton bone counts (`52` SWT, `40`
+KID, `37` BG*/MH*/TAC, `34` BF1/FH*/PRH) resolve each active character mesh to
+its class, while meshes lacking a loaded matching skeleton fall back to the
+core 3-role tables.
+
+Decodability across all 821 authored class `.GSA` files is backed by a fixed
+128-slot / 8 MiB LRU cache owned by `struct swat3_sim->anim_cat` outside
+snapshots and replay hashes, protecting the 8 most recently accessed lookups
+during multi-clip blend and upper-body sampling and caching missing entries.
+Contextual clip selection chooses directional deaths (`Die_{F,B,L,R}`,
+`CDie_*`, `Hide_*_Die`, with safe lay-down fallback for `KID`), flash shock
+(`Flashock_*`), CS gas (`Overcome_*`), hit flinches (`Hit_0..3`/`CHit_*`),
+hiding (`Hide_Closet`/`Hide_Cabinet`), one-shot `Comply` -> looping
+`Comply_Base_0` chaining, secured (`Secure_Base_0`), officer cuffing, crouched
+locomotion without double squishing, wounded walk (`Move_F_Slow_W`), fast vs
+slow locomotion, and weapon-specific aim/reload overlays over `lower` bases.

@@ -133,9 +133,15 @@ struct swat3_ui {
   struct {
     struct swat3_vec3 pos;
     int moving, kind, cuff_consumed, last_state;
-    uint64_t started, cuff_started;
+    int fast_moving, last_health, cls_idx;
+    uint64_t started, cuff_started, hit_ev_tick;
     int previous_kind;
     uint64_t previous_started;
+    uint64_t clip_started, prev_clip_started, upper_started;
+    char clip_name[40];
+    char prev_clip_name[40];
+    char upper_clip_name[40];
+    uint8_t clip_loop, prev_clip_loop, comply_done, clip_pad;
     unsigned death_bones;
     struct swat3_bone_pose death_pose[SWAT3_MAX_BONES];
   } anim[SWAT3_MAX_NPCS];

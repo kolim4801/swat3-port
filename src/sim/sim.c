@@ -2,6 +2,7 @@
 /* sim: deterministic 30 Hz mission simulation, mission catalog, physics,
  * doors, weapons/ballistics (pure pose, never reading aim assist), and RoE. */
 #include "sim/sim.h"
+#include "sim/char_anim.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -1438,8 +1439,15 @@ int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs)
     }
   }
 
-  if (!sim->has_shared_characters)
+  if (!sim->has_shared_characters) {
     load_character_anims(sim);
+    sim->anim_cat = calloc(1, sizeof *sim->anim_cat);
+    if (!sim->anim_cat) {
+      swat3_sim_shutdown(sim);
+      return -1;
+    }
+    (void)swat3_anim_catalog_load(sim->anim_cat, vfs);
+  }
 
   sim->hud_cat = calloc(1, sizeof *sim->hud_cat);
   if (!sim->hud_cat) {
@@ -2361,6 +2369,11 @@ void swat3_sim_shutdown(struct swat3_sim *sim)
   sim->ninv_anims = sim->cap_inv_anims = 0;
   free(sim->hud_cat);
   sim->hud_cat = NULL;
+  if (sim->anim_cat) {
+    swat3_anim_catalog_free(sim->anim_cat);
+    free(sim->anim_cat);
+    sim->anim_cat = NULL;
+  }
   if (sim->text) {
     swat3_text_free(sim->text);
     free(sim->text);

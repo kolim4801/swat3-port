@@ -2,6 +2,7 @@
 /* ui: SWAT 3 Shell screens, Tactical 3D HUD + Element Command Tree, and
  * strict menus-only touch enforcement (D-004). */
 #include "ui/ui.h"
+#include "sim/char_anim.h"
 #include "render/decals.h"
 #include "core/loop.h"
 #include "sim/objectives.h"
@@ -3304,18 +3305,35 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
       init_npc_tex_ctx(sim, tc, n, cur_off_slot, &ntx);
       if(reset_anim) {
         ui->anim[i].pos=n->pos;ui->anim[i].moving=0;
+        ui->anim[i].fast_moving=0;ui->anim[i].last_health=n->health;
+        ui->anim[i].hit_ev_tick=0;ui->anim[i].cls_idx=-1;
         ui->anim[i].kind=-1;ui->anim[i].started=sim->tick;
         ui->anim[i].previous_kind=-1;
         ui->anim[i].cuff_consumed=0;
+        ui->anim[i].clip_name[0]='\0';ui->anim[i].prev_clip_name[0]='\0';
+        ui->anim[i].upper_clip_name[0]='\0';
+        ui->anim[i].clip_started=sim->tick;ui->anim[i].prev_clip_started=sim->tick;
+        ui->anim[i].upper_started=sim->tick;
+        ui->anim[i].clip_loop=0;ui->anim[i].prev_clip_loop=0;
+        ui->anim[i].comply_done=0;
         ui->anim[i].death_bones=0;
       } else if(sim->tick!=ui->anim_tick) {
         float dx=n->pos.x-ui->anim[i].pos.x,dz=n->pos.z-ui->anim[i].pos.z;
-        ui->anim[i].moving=dx*dx+dz*dz>.01f;ui->anim[i].pos=n->pos;
+        float dist2=dx*dx+dz*dz;
+        float dt_ticks=(float)(sim->tick-ui->anim_tick);
+        if(dt_ticks<1.0f)dt_ticks=1.0f;
+        ui->anim[i].moving=dist2>.01f;
+        ui->anim[i].fast_moving=(dist2/(dt_ticks*dt_ticks))>(3.2f*3.2f);
+        ui->anim[i].pos=n->pos;
+        if(n->health<ui->anim[i].last_health&&n->state!=SWAT3_NPC_INCAPACITATED)
+          ui->anim[i].hit_ev_tick=sim->tick;
+        ui->anim[i].last_health=n->health;
       }
       int kind=ui->anim[i].moving?SWAT3_CHAR_WALK:SWAT3_CHAR_IDLE;
       if(n->state==SWAT3_NPC_SURRENDERING)kind=SWAT3_CHAR_COMPLY;
       if(n->state==SWAT3_NPC_CUFFED)kind=SWAT3_CHAR_SECURED;
       if(n->state==SWAT3_NPC_INCAPACITATED)kind=SWAT3_CHAR_DIE;
+      int cuff_restarted=0;
       if(reset_anim||ui->anim_command_generation!=sim->command_generation||
          sim->active_cmd!=SWAT3_CMD_RESTRAIN_SECURE)ui->anim[i].cuff_consumed=0;
       if(n->role==SWAT3_ROLE_OFFICER&&!n->human_controlled&&n->state!=SWAT3_NPC_INCAPACITATED&&
@@ -3340,7 +3358,10 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
             }
             if(nearest==i) {
               ui->anim[i].cuff_consumed=1;ui->anim[i].cuff_started=sim->tick;
-              if(ui->anim[i].kind==SWAT3_CHAR_CUFF)ui->anim[i].started=sim->tick;
+              if(ui->anim[i].kind==SWAT3_CHAR_CUFF) {
+                ui->anim[i].started=sim->tick;
+                cuff_restarted=1;
+              }
             }
           }
         }
@@ -3359,39 +3380,142 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
       struct swat3_vec3 vertices[8192];
       struct swat3_gsm posed=*gm;
       int animated=0;
+      int used_crouch_clip=0;
       int anim_role = (n->role == SWAT3_ROLE_OFFICER) ? 0
                     : (n->role == SWAT3_ROLE_SUSPECT ? 1 : 2);
       int show_weapon = (n->role == SWAT3_ROLE_OFFICER) ||
                         (n->armed && !((n->spawn_flags & 128u) &&
                                        n->state == SWAT3_NPC_IDLE));
+      swat3_weapon_id weapon = swat3_npc_active_weapon(sim, n);
+      const struct swat3_weapon *npc_gun = swat3_weapon_get(&sim->weapons, weapon);
+      int cls_idx = (!sim->has_shared_characters && sim->anim_cat)
+                  ? swat3_anim_resolve_class(sim->anim_cat, &sim->roster,
+                                             (int)n->skin_idx, n->role, gm)
+                  : -1;
       if(gm->bones&&gm->npos<=8192&&n->role>=SWAT3_ROLE_OFFICER&&n->role<=SWAT3_ROLE_CIVILIAN) {
         swat3_gsm_bind_pose(gm,pose);
-        double secs=(double)(sim->tick-ui->anim[i].started)/SWAT3_TICK_RATE_HZ;
-        const struct swat3_gsa *a=&sim->character_anims[anim_role][kind];
-        animated=swat3_gsa_sample(a,gm,secs,kind==SWAT3_CHAR_IDLE||kind==SWAT3_CHAR_WALK||
-                                                kind==SWAT3_CHAR_SECURED,pose)==0;
-        int previous=ui->anim[i].previous_kind;
-        if (animated && kind!=SWAT3_CHAR_DIE && previous>=0 && previous<SWAT3_CHAR_ANIM_COUNT) {
-          float duration=sim->character_transitions[anim_role][previous][kind];
-          if (duration>0 && secs<duration) {
-            struct swat3_bone_pose from[SWAT3_MAX_BONES];
-            swat3_gsm_bind_pose(gm,from);
-            double at=(double)(ui->anim[i].started-ui->anim[i].previous_started)/SWAT3_TICK_RATE_HZ;
-            const struct swat3_gsa *old=&sim->character_anims[anim_role][previous];
-            if (!swat3_gsa_sample(old,gm,at,previous==SWAT3_CHAR_IDLE||previous==SWAT3_CHAR_WALK||
-                                                   previous==SWAT3_CHAR_SECURED,from))
-              blend_pose(pose,from,gm->nbones,(float)(secs/duration));
+        if (cls_idx >= 0) {
+          if (n->state != SWAT3_NPC_SURRENDERING) {
+            ui->anim[i].comply_done = 0u;
+          } else if (!ui->anim[i].comply_done) {
+            size_t cl = strlen(ui->anim[i].clip_name);
+            if (cl >= 7u && ui_ieq(ui->anim[i].clip_name + cl - 7u, "_Comply")) {
+              const struct swat3_gsa *cg = swat3_anim_get_gsa(sim->anim_cat,
+                                                              ui->anim[i].clip_name,
+                                                              (uint16_t)gm->nbones);
+              if (cg && cg->fps > 0 &&
+                  (double)(sim->tick - ui->anim[i].clip_started) / SWAT3_TICK_RATE_HZ >=
+                  (double)cg->nframes / cg->fps)
+                ui->anim[i].comply_done = 1u;
+            }
           }
-        }
-        if(kind==SWAT3_CHAR_DIE&&!animated&&ui->anim[i].death_bones==gm->nbones) {
-          memcpy(pose,ui->anim[i].death_pose,gm->nbones*sizeof *pose);
-          animated=1;
-        }
-        if((kind==SWAT3_CHAR_IDLE||kind==SWAT3_CHAR_WALK)&&show_weapon) {
-          a=&sim->character_anims[anim_role][n->pitch_rad>=0?SWAT3_CHAR_AIM_HIGH:SWAT3_CHAR_AIM_LOW];
-          if(a->fps) {
-            double aim=fmin(1,fabs(n->pitch_rad)/1.2)*(a->nframes-1)/a->fps;
-            animated|=swat3_gsa_sample(a,gm,aim,0,pose)==0;
+          int hit_flinch = (ui->anim[i].hit_ev_tick > 0 &&
+                            sim->tick >= ui->anim[i].hit_ev_tick &&
+                            (sim->tick - ui->anim[i].hit_ev_tick) < 12u);
+          struct swat3_anim_selection sel;
+          swat3_anim_select_clips(sim->anim_cat, cls_idx, n,
+                                  npc_gun ? npc_gun->key : NULL,
+                                  ui->anim[i].moving, ui->anim[i].fast_moving,
+                                  kind == SWAT3_CHAR_CUFF, ui->anim[i].comply_done,
+                                  hit_flinch, show_weapon, &sel);
+          if (cuff_restarted || ui->anim[i].cls_idx != cls_idx ||
+              !ui_ieq(ui->anim[i].clip_name, sel.base_clip)) {
+            ui->anim[i].death_bones = 0;
+            memcpy(ui->anim[i].prev_clip_name, ui->anim[i].clip_name,
+                   sizeof ui->anim[i].prev_clip_name);
+            ui->anim[i].prev_clip_name[sizeof ui->anim[i].prev_clip_name - 1] = '\0';
+            ui->anim[i].prev_clip_started = ui->anim[i].clip_started;
+            ui->anim[i].prev_clip_loop = ui->anim[i].clip_loop;
+            ui->anim[i].cls_idx = cls_idx;
+            memcpy(ui->anim[i].clip_name, sel.base_clip,
+                   sizeof ui->anim[i].clip_name);
+            ui->anim[i].clip_name[sizeof ui->anim[i].clip_name - 1] = '\0';
+            ui->anim[i].clip_started = sim->tick;
+            ui->anim[i].clip_loop = sel.base_loop;
+          }
+          double secs = (double)(sim->tick - ui->anim[i].clip_started) / SWAT3_TICK_RATE_HZ;
+          const struct swat3_gsa *cur =
+              sel.base_clip[0]
+                  ? swat3_anim_get_gsa(sim->anim_cat, sel.base_clip, (uint16_t)gm->nbones)
+                  : NULL;
+          animated = cur ? (swat3_gsa_sample(cur, gm, secs, sel.base_loop, pose) == 0) : 0;
+          if (animated)
+            used_crouch_clip = (int)sel.base_is_crouch;
+          if (animated && kind != SWAT3_CHAR_DIE && ui->anim[i].prev_clip_name[0]) {
+            float duration = swat3_anim_transition_time(sim->anim_cat, cls_idx,
+                                                          ui->anim[i].prev_clip_name,
+                                                          sel.base_clip);
+            if (duration > 0.f && secs < duration) {
+              const struct swat3_gsa *old = swat3_anim_get_gsa(sim->anim_cat,
+                                                               ui->anim[i].prev_clip_name,
+                                                               (uint16_t)gm->nbones);
+              if (old) {
+                struct swat3_bone_pose from[SWAT3_MAX_BONES];
+                swat3_gsm_bind_pose(gm, from);
+                double at = (double)(ui->anim[i].clip_started -
+                                     ui->anim[i].prev_clip_started) / SWAT3_TICK_RATE_HZ;
+                if (!swat3_gsa_sample(old, gm, at, ui->anim[i].prev_clip_loop, from))
+                  blend_pose(pose, from, gm->nbones, (float)(secs / duration));
+              }
+            }
+          }
+          if (kind == SWAT3_CHAR_DIE && !animated && ui->anim[i].death_bones == gm->nbones) {
+            memcpy(pose, ui->anim[i].death_pose, gm->nbones * sizeof *pose);
+            animated = 1;
+          }
+          if (!animated && kind != SWAT3_CHAR_DIE) {
+            double fallback_secs = (double)(sim->tick - ui->anim[i].started) / SWAT3_TICK_RATE_HZ;
+            const struct swat3_gsa *fb = &sim->character_anims[anim_role][kind];
+            animated = swat3_gsa_sample(fb, gm, fallback_secs,
+                                        kind == SWAT3_CHAR_IDLE || kind == SWAT3_CHAR_WALK ||
+                                        kind == SWAT3_CHAR_SECURED, pose) == 0;
+          }
+          if (sel.upper_clip[0] && kind != SWAT3_CHAR_DIE) {
+            if (!ui_ieq(ui->anim[i].upper_clip_name, sel.upper_clip)) {
+              memcpy(ui->anim[i].upper_clip_name, sel.upper_clip,
+                     sizeof ui->anim[i].upper_clip_name);
+              ui->anim[i].upper_clip_name[sizeof ui->anim[i].upper_clip_name - 1] = '\0';
+              ui->anim[i].upper_started = sim->tick;
+            }
+            const struct swat3_gsa *up = swat3_anim_get_gsa(sim->anim_cat, sel.upper_clip,
+                                                            (uint16_t)gm->nbones);
+            if (up && up->fps) {
+              double ut = sel.upper_is_aim
+                        ? fmin(1.0, fabs(n->pitch_rad) / 1.2) * (up->nframes - 1) / up->fps
+                        : (double)(sim->tick - ui->anim[i].upper_started) / SWAT3_TICK_RATE_HZ;
+              animated |= swat3_gsa_sample(up, gm, ut, 0, pose) == 0;
+            }
+          } else {
+            ui->anim[i].upper_clip_name[0] = '\0';
+          }
+        } else {
+          double secs=(double)(sim->tick-ui->anim[i].started)/SWAT3_TICK_RATE_HZ;
+          const struct swat3_gsa *a=&sim->character_anims[anim_role][kind];
+          animated=swat3_gsa_sample(a,gm,secs,kind==SWAT3_CHAR_IDLE||kind==SWAT3_CHAR_WALK||
+                                                  kind==SWAT3_CHAR_SECURED,pose)==0;
+          int previous=ui->anim[i].previous_kind;
+          if (animated && kind!=SWAT3_CHAR_DIE && previous>=0 && previous<SWAT3_CHAR_ANIM_COUNT) {
+            float duration=sim->character_transitions[anim_role][previous][kind];
+            if (duration>0 && secs<duration) {
+              struct swat3_bone_pose from[SWAT3_MAX_BONES];
+              swat3_gsm_bind_pose(gm,from);
+              double at=(double)(ui->anim[i].started-ui->anim[i].previous_started)/SWAT3_TICK_RATE_HZ;
+              const struct swat3_gsa *old=&sim->character_anims[anim_role][previous];
+              if (!swat3_gsa_sample(old,gm,at,previous==SWAT3_CHAR_IDLE||previous==SWAT3_CHAR_WALK||
+                                                     previous==SWAT3_CHAR_SECURED,from))
+                blend_pose(pose,from,gm->nbones,(float)(secs/duration));
+            }
+          }
+          if(kind==SWAT3_CHAR_DIE&&!animated&&ui->anim[i].death_bones==gm->nbones) {
+            memcpy(pose,ui->anim[i].death_pose,gm->nbones*sizeof *pose);
+            animated=1;
+          }
+          if((kind==SWAT3_CHAR_IDLE||kind==SWAT3_CHAR_WALK)&&show_weapon) {
+            a=&sim->character_anims[anim_role][n->pitch_rad>=0?SWAT3_CHAR_AIM_HIGH:SWAT3_CHAR_AIM_LOW];
+            if(a->fps) {
+              double aim=fmin(1,fabs(n->pitch_rad)/1.2)*(a->nframes-1)/a->fps;
+              animated|=swat3_gsa_sample(a,gm,aim,0,pose)==0;
+            }
           }
         }
         animated=animated&&swat3_gsm_skin(gm,pose,vertices,8192)==0;
@@ -3415,14 +3539,12 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
         posed.pos=vertices;
       }
       const int fallback_low = !animated && (n->state == SWAT3_NPC_SURRENDERING || n->state == SWAT3_NPC_CUFFED);
-      const float sy = n->crouched ? 0.65f : (fallback_low ? 0.62f : 1.f);
+      const float sy = (n->crouched && !used_crouch_clip) ? 0.65f : (fallback_low ? 0.62f : 1.f);
       swat3_canvas_draw_gsm_world_skinned(c,&cam,&posed,n->pos,n->yaw_rad,sy,tint,tc,
                                           resolve_npc_tex_cb,&ntx);
       /* Match the weapon's authored grip to the evaluated hand gripper.
        * Keep the character's origin/bounds: recentering the item would undo
        * the attachment. No weapon or pose state is written to the sim. */
-      swat3_weapon_id weapon = swat3_npc_active_weapon(sim, n);
-      const struct swat3_weapon *npc_gun = swat3_weapon_get(&sim->weapons, weapon);
       const struct swat3_gsm *item = swat3_sim_weapon_mesh(sim, weapon);
       if (show_weapon && item && npc_gun && gm->bones &&
           (kind == SWAT3_CHAR_IDLE || kind == SWAT3_CHAR_WALK)) {
