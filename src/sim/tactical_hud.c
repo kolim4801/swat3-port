@@ -12,6 +12,7 @@
 #include "core/settings.h"
 #include "fmt/mission.h"
 #include "input/input.h"
+#include "sa/sa.h"
 #include "sim/items.h"
 #include "sim/sim.h"
 #include "sim/text.h"
@@ -562,4 +563,416 @@ void swat3_hud_format_role_hints(const struct swat3_sim *sim,
                use_key, fl_key, flashlight_on ? "ON" : "OFF");
     }
   }
+}
+
+static int hud_icontains(const char *hay, const char *needle)
+{
+  if (!hay || !needle || !*needle) return 0;
+  size_t nl = strlen(needle);
+  for (const char *p = hay; *p; p++) {
+    size_t k = 0;
+    while (k < nl && p[k] && hud_lo(p[k]) == hud_lo(needle[k]))
+      k++;
+    if (k == nl)
+      return 1;
+  }
+  return 0;
+}
+
+static int hud_ends_with_ci(const char *s, const char *suf)
+{
+  if (!s || !suf) return 0;
+  size_t sl = strlen(s), fl = strlen(suf);
+  if (sl < fl) return 0;
+  return hud_ieq(s + (sl - fl), suf);
+}
+
+enum swat3_tac_order swat3_hud_sent_cmd_to_order(const char *sent_cmd)
+{
+  if (!sent_cmd || !*sent_cmd) return SWAT3_ORDER_NONE;
+  if (hud_ieq(sent_cmd, "FallIn")) return SWAT3_ORDER_FALL_IN;
+  if (hud_ieq(sent_cmd, "Clear") || hud_ieq(sent_cmd, "Search") ||
+      hud_ieq(sent_cmd, "SearchLeft") || hud_ieq(sent_cmd, "SearchRight") ||
+      hud_ieq(sent_cmd, "SearchCont"))
+    return SWAT3_ORDER_MOVE_CLEAR;
+  if (hud_ieq(sent_cmd, "Stack")) return SWAT3_ORDER_STACK;
+  if (hud_ieq(sent_cmd, "TryDoor")) return SWAT3_ORDER_TRY_DOOR;
+  if (hud_ieq(sent_cmd, "PickLock")) return SWAT3_ORDER_PICK_LOCK;
+  if (hud_ieq(sent_cmd, "Mirror")) return SWAT3_ORDER_MIRROR;
+  if (hud_ieq(sent_cmd, "StackClear")) return SWAT3_ORDER_OPEN_CLEAR;
+  if (hud_ieq(sent_cmd, "BangClear")) return SWAT3_ORDER_BANG_CLEAR;
+  if (hud_ieq(sent_cmd, "StackGasClear") || hud_ieq(sent_cmd, "GasClear"))
+    return SWAT3_ORDER_GAS_CLEAR;
+  if (hud_ieq(sent_cmd, "BreachClear")) return SWAT3_ORDER_BREACH_CLEAR;
+  if (hud_ieq(sent_cmd, "BreachBang")) return SWAT3_ORDER_BREACH_BANG;
+  if (hud_ieq(sent_cmd, "BreachGasClear")) return SWAT3_ORDER_BREACH_GAS;
+  if (hud_ieq(sent_cmd, "Cover")) return SWAT3_ORDER_COVER_HOLD;
+  if (hud_ieq(sent_cmd, "Restrain")) return SWAT3_ORDER_RESTRAIN_SECURE;
+  if (hud_ieq(sent_cmd, "Disable")) return SWAT3_ORDER_DISABLE;
+  if (hud_ieq(sent_cmd, "DeployBang")) return SWAT3_ORDER_DEPLOY_BANG;
+  if (hud_ieq(sent_cmd, "DeployGas")) return SWAT3_ORDER_DEPLOY_GAS;
+  if (hud_ieq(sent_cmd, "DeployC2")) return SWAT3_ORDER_DEPLOY_C2;
+  if (hud_ieq(sent_cmd, "DeployChem")) return SWAT3_ORDER_DEPLOY_CHEM;
+  if (hud_ieq(sent_cmd, "DeploySlug")) return SWAT3_ORDER_DEPLOY_SLUG;
+  return SWAT3_ORDER_NONE;
+}
+
+enum swat3_sub_response swat3_hud_sent_cmd_to_sub_response(const char *sent_cmd)
+{
+  if (!sent_cmd || !*sent_cmd) return SWAT3_SUB_RESP_NONE;
+  if (hud_ieq(sent_cmd, "InPosition")) return SWAT3_SUB_RESP_IN_POSITION;
+  if (hud_ieq(sent_cmd, "CompleteOrder")) return SWAT3_SUB_RESP_COMPLETE;
+  if (hud_ieq(sent_cmd, "AbortOrder") || hud_ends_with_ci(sent_cmd, "CmdNo"))
+    return SWAT3_SUB_RESP_ABORT;
+  if (hud_ieq(sent_cmd, "DoorLocked")) return SWAT3_SUB_RESP_DOOR_LOCKED;
+  if (hud_ieq(sent_cmd, "DoorOpen")) return SWAT3_SUB_RESP_DOOR_OPEN;
+  if (hud_ieq(sent_cmd, "EnterYes")) return SWAT3_SUB_RESP_ENTER_YES;
+  if (hud_ieq(sent_cmd, "EnterNo")) return SWAT3_SUB_RESP_ENTER_NO;
+  if (hud_ends_with_ci(sent_cmd, "Cmd")) return SWAT3_SUB_RESP_COMPLETE;
+  return SWAT3_SUB_RESP_NONE;
+}
+
+const char *swat3_tac_order_to_officer_cur_cmd(enum swat3_tac_order order)
+{
+  switch (order) {
+  case SWAT3_ORDER_NONE:            return "NoCmd";
+  case SWAT3_ORDER_FALL_IN:         return "FallInCmd";
+  case SWAT3_ORDER_MOVE_CLEAR:      return "ClearCmd";
+  case SWAT3_ORDER_STACK:           return "StackCmd";
+  case SWAT3_ORDER_TRY_DOOR:        return "TryDoorCmd";
+  case SWAT3_ORDER_PICK_LOCK:       return "PickLockCmd";
+  case SWAT3_ORDER_MIRROR:          return "MirrorCmd";
+  case SWAT3_ORDER_OPEN_CLEAR:      return "ClearCmd";
+  case SWAT3_ORDER_BANG_CLEAR:      return "BangCCmd";
+  case SWAT3_ORDER_GAS_CLEAR:       return "GasCmd";
+  case SWAT3_ORDER_BREACH_CLEAR:    return "BreachCmd";
+  case SWAT3_ORDER_BREACH_BANG:     return "BreachBangCmd";
+  case SWAT3_ORDER_BREACH_GAS:      return "BreachGasCmd";
+  case SWAT3_ORDER_COVER_HOLD:      return "CoverCmd";
+  case SWAT3_ORDER_RESTRAIN_SECURE: return "RestrainCmd";
+  case SWAT3_ORDER_DISABLE:         return "DisableCmd";
+  case SWAT3_ORDER_DEPLOY_BANG:     return "DeployBangCmd";
+  case SWAT3_ORDER_DEPLOY_GAS:      return "DeployGasCmd";
+  case SWAT3_ORDER_DEPLOY_C2:       return "DeployC2Cmd";
+  case SWAT3_ORDER_DEPLOY_CHEM:     return "DeployChemCmd";
+  case SWAT3_ORDER_DEPLOY_SLUG:     return "DeploySlugCmd";
+  default:                          return "NoCmd";
+  }
+}
+
+uint32_t swat3_hud_menu_row_legacy_action(const struct swat3_hud_menu_row *row)
+{
+  if (!row) return 0u;
+  if (hud_ieq(row->sent_cmd, "Compliance"))
+    return SWAT3_ACT_EXT_SHOUT;
+  enum swat3_tac_order ord = swat3_hud_sent_cmd_to_order(row->sent_cmd);
+  switch (ord) {
+  case SWAT3_ORDER_FALL_IN:
+    return SWAT3_ACT_EXT_CMD_BIT(SWAT3_CMD_FALL_IN);
+  case SWAT3_ORDER_MOVE_CLEAR:
+    return SWAT3_ACT_EXT_CMD_BIT(SWAT3_CMD_MOVE_CLEAR);
+  case SWAT3_ORDER_OPEN_CLEAR:
+  case SWAT3_ORDER_GAS_CLEAR:
+  case SWAT3_ORDER_BREACH_CLEAR:
+  case SWAT3_ORDER_BREACH_GAS:
+    return SWAT3_ACT_EXT_CMD_BIT(SWAT3_CMD_OPEN_CLEAR);
+  case SWAT3_ORDER_BANG_CLEAR:
+  case SWAT3_ORDER_BREACH_BANG:
+    return SWAT3_ACT_EXT_CMD_BIT(SWAT3_CMD_BANG_CLEAR);
+  case SWAT3_ORDER_COVER_HOLD:
+    return SWAT3_ACT_EXT_CMD_BIT(SWAT3_CMD_COVER_HOLD);
+  case SWAT3_ORDER_RESTRAIN_SECURE:
+    return SWAT3_ACT_EXT_CMD_BIT(SWAT3_CMD_RESTRAIN_SECURE);
+  default:
+    return 0u;
+  }
+}
+
+static uint8_t npc_to_menu_target(const struct swat3_npc *n)
+{
+  if (!n || !n->active) return SWAT3_HUD_TGT_NONE;
+  if (n->role == SWAT3_ROLE_OFFICER) return SWAT3_HUD_TGT_OFFICER;
+  if (n->role == SWAT3_ROLE_HOSTAGE) return SWAT3_HUD_TGT_HOSTAGE;
+  if (n->role == SWAT3_ROLE_CIVILIAN) {
+    if (hud_icontains(n->char_id, "child") || hud_icontains(n->name, "child"))
+      return SWAT3_HUD_TGT_CHILD;
+    return SWAT3_HUD_TGT_CIVILIAN;
+  }
+  return n->armed ? SWAT3_HUD_TGT_ARMED_SUSPECT : SWAT3_HUD_TGT_UNARMED_SUSPECT;
+}
+
+static int actor_has_util_or_fallback(const struct swat3_sim *sim, const struct swat3_kit *kit,
+                                      enum swat3_util_id uid)
+{
+  if (!kit) return 0;
+  if (kit->util_counts[uid] > 0) return 1;
+  (void)sim;
+  return 0;
+}
+
+void swat3_hud_menu_build_ctx(const struct swat3_sim *sim,
+                              enum swat3_hud_role role,
+                              uint16_t menu_id,
+                              uint8_t selected_team,
+                              int is_multiplayer,
+                              struct swat3_hud_menu_ctx *out)
+{
+  if (!out) return;
+  memset(out, 0, sizeof *out);
+  out->role = role;
+  out->menu_id = menu_id ? menu_id : 1u;
+  out->selected_team = selected_team <= 2u ? selected_team : 2u;
+  out->is_multiplayer = (uint8_t)(is_multiplayer != 0);
+  hud_copy(out->active_order, sizeof out->active_order, "NoCmd");
+  if (!sim) return;
+
+  out->roe_mode = (uint8_t)(sim->roe_mode == SWAT3_ROE_DYNAMIC ? SWAT3_ROE_DYNAMIC : SWAT3_ROE_STEALTH);
+  struct swat3_vec3 eye = sim->player.pos;
+  eye.y += sim->player.crouched ? 38.0f : 60.0f;
+
+  int hit_npc = -1;
+  float hit_dist = 0.0f;
+  if (swat3_sim_raycast_pose(sim, eye, sim->player.yaw_rad, sim->player.pitch_rad,
+                             640.0f, &hit_npc, &hit_dist) == 0 &&
+      hit_npc >= 0 && (size_t)hit_npc < sim->nnpcs) {
+    out->target_kind = npc_to_menu_target(&sim->npcs[hit_npc]);
+  }
+
+  int cell = swat3_sa_cell_at(&sim->sa, sim->player.pos);
+  if (cell >= 0 && cell < sim->sa.ncells) {
+    const char *cname = sim->sa.cells[cell].name;
+    if (hud_icontains(cname, "ext") || hud_icontains(cname, "outside") ||
+        hud_icontains(cname, "yard") || hud_icontains(cname, "street") ||
+        hud_icontains(cname, "alley") || hud_icontains(cname, "roof") ||
+        hud_icontains(cname, "courtyard"))
+      out->is_exterior = 1u;
+  }
+
+  const float fx = cosf(sim->player.yaw_rad), fz = sinf(sim->player.yaw_rad);
+  float best_d2 = 240.0f * 240.0f;
+  int best_door = -1;
+  for (size_t i = 0; i < sim->ndoors; i++) {
+    const struct swat3_door *d = &sim->doors[i];
+    if (swat3_door_is_deleted(d) || swat3_door_is_trigger_only(d))
+      continue;
+    if (fabsf(d->hinge.y - sim->player.pos.y) >= 96.0f)
+      continue;
+    struct swat3_vec3 mid = swat3_door_midpoint(sim, d);
+    float dx = mid.x - sim->player.pos.x;
+    float dz = mid.z - sim->player.pos.z;
+    float d2 = dx * dx + dz * dz;
+    if (d2 > best_d2)
+      continue;
+    float dist = sqrtf(d2);
+    if (dist > 4.0f && (dx * fx + dz * fz) / dist < 0.35f)
+      continue;
+    best_d2 = d2;
+    best_door = (int)i;
+  }
+  if (best_door >= 0) {
+    out->door_nearby = 1u;
+    out->door_locked = (uint8_t)(sim->doors[best_door].locked != 0);
+  }
+
+  out->has_toolkit = (uint8_t)actor_has_util_or_fallback(sim, &sim->player.kit, SWAT3_UTIL_TOOLKIT);
+  out->has_optiwand = (uint8_t)actor_has_util_or_fallback(sim, &sim->player.kit, SWAT3_UTIL_OPTIWAND);
+  int oslot = 0;
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    const struct swat3_npc *o = &sim->npcs[i];
+    if (!o->active || o->role != SWAT3_ROLE_OFFICER ||
+        o->state == SWAT3_NPC_INCAPACITATED)
+      continue;
+    int eff = swat3_sim_officer_slot_of_npc(sim, i);
+    if (eff < 1) eff = oslot + 1;
+    oslot++;
+    int tidx = (eff == 3 || eff == 4) ? 1 : 0;
+    if (out->selected_team == 2u || out->selected_team == (uint8_t)tidx) {
+      if (o->kit.util_counts[SWAT3_UTIL_TOOLKIT] > 0) out->has_toolkit = 1u;
+      if (o->kit.util_counts[SWAT3_UTIL_OPTIWAND] > 0) out->has_optiwand = 1u;
+    }
+  }
+
+  if (sim->loaded == 1 && sim->scn.nentities > 0) {
+    uint32_t devs[64];
+    unsigned ndev = swat3_items_list_toolkit_devices(&sim->scn, devs, 64u);
+    for (unsigned k = 0; k < ndev; k++) {
+      if ((sim->disarmed_devices & (1ULL << k)) != 0ULL)
+        continue;
+      const char *orig = swat3_scn_ent_get(&sim->scn.entities[devs[k]], "Origin");
+      float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+      if (orig && sscanf(orig, "%f %f %f", &ox, &oy, &oz) == 3) {
+        float dx = ox - sim->player.pos.x, dz = oz - sim->player.pos.z;
+        if (fabsf(oy - sim->player.pos.y) < 96.0f && dx * dx + dz * dz <= 320.0f * 320.0f) {
+          out->has_device = 1u;
+          break;
+        }
+      }
+    }
+  }
+
+  if (out->selected_team <= 1u) {
+    out->team_stacked = (uint8_t)(sim->cmd_state.team_order[out->selected_team] == SWAT3_ORDER_STACK ||
+                                  (sim->cmd_state.team_flags[out->selected_team] & 1u) != 0u);
+  } else {
+    out->team_stacked = (uint8_t)(sim->cmd_state.elem_order == SWAT3_ORDER_STACK ||
+                                  (sim->cmd_state.team_flags[0] & 1u) != 0u ||
+                                  (sim->cmd_state.team_flags[1] & 1u) != 0u);
+  }
+
+  if (role == SWAT3_HUD_ROLE_OFFICER || role == SWAT3_HUD_ROLE_DM_OFFICER) {
+    if (sim->player.kit.optiwand_active) {
+      hud_copy(out->active_order, sizeof out->active_order, "OptiWand");
+    } else if (sim->cmd_state.ai_lead_order > SWAT3_ORDER_NONE &&
+               sim->cmd_state.ai_lead_order < SWAT3_ORDER_COUNT) {
+      hud_copy(out->active_order, sizeof out->active_order,
+               swat3_tac_order_to_officer_cur_cmd((enum swat3_tac_order)sim->cmd_state.ai_lead_order));
+    } else {
+      hud_copy(out->active_order, sizeof out->active_order, "NoCmd");
+    }
+  }
+}
+
+static int lead_menu_row_allowed(const struct swat3_hud_menu_ctx *ctx,
+                                 const struct swat3_hud_menu_row *row,
+                                 int *out_bonus)
+{
+  *out_bonus = 0;
+  if (ctx->menu_id != 2u) {
+    if (hud_ieq(row->cur_cmd, "OptiWand") && ctx->menu_id == 1u && !ctx->has_optiwand)
+      return 0;
+    if (hud_ieq(row->sent_cmd, "Disable") && ctx->has_device)
+      *out_bonus = 8;
+    return 1;
+  }
+  if (hud_ieq(row->cur_cmd, "PickLock")) {
+    if (!ctx->door_nearby || !ctx->door_locked || !ctx->has_toolkit) return 0;
+    *out_bonus = 12;
+  } else if (hud_ieq(row->cur_cmd, "Mirror")) {
+    if (!ctx->door_nearby || !ctx->team_stacked || !ctx->has_optiwand) return 0;
+    *out_bonus = 8;
+  } else if (hud_ieq(row->cur_cmd, "TryDoor")) {
+    if (!ctx->door_nearby || !ctx->team_stacked) return 0;
+    *out_bonus = 6;
+  } else if (hud_ieq(row->cur_cmd, "Stack")) {
+    if (!ctx->door_nearby) return 0;
+    *out_bonus = 4;
+  } else if (hud_ieq(row->cur_cmd, "StackClear")) {
+    if (!ctx->door_nearby) return 0;
+    *out_bonus = 6;
+  } else if (hud_ieq(row->cur_cmd, "BreachBang") || hud_ieq(row->cur_cmd, "BreachClear")) {
+    if (!ctx->door_nearby) return 0;
+    *out_bonus = 6;
+  } else if (hud_ieq(row->cur_cmd, "BangClear") || hud_ieq(row->cur_cmd, "Clear")) {
+    *out_bonus = 2;
+  } else if (hud_ieq(row->sent_cmd, "Disable") && ctx->has_device) {
+    *out_bonus = 8;
+  }
+  return 1;
+}
+
+size_t swat3_hud_menu_resolve(const struct swat3_hud_role_table *rt,
+                              const struct swat3_hud_menu_ctx *ctx,
+                              const struct swat3_hud_menu_row *out_slots[9])
+{
+  if (out_slots) {
+    for (int i = 0; i < 9; i++)
+      out_slots[i] = NULL;
+  }
+  if (!rt || !ctx || !out_slots)
+    return 0u;
+
+  const uint8_t mode_bit = (ctx->roe_mode == SWAT3_ROE_DYNAMIC) ? 2u : 1u;
+  const uint8_t loc_bit = ctx->is_exterior ? 2u : 1u;
+  const int is_sub = (ctx->role == SWAT3_HUD_ROLE_OFFICER ||
+                      ctx->role == SWAT3_HUD_ROLE_DM_OFFICER);
+  const int is_lead = (ctx->role == SWAT3_HUD_ROLE_OFFICER_LEAD ||
+                       ctx->role == SWAT3_HUD_ROLE_DM_LEAD);
+  const char *sub_order = ctx->active_order[0] ? ctx->active_order : "NoCmd";
+
+  int best_score[9];
+  for (int i = 0; i < 9; i++)
+    best_score[i] = -1;
+
+  for (size_t i = 0; i < rt->nmenu; i++) {
+    const struct swat3_hud_menu_row *mr = &rt->menu[i];
+    if (mr->menu_id != ctx->menu_id || mr->button < 1u || mr->button > 9u)
+      continue;
+    if (mr->has_mpo && mr->mpo != 0u && !ctx->is_multiplayer)
+      continue;
+    if (hud_ieq(mr->cur_cmd, "Invalid"))
+      continue;
+    if ((mr->mode_mask & mode_bit) == 0u)
+      continue;
+    if ((mr->location & loc_bit) == 0u)
+      continue;
+    if (mr->target != 0u && mr->target != ctx->target_kind)
+      continue;
+
+    int bonus = 0;
+    if (is_sub) {
+      if (hud_ends_with_ci(mr->cur_cmd, "Cmd") ||
+          hud_ieq(mr->cur_cmd, "NoCmd") ||
+          hud_ieq(mr->cur_cmd, "OptiWand") ||
+          hud_ieq(mr->cur_cmd, "Secured")) {
+        if (!hud_ieq(mr->cur_cmd, sub_order))
+          continue;
+        bonus += 10;
+      }
+    } else if (is_lead) {
+      if (!lead_menu_row_allowed(ctx, mr, &bonus))
+        continue;
+    }
+
+    int score = bonus;
+    if (mr->target != 0u)
+      score += 32;
+    if (mr->mode_mask == mode_bit)
+      score += 16;
+    if (mr->location == loc_bit)
+      score += 8;
+
+    size_t idx = (size_t)(mr->button - 1u);
+    if (score > best_score[idx]) {
+      best_score[idx] = score;
+      out_slots[idx] = mr;
+    }
+  }
+
+  size_t count = 0u;
+  for (int i = 0; i < 9; i++) {
+    if (out_slots[i] != NULL)
+      count++;
+  }
+  return count;
+}
+
+int swat3_hud_menu_format_cue(const struct swat3_hud_menu_row *row,
+                              uint8_t selected_team,
+                              uint8_t roe_mode,
+                              char *out_cue,
+                              size_t cap)
+{
+  if (!out_cue || cap == 0u) return 0;
+  out_cue[0] = '\0';
+  if (!row || !row->noun[0] || !row->verb[0] ||
+      hud_ieq(row->noun, "None") || hud_ieq(row->verb, "None"))
+    return 0;
+
+  const char *noun = row->noun;
+  if (hud_ieq(noun, "Default") || hud_ieq(noun, "Defauit")) {
+    noun = (selected_team == 0u) ? "RED_TEAM"
+         : (selected_team == 1u) ? "BLUE_TEAM" : "ELEMENT";
+  }
+
+  const char *ccase = (row->cue_case[0] && !hud_ieq(row->cue_case, "None"))
+                    ? row->cue_case : "ALL";
+  if (hud_ieq(ccase, "Mode"))
+    ccase = (roe_mode == SWAT3_ROE_DYNAMIC) ? "DYNAMIC" : "STEALTH";
+
+  snprintf(out_cue, cap, "@DLG:%s:%s:%s", noun, row->verb, ccase);
+  for (size_t i = 5u; out_cue[i]; i++) {
+    if (out_cue[i] >= 'a' && out_cue[i] <= 'z')
+      out_cue[i] = (char)(out_cue[i] - ('a' - 'A'));
+  }
+  return 1;
 }

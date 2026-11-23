@@ -88,6 +88,10 @@ struct swat3_ui {
   enum swat3_roe_mode chosen_roe;
   int cmd_menu_open;
   int cmd_selected;
+  uint16_t cmd_menu_id;
+  uint8_t cmd_menu_team;
+  uint8_t cmd_pending_valid;
+  struct swat3_hud_menu_row cmd_pending_row;
   uint8_t hud_match_mode;        /* 0=Co-op/SP, 1=Deathmatch, 2=Team DM */
   uint8_t hud_force_subordinate; /* Override to Officer role hints when local_slot == 0 */
   uint8_t weapon_tray_open;      /* Center tactical weapon/item tray overlay */
@@ -174,6 +178,7 @@ int swat3_ui_pointer_tap(struct swat3_ui *ui, struct swat3_sim *sim,
  * into the deterministic lockstep input stream (never mutates sim directly!). */
 uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
                           struct swat3_settings *settings, int scancode);
+int swat3_ui_consume_menu_cmd(struct swat3_ui *ui, struct swat3_sim *sim);
 int swat3_ui_key_up(struct swat3_ui *ui, const struct swat3_settings *settings,
                     int scancode);
 int swat3_ui_consume_screenshot(struct swat3_ui *ui, char *out_name, size_t cap);

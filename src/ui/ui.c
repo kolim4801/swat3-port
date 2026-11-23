@@ -40,10 +40,10 @@ static const char *ui_con_label(const struct swat3_sim *sim, const char *token,
 
 enum swat3_hud_role swat3_ui_active_hud_role(const struct swat3_ui *ui, const struct swat3_sim *sim)
 {
-  (void)sim;
   const int slot = ui ? ui->local_slot : 0;
   const int mode = ui ? (int)ui->hud_match_mode : 0;
-  const int sub = ui ? (int)ui->hud_force_subordinate : 0;
+  const int sub = (ui && ui->hud_force_subordinate) ||
+                  (sim && sim->cmd_state.player_subordinate);
   return swat3_hud_resolve_role(slot, mode, sub);
 }
 
@@ -69,6 +69,9 @@ void swat3_ui_init(struct swat3_ui *ui)
   ui->chosen_sidearm = SWAT3_NO_WEAPON;
   ui->chosen_roe = SWAT3_ROE_STEALTH;
   ui->cmd_menu_open = 0;
+  ui->cmd_menu_id = 1u;
+  ui->cmd_menu_team = 2u;
+  ui->cmd_pending_valid = 0u;
   ui->mp_port = SWAT3_NET_DEFAULT_PORT;
 }
 
@@ -443,6 +446,9 @@ void swat3_ui_return_to_lobby(struct swat3_ui *ui, const char *notice)
   ui->local_slot = 0;
   ui->cmd_menu_open = 0;
   ui->cmd_selected = 0;
+  ui->cmd_menu_id = 1u;
+  ui->cmd_menu_team = 2u;
+  ui->cmd_pending_valid = 0u;
   snprintf(ui->mp_status, sizeof ui->mp_status, "%s", notice);
 }
 
@@ -832,6 +838,7 @@ static void deploy_selected_mission(struct swat3_ui *ui, struct swat3_sim *sim)
     }
     if (ui->career_active)
       store_deployment_loadout(ui, sim, camo);
+    swat3_sim_set_subordinate_mode(sim, ui->hud_force_subordinate != 0);
   }
   ui->screen = SWAT3_UI_IN_GAME;
 }
@@ -1193,7 +1200,11 @@ static void restart_mission(struct swat3_ui *ui, struct swat3_sim *sim, uint32_t
   ui->launch_seed = sim->spawn_seed;
   ui->cmd_menu_open = 0;
   ui->cmd_selected = 0;
+  ui->cmd_menu_id = 1u;
+  ui->cmd_menu_team = 2u;
+  ui->cmd_pending_valid = 0u;
   ui->radio_caption[0] = 0;
+  swat3_sim_set_subordinate_mode(sim, ui->hud_force_subordinate != 0);
   ui->anim_valid = 0;
   ui->screen = SWAT3_UI_IN_GAME;
 }
@@ -2039,8 +2050,49 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
     }
     if (scancode <= SDL_SCANCODE_UNKNOWN)
       return 0;
-    if (scancode == swat3_input_key(settings, SWAT3_KEY_COMMANDS))
+    if (scancode == swat3_input_key(settings, SWAT3_KEY_COMMANDS)) {
       ui->cmd_menu_open = !ui->cmd_menu_open;
+      ui->cmd_menu_id = 1u;
+      ui->cmd_menu_team = 2u;
+      return 0;
+    }
+    if (ui->cmd_menu_open && sim && sim->hud_cat) {
+      int digit = -1;
+      if (scancode >= SDL_SCANCODE_1 && scancode <= SDL_SCANCODE_9)
+        digit = scancode - SDL_SCANCODE_1;
+      else if (scancode == SDL_SCANCODE_0 || scancode == SDL_SCANCODE_BACKSPACE) {
+        if (ui->cmd_menu_id > 1u)
+          ui->cmd_menu_id = 1u;
+        else
+          ui->cmd_menu_open = 0;
+        return 0;
+      }
+      if (digit >= 0 && digit < 9) {
+        enum swat3_hud_role hrole = swat3_ui_active_hud_role(ui, sim);
+        const struct swat3_hud_role_table *rt = swat3_hud_role_get(sim->hud_cat, hrole);
+        if (rt && rt->nmenu > 0u) {
+          struct swat3_hud_menu_ctx mctx;
+          const struct swat3_hud_menu_row *slots[9];
+          swat3_hud_menu_build_ctx(sim, hrole, ui->cmd_menu_id, ui->cmd_menu_team,
+                                   has_network_session(ui), &mctx);
+          swat3_hud_menu_resolve(rt, &mctx, slots);
+          if (slots[digit]) {
+            const struct swat3_hud_menu_row *row = slots[digit];
+            if (row->team_sel <= 2u)
+              ui->cmd_menu_team = row->team_sel;
+            if (row->next_menu > 0u) {
+              ui->cmd_menu_id = row->next_menu;
+              return 0;
+            }
+            ui->cmd_pending_row = *row;
+            ui->cmd_pending_valid = 1u;
+            ui->cmd_menu_open = 0;
+            ui->cmd_menu_id = 1u;
+            return swat3_hud_menu_row_legacy_action(row);
+          }
+        }
+      }
+    }
     if (scancode == swat3_input_key(settings, SWAT3_KEY_WEAPON_TRAY)) {
       ui->weapon_tray_open = (uint8_t)!ui->weapon_tray_open;
       return 0;
@@ -2148,7 +2200,7 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
           if (swat3_input_parse_pcontrol_con((const char *)pbuf, plen, &pc) == 0) {
             swat3_input_apply_pcontrol_defaults(&ui->options_draft, &pc);
             snprintf(ui->options_error, sizeof ui->options_error,
-                     "Applied %s (%zu binds)", run_script, pc.count);
+                     "Applied %.48s (%zu binds)", run_script, pc.count);
           }
           free(pbuf);
         }
@@ -2274,6 +2326,14 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
     ui->btns_screen = ui->screen;
   }
   return 0;
+}
+
+int swat3_ui_consume_menu_cmd(struct swat3_ui *ui, struct swat3_sim *sim)
+{
+  if (!ui || !sim || !ui->cmd_pending_valid)
+    return 0;
+  ui->cmd_pending_valid = 0u;
+  return swat3_sim_exec_menu_row(sim, &ui->cmd_pending_row, ui->cmd_menu_team);
 }
 
 static const struct {
@@ -3639,27 +3699,58 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
     const int row_h = 9 * sc;
     swat3_canvas_fill_rect(c, pad, cy, 218 * sc, menu_h, 0x071220c0u);
     swat3_canvas_stroke_rect(c, pad, cy, 218 * sc, menu_h, 0x4b79a6ffu);
-    const int commands_button = swat3_input_pad_button(settings, SWAT3_PAD_COMMANDS);
-    const char *key = key_hint(settings, SWAT3_KEY_COMMANDS);
-    if (commands_button >= 0)
-      snprintf(hdr, sizeof hdr, "COMMANDS [%.9s/%.10s]", key,
-               commands_button == SDL_CONTROLLER_BUTTON_BACK ? "BACK" : swat3_input_pad_name(commands_button));
-    else
-      snprintf(hdr, sizeof hdr, "COMMANDS [%.9s]", key);
-    draw_text_clipped(c, pad + 6 * sc, cy + 5 * sc, sc, 0xf2c94cffu, 206 * sc, hdr);
-    for (int k = 0; k < COMMAND_UTILITY; k++) {
-      uint32_t cc = ui->cmd_selected == k ? 0xf2c94cffu : 0xc8d8e8ffu;
-      const char *label = k < SWAT3_CMD_COUNT ? swat3_cmd_name((enum swat3_elem_cmd)k)
-                                             : command_extras[k - SWAT3_CMD_COUNT].label;
-      swat3_canvas_draw_text(c, pad + 6 * sc, row_y + k * row_h, sc, cc, label);
+    const struct swat3_hud_role_table *crt = sim->hud_cat
+        ? swat3_hud_role_get(sim->hud_cat, hud_role) : NULL;
+    if (crt && crt->nmenu > 0u) {
+      struct swat3_hud_menu_ctx mctx;
+      const struct swat3_hud_menu_row *slots[9];
+      swat3_hud_menu_build_ctx(sim, hud_role, ui->cmd_menu_id ? ui->cmd_menu_id : 1u,
+                               ui->cmd_menu_team, has_network_session(ui), &mctx);
+      swat3_hud_menu_resolve(crt, &mctx, slots);
+      if (sim->cmd_state.player_subordinate) {
+        snprintf(hdr, sizeof hdr, "AI LEAD: %.22s",
+                 swat3_tac_order_name((enum swat3_tac_order)sim->cmd_state.ai_lead_order));
+      } else {
+        const char *tname = (mctx.selected_team == 0u) ? "RED"
+                          : (mctx.selected_team == 1u) ? "BLUE" : "ELEMENT";
+        snprintf(hdr, sizeof hdr, "MENU %u | %s", (unsigned)mctx.menu_id, tname);
+      }
+      draw_text_clipped(c, pad + 6 * sc, cy + 5 * sc, sc, 0xf2c94cffu, 206 * sc, hdr);
+      for (int sidx = 0; sidx < 9; sidx++) {
+        if (!slots[sidx]) continue;
+        const char *raw_lbl = (sim->text && slots[sidx]->text_key[0])
+                            ? swat3_text_find(sim->text, slots[sidx]->text_key) : NULL;
+        const char *lbl = (raw_lbl && *raw_lbl) ? raw_lbl : slots[sidx]->text_key;
+        char row_str[96];
+        snprintf(row_str, sizeof row_str, "%d. %.32s", sidx + 1, lbl);
+        uint32_t cc = (sidx == 0) ? 0xf2c94cffu : 0xc8d8e8ffu;
+        draw_text_clipped(c, pad + 6 * sc, row_y + sidx * row_h, sc, cc, 206 * sc, row_str);
+      }
+      draw_text_clipped(c, pad + 6 * sc, cy + menu_h - 8 * sc, sc,
+                        0x9ec5e8ffu, 206 * sc,
+                        mctx.menu_id > 1u ? "[1-9] SELECT  [0] BACK" : "[1-9] SELECT  [0] CLOSE");
+    } else {
+      const int commands_button = swat3_input_pad_button(settings, SWAT3_PAD_COMMANDS);
+      const char *key = key_hint(settings, SWAT3_KEY_COMMANDS);
+      if (commands_button >= 0)
+        snprintf(hdr, sizeof hdr, "COMMANDS [%.9s/%.10s]", key,
+                 commands_button == SDL_CONTROLLER_BUTTON_BACK ? "BACK" : swat3_input_pad_name(commands_button));
+      else
+        snprintf(hdr, sizeof hdr, "COMMANDS [%.9s]", key);
+      draw_text_clipped(c, pad + 6 * sc, cy + 5 * sc, sc, 0xf2c94cffu, 206 * sc, hdr);
+      for (int k = 0; k < COMMAND_UTILITY; k++) {
+        uint32_t cc = ui->cmd_selected == k ? 0xf2c94cffu : 0xc8d8e8ffu;
+        const char *label = k < SWAT3_CMD_COUNT ? swat3_cmd_name((enum swat3_elem_cmd)k)
+                                               : command_extras[k - SWAT3_CMD_COUNT].label;
+        swat3_canvas_draw_text(c, pad + 6 * sc, row_y + k * row_h, sc, cc, label);
+      }
+      snprintf(hdr, sizeof hdr, "USE %s", ui_util_label(sim, (enum swat3_util_id)local.kit.active_util));
+      uint32_t utility_color = ui->cmd_selected == COMMAND_UTILITY ? 0xf2c94cffu : 0xc8d8e8ffu;
+      swat3_canvas_draw_text(c, pad + 6 * sc, row_y + COMMAND_UTILITY * row_h, sc,
+                             utility_color, hdr);
+      draw_text_clipped(c, pad + 6 * sc, cy + menu_h - 8 * sc, sc,
+                        0x9ec5e8ffu, 206 * sc, "[RIGHT] NEXT UTILITY");
     }
-    snprintf(hdr, sizeof hdr, "USE %s", ui_util_label(sim, (enum swat3_util_id)local.kit.active_util));
-    uint32_t utility_color = ui->cmd_selected == COMMAND_UTILITY ? 0xf2c94cffu : 0xc8d8e8ffu;
-    swat3_canvas_draw_text(c, pad + 6 * sc, row_y + COMMAND_UTILITY * row_h, sc,
-                           utility_color, hdr);
-    draw_text_clipped(c, pad + 6 * sc, cy + menu_h - 8 * sc, sc,
-                      0x9ec5e8ffu, 206 * sc,
-                      (sim->hud_cat && menu_hint[0]) ? menu_hint : "[RIGHT] NEXT UTILITY");
   }
 
   /* Center Aimpoint / Tactical Crosshair */

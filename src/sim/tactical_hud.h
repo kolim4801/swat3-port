@@ -7,9 +7,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "sim/sim.h"
+
 struct swat3_player;
 struct swat3_settings;
-struct swat3_sim;
 struct swat3_vfs;
 
 enum swat3_hud_role {
@@ -154,5 +155,54 @@ void swat3_hud_format_role_hints(const struct swat3_sim *sim,
                                  char *top_hdr, size_t top_cap,
                                  char *menu_hint, size_t menu_cap,
                                  char *bot_hint, size_t bot_cap);
+
+enum swat3_hud_target_kind {
+  SWAT3_HUD_TGT_NONE = 0,
+  SWAT3_HUD_TGT_ARMED_SUSPECT = 1,
+  SWAT3_HUD_TGT_UNARMED_SUSPECT = 2,
+  SWAT3_HUD_TGT_HOSTAGE = 3,
+  SWAT3_HUD_TGT_CIVILIAN = 4,
+  SWAT3_HUD_TGT_OFFICER = 5,
+  SWAT3_HUD_TGT_CHILD = 6
+};
+
+struct swat3_hud_menu_ctx {
+  enum swat3_hud_role role;
+  uint16_t menu_id;
+  uint8_t selected_team;  /* 0=Red, 1=Blue, 2=Element */
+  uint8_t roe_mode;       /* SWAT3_ROE_STEALTH or SWAT3_ROE_DYNAMIC */
+  uint8_t target_kind;    /* enum swat3_hud_target_kind (0..6) */
+  uint8_t is_exterior;
+  uint8_t is_multiplayer;
+  uint8_t door_nearby;
+  uint8_t door_locked;
+  uint8_t has_optiwand;
+  uint8_t has_toolkit;
+  uint8_t has_device;
+  uint8_t team_stacked;
+  char active_order[24];
+};
+
+void swat3_hud_menu_build_ctx(const struct swat3_sim *sim,
+                              enum swat3_hud_role role,
+                              uint16_t menu_id,
+                              uint8_t selected_team,
+                              int is_multiplayer,
+                              struct swat3_hud_menu_ctx *out);
+
+size_t swat3_hud_menu_resolve(const struct swat3_hud_role_table *rt,
+                              const struct swat3_hud_menu_ctx *ctx,
+                              const struct swat3_hud_menu_row *out_slots[9]);
+
+int swat3_hud_menu_format_cue(const struct swat3_hud_menu_row *row,
+                              uint8_t selected_team,
+                              uint8_t roe_mode,
+                              char *out_cue,
+                              size_t cap);
+
+enum swat3_tac_order swat3_hud_sent_cmd_to_order(const char *sent_cmd);
+enum swat3_sub_response swat3_hud_sent_cmd_to_sub_response(const char *sent_cmd);
+const char *swat3_tac_order_to_officer_cur_cmd(enum swat3_tac_order order);
+uint32_t swat3_hud_menu_row_legacy_action(const struct swat3_hud_menu_row *row);
 
 #endif

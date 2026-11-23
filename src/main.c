@@ -575,6 +575,7 @@ static void on_tick(void *ctx, uint64_t tickno)
         apply_walkthrough_script(a, tickno, &in);
       const uint64_t start_cpu = a->profile.frequency ? cpu_clock_ns(CLOCK_THREAD_CPUTIME_ID) : 0;
       if (network) {
+        a->ui.cmd_pending_valid = 0u;
         enum swat3_net_mode nm = swat3_net_mode(a->net);
         struct swat3_coop_snapshot snap;
         const size_t scene_offset = offsetof(struct swat3_coop_snapshot, scene);
@@ -662,6 +663,7 @@ static void on_tick(void *ctx, uint64_t tickno)
           swat3_sim_step(&a->sim, &in);
         }
       } else {
+        (void)swat3_ui_consume_menu_cmd(&a->ui, &a->sim);
         swat3_sim_step(&a->sim, &in);
       }
       if (start_cpu) {

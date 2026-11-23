@@ -52,6 +52,30 @@ PAR-M4b own context matching and display behavior.
   `Officers`, `Deathmatch`, `Team Deathmatch`), RoE mode (`Stealth`/`Dynamic`),
   and active bindings.
 
+### Contextual 625-Row Command Tree & Subordinate AI Lead (`PAR-G1`, `PAR-G2`)
+
+- **Context-sensitive `Menu` resolver (`src/sim/tactical_hud.{h,c}`):**
+  `swat3_hud_menu_build_ctx` samples the active crosshair target (0 = None,
+  1 = Armed Suspect, 2 = Unarmed Suspect, 3 = Hostage, 4 = Civilian, 5 =
+  Officer, 6 = Child), nearby doors (`door_nearby`, `door_locked`), interior vs.
+  exterior acoustic cells (`location` mask `1`/`2`/`3`), RoE (`mode_mask`
+  `1`/`2`/`3`), per-team utility availability (Toolkit / OptiWand / devices),
+  multiplayer status (`MPO` rows hidden in SP), and subordinate AI Lead state
+  (`NoCmd`, `*Cmd`, `OptiWand`, `Secured`). `swat3_hud_menu_resolve` filters out
+  `Invalid` / mismatched rows and scores duplicate `(menu_id, button)` entries
+  to pick the highest-specificity match for slots `1..9`.
+- **Dialog cue formatting (`@DLG:NOUN:VERB:CASE`):** `swat3_hud_menu_format_cue`
+  normalizes retail `"Defauit"` -> `"Default"` (`RED_TEAM` / `BLUE_TEAM` /
+  `ELEMENT`) and resolves `"Mode"` to `"STEALTH"` or `"DYNAMIC"`.
+- **Per-team tactics & subordinate mode (`src/sim/sim.{h,c}`, `src/ai/ai.c`,
+  `src/ui/ui.{h,c}`):** A 24-byte POD `struct swat3_command_state` tracks
+  Red/Blue/Element tactical orders (`Stack`, `TryDoor`, `PickLock`, `Mirror`,
+  `Open/Bang/Gas/Breach + Clear`, `Disable`, `DeployChem/C2/Bang/Gas/Slug`,
+  `Restrain`, `Cover`, `FallIn`), per-officer kit consumption, AI auto-secure
+  initiative, and subordinate assaulter mode (`UIOfficer.dat` /
+  `UIDMOfficer.dat`) driven by an autonomous AI Element Lead inside deterministic
+  30 Hz lockstep & replay (`0x96..0x9e`).
+
 `mpmodels.dat` contains ten `MPModels` rows of model ID, friendly-side
 flag and display key, and ten `MPModelArmor` rows of model ID, armor class
 and speed multiplier. The class links to a matching `*_armor.dat`.

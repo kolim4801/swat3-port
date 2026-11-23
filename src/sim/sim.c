@@ -23,6 +23,16 @@
 
 _Static_assert(sizeof(struct swat4_sim_state) == 20,
                "swat4_sim_state must remain exactly 20 bytes");
+_Static_assert(sizeof(struct swat3_command_state) == 24,
+               "swat3_command_state must remain exactly 24 bytes");
+_Static_assert(sizeof(struct swat3_command_snap) == 8,
+               "swat3_command_snap must remain 8 bytes");
+_Static_assert(SWAT3_ORDER_COUNT <= 32,
+               "tactical orders must fit in 5 bits");
+_Static_assert(SWAT3_SUB_RESP_COUNT <= 8,
+               "subordinate responses must fit in 3 bits");
+_Static_assert(SWAT3_MAX_DOORS <= 254,
+               "door_p1 must fit in uint8_t");
 _Static_assert(sizeof(struct swat3_sim_snapshot) <= 98304,
                "simulation snapshot exceeds the 96 KiB world-state budget");
 _Static_assert(SWAT3_MAX_NPCS + 1 < SWAT3_MAX_SKIN_GSMS,
@@ -1342,6 +1352,9 @@ int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs)
   if (!sim)
     return -1;
   memset(sim, 0, sizeof *sim);
+  sim->cmd_state.team_door_idx[0] = -1;
+  sim->cmd_state.team_door_idx[1] = -1;
+  sim->cmd_state.ai_lead_door_idx = -1;
   sim->vfs = vfs;
   sim->rng_state = 0x53574154u;
   sim->configured_spawn_seed = 0x51a70003u;
@@ -4038,6 +4051,10 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
   sim->flash_blind = 0.0f;
   sim->active_cmd = SWAT3_CMD_FALL_IN;
   sim->cmd_target = (struct swat3_vec3){0};
+  memset(&sim->cmd_state, 0, sizeof sim->cmd_state);
+  sim->cmd_state.team_door_idx[0] = -1;
+  sim->cmd_state.team_door_idx[1] = -1;
+  sim->cmd_state.ai_lead_door_idx = -1;
   sim->deployment_roe = sim->roe_mode;
   {
     uint8_t diff = sim->swat4.flags & 3u;
@@ -4588,6 +4605,10 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
   sim->flash_blind = 0.0f;
   sim->active_cmd = SWAT3_CMD_FALL_IN;
   sim->cmd_target = (struct swat3_vec3){0};
+  memset(&sim->cmd_state, 0, sizeof sim->cmd_state);
+  sim->cmd_state.team_door_idx[0] = -1;
+  sim->cmd_state.team_door_idx[1] = -1;
+  sim->cmd_state.ai_lead_door_idx = -1;
   sim->deployment_roe = sim->roe_mode;
   {
     uint8_t diff = sim->swat4.flags & 3u;
@@ -5547,6 +5568,13 @@ void swat3_sim_issue_command(struct swat3_sim *sim, enum swat3_elem_cmd cmd)
   if (!sim || cmd < 0 || cmd >= SWAT3_CMD_COUNT)
     return;
   sim->active_cmd = cmd;
+  sim->cmd_state.elem_order = 0u;
+  sim->cmd_state.team_order[0] = 0u;
+  sim->cmd_state.team_order[1] = 0u;
+  sim->cmd_state.team_flags[0] = 0u;
+  sim->cmd_state.team_flags[1] = 0u;
+  sim->cmd_state.team_door_idx[0] = -1;
+  sim->cmd_state.team_door_idx[1] = -1;
   sim->swat4.team_cmd[0] = 0u;
   sim->swat4.team_cmd[1] = 0u;
   sim->swat4.hold_cmd[0] = 0u;
@@ -5612,6 +5640,9 @@ void swat4_sim_issue_team_command(struct swat3_sim *sim,
     return;
   }
   int tidx = (team == SWAT4_TEAM_RED) ? 0 : 1;
+  sim->cmd_state.team_order[tidx] = 0u;
+  sim->cmd_state.team_flags[tidx] = 0u;
+  sim->cmd_state.team_door_idx[tidx] = -1;
   sim->swat4.team_cmd[tidx] = enc;
   sim->swat4.hold_cmd[1 + tidx] = 0u;
   sim->swat4.team_target_xz[tidx][0] = clamp_i16_coord(tx);
@@ -5619,6 +5650,273 @@ void swat4_sim_issue_team_command(struct swat3_sim *sim,
   swat3_sim_push_radio(sim, tidx == 0
                             ? "10-David: Red Team, execute command!"
                             : "10-David: Blue Team, execute command!");
+}
+
+static int find_aimed_door(const struct swat3_sim *sim, struct swat3_vec3 pos,
+                           float yaw_rad, float max_dist)
+{
+  if (!sim || sim->ndoors == 0)
+    return -1;
+  const double hdg = yaw_rad;
+  const float fx = (float)cos(hdg), fz = (float)sin(hdg);
+  int best_cone = -1, best_near = -1;
+  float best_cone_d2 = max_dist * max_dist;
+  float best_near_d2 = 120.0f * 120.0f;
+  for (size_t i = 0; i < sim->ndoors; i++) {
+    const struct swat3_door *d = &sim->doors[i];
+    if (swat3_door_is_deleted(d) || swat3_door_is_trigger_only(d))
+      continue;
+    if (fabsf(d->hinge.y - pos.y) >= 96.0f)
+      continue;
+    struct swat3_vec3 mid = swat3_door_midpoint(sim, d);
+    float dx = mid.x - pos.x, dz = mid.z - pos.z;
+    float d2 = dx * dx + dz * dz;
+    if (d2 < best_near_d2) {
+      best_near_d2 = d2;
+      best_near = (int)i;
+    }
+    if (d2 <= best_cone_d2) {
+      float dist = sqrtf(d2);
+      if (dist <= 4.0f || (dx * fx + dz * fz) / dist >= 0.35f) {
+        best_cone_d2 = d2;
+        best_cone = (int)i;
+      }
+    }
+  }
+  return best_cone >= 0 ? best_cone : best_near;
+}
+
+static enum swat3_elem_cmd map_order_to_elem_cmd(enum swat3_tac_order order)
+{
+  switch (order) {
+  case SWAT3_ORDER_FALL_IN:         return SWAT3_CMD_FALL_IN;
+  case SWAT3_ORDER_MOVE_CLEAR:      return SWAT3_CMD_MOVE_CLEAR;
+  case SWAT3_ORDER_STACK:
+  case SWAT3_ORDER_TRY_DOOR:
+  case SWAT3_ORDER_PICK_LOCK:
+  case SWAT3_ORDER_MIRROR:
+  case SWAT3_ORDER_OPEN_CLEAR:
+  case SWAT3_ORDER_GAS_CLEAR:
+  case SWAT3_ORDER_BREACH_CLEAR:
+  case SWAT3_ORDER_BREACH_GAS:
+  case SWAT3_ORDER_DEPLOY_GAS:
+  case SWAT3_ORDER_DEPLOY_C2:
+  case SWAT3_ORDER_DEPLOY_CHEM:
+  case SWAT3_ORDER_DEPLOY_SLUG:     return SWAT3_CMD_OPEN_CLEAR;
+  case SWAT3_ORDER_BANG_CLEAR:
+  case SWAT3_ORDER_BREACH_BANG:
+  case SWAT3_ORDER_DEPLOY_BANG:     return SWAT3_CMD_BANG_CLEAR;
+  case SWAT3_ORDER_COVER_HOLD:      return SWAT3_CMD_COVER_HOLD;
+  case SWAT3_ORDER_RESTRAIN_SECURE:
+  case SWAT3_ORDER_DISABLE:         return SWAT3_CMD_RESTRAIN_SECURE;
+  default:                          return SWAT3_CMD_FALL_IN;
+  }
+}
+
+const char *swat3_tac_order_name(enum swat3_tac_order order)
+{
+  static const char *const names[SWAT3_ORDER_COUNT] = {
+    [SWAT3_ORDER_NONE]            = "Standby",
+    [SWAT3_ORDER_FALL_IN]         = "Fall In",
+    [SWAT3_ORDER_MOVE_CLEAR]      = "Move & Clear",
+    [SWAT3_ORDER_STACK]           = "Stack Up",
+    [SWAT3_ORDER_TRY_DOOR]        = "Check Door",
+    [SWAT3_ORDER_PICK_LOCK]       = "Pick Lock",
+    [SWAT3_ORDER_MIRROR]          = "Mirror Door",
+    [SWAT3_ORDER_OPEN_CLEAR]      = "Open & Clear",
+    [SWAT3_ORDER_BANG_CLEAR]      = "Bang & Clear",
+    [SWAT3_ORDER_GAS_CLEAR]       = "Gas & Clear",
+    [SWAT3_ORDER_BREACH_CLEAR]    = "Breach & Clear",
+    [SWAT3_ORDER_BREACH_BANG]     = "Breach Bang & Clear",
+    [SWAT3_ORDER_BREACH_GAS]      = "Breach Gas & Clear",
+    [SWAT3_ORDER_COVER_HOLD]      = "Cover & Hold",
+    [SWAT3_ORDER_RESTRAIN_SECURE] = "Restrain & Secure",
+    [SWAT3_ORDER_DISABLE]         = "Disable Device",
+    [SWAT3_ORDER_DEPLOY_BANG]     = "Deploy Flashbang",
+    [SWAT3_ORDER_DEPLOY_GAS]      = "Deploy CS Gas",
+    [SWAT3_ORDER_DEPLOY_C2]       = "Deploy C2",
+    [SWAT3_ORDER_DEPLOY_CHEM]     = "Deploy Chemlite",
+    [SWAT3_ORDER_DEPLOY_SLUG]     = "Shotgun Breach"
+  };
+  return ((unsigned)order < (unsigned)SWAT3_ORDER_COUNT && names[order])
+         ? names[order] : "Standby";
+}
+
+void swat3_sim_issue_tactical_order(struct swat3_sim *sim,
+                                    enum swat3_tac_team team,
+                                    enum swat3_tac_order order)
+{
+  if (!sim || (unsigned)team > (unsigned)SWAT3_TEAM_ELEMENT ||
+      order <= SWAT3_ORDER_NONE || order >= SWAT3_ORDER_COUNT)
+    return;
+
+  const double heading = sim->player.yaw_rad;
+  const float tx = sim->player.pos.x + (float)cos(heading) * 165.0f;
+  const float tz = sim->player.pos.z + (float)sin(heading) * 165.0f;
+  const int16_t ix = clamp_i16_coord(tx);
+  const int16_t iz = clamp_i16_coord(tz);
+  const int16_t door_idx = (int16_t)find_aimed_door(sim, sim->player.pos,
+                                                    sim->player.yaw_rad, 320.0f);
+  sim->command_generation++;
+
+  if (team == SWAT3_TEAM_ELEMENT) {
+    sim->active_cmd = map_order_to_elem_cmd(order);
+    sim->cmd_target = (struct swat3_vec3){ tx, sim->player.pos.y, tz };
+    sim->cmd_state.elem_order = (uint8_t)order;
+    sim->cmd_state.team_order[0] = 0u;
+    sim->cmd_state.team_order[1] = 0u;
+    sim->cmd_state.team_flags[0] = 0u;
+    sim->cmd_state.team_flags[1] = 0u;
+    sim->cmd_state.team_door_idx[0] = door_idx;
+    sim->cmd_state.team_door_idx[1] = door_idx;
+    sim->cmd_state.team_target_xz[0][0] = ix;
+    sim->cmd_state.team_target_xz[0][1] = iz;
+    sim->cmd_state.team_target_xz[1][0] = ix;
+    sim->cmd_state.team_target_xz[1][1] = iz;
+    sim->swat4.team_target_xz[0][0] = ix;
+    sim->swat4.team_target_xz[0][1] = iz;
+    sim->swat4.team_target_xz[1][0] = ix;
+    sim->swat4.team_target_xz[1][1] = iz;
+    sim->swat4.team_cmd[0] = 0u;
+    sim->swat4.team_cmd[1] = 0u;
+    sim->swat4.hold_cmd[0] = 0u;
+  } else {
+    int tidx = (team == SWAT3_TEAM_RED) ? 0 : 1;
+    sim->cmd_state.team_order[tidx] = (uint8_t)order;
+    sim->cmd_state.team_flags[tidx] = 0u;
+    sim->cmd_state.team_door_idx[tidx] = door_idx;
+    sim->cmd_state.team_target_xz[tidx][0] = ix;
+    sim->cmd_state.team_target_xz[tidx][1] = iz;
+    sim->swat4.team_target_xz[tidx][0] = ix;
+    sim->swat4.team_target_xz[tidx][1] = iz;
+    sim->swat4.team_cmd[tidx] = 0u;
+    sim->swat4.hold_cmd[1 + tidx] = 0u;
+  }
+
+  const char *tname = (team == SWAT3_TEAM_RED) ? "Red Team"
+                    : (team == SWAT3_TEAM_BLUE) ? "Blue Team" : "Element";
+  char line[96];
+  snprintf(line, sizeof line, "10-David: %s, %s!", tname, swat3_tac_order_name(order));
+  swat3_sim_push_radio(sim, line);
+}
+
+void swat3_sim_set_subordinate_mode(struct swat3_sim *sim, int enabled)
+{
+  if (!sim)
+    return;
+  sim->cmd_state.player_subordinate = (uint8_t)(enabled != 0);
+  sim->cmd_state.ai_lead_order = (uint8_t)(enabled ? SWAT3_ORDER_FALL_IN : SWAT3_ORDER_NONE);
+  sim->cmd_state.ai_lead_timer = enabled ? 15u : 0u;
+  sim->cmd_state.ai_lead_door_idx = -1;
+  sim->cmd_state.sub_response = (uint8_t)SWAT3_SUB_RESP_NONE;
+  if (enabled)
+    swat3_sim_push_radio(sim, "10-David (AI Lead): Element, fall in and standby.");
+}
+
+void swat3_sim_subordinate_respond(struct swat3_sim *sim, enum swat3_sub_response resp)
+{
+  if (!sim || resp <= SWAT3_SUB_RESP_NONE || resp >= SWAT3_SUB_RESP_COUNT)
+    return;
+  sim->cmd_state.sub_response = (uint8_t)resp;
+  sim->cmd_state.ai_lead_timer = 1u;
+  sim->command_generation++;
+  switch (resp) {
+  case SWAT3_SUB_RESP_IN_POSITION:
+    swat3_sim_push_radio(sim, "Officer: In position at threshold.");
+    break;
+  case SWAT3_SUB_RESP_COMPLETE:
+    swat3_sim_push_radio(sim, "Officer: Order complete, standing by.");
+    break;
+  case SWAT3_SUB_RESP_ABORT:
+    swat3_sim_push_radio(sim, "Officer: Negative, cannot execute!");
+    break;
+  case SWAT3_SUB_RESP_DOOR_LOCKED:
+    swat3_sim_push_radio(sim, "Officer: Door is locked!");
+    break;
+  case SWAT3_SUB_RESP_DOOR_OPEN:
+    swat3_sim_push_radio(sim, "Officer: Door is unlocked.");
+    break;
+  case SWAT3_SUB_RESP_ENTER_YES:
+    swat3_sim_push_radio(sim, "Officer: Roger, moving to clear!");
+    break;
+  case SWAT3_SUB_RESP_ENTER_NO:
+    swat3_sim_push_radio(sim, "Officer: Holding threshold.");
+    break;
+  default:
+    break;
+  }
+}
+
+static int report_toc_cmd(struct swat3_sim *sim, const char *sent_cmd)
+{
+  int reported = 0;
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    struct swat3_npc *n = &sim->npcs[i];
+    if (!n->active || n->reported_toc) continue;
+    if ((n->state == SWAT3_NPC_INCAPACITATED || n->state == SWAT3_NPC_CUFFED) &&
+        swat3_sim_can_reach(sim, sim->player.pos, n->pos, 160.0f)) {
+      n->reported_toc = 1;
+      sim->score.toc_reports++;
+      sim->player.report.custody++;
+      reported = 1;
+      break;
+    }
+  }
+  if (sm_ieq(sent_cmd, "Cleared"))
+    swat3_sim_push_radio(sim, "10-David to TOC: Area clear.");
+  else if (sm_ieq(sent_cmd, "Compromised"))
+    swat3_sim_push_radio(sim, "10-David to TOC: Compromised! Suspects alerted.");
+  else if (sm_ieq(sent_cmd, "Down"))
+    swat3_sim_push_radio(sim, "10-David to TOC: Contact down, need EMT.");
+  else if (sm_ieq(sent_cmd, "Evacuate"))
+    swat3_sim_push_radio(sim, "10-David to TOC: Subject ready for evacuation.");
+  else if (sm_ieq(sent_cmd, "Neutralized"))
+    swat3_sim_push_radio(sim, "10-David to TOC: Threat neutralized.");
+  else if (sm_ieq(sent_cmd, "Contact"))
+    swat3_sim_push_radio(sim, "10-David to TOC: Contact in custody.");
+  else if (sm_ieq(sent_cmd, "Complete"))
+    swat3_sim_push_radio(sim, "10-David to TOC: Objectives complete.");
+  else
+    swat3_sim_push_radio(sim, reported ? "10-David to TOC: Situation logged."
+                                       : "10-David to TOC: Copy, standing by.");
+  return 1;
+}
+
+int swat3_sim_exec_menu_row(struct swat3_sim *sim,
+                            const struct swat3_hud_menu_row *row,
+                            uint8_t selected_team)
+{
+  if (!sim || !row)
+    return 0;
+  const uint8_t eff_team = (row->team_sel <= 2u) ? row->team_sel
+                         : (selected_team <= 2u ? selected_team : 2u);
+  char cue[96];
+  if (swat3_hud_menu_format_cue(row, eff_team, (uint8_t)sim->roe_mode, cue, sizeof cue))
+    swat3_sim_emit_sound(sim, SWAT3_SA_RADIO, sim->player.pos, -1, cue);
+
+  if (sm_ieq(row->sent_cmd, "Compliance")) {
+    swat3_sim_shout_compliance(sim);
+    return 1;
+  }
+  if (sm_ieq(row->sent_cmd, "Cleared") || sm_ieq(row->sent_cmd, "Compromised") ||
+      sm_ieq(row->sent_cmd, "Report") || sm_ieq(row->sent_cmd, "Down") ||
+      sm_ieq(row->sent_cmd, "Evacuate") || sm_ieq(row->sent_cmd, "Neutralized") ||
+      sm_ieq(row->sent_cmd, "Contact") || sm_ieq(row->sent_cmd, "Complete"))
+    return report_toc_cmd(sim, row->sent_cmd);
+
+  enum swat3_tac_order ord = swat3_hud_sent_cmd_to_order(row->sent_cmd);
+  if (ord != SWAT3_ORDER_NONE) {
+    swat3_sim_issue_tactical_order(sim, (enum swat3_tac_team)eff_team, ord);
+    return 1;
+  }
+  enum swat3_sub_response sr = swat3_hud_sent_cmd_to_sub_response(row->sent_cmd);
+  if (sr != SWAT3_SUB_RESP_NONE) {
+    swat3_sim_subordinate_respond(sim, sr);
+    return 1;
+  }
+  return (sm_ieq(row->sent_cmd, "All") || sm_ieq(row->sent_cmd, "Red") ||
+          sm_ieq(row->sent_cmd, "Blue") || sm_ieq(row->sent_cmd, "Leader") ||
+          sm_ieq(row->sent_cmd, "Team")) ? 1 : 0;
 }
 
 int swat4_sim_execute_go_code(struct swat3_sim *sim)
@@ -6667,6 +6965,21 @@ void swat3_sim_mix_replay(const struct swat3_sim *sim, struct swat3_replay *r)
     for (int c = 0; c < 3; c++)
       swat3_replay_mix_u8(r, 0x95, sim->swat4.hold_cmd[c]);
   }
+  if (sim->cmd_state.elem_order || sim->cmd_state.team_order[0] ||
+      sim->cmd_state.team_order[1] || sim->cmd_state.player_subordinate ||
+      sim->cmd_state.ai_lead_order || sim->cmd_state.sub_response) {
+    swat3_replay_mix_u8(r, 0x96, sim->cmd_state.elem_order);
+    swat3_replay_mix_u8(r, 0x97, sim->cmd_state.team_order[0]);
+    swat3_replay_mix_u8(r, 0x98, sim->cmd_state.team_order[1]);
+    swat3_replay_mix_u8(r, 0x99, sim->cmd_state.team_flags[0]);
+    swat3_replay_mix_u8(r, 0x9a, sim->cmd_state.team_flags[1]);
+    swat3_replay_mix_u8(r, 0x9b, sim->cmd_state.player_subordinate);
+    swat3_replay_mix_u8(r, 0x9c, sim->cmd_state.ai_lead_order);
+    swat3_replay_mix_u8(r, 0x9d, sim->cmd_state.sub_response);
+    swat3_replay_mix_i32(r, 0x9e, (int32_t)sim->cmd_state.team_door_idx[0]);
+    swat3_replay_mix_i32(r, 0x9e, (int32_t)sim->cmd_state.team_door_idx[1]);
+    swat3_replay_mix_u32(r, 0x9e, sim->cmd_state.ai_lead_timer);
+  }
 }
 
 static uint32_t pack_officer_report(const struct swat3_officer_report *report)
@@ -7080,6 +7393,25 @@ void swat3_sim_export_snapshot(const struct swat3_sim *sim,
   memcpy(out->chemlites, sim->chemlites, sizeof out->chemlites);
   out->score = sim->score;
   out->swat4 = sim->swat4;
+  const struct swat3_command_state *cs = &sim->cmd_state;
+  out->cmd_snap.packed =
+      ((uint32_t)(cs->elem_order & 31u)) |
+      ((uint32_t)(cs->team_order[0] & 31u) << 5) |
+      ((uint32_t)(cs->team_order[1] & 31u) << 10) |
+      ((uint32_t)(cs->ai_lead_order & 31u) << 15) |
+      ((uint32_t)(cs->player_subordinate & 1u) << 20) |
+      ((uint32_t)(cs->sub_response & 7u) << 21) |
+      ((uint32_t)(cs->team_flags[0] & 15u) << 24) |
+      ((uint32_t)(cs->team_flags[1] & 15u) << 28);
+  for (int t = 0; t < 2; t++) {
+    out->cmd_snap.team_door_p1[t] = (cs->team_door_idx[t] >= 0 &&
+        (size_t)cs->team_door_idx[t] < SWAT3_MAX_DOORS)
+        ? (uint8_t)(cs->team_door_idx[t] + 1) : 0u;
+  }
+  out->cmd_snap.ai_lead_door_p1 = (cs->ai_lead_door_idx >= 0 &&
+      (size_t)cs->ai_lead_door_idx < SWAT3_MAX_DOORS)
+      ? (uint8_t)(cs->ai_lead_door_idx + 1) : 0u;
+  out->cmd_snap.ai_lead_timer = (uint8_t)(cs->ai_lead_timer > 255u ? 255u : cs->ai_lead_timer);
 }
 
 static void sanitize_kit(struct swat3_kit *kit, const struct swat3_weapon_catalog *catalog)
@@ -7600,6 +7932,37 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
     if (sim->swat4.hold_cmd[c] > SWAT3_CMD_COUNT)
       sim->swat4.hold_cmd[c] = 0u;
   }
+  memset(&sim->cmd_state, 0, sizeof sim->cmd_state);
+  const uint32_t cp = snap->cmd_snap.packed;
+  sim->cmd_state.elem_order = (uint8_t)(cp & 31u);
+  if (sim->cmd_state.elem_order >= SWAT3_ORDER_COUNT)
+    sim->cmd_state.elem_order = 0u;
+  sim->cmd_state.team_order[0] = (uint8_t)((cp >> 5) & 31u);
+  sim->cmd_state.team_order[1] = (uint8_t)((cp >> 10) & 31u);
+  sim->cmd_state.ai_lead_order = (uint8_t)((cp >> 15) & 31u);
+  if (sim->cmd_state.ai_lead_order >= SWAT3_ORDER_COUNT)
+    sim->cmd_state.ai_lead_order = 0u;
+  sim->cmd_state.player_subordinate = (uint8_t)((cp >> 20) & 1u);
+  sim->cmd_state.sub_response = (uint8_t)((cp >> 21) & 7u);
+  if (sim->cmd_state.sub_response >= SWAT3_SUB_RESP_COUNT)
+    sim->cmd_state.sub_response = 0u;
+  sim->cmd_state.team_flags[0] = (uint8_t)((cp >> 24) & 15u);
+  sim->cmd_state.team_flags[1] = (uint8_t)((cp >> 28) & 15u);
+  for (int t = 0; t < 2; t++) {
+    if (sim->cmd_state.team_order[t] >= SWAT3_ORDER_COUNT)
+      sim->cmd_state.team_order[t] = 0u;
+    sim->cmd_state.team_target_xz[t][0] = snap->swat4.team_target_xz[t][0];
+    sim->cmd_state.team_target_xz[t][1] = snap->swat4.team_target_xz[t][1];
+    uint8_t dp1 = snap->cmd_snap.team_door_p1[t];
+    sim->cmd_state.team_door_idx[t] = (dp1 > 0u && (size_t)(dp1 - 1u) < sim->ndoors)
+                                    ? (int16_t)(dp1 - 1u) : -1;
+  }
+  {
+    uint8_t ldp1 = snap->cmd_snap.ai_lead_door_p1;
+    sim->cmd_state.ai_lead_door_idx = (ldp1 > 0u && (size_t)(ldp1 - 1u) < sim->ndoors)
+                                    ? (int16_t)(ldp1 - 1u) : -1;
+  }
+  sim->cmd_state.ai_lead_timer = snap->cmd_snap.ai_lead_timer;
   swat3_sim_compute_score(sim);
   return 0;
 }

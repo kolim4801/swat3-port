@@ -21,6 +21,7 @@
 const char *swat3_sim_component(void);
 
 struct swat3_tactical_hud_catalog;
+struct swat3_hud_menu_row;
 
 #define SWAT3_MAX_DOORS       SWAT3_SA_MAX_DOORS
 #define SWAT3_MAX_NPCS        64
@@ -95,6 +96,72 @@ enum swat3_elem_cmd {
   SWAT3_CMD_COVER_HOLD,
   SWAT3_CMD_RESTRAIN_SECURE,
   SWAT3_CMD_COUNT
+};
+
+enum swat3_tac_team {
+  SWAT3_TEAM_RED = 0,
+  SWAT3_TEAM_BLUE = 1,
+  SWAT3_TEAM_ELEMENT = 2
+};
+
+enum swat3_tac_order {
+  SWAT3_ORDER_NONE = 0,
+  SWAT3_ORDER_FALL_IN,
+  SWAT3_ORDER_MOVE_CLEAR,
+  SWAT3_ORDER_STACK,
+  SWAT3_ORDER_TRY_DOOR,
+  SWAT3_ORDER_PICK_LOCK,
+  SWAT3_ORDER_MIRROR,
+  SWAT3_ORDER_OPEN_CLEAR,
+  SWAT3_ORDER_BANG_CLEAR,
+  SWAT3_ORDER_GAS_CLEAR,
+  SWAT3_ORDER_BREACH_CLEAR,
+  SWAT3_ORDER_BREACH_BANG,
+  SWAT3_ORDER_BREACH_GAS,
+  SWAT3_ORDER_COVER_HOLD,
+  SWAT3_ORDER_RESTRAIN_SECURE,
+  SWAT3_ORDER_DISABLE,
+  SWAT3_ORDER_DEPLOY_BANG,
+  SWAT3_ORDER_DEPLOY_GAS,
+  SWAT3_ORDER_DEPLOY_C2,
+  SWAT3_ORDER_DEPLOY_CHEM,
+  SWAT3_ORDER_DEPLOY_SLUG,
+  SWAT3_ORDER_COUNT
+};
+
+enum swat3_sub_response {
+  SWAT3_SUB_RESP_NONE = 0,
+  SWAT3_SUB_RESP_IN_POSITION,
+  SWAT3_SUB_RESP_COMPLETE,
+  SWAT3_SUB_RESP_ABORT,
+  SWAT3_SUB_RESP_DOOR_LOCKED,
+  SWAT3_SUB_RESP_DOOR_OPEN,
+  SWAT3_SUB_RESP_ENTER_YES,
+  SWAT3_SUB_RESP_ENTER_NO,
+  SWAT3_SUB_RESP_COUNT
+};
+
+/* 24-byte aligned POD state for 625-row SWAT 3 tactical command tree &
+ * subordinate assaulter mode with AI Element Lead (PAR-G1, PAR-G2). */
+struct swat3_command_state {
+  int16_t team_target_xz[2][2];
+  int16_t team_door_idx[2];
+  int16_t ai_lead_door_idx;
+  uint16_t ai_lead_timer;
+  uint8_t team_order[2];
+  uint8_t team_flags[2]; /* bit0:stacked/checked, bit1:order_done, bit2:deploy_done, bit3:mirrored */
+  uint8_t elem_order;
+  uint8_t player_subordinate;
+  uint8_t ai_lead_order;
+  uint8_t sub_response;
+};
+
+/* 8-byte packed wire layout inside the 96 KiB swat3_sim_snapshot budget. */
+struct swat3_command_snap {
+  uint32_t packed;
+  uint8_t team_door_p1[2];
+  uint8_t ai_lead_door_p1;
+  uint8_t ai_lead_timer;
 };
 
 enum swat3_roe_mode {
@@ -339,6 +406,7 @@ struct swat3_sim_snapshot {
   uint16_t scene_event_mask;
   uint16_t valor_earned;
   struct swat4_sim_state swat4;
+  struct swat3_command_snap cmd_snap;
 };
 
 struct swat3_skin_gsm_entry {
@@ -462,6 +530,7 @@ struct swat3_sim {
   uint8_t deployment_flashlight;
   enum swat3_elem_cmd active_cmd;
   struct swat3_vec3 cmd_target;
+  struct swat3_command_state cmd_state;
   uint8_t squad_id;
   uint8_t squad_slots[5];
   uint8_t active_camo;
@@ -612,6 +681,15 @@ void swat3_sim_secure_drop(struct swat3_sim *sim, struct swat3_dropped_evidence 
                            struct swat3_officer_report *report);
 void swat3_sim_deploy_flashbang(struct swat3_sim *sim);
 void swat3_sim_issue_command(struct swat3_sim *sim, enum swat3_elem_cmd cmd);
+const char *swat3_tac_order_name(enum swat3_tac_order order);
+void swat3_sim_issue_tactical_order(struct swat3_sim *sim,
+                                    enum swat3_tac_team team,
+                                    enum swat3_tac_order order);
+int swat3_sim_exec_menu_row(struct swat3_sim *sim,
+                            const struct swat3_hud_menu_row *row,
+                            uint8_t selected_team);
+void swat3_sim_set_subordinate_mode(struct swat3_sim *sim, int enabled);
+void swat3_sim_subordinate_respond(struct swat3_sim *sim, enum swat3_sub_response resp);
 int swat3_sim_mount_swat4(struct swat3_sim *sim, const char *swat4_root);
 void swat4_sim_issue_team_command(struct swat3_sim *sim,
                                   enum swat4_elem_team team,
