@@ -372,6 +372,297 @@ static void ensure_wal_palette(struct swat3_tex_cache *tc)
   free(buf);
 }
 
+static void upscale_door_with_s4_grain(struct swat3_tex_cache *tc,
+                                       const char *name,
+                                       struct swat3_image *img)
+{
+  const unsigned dst_w = 128u, dst_h = 128u;
+  if (!img || !img->px || !img->w || !img->h || (img->w >= dst_w && img->h >= dst_h))
+    return;
+  const char *grain_ref = r_icontains(name, "metal")
+      ? "Doors_Tex.door_door_metal" : "Silence_Tex.sil_wood01";
+  struct swat3_image grain = {0};
+  float grain_mean = 128.0f;
+  if (try_load_swat4_tex(tc, grain_ref, NULL, dst_w, &grain) == 0 &&
+      grain.px && grain.w && grain.h) {
+    double sum = 0.0;
+    size_t gn = (size_t)grain.w * grain.h;
+    for (size_t i = 0; i < gn; i++) {
+      uint32_t c = grain.px[i];
+      sum += 0.299 * ((c >> 24) & 0xffu) + 0.587 * ((c >> 16) & 0xffu) +
+             0.114 * ((c >> 8) & 0xffu);
+    }
+    if (gn > 0)
+      grain_mean = (float)(sum / (double)gn);
+  }
+  uint32_t *out = malloc((size_t)dst_w * dst_h * sizeof(uint32_t));
+  if (!out) {
+    swat3_fmt_free_image(&grain);
+    return;
+  }
+  for (unsigned y = 0; y < dst_h; y++) {
+    float fy = ((float)y + 0.5f) * (float)img->h / (float)dst_h - 0.5f;
+    if (fy < 0.0f) fy = 0.0f;
+    unsigned y0 = (unsigned)fy;
+    if (y0 >= img->h) y0 = img->h - 1u;
+    unsigned y1 = (y0 + 1u < img->h) ? (y0 + 1u) : y0;
+    float ty = fy - (float)y0;
+    for (unsigned x = 0; x < dst_w; x++) {
+      float fx = ((float)x + 0.5f) * (float)img->w / (float)dst_w - 0.5f;
+      if (fx < 0.0f) fx = 0.0f;
+      unsigned x0 = (unsigned)fx;
+      if (x0 >= img->w) x0 = img->w - 1u;
+      unsigned x1 = (x0 + 1u < img->w) ? (x0 + 1u) : x0;
+      float tx = fx - (float)x0;
+      uint32_t c00 = img->px[y0 * img->w + x0];
+      uint32_t c10 = img->px[y0 * img->w + x1];
+      uint32_t c01 = img->px[y1 * img->w + x0];
+      uint32_t c11 = img->px[y1 * img->w + x1];
+      float dg = 0.0f;
+      if (grain.px && grain.w && grain.h) {
+        uint32_t gc = grain.px[(y % grain.h) * grain.w + (x % grain.w)];
+        float gl = 0.299f * (float)((gc >> 24) & 0xffu) +
+                   0.587f * (float)((gc >> 16) & 0xffu) +
+                   0.114f * (float)((gc >> 8) & 0xffu);
+        dg = (gl - grain_mean) * 0.45f;
+      }
+      uint32_t rgba = 0xffu;
+      for (int ch = 0; ch < 3; ch++) {
+        unsigned sh = (unsigned)(24 - ch * 8);
+        float v0 = (float)((c00 >> sh) & 0xffu) * (1.0f - tx) +
+                   (float)((c10 >> sh) & 0xffu) * tx;
+        float v1 = (float)((c01 >> sh) & 0xffu) * (1.0f - tx) +
+                   (float)((c11 >> sh) & 0xffu) * tx;
+        int vi = (int)(v0 * (1.0f - ty) + v1 * ty + dg + 0.5f);
+        if (vi < 0) vi = 0;
+        else if (vi > 255) vi = 255;
+        rgba |= (uint32_t)vi << sh;
+      }
+      out[y * dst_w + x] = rgba;
+    }
+  }
+  swat3_fmt_free_image(&grain);
+  free(img->px);
+  img->px = out;
+  img->w = dst_w;
+  img->h = dst_h;
+}
+
+static void upgrade_s3_world_tex_to_s4(struct swat3_tex_cache *tc,
+                                       const char *name,
+                                       uint32_t wal_flags,
+                                       struct swat3_image *img)
+{
+  if (!tc || !tc->swat4_root[0] || !name || !*name || !img || !img->px ||
+      !img->w || !img->h || strchr(name, '.') != NULL)
+    return;
+  if ((wal_flags & (0x4u | 0x10u | 0x20u | 0x80u)) != 0u)
+    return;
+  if (r_ieq(name, "clip") || r_ieq(name, "black") || r_ieq(name, "transparent") ||
+      r_ieq(name, "trigger") || r_ieq(name, "origin") || r_ieq(name, "hint") ||
+      r_ieq(name, "skip"))
+    return;
+
+  const size_t npx = (size_t)img->w * img->h;
+  double sum_r = 0.0, sum_g = 0.0, sum_b = 0.0;
+  for (size_t i = 0; i < npx; i++) {
+    uint32_t c = img->px[i];
+    if ((c & 0xffu) < 255u)
+      return;
+    sum_r += (double)((c >> 24) & 0xffu);
+    sum_g += (double)((c >> 16) & 0xffu);
+    sum_b += (double)((c >> 8) & 0xffu);
+  }
+  const float or_r = (float)(sum_r / (double)npx);
+  const float or_g = (float)(sum_g / (double)npx);
+  const float or_b = (float)(sum_b / (double)npx);
+
+  static const char *const k_keep[] = {
+    "glass", "mirror", "water", "grate", "railing", "wrought", "wrtiron",
+    "shrub", "ivey", "trellis", "tarpe", "gauze", "flolense", "light_spot",
+    "fire", "sign", "poster", "pict", "pic_", "painting", "lobby_art",
+    "clock", "monitor", "comp", "keyboard", "tv", "phone", "calendar",
+    "book", "mag", "outlet", "switch", "circuit", "frig", "refridge",
+    "oven", "stove", "micro", "wshing", "dryer", "furnc", "wtrheat",
+    "acunit", "hifi", "radio", "avequip", "printer", "fax", "plaque",
+    "curtain", "drape", "blind", "towel", "shirt", "laundry", "closet",
+    "welcome", "entrymat", "bathmat", "decal", "ornaterug", "dollhs",
+    "toybx", "pipebomb", "carside", "trck", "tire", "spool", "tool",
+    "peg", "vase", "lamp", "shade", "window"
+  };
+  for (size_t i = 0; i < sizeof k_keep / sizeof k_keep[0]; i++) {
+    if (r_icontains(name, k_keep[i]))
+      return;
+  }
+
+  if (r_icontains(name, "door") && !r_icontains(name, "doortrim") &&
+      !r_icontains(name, "doorframe")) {
+    upscale_door_with_s4_grain(tc, name, img);
+    return;
+  }
+
+  uint32_t h = 2166136261u;
+  for (const char *p = name; *p; p++)
+    h = (h ^ (uint8_t)r_lo(*p)) * 16777619u;
+
+  const char *cands[4] = { NULL, NULL, NULL, NULL };
+  size_t ncands = 0;
+  unsigned max_dim = 128u;
+
+  if (r_icontains(name, "lawn") || r_icontains(name, "gras")) {
+    cands[0] = "Con_Tex.con_grass"; cands[1] = "Silence_Tex.sil_trgrass";
+    ncands = 2u; max_dim = 256u;
+  } else if (r_icontains(name, "yard") || r_icontains(name, "dirt") || r_icontains(name, "mud")) {
+    cands[0] = "Con_Tex.con_dirtpatch"; cands[1] = "Silence_Tex.sil_rockgrass";
+    ncands = 2u; max_dim = 256u;
+  } else if (r_icontains(name, "street") || r_icontains(name, "paving") || r_icontains(name, "asphalt")) {
+    cands[0] = "Outdoors_Tex.out_street08"; cands[1] = "Outdoors_Tex.out_asphalt02";
+    ncands = 2u; max_dim = 256u;
+  } else if (r_icontains(name, "sidewalk") || r_icontains(name, "walkway")) {
+    cands[0] = "Outdoors_Tex.out_sidewalk01";
+    ncands = 1u; max_dim = 256u;
+  } else if (r_icontains(name, "brick") || r_icontains(name, "stone") || r_icontains(name, "stn")) {
+    cands[0] = "Outdoors_Tex.out_brickwall01"; cands[1] = "Con_Tex.con_brickwall";
+    cands[2] = "RedLibrary_Tex.red_brick"; cands[3] = "Silence_Tex.sil_rockwall";
+    ncands = 4u; max_dim = 256u;
+  } else if (r_icontains(name, "cement") || r_icontains(name, "conc") ||
+             r_icontains(name, "ramp") || r_icontains(name, "garage")) {
+    cands[0] = "Con_Tex.con_concrete"; cands[1] = "VIP_Tex.vip_cement01";
+    cands[2] = "Outdoors_Tex.concretewall";
+    ncands = 3u; max_dim = 256u;
+  } else if (r_icontains(name, "siding") || r_icontains(name, "eaves") || r_icontains(name, "shutter")) {
+    cands[0] = "Silence_Tex.sil_woodwall01"; cands[1] = "Silence_Tex.sil_wood01";
+    ncands = 2u; max_dim = 256u;
+  } else if (r_icontains(name, "fence")) {
+    cands[0] = "Silence_Tex.sil_fence01"; cands[1] = "Repo_Tex.repo_fence";
+    ncands = 2u; max_dim = 256u;
+  } else if (r_icontains(name, "roof") || r_icontains(name, "barreltile")) {
+    cands[0] = "Silence_Tex.sil_roofing"; cands[1] = "Repo_Tex.repo_roof";
+    ncands = 2u; max_dim = 256u;
+  } else if (r_icontains(name, "stucco")) {
+    cands[0] = "Tenement_Tex.ten_stucco"; cands[1] = "Bar_Tex.bstucco";
+    cands[2] = "Barbershop_tex.bshopstucco";
+    ncands = 3u; max_dim = 256u;
+  } else if (r_icontains(name, "woodfloor") || r_icontains(name, "wdfloor") ||
+             r_icontains(name, "slatfloor") || r_icontains(name, "oakfl") ||
+             r_icontains(name, "flr") || r_icontains(name, "floor1") ||
+             r_icontains(name, "atticfloor") || r_icontains(name, "tread")) {
+    cands[0] = "Tenement_Tex.ten_woodfloor01"; cands[1] = "Silence_Tex.sil_woodfloor02";
+    cands[2] = "RedLibrary_Tex.red_wood_floor02"; cands[3] = "Bar_Tex.bar_woodfloor";
+    ncands = 4u; max_dim = 256u;
+  } else if (r_icontains(name, "marb")) {
+    cands[0] = "Hotel.hot_creammarble"; cands[1] = "Jewel_Tex.jewel_creammarble01";
+    ncands = 2u; max_dim = 128u;
+  } else if (r_icontains(name, "bathtile") || r_icontains(name, "walltile") ||
+             r_icontains(name, "bathfloor") || r_icontains(name, "bath2") ||
+             r_icontains(name, "bathaccent")) {
+    cands[0] = "Hotel.hot_bathroom_walltile"; cands[1] = "RedLibrary_Tex.red_bathroom_walltile";
+    cands[2] = "Tenement_Tex.ten_bathfloor";
+    ncands = 3u; max_dim = 128u;
+  } else if (r_icontains(name, "tile") || r_icontains(name, "kitchenfloor")) {
+    cands[0] = "Bar_Tex.bar_floortile"; cands[1] = "Tenement_Tex.ten_tile01";
+    cands[2] = "Silence_Tex.sil_tile01"; cands[3] = "Con_Tex.con_tile";
+    ncands = 4u; max_dim = 128u;
+  } else if (r_icontains(name, "carp") || r_icontains(name, "shag") ||
+             r_icontains(name, "rugs") || r_icontains(name, "couch") ||
+             r_icontains(name, "sofa") || r_icontains(name, "futon") ||
+             r_icontains(name, "mattress") || r_icontains(name, "quilt") ||
+             r_icontains(name, "sheet") || r_icontains(name, "bed")) {
+    cands[0] = "Hotel.hot_roomcarpet"; cands[1] = "Silence_Tex.sil_carpet01";
+    cands[2] = "Silence_Tex.sil_carpet02"; cands[3] = "VIP_Tex.vip_carpet01";
+    ncands = 4u; max_dim = 128u;
+  } else if (r_icontains(name, "wallpap")) {
+    cands[0] = "Hotel.hot_wallpaper01"; cands[1] = "Bar_Tex.bar_paperwall";
+    cands[2] = "Silence_Tex.sil_wall04";
+    ncands = 3u; max_dim = 256u;
+  } else if (r_icontains(name, "paneling") || r_icontains(name, "wainscot") ||
+             r_icontains(name, "walbrds") || r_icontains(name, "sidepanel") ||
+             r_icontains(name, "drpanel") || r_icontains(name, "kitpanel")) {
+    cands[0] = "Silence_Tex.sil_cavewoodpanel"; cands[1] = "Jewel_Tex.jewelwall01panel";
+    ncands = 2u; max_dim = 128u;
+  } else if (r_icontains(name, "ceiling") || r_icontains(name, "porchclg")) {
+    cands[0] = "Hotel.hot_ceiling"; cands[1] = "Silence_Tex.sil_ceiling01";
+    cands[2] = "AMC_Tex.amc_ceiling";
+    ncands = 3u; max_dim = 128u;
+  } else if (r_icontains(name, "ply") || r_icontains(name, "crate") || r_icontains(name, "box")) {
+    cands[0] = "Repo_Tex.repo_plywood"; cands[1] = "Con_Tex.con_plywood";
+    ncands = 2u; max_dim = 128u;
+  } else if (r_icontains(name, "trim") || r_icontains(name, "wallbase") ||
+             r_icontains(name, "furnt") || r_icontains(name, "table") ||
+             r_icontains(name, "desk") || r_icontains(name, "dresser") ||
+             r_icontains(name, "cab") || r_icontains(name, "oak") ||
+             r_icontains(name, "teak") || r_icontains(name, "maple") ||
+             r_icontains(name, "mohagny") || r_icontains(name, "wood") ||
+             r_icontains(name, "bark") || r_icontains(name, "beam") ||
+             r_icontains(name, "slat") || r_icontains(name, "louvers") ||
+             r_icontains(name, "stool") || r_icontains(name, "chair") ||
+             r_icontains(name, "wicker") || r_icontains(name, "cane")) {
+    cands[0] = "RedLibrary_Tex.red_furnwood"; cands[1] = "Hotel.hot_furnwood";
+    cands[2] = "Silence_Tex.sil_kitchenwood"; cands[3] = "Silence_Tex.sil_wood02";
+    ncands = 4u; max_dim = 128u;
+  } else if (r_icontains(name, "steel") || r_icontains(name, "metal") ||
+             r_icontains(name, "shmtl") || r_icontains(name, "brass") ||
+             r_icontains(name, "airduct") || r_icontains(name, "conduit") ||
+             r_icontains(name, "vent")) {
+    cands[0] = "Doors_Tex.door_door_metal"; cands[1] = "Outdoors_Tex.out_metalplate";
+    ncands = 2u; max_dim = 128u;
+  } else if (r_icontains(name, "plaster") || r_icontains(name, "plast") ||
+             r_icontains(name, "paint") || r_icontains(name, "wall") ||
+             r_icontains(name, "white") || r_icontains(name, "baren") ||
+             r_icontains(name, "default") || r_icontains(name, "kitcolor")) {
+    cands[0] = "Hotel.hot_plaster"; cands[1] = "Jewel_Tex.jewel_paintedwall";
+    cands[2] = "Silence_Tex.sil_wall01"; cands[3] = "Con_Tex.con_wall01";
+    ncands = 4u; max_dim = 256u;
+  }
+
+  if (ncands == 0u)
+    return;
+
+  struct swat3_image s4_img = {0};
+  for (size_t k = 0; k < ncands; k++) {
+    const char *pick = cands[(h + k) % ncands];
+    if (pick && try_load_swat4_tex(tc, pick, NULL, max_dim, &s4_img) == 0 &&
+        s4_img.px && s4_img.w && s4_img.h)
+      break;
+    swat3_fmt_free_image(&s4_img);
+  }
+  if (!s4_img.px || !s4_img.w || !s4_img.h)
+    return;
+
+  const size_t sn = (size_t)s4_img.w * s4_img.h;
+  double sr = 0.0, sg = 0.0, sb = 0.0;
+  for (size_t i = 0; i < sn; i++) {
+    uint32_t c = s4_img.px[i];
+    sr += (double)((c >> 24) & 0xffu);
+    sg += (double)((c >> 16) & 0xffu);
+    sb += (double)((c >> 8) & 0xffu);
+  }
+  float mr = (float)(sr / (double)sn); if (mr < 18.0f) mr = 18.0f;
+  float mg = (float)(sg / (double)sn); if (mg < 18.0f) mg = 18.0f;
+  float mb = (float)(sb / (double)sn); if (mb < 18.0f) mb = 18.0f;
+  float kr = 0.40f + 0.60f * (or_r / mr);
+  float kg = 0.40f + 0.60f * (or_g / mg);
+  float kb = 0.40f + 0.60f * (or_b / mb);
+  if (kr < 0.52f) kr = 0.52f; else if (kr > 1.50f) kr = 1.50f;
+  if (kg < 0.52f) kg = 0.52f; else if (kg > 1.50f) kg = 1.50f;
+  if (kb < 0.52f) kb = 0.52f; else if (kb > 1.50f) kb = 1.50f;
+
+  for (size_t i = 0; i < sn; i++) {
+    uint32_t c = s4_img.px[i];
+    int r = (int)((float)((c >> 24) & 0xffu) * kr + 0.5f);
+    int g = (int)((float)((c >> 16) & 0xffu) * kg + 0.5f);
+    int b = (int)((float)((c >> 8) & 0xffu) * kb + 0.5f);
+    if (r < 0) r = 0; else if (r > 255) r = 255;
+    if (g < 0) g = 0; else if (g > 255) g = 255;
+    if (b < 0) b = 0; else if (b > 255) b = 255;
+    s4_img.px[i] = ((uint32_t)r << 24) | ((uint32_t)g << 16) |
+                   ((uint32_t)b << 8) | 0xffu;
+  }
+
+  free(img->px);
+  *img = s4_img;
+}
+
 static void make_fallback_tex(const char *name, struct swat3_image *out)
 {
   uint32_t h = 2166136261u;
@@ -467,6 +758,8 @@ static const struct swat3_tex_entry *get_texture(struct swat3_tex_cache *tc, con
     }
   }
   const int decoded = image.px != NULL;
+  if (decoded && scope == TEXTURE_WORLD && tc->swat4_root[0] && !has_path)
+    upgrade_s3_world_tex_to_s4(tc, name, wal_flags, &image);
   if (!image.px && tc->swat4_root[0]) {
     if (is_s4_ui)
       (void)try_load_swat4_tex(tc, name + 6, NULL, 0u, &image);
@@ -590,24 +883,29 @@ const struct swat4_ukx_mesh *swat3_tex_cache_get_swat4_weapon_ukx(
   if (weapon_key && *weapon_key) {
     static const struct { const char *key; const char *ukx; } k_map[] = {
       { "M4A1MG", "FP_M4A1mg" }, { "M4MG", "FP_M4A1mg" }, { "coltm4a1", "FP_M4A1mg" },
-      { "ColtAccurizedRifle", "FP_AR_15SD" }, { "AK47MG", "FP_AK47" }, { "AK74MG", "FP_AK47" },
-      { "AK74suMG", "FP_AK47" }, { "G36kMG", "FP_G36k" }, { "BadGuyG36kMG", "FP_G36k" },
+      { "m4", "FP_M4A1mg" }, { "m4a1", "FP_M4A1mg" },
+      { "ColtAccurizedRifle", "FP_AR_15SD" }, { "ar15", "FP_AR_15SD" }, { "win70", "FP_AR_15SD" },
+      { "AK47MG", "FP_AK47" }, { "AK74MG", "FP_AK47" }, { "AK74suMG", "FP_AK47" }, { "ak47", "FP_AK47" },
+      { "G36kMG", "FP_G36k" }, { "BadGuyG36kMG", "FP_G36k" }, { "g36_r3", "FP_G36k" }, { "aug", "FP_G36k" },
       { "SAWMG", "fp_SAW" }, { "BadguySAWMG", "fp_SAW" }, { "FNP90SMG", "fp_fnp90" },
-      { "UZISMG", "FP_uzi" }, { "IngramHG", "FP_uzi" }, { "TEC9SMG", "fp_tec9" },
+      { "UZISMG", "FP_uzi" }, { "IngramHG", "FP_uzi" }, { "uzi", "FP_uzi" }, { "TEC9SMG", "fp_tec9" },
       { "SilencedMP5SMG", "FP_mp5SMGsilenced" }, { "BadguySilencedMP5SMG", "FP_mp5SMGsilenced" },
-      { "mp5sd", "FP_mp5SMGsilenced" }, { "MP5SMG", "FP_mp5SMG" }, { "BadguyMP5SMG", "FP_mp5SMG" },
-      { "HK53SMG", "FP_mp5SMG" }, { "mp5a4", "FP_mp5SMG" },
+      { "mp5sd", "FP_mp5SMGsilenced" }, { "mp5s", "FP_mp5SMGsilenced" },
+      { "MP5SMG", "FP_mp5SMG" }, { "BadguyMP5SMG", "FP_mp5SMG" },
+      { "HK53SMG", "FP_mp5SMG" }, { "mp5a4", "FP_mp5SMG" }, { "mp5", "FP_mp5SMG" },
       { "UMP45SMG", "FP_UMPsmg" }, { "BadguyUMP45SMG", "FP_UMPsmg" }, { "ump45", "FP_UMPsmg" },
       { "M1Super90SG", "FP_m1super90" }, { "m1super90", "FP_m1super90" },
-      { "M4Super90SG", "FP_m4super90sg" }, { "BadguyM4Super90SG", "FP_m4super90sg" },
+      { "M4Super90SG", "FP_m4super90sg" }, { "BadguyM4Super90SG", "FP_m4super90sg" }, { "benelli", "FP_m4super90sg" },
       { "NovaPumpSG", "FP_NovaPumpShotgun" }, { "Pump1SG", "FP_NovaPumpShotgun" },
       { "Pump2RifleGripSG", "FP_NovaPumpShotgun" }, { "LessLethalSG", "FP_NovaPumpShotgun" },
-      { "benellim4", "FP_NovaPumpShotgun" }, { "BreachingSG", "FP_BreachingSG" },
+      { "benellim4", "FP_NovaPumpShotgun" }, { "1187", "FP_NovaPumpShotgun" },
+      { "BreachingSG", "FP_BreachingSG" },
       { "CSBallLauncher", "FP_paintball" }, { "HK69GrenadeLauncher", "FP_HK69" },
       { "ColtM1911HG", "FP_coltHG" }, { "BadguyColtM1911HG", "FP_coltHG" },
-      { "VIPColtM1911HG", "FP_coltHG" }, { "m1911", "FP_coltHG" },
+      { "VIPColtM1911HG", "FP_coltHG" }, { "m1911", "FP_coltHG" }, { "1911", "FP_coltHG" },
       { "Glock9mmHG", "FP_9mmPistol" }, { "BerettaM9HG", "FP_9mmPistol" },
       { "USP40HG", "FP_9mmPistol" }, { "ScorpionHG", "FP_9mmPistol" },
+      { "glock_hip", "FP_9mmPistol" }, { "scorpion", "FP_9mmPistol" },
       { "PythonRevolverHG", "FP_Revolver" }, { "DesertEagleHG", "fp_deserteagle" },
       { "Taser", "FP_taser" }, { "Stingray", "FP_taser" }
     };

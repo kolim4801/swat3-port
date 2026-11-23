@@ -691,6 +691,23 @@ static int test_owner_swat4_sim(int argc, char **argv)
     }
     /* Real >18" porch-to-yard drop guard check on MissionA (walk succeeds, walk_ai blocks) */
     CHECK(swat3_sim_load_mission(sim, "MissionA") == 0);
+    swat3_tex_cache_use_map(tc, sim->loaded_map);
+    {
+      const struct swat3_tex_entry *sid = swat3_tex_cache_world_entry(tc, "a_siding");
+      const struct swat3_tex_entry *lwn = swat3_tex_cache_world_entry(tc, "a_lawn");
+      const struct swat3_tex_entry *wfl = swat3_tex_cache_world_entry(tc, "a_woodfloor2");
+      const struct swat3_tex_entry *dor = swat3_tex_cache_world_entry(tc, "a_door");
+      CHECK(sid && sid->img.w >= 128u && sid->img.h >= 128u);
+      CHECK(lwn && lwn->img.w >= 128u && lwn->img.h >= 128u);
+      CHECK(wfl && wfl->img.w >= 128u && wfl->img.h >= 128u);
+      CHECK(dor && dor->img.w >= 128u && dor->img.h >= 128u);
+      const struct swat4_ukx_mesh *mp5 = swat3_tex_cache_get_swat4_weapon_ukx(tc, "mp5");
+      const struct swat4_ukx_mesh *sg  = swat3_tex_cache_get_swat4_weapon_ukx(tc, "benelli");
+      const struct swat4_ukx_mesh *hg  = swat3_tex_cache_get_swat4_weapon_ukx(tc, "1911");
+      CHECK(mp5 && mp5->gsm.ntris > 500u);
+      CHECK(sg  && sg->gsm.ntris > 500u && sg != mp5);
+      CHECK(hg  && hg->gsm.ntris > 300u && hg != mp5);
+    }
     struct swat3_vec3 porch_a = { -148.0f, -8.0f, -408.0f };
     struct swat3_vec3 porch_b = porch_a;
     CHECK(swat3_sim_walk(sim, &porch_a, 0.0f, -40.0f) == 1 && porch_a.y < -26.0f);

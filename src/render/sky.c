@@ -103,21 +103,45 @@ static const struct sky_cube *get_cube(struct swat3_tex_cache *textures, const c
 
   clear_cube(oldest);
   int loaded = 1;
-  if (dot && dot > name && (size_t)(dot - name) + 1u < len) {
+  char s4_mapped[80] = "";
+  const char *src_name = name;
+  size_t src_len = len;
+  const char *src_dot = dot;
+  if (!src_dot && textures->swat4_root[0]) {
+    char low[SKY_NAME_CAP];
+    for (size_t i = 0; i < len; i++)
+      low[i] = (char)tolower((unsigned char)name[i]);
+    low[len] = '\0';
+    if (strstr(low, "night") || strstr(low, "dark") ||
+        strstr(low, "moon") || strstr(low, "eve"))
+      snprintf(s4_mapped, sizeof s4_mapped, "Outdoors_Tex.sil_starsky");
+    else if (strstr(low, "dusk") || strstr(low, "sunset"))
+      snprintf(s4_mapped, sizeof s4_mapped, "Outdoors_Tex.out_sky_sunsetcity01");
+    else
+      snprintf(s4_mapped, sizeof s4_mapped, "Sky.sky_cityblue01");
+    src_name = s4_mapped;
+    src_len = strlen(s4_mapped);
+    src_dot = strchr(s4_mapped, '.');
+  }
+  if (src_dot && src_dot > src_name && (size_t)(src_dot - src_name) + 1u < src_len) {
     char pkg[64], obj[64];
-    size_t pl = (size_t)(dot - name);
-    size_t ol = len - pl - 1u;
+    size_t pl = (size_t)(src_dot - src_name);
+    size_t ol = src_len - pl - 1u;
     if (pl >= sizeof pkg || ol >= sizeof obj) {
       loaded = 0;
     } else {
-      memcpy(pkg, name, pl); pkg[pl] = '\0';
-      memcpy(obj, dot + 1, ol); obj[ol] = '\0';
+      memcpy(pkg, src_name, pl); pkg[pl] = '\0';
+      memcpy(obj, src_dot + 1, ol); obj[ol] = '\0';
       const struct swat3_image *sky_im = swat3_tex_cache_get_swat4_ui(textures, pkg, obj);
       if (!sky_im || !sky_im->px || !sky_im->w || !sky_im->h) {
         loaded = 0;
       } else {
-        const struct swat3_image *top_im = swat3_tex_cache_get_swat4_ui(textures, pkg, "sky_top01");
-        const int dark_sky = strstr(obj, "dark") != NULL || strstr(obj, "Dark") != NULL;
+        const char *top_name = (strstr(obj, "starsky") != NULL) ? "sil_starsky_top" : "sky_top01";
+        const struct swat3_image *top_im = swat3_tex_cache_get_swat4_ui(textures, pkg, top_name);
+        if (!top_im)
+          top_im = swat3_tex_cache_get_swat4_ui(textures, "Sky", "sky_top01");
+        const int dark_sky = strstr(obj, "dark") != NULL || strstr(obj, "Dark") != NULL ||
+                             strstr(obj, "starsky") != NULL;
         for (size_t s = 0; s < SKY_SIDES; s++) {
           const struct swat3_image *src = (s == SKY_UP && top_im && top_im->px) ? top_im
                                         : (s == SKY_DOWN) ? NULL : sky_im;

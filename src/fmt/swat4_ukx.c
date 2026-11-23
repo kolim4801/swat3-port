@@ -307,18 +307,24 @@ int swat4_ukx_load_mesh(const char *install_root,
   }
 
   if (out->is_viewmodel) {
-    float xmin = 1e9f;
-    for (size_t i = 0; i < out->npoints; i++)
+    float xmin = 1e9f, xmax = -1e9f;
+    for (size_t i = 0; i < out->npoints; i++) {
       if (out->points[i].x < xmin) xmin = out->points[i].x;
-    float s = 0.25f;
+      if (out->points[i].x > xmax) xmax = out->points[i].x;
+    }
+    const int compact_hg = (xmax - xmin) < 52.0f;
+    float s = compact_hg ? 0.34f : 0.25f;
     float back_shift = -xmin - 12.0f; /* put breech near x=-12 so z >= 4.0 */
     if (back_shift < 0.0f) back_shift = 0.0f;
+    float fwd_add = compact_hg ? 16.0f : 0.0f;
+    float up_add  = compact_hg ? 8.5f  : 0.0f;
+    float left_add = compact_hg ? -5.0f : 0.0f;
     for (size_t i = 0; i < out->npoints; i++) {
       struct swat3_vec3 pt = out->points[i];
       out->gsm.pos[i] = (struct swat3_vec3){
-        pt.y * s,
-        -(pt.x + back_shift * 0.5f) * s,
-        pt.z * s
+        (pt.y + left_add) * s,
+        -(pt.x + back_shift * 0.5f + fwd_add) * s,
+        (pt.z + up_add) * s
       };
     }
   } else {
