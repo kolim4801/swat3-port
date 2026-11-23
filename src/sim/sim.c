@@ -2606,15 +2606,15 @@ static void cache_movement_surfaces(struct swat3_sim *sim)
                                    sim->nwall_surfaces);
 }
 
-static float find_floor_probe(const struct swat3_sim *sim, float x, float y_ref, float z,
-                              enum swat3_mat_class *out_mat)
+static int find_floor_probe_opt(const struct swat3_sim *sim, float x, float y_ref, float z,
+                                enum swat3_mat_class *out_mat, float *out_y)
 {
   if (out_mat)
     *out_mat = SWAT3_MAT_DEFAULT;
   const struct swat3_scn *scn = &sim->scn;
   const struct swat3_floor_surface *cached = sim->floor_surfaces;
   if (!cached && (!scn->polys || !scn->planes || !scn->verts || !scn->indices))
-    return 0.f;
+    return 0;
   uint32_t count = cached ? sim->nfloor_surfaces : scn->npolys;
   const uint32_t *surfaces = cached && sim->floor_grid ?
       move_grid_surfaces(sim->floor_grid, x, z, &count) : NULL;
@@ -2636,9 +2636,18 @@ static float find_floor_probe(const struct swat3_sim *sim, float x, float y_ref,
   if (best_y > -1e8f) {
     if (out_mat)
       *out_mat = best_mat;
-    return best_y;
+    if (out_y)
+      *out_y = best_y;
+    return 1;
   }
-  return 0.f;
+  return 0;
+}
+
+static float find_floor_probe(const struct swat3_sim *sim, float x, float y_ref, float z,
+                              enum swat3_mat_class *out_mat)
+{
+  float y = 0.f;
+  return find_floor_probe_opt(sim, x, y_ref, z, out_mat, &y) ? y : 0.f;
 }
 
 static float find_floor_y(const struct swat3_sim *sim, float x, float y_ref, float z)
@@ -4317,6 +4326,17 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
 
   static const char *const slot_tags[4] = { "Red 1", "Red 2", "Blue 1", "Blue 2" };
   static const char *const slot_skins[4] = { "swt_red", "swt_red", "swt_blue", "swt_blue" };
+  size_t match_ostarts[16];
+  size_t nmatch_o = 0;
+  for (size_t k = 0; k < no; k++) {
+    const struct swat4_s4m_entrypoint *oe = &s4m.entrypoints[ostarts[k]];
+    float dx = oe->pos.x - sim->player.pos.x;
+    float dz = oe->pos.z - sim->player.pos.z;
+    if (fabsf(oe->pos.y - sim->player.pos.y) <= 48.0f &&
+        (dx * dx + dz * dz) <= 360.0f * 360.0f) {
+      match_ostarts[nmatch_o++] = ostarts[k];
+    }
+  }
   for (int i = 0; i < 4; i++) {
     struct swat3_npc *o = &sim->npcs[sim->nnpcs++];
     memset(o, 0, sizeof *o);
@@ -4327,9 +4347,9 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
     o->primary_wpn = SWAT3_NO_WEAPON;
     o->secondary_wpn = SWAT3_NO_WEAPON;
     apply_officer_npc_roster(sim, o, slot_tags[i], slot_skins[i], sim->squad_slots[i + 1]);
-    if ((size_t)i < no) {
-      o->pos = s4m.entrypoints[ostarts[i]].pos;
-      o->yaw_rad = s4m.entrypoints[ostarts[i]].yaw_rad;
+    if ((size_t)i < nmatch_o) {
+      o->pos = s4m.entrypoints[match_ostarts[i]].pos;
+      o->yaw_rad = s4m.entrypoints[match_ostarts[i]].yaw_rad;
     } else {
       float fx = cosf(sim->player.yaw_rad), fz = sinf(sim->player.yaw_rad);
       float rx = fz, rz = -fx;
@@ -6728,6 +6748,40 @@ int swat3_sim_walk(const struct swat3_sim *sim, struct swat3_vec3 *pos,
     return 0;
   if (sim->loaded == 1)
     next.y = find_floor_y(sim, next.x, pos->y, next.z);
+  *pos = next;
+  return 1;
+}
+
+int swat3_sim_walk_ai(const struct swat3_sim *sim, struct swat3_vec3 *pos,
+                       float delta_x, float delta_z, float max_step_down)
+{
+  if (!sim || !pos)
+    return 0;
+  struct swat3_vec3 next = {pos->x + delta_x, pos->y, pos->z + delta_z};
+  if (blocked_by_door_or_wall(sim, *pos, next))
+    return 0;
+  if (sim->loaded == 1) {
+    const int has_floor_geom =
+        sim->floor_surfaces != NULL ||
+        (sim->scn.polys != NULL && sim->scn.planes != NULL &&
+         sim->scn.verts != NULL && sim->scn.indices != NULL);
+    if (has_floor_geom) {
+      float next_y = pos->y;
+      const int next_ok = find_floor_probe_opt(sim, next.x, pos->y, next.z, NULL, &next_y);
+      float cur_y = pos->y;
+      const int cur_ok = find_floor_probe_opt(sim, pos->x, pos->y, pos->z, NULL, &cur_y);
+      if (!next_ok) {
+        if (cur_ok)
+          return 0;
+      } else if (cur_ok && max_step_down > 0.0f && (cur_y - next_y) > max_step_down) {
+        /* Keep officers on porches, balconies, and stair landings instead of stepping off ledges. */
+        return 0;
+      }
+      next.y = next_ok ? next_y : cur_y;
+    } else {
+      next.y = find_floor_y(sim, next.x, pos->y, next.z);
+    }
+  }
   *pos = next;
   return 1;
 }

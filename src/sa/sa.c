@@ -1614,8 +1614,21 @@ int swat3_sa_trigger_voice_in_world(struct swat3_sa_world *sa,
       break;
     }
   }
-  if (slot < 0)
-    slot = 0;
+  if (slot < 0) {
+    size_t min_rem = SIZE_MAX;
+    int best_nonloop = -1;
+    for (int i = 0; i < SWAT3_SA_MAX_VOICES; i++) {
+      if (sa->voices[i].loop)
+        continue;
+      size_t rem = sa->voices[i].nsamples > sa->voices[i].cursor
+                 ? (sa->voices[i].nsamples - sa->voices[i].cursor) : 0u;
+      if (best_nonloop < 0 || rem < min_rem) {
+        min_rem = rem;
+        best_nonloop = i;
+      }
+    }
+    slot = (best_nonloop >= 0) ? best_nonloop : 0;
+  }
 
   float rx = sinf(listener_yaw_rad), rz = -cosf(listener_yaw_rad);
   float pan = h.arrival_dir.x * rx + h.arrival_dir.z * rz;
@@ -1637,9 +1650,21 @@ int swat3_sa_trigger_voice_in_world(struct swat3_sa_world *sa,
   v->gain_l = gain * (0.5f * (1.0f - pan) + 0.25f);
   v->gain_r = gain * (0.5f * (1.0f + pan) + 0.25f);
   v->lowpass_cutoff = h.lowpass_cutoff;
-  v->reverb_send = h.reverb_mix * 0.35f;
+  v->reverb_send = h.reverb_mix * 0.18f;
   v->echo = h.echo;
   return slot;
+}
+
+static int16_t soft_limit_s16(float x)
+{
+  if (x > 26000.0f)
+    x = 26000.0f + 6767.0f * tanhf((x - 26000.0f) / 6767.0f);
+  else if (x < -26000.0f)
+    x = -26000.0f + 6767.0f * tanhf((x + 26000.0f) / 6767.0f);
+  int32_t iv = (int32_t)x;
+  if (iv > 32767) iv = 32767;
+  else if (iv < -32768) iv = -32768;
+  return (int16_t)iv;
 }
 
 void swat3_sa_mix_stereo(struct swat3_sa_world *sa, int16_t *out_lr,
@@ -1647,7 +1672,7 @@ void swat3_sa_mix_stereo(struct swat3_sa_world *sa, int16_t *out_lr,
 {
   if (!sa || !out_lr)
     return;
-  const size_t rev_len = sizeof(sa->rev_buf) / sizeof(sa->rev_buf[0]);
+  const size_t rev_mask = (sizeof(sa->rev_buf) / sizeof(sa->rev_buf[0])) - 1u;
   for (size_t f = 0; f < frames; f++) {
     float ml = 0.0f, mr = 0.0f, rsend = 0.0f;
     for (int i = 0; i < SWAT3_SA_MAX_VOICES; i++) {
@@ -1677,19 +1702,18 @@ void swat3_sa_mix_stereo(struct swat3_sa_world *sa, int16_t *out_lr,
         rsend += send;
       }
     }
-    float tail = sa->rev_buf[sa->rev_pos];
-    sa->rev_buf[sa->rev_pos] = rsend + tail * 0.42f;
-    sa->rev_pos = (sa->rev_pos + 1u) % rev_len;
+    float rev_tap = 0.35f * sa->rev_buf[(sa->rev_pos - 613u) & rev_mask] +
+                    0.25f * sa->rev_buf[(sa->rev_pos - 1087u) & rev_mask] +
+                    0.20f * sa->rev_buf[(sa->rev_pos - 1741u) & rev_mask] +
+                    0.12f * sa->rev_buf[(sa->rev_pos - 2677u) & rev_mask];
+    sa->rev_buf[sa->rev_pos] = rsend + rev_tap * 0.28f;
+    sa->rev_pos = (sa->rev_pos + 1u) & rev_mask;
 
-    tail += sa->echo_buf[sa->echo_pos];
+    float tail = rev_tap + sa->echo_buf[sa->echo_pos];
     sa->echo_buf[sa->echo_pos] = 0.0f;
     if (++sa->echo_pos == SWAT3_SA_ECHO_BUFFER) sa->echo_pos = 0;
 
-    int32_t il = (int32_t)(ml + tail);
-    int32_t ir = (int32_t)(mr + tail);
-    if (il > 32767) il = 32767; else if (il < -32768) il = -32768;
-    if (ir > 32767) ir = 32767; else if (ir < -32768) ir = -32768;
-    out_lr[f * 2u + 0] = (int16_t)il;
-    out_lr[f * 2u + 1] = (int16_t)ir;
+    out_lr[f * 2u + 0] = soft_limit_s16(ml + tail);
+    out_lr[f * 2u + 1] = soft_limit_s16(mr + tail);
   }
 }

@@ -84,6 +84,25 @@ struct swat3_music_track *swat3_music_load(struct swat3_vfs *v,const char *map,
   if(t->decoder.failed){release(t);return NULL;}
   return t;
 }
+struct swat3_music_track *swat3_music_load_pcm(int16_t *owned_pcm,size_t nsamples,
+                           uint32_t sample_rate,float volume,int loop,float in,float out)
+{
+  if(!owned_pcm||!nsamples||!isfinite(volume)||volume<0||volume>1||
+     !isfinite(in)||!isfinite(out)||in<0||out<0||in>120||out>120)return NULL;
+  struct swat3_music_track *t=calloc(1,sizeof *t);if(!t)return NULL;
+  atomic_init(&t->read,0);atomic_init(&t->write,0);atomic_init(&t->eof,0);atomic_init(&t->underruns,0);
+  if(swat3_pcm_stream_init_s16(&t->decoder,owned_pcm,nsamples,sample_rate,SWAT3_AUDIO_RATE)!=0) {
+    free(t);
+    return NULL;
+  }
+  t->encoded=(uint8_t *)owned_pcm;
+  t->bytes=nsamples*sizeof *owned_pcm;
+  t->active=1;t->loop=!!loop;t->volume=t->target=volume;
+  t->fade_out=out;t->fade_left=fade_frames(in);t->gain=t->fade_left?0:volume;
+  pump(t);
+  if(t->decoder.failed){release(t);return NULL;}
+  return t;
+}
 void swat3_music_select(struct swat3_music *m,struct swat3_music_track *next,const char *name)
 {
   for(int i=0;i<2;i++)if(m->tracks[i]) {

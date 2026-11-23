@@ -149,6 +149,13 @@ struct swat3_audio {
   struct swat3_dialog s4_dialog;
   struct swat3_dialog_cue s4_single_cues[RADIO_CAP];
   uint8_t s4_single_next;
+  struct {
+    char pkg[64];
+    struct swat4_ue2_pkg uax;
+    uint64_t use;
+    int valid;
+  } s4_uax[8];
+  uint64_t s4_uax_seq;
   int16_t *movie_ring;
   size_t movie_ring_cap;
   size_t movie_ring_r;
@@ -336,12 +343,56 @@ static int s4_slurp_rel_file(const char *root, const char *rel,
   return 0;
 }
 
+static void s4_clear_uax_cache(struct swat3_audio *a)
+{
+  if (!a) return;
+  for (size_t i = 0; i < sizeof a->s4_uax / sizeof a->s4_uax[0]; i++) {
+    if (a->s4_uax[i].valid) {
+      swat4_ue2_close(&a->s4_uax[i].uax);
+      a->s4_uax[i].valid = 0;
+      a->s4_uax[i].pkg[0] = '\0';
+    }
+  }
+}
+
+static const struct swat4_ue2_pkg *s4_get_uax_cached(struct swat3_audio *a, const char *pkg)
+{
+  if (!a || !a->s4_root[0] || !pkg || !*pkg)
+    return NULL;
+  size_t nslots = sizeof a->s4_uax / sizeof a->s4_uax[0];
+  size_t lru = 0;
+  for (size_t i = 0; i < nslots; i++) {
+    if (a->s4_uax[i].valid && s4_ieq(a->s4_uax[i].pkg, pkg)) {
+      a->s4_uax[i].use = ++a->s4_uax_seq;
+      return &a->s4_uax[i].uax;
+    }
+    if (!a->s4_uax[i].valid) {
+      lru = i;
+      break;
+    }
+    if (a->s4_uax[i].use < a->s4_uax[lru].use)
+      lru = i;
+  }
+  if (a->s4_uax[lru].valid) {
+    swat4_ue2_close(&a->s4_uax[lru].uax);
+    a->s4_uax[lru].valid = 0;
+    a->s4_uax[lru].pkg[0] = '\0';
+  }
+  if (swat4_ue2_open_named(a->s4_root, pkg, ".uax", &a->s4_uax[lru].uax) != 0)
+    return NULL;
+  s4_copy_str(a->s4_uax[lru].pkg, sizeof a->s4_uax[lru].pkg, pkg);
+  a->s4_uax[lru].use = ++a->s4_uax_seq;
+  a->s4_uax[lru].valid = 1;
+  return &a->s4_uax[lru].uax;
+}
+
 static int read_swat4_pcm(struct swat3_audio *a, const char *base, struct swat3_pcm *out)
 {
   if (!a || !a->s4_root[0] || !base || !*base || !out)
     return -1;
   char target[128] = "";
   uint8_t is_uax = 0;
+  int from_spec = 0;
   if (strncmp(base, "@S4:", 4) == 0) {
     char *end = NULL;
     unsigned long idx = strtoul(base + 4, &end, 10);
@@ -349,22 +400,30 @@ static int read_swat4_pcm(struct swat3_audio *a, const char *base, struct swat3_
       return -1;
     s4_copy_str(target, sizeof target, a->s4_specs[idx].target);
     is_uax = a->s4_specs[idx].is_uax;
+    from_spec = 1;
   } else {
     for (size_t i = 0; i < a->ns4_specs; i++) {
       if (s4_ieq(a->s4_specs[i].name, base)) {
         s4_copy_str(target, sizeof target, a->s4_specs[i].target);
         is_uax = a->s4_specs[i].is_uax;
+        from_spec = 1;
         break;
       }
     }
     if (!target[0]) {
-      s4_copy_str(target, sizeof target, base);
       size_t bl = strlen(base);
-      is_uax = !(bl > 4u && s4_ieq(base + bl - 4u, ".ogg")) && (strchr(base, '.') != NULL);
+      int has_ogg = bl > 4u && s4_ieq(base + bl - 4u, ".ogg");
+      int has_sep = strpbrk(base, "/\\") != NULL;
+      int has_dot = strchr(base, '.') != NULL;
+      if (!has_ogg && !has_sep && !has_dot)
+        return -1;
+      s4_copy_str(target, sizeof target, base);
+      is_uax = !has_ogg && has_dot;
     }
   }
   if (!target[0])
     return -1;
+  (void)from_spec;
 
   if (is_uax) {
     const char *dot = strchr(target, '.');
@@ -376,14 +435,13 @@ static int read_swat4_pcm(struct swat3_audio *a, const char *base, struct swat3_
     memcpy(pkg, target, pl);
     pkg[pl] = '\0';
     s4_copy_str(obj, sizeof obj, dot + 1);
-    struct swat4_ue2_pkg upkg;
-    if (swat4_ue2_open_named(a->s4_root, pkg, ".uax", &upkg) != 0)
+    const struct swat4_ue2_pkg *upkg = s4_get_uax_cached(a, pkg);
+    if (!upkg)
       return -1;
     size_t ei = 0;
-    int ok = (swat4_ue2_find_export(&upkg, obj, "Sound", &ei) == 0 ||
-              swat4_ue2_find_export(&upkg, obj, NULL, &ei) == 0) &&
-             swat4_ue2_load_sound(&upkg, ei, out) == 0;
-    swat4_ue2_close(&upkg);
+    int ok = (swat4_ue2_find_export(upkg, obj, "Sound", &ei) == 0 ||
+              swat4_ue2_find_export(upkg, obj, NULL, &ei) == 0) &&
+             swat4_ue2_load_sound(upkg, ei, out) == 0;
     return ok ? 0 : -1;
   }
 
@@ -412,7 +470,9 @@ int swat3_audio_mount_swat4(struct swat3_audio *a, const char *swat4_root)
 {
   if (!a || !swat4_root || !*swat4_root)
     return -1;
+  s4_clear_uax_cache(a);
   swat3_dialog_free(&a->s4_dialog);
+  s4_clear_uax_cache(a);
   free(a->s4_specs); a->s4_specs = NULL; a->ns4_specs = a->cap_s4_specs = 0;
   free(a->s4_convs); a->s4_convs = NULL; a->ns4_convs = a->cap_s4_convs = 0;
   a->s4_root[0] = '\0';
@@ -704,13 +764,28 @@ resamp:;
     decoded = (struct swat3_pcm){SWAT3_AUDIO_RATE, (size_t)count, NULL};
     decoded.samples = malloc((size_t)count * sizeof *decoded.samples);
     if (decoded.samples) {
-      for (size_t i = 0; i < decoded.nsamples; i++) {
-        uint64_t phase = (uint64_t)i * src.sample_rate;
-        size_t at = (size_t)(phase / SWAT3_AUDIO_RATE);
-        size_t next = at + 1 < src.nsamples ? at + 1 : at;
-        int64_t frac = (int64_t)(phase % SWAT3_AUDIO_RATE);
-        decoded.samples[i] = (int16_t)((src.samples[at] * (SWAT3_AUDIO_RATE - frac) +
-                                    src.samples[next] * frac) / SWAT3_AUDIO_RATE);
+      if (src.sample_rate > SWAT3_AUDIO_RATE) {
+        /* Anti-aliased box average when downsampling 44.1/48 kHz -> 22.05 kHz. */
+        for (size_t i = 0; i < decoded.nsamples; i++) {
+          size_t s0 = (size_t)(((uint64_t)i * src.sample_rate) / SWAT3_AUDIO_RATE);
+          size_t s1 = (size_t)(((uint64_t)(i + 1u) * src.sample_rate) / SWAT3_AUDIO_RATE);
+          if (s0 >= src.nsamples) s0 = src.nsamples - 1u;
+          if (s1 <= s0) s1 = s0 + 1u;
+          if (s1 > src.nsamples) s1 = src.nsamples;
+          int64_t sum = 0;
+          for (size_t k = s0; k < s1; k++)
+            sum += src.samples[k];
+          decoded.samples[i] = (int16_t)(sum / (int64_t)(s1 - s0));
+        }
+      } else {
+        for (size_t i = 0; i < decoded.nsamples; i++) {
+          uint64_t phase = (uint64_t)i * src.sample_rate;
+          size_t at = (size_t)(phase / SWAT3_AUDIO_RATE);
+          size_t next = at + 1 < src.nsamples ? at + 1 : at;
+          int64_t frac = (int64_t)(phase % SWAT3_AUDIO_RATE);
+          decoded.samples[i] = (int16_t)((src.samples[at] * (SWAT3_AUDIO_RATE - frac) +
+                                      src.samples[next] * frac) / SWAT3_AUDIO_RATE);
+        }
       }
     }
     swat3_fmt_free_pcm(&src);
@@ -861,6 +936,63 @@ static void load_music_routes(struct swat3_audio *a,const struct swat3_sim *sim,
   }
 }
 
+static struct swat3_music_track *load_swat4_ogg_music(struct swat3_audio *a,
+                                                      const char *ogg_name,
+                                                      float volume, int loop,
+                                                      float fade_in, float fade_out)
+{
+  if (!a || !a->s4_root[0] || !ogg_name || !*ogg_name)
+    return NULL;
+  char rel[160];
+  snprintf(rel, sizeof rel, "StreamingAudio/%.128s", ogg_name);
+  struct swat3_pcm pcm = {0};
+  if (read_swat4_pcm(a, rel, &pcm) != 0 || !pcm.samples || !pcm.nsamples) {
+    swat3_fmt_free_pcm(&pcm);
+    return NULL;
+  }
+  struct swat3_music_track *track = swat3_music_load_pcm(
+      pcm.samples, pcm.nsamples, pcm.sample_rate, volume, loop, fade_in, fade_out);
+  if (!track)
+    swat3_fmt_free_pcm(&pcm);
+  return track;
+}
+
+static void swat4_map_music_tracks(const char *map, const char **stealth, const char **dyn)
+{
+  static const struct { const char *map, *stealth, *dyn; } k_map_mus[] = {
+    { "SP-Training",        "00-TrainA1.ogg",                 "00-TrainB1.ogg" },
+    { "SP-FoodWall",        "01-Food1.ogg",                   "01-FoodDyn1.ogg" },
+    { "SP-FairfaxResidence","02-Fairfax1.ogg",                "02-Fairfax1Dyn.ogg" },
+    { "SP-ConvenienceStore","03-Conv1.ogg",                   "03-ConvDyn1.ogg" },
+    { "SP-ABomb",           "04-Abomb1NeonDynamic.ogg",       "04-Abomb1NeonDynamic.ogg" },
+    { "SP-AutoGarage",      "05-Auto1NeonStealth.ogg",        "05-AutoDyn1.ogg" },
+    { "SP-RedLibrary",      "06-Red1DelightStealth.ogg",      "06-RedDyn1.ogg" },
+    { "SP-Casino",          "07-Casino1.ogg",                 "07-CasinoDyn1.ogg" },
+    { "SP-JewelryHeist",    "08-Jewel1.ogg",                  "08-JewelDyn1.ogg" },
+    { "SP-Tenement",        "09-Tenement1.ogg",               "09-TenementDyn1.ogg" },
+    { "SP-Hospital",        "10-Hosp1.ogg",                   "10-HospDyn1.ogg" },
+    { "SP-ArmsDeal",        "11-Arms1OlveraStNightStealth.ogg","11-ArmsDyn1.ogg" },
+    { "SP-Hotel",           "12-Hotel1.ogg",                  "12-HotelDyn1.ogg" },
+    { "SP-DNA",             "13-Dna1CrosstownStealth.ogg",    "13-DnaDyn1.ogg" },
+    { "SP-Arcade",          "ClubAmb.ogg",                    "06-RedDyn1.ogg" },
+    { "SP-Backstage",       "07-Casino1.ogg",                 "07-CasinoDyn1.ogg" },
+    { "SP-DrugLab",         "13-Dna1CrosstownStealth.ogg",    "13-DnaDyn1.ogg" },
+    { "SP-HalfwayHouse",    "09-Tenement1.ogg",               "09-TenementDyn1.ogg" },
+    { "SP-Office",          "12-Hotel1.ogg",                  "12-HotelDyn1.ogg" },
+    { "SP-Subway",          "05-Auto1NeonStealth.ogg",        "05-AutoDyn1.ogg" },
+    { "SP-Warehouse",       "11-Arms1OlveraStNightStealth.ogg","11-ArmsDyn1.ogg" }
+  };
+  for (size_t i = 0; i < sizeof k_map_mus / sizeof k_map_mus[0]; i++) {
+    if (map && !SDL_strcasecmp(map, k_map_mus[i].map)) {
+      *stealth = k_map_mus[i].stealth;
+      *dyn = k_map_mus[i].dyn;
+      return;
+    }
+  }
+  *stealth = "01-Food1.ogg";
+  *dyn = "01-FoodDyn1.ogg";
+}
+
 static void select_and_pump_music(struct swat3_audio *a, const char *name,
                                   const struct music_route *route,
                                   const char *map_ctx, int raw_fallback)
@@ -872,7 +1004,10 @@ static void select_and_pump_music(struct swat3_audio *a, const char *name,
   if (select && (!*a->failed_music || strcmp(a->failed_music, name))) {
     struct swat3_music_track *next = NULL;
     if (*name) {
-      if (route)
+      size_t nl = strlen(name);
+      if (a->s4_root[0] && nl > 4u && s4_ieq(name + nl - 4u, ".ogg"))
+        next = load_swat4_ogg_music(a, name, 0.50f, 1, 0.4f, 0.4f);
+      else if (route)
         next = swat3_music_load(a->vfs, map_ctx, route->wave,
                                 route->volume, route->loop, route->fade_in, route->fade_out);
       else if (raw_fallback)
@@ -894,6 +1029,15 @@ static void update_music(struct swat3_audio *a,const struct swat3_sim *sim,struc
 {
   if(a->virtual_clock)return;
   int mode=sim->roe_mode==SWAT3_ROE_DYNAMIC || a->combat_music_until > sim->tick;
+  if ((sim->swat4.flags & SWAT4_SIM_ACTIVE) != 0u && a->s4_root[0]) {
+    const char *stealth = NULL, *dyn = NULL;
+    swat4_map_music_tracks(a->map, &stealth, &dyn);
+    const char *track_name = mode ? dyn : stealth;
+    if (track_name && *track_name) {
+      select_and_pump_music(a, track_name, NULL, a->map, 0);
+      return;
+    }
+  }
   int cell=swat3_sa_perception_cell_at(&sim->sa,ear);
   const char *name=cell>=0?a->cell_music[cell][mode]:"";
   if(!*name)name=a->default_music[mode];
@@ -927,6 +1071,16 @@ void swat3_audio_shell_music(struct swat3_audio *a, const char *cue)
   const char *name = cue ? cue : "";
   if (!SDL_strcasecmp(name, "none") || !strcmp(name, "0"))
     name = "";
+  if (a->s4_root[0] && *name) {
+    const char *s4_ogg = "Metagame_Music1.ogg";
+    if (!SDL_strcasecmp(name, "MedalMusic"))
+      s4_ogg = "Metagame_MusicCredits1.ogg";
+    else if (!SDL_strcasecmp(name, "BriefingNight"))
+      s4_ogg = "Metagame_MusicSniper1.ogg";
+    select_and_pump_music(a, s4_ogg, NULL, "Music", 0);
+    if (!a->failed_music[0])
+      return;
+  }
   struct music_route route = {0};
   const struct music_route *rptr = NULL;
   if (*name) {
@@ -1023,6 +1177,19 @@ static void load_ambient(struct swat3_audio *a, const struct swat3_sim *sim)
   a->nmusic_routes=0;a->failed_music[0]=0;
   memset(a->cell_music,0,sizeof a->cell_music);memset(a->default_music,0,sizeof a->default_music);
   free_audio_sound_tables(a);
+  if ((sim->swat4.flags & SWAT4_SIM_ACTIVE) != 0u && a->s4_root[0]) {
+    const struct swat3_pcm *room = clip(a, "SW_ambients.RoomTone4S");
+    if (room) {
+      a->ambient[a->nambient++] = (struct ambient_source){
+        .pcm = room,
+        .volume = 0.14f,
+        .loop = 1,
+        .voice = -1,
+        .cell_slot = -1
+      };
+    }
+    return;
+  }
   if (!a->vfs || sim->loaded != 1 || sim->current_mission >= sim->nmissions) return;
   struct swat3_dat_table tables[SWAT3_SOUND_TABLE_COUNT] = {{0}};
   swat3_sim_read_sound_tables(a->vfs, sim->missions[sim->current_mission].map_name, tables);
@@ -1740,13 +1907,38 @@ void swat3_audio_movie_push(struct swat3_audio *a, const int16_t *pcm,
       ? frames
       : (size_t)(((uint64_t)frames * (uint64_t)SWAT3_AUDIO_RATE + rate / 2u) / rate);
   for (size_t i = 0; i < out_frames; i++) {
-    size_t si = (rate == (unsigned)SWAT3_AUDIO_RATE)
-              ? i
-              : (size_t)(((uint64_t)i * rate) / (unsigned)SWAT3_AUDIO_RATE);
-    if (si >= frames)
-      si = frames - 1u;
-    int16_t l = pcm[si * channels];
-    int16_t r = (channels == 2u) ? pcm[si * channels + 1u] : l;
+    int16_t l = 0, r = 0;
+    if (rate == (unsigned)SWAT3_AUDIO_RATE) {
+      l = pcm[i * channels];
+      r = (channels == 2u) ? pcm[i * channels + 1u] : l;
+    } else if (rate > (unsigned)SWAT3_AUDIO_RATE) {
+      size_t s0 = (size_t)(((uint64_t)i * rate) / (unsigned)SWAT3_AUDIO_RATE);
+      size_t s1 = (size_t)(((uint64_t)(i + 1u) * rate) / (unsigned)SWAT3_AUDIO_RATE);
+      if (s0 >= frames) s0 = frames - 1u;
+      if (s1 <= s0) s1 = s0 + 1u;
+      if (s1 > frames) s1 = frames;
+      int64_t sl = 0, sr = 0;
+      for (size_t k = s0; k < s1; k++) {
+        int16_t lv = pcm[k * channels];
+        int16_t rv = (channels == 2u) ? pcm[k * channels + 1u] : lv;
+        sl += lv;
+        sr += rv;
+      }
+      l = (int16_t)(sl / (int64_t)(s1 - s0));
+      r = (int16_t)(sr / (int64_t)(s1 - s0));
+    } else {
+      uint64_t phase = (uint64_t)i * rate;
+      size_t s0 = (size_t)(phase / (unsigned)SWAT3_AUDIO_RATE);
+      if (s0 >= frames) s0 = frames - 1u;
+      size_t s1 = (s0 + 1u < frames) ? (s0 + 1u) : s0;
+      int64_t frac = (int64_t)(phase % (unsigned)SWAT3_AUDIO_RATE);
+      int32_t l0 = pcm[s0 * channels];
+      int32_t l1 = pcm[s1 * channels];
+      int32_t r0 = (channels == 2u) ? pcm[s0 * channels + 1u] : l0;
+      int32_t r1 = (channels == 2u) ? pcm[s1 * channels + 1u] : l1;
+      l = (int16_t)((l0 * ((int64_t)SWAT3_AUDIO_RATE - frac) + l1 * frac) / (int64_t)SWAT3_AUDIO_RATE);
+      r = (int16_t)((r0 * ((int64_t)SWAT3_AUDIO_RATE - frac) + r1 * frac) / (int64_t)SWAT3_AUDIO_RATE);
+    }
     if (a->movie_ring_count == cap) {
       a->movie_ring_r = (a->movie_ring_r + 1u) % cap;
       a->movie_ring_count--;
@@ -1869,6 +2061,7 @@ void swat3_audio_destroy(struct swat3_audio *a)
   swat3_dialog_free(&a->dialog);swat3_dialog_free(&a->shared_dialog);
   swat3_dialog_free(&a->mission_dialog);free(a->triggers);
   swat3_dialog_free(&a->s4_dialog);
+  s4_clear_uax_cache(a);
   free(a->s4_specs);
   free(a->s4_convs);
   free(a->movie_ring);
@@ -2083,9 +2276,183 @@ static uint8_t dlg_priority(const char *verb)
   return 0;
 }
 
+static int str_icontains_ci(const char *hay, const char *needle)
+{
+  if (!hay || !needle || !*needle)
+    return 0;
+  size_t nl = strlen(needle);
+  for (size_t i = 0; hay[i]; i++) {
+    if (SDL_strncasecmp(hay + i, needle, nl) == 0)
+      return 1;
+  }
+  return 0;
+}
+
+static const struct swat3_pcm *s4_weapon_fire_clip(struct swat3_audio *a,
+                                                    const struct swat3_weapon *gun,
+                                                    int suppressed, unsigned var,
+                                                    float *gain)
+{
+  const char *key = (gun && gun->key[0]) ? gun->key : "";
+  const char *name = (gun && gun->name[0]) ? gun->name : "";
+  const char *pick = "SW_weapons.M4A1_1p_Fired1";
+  *gain = 0.90f;
+  if (str_icontains_ci(key, "p90") || str_icontains_ci(name, "p90")) {
+    pick = (var & 1u) ? "SWEXP_weapons.P90_FirstPerson_Fired2" : "SWEXP_weapons.P90_FirstPerson_Fired1";
+  } else if (str_icontains_ci(key, "hk69") || str_icontains_ci(name, "hk69")) {
+    pick = (var & 1u) ? "SWEXP_weapons.HK69GL_FirstPerson_Fired2" : "SWEXP_weapons.HK69GL_FirstPerson_Fired1";
+  } else if (str_icontains_ci(key, "deagle") || str_icontains_ci(name, "desert eagle")) {
+    pick = (var & 1u) ? "SWEXP_weapons.DesertEagle_FirstPerson_Fired2" : "SWEXP_weapons.DesertEagle_FirstPerson_Fired1";
+  } else if (suppressed || str_icontains_ci(key, "sup") || str_icontains_ci(key, "mp5sd")) {
+    pick = "SW_weapons.SilencedMP5_1p_Fired1";
+    *gain = 0.72f;
+  } else if (str_icontains_ci(key, "mp5") || str_icontains_ci(key, "ump") ||
+             str_icontains_ci(name, "mp5") || str_icontains_ci(name, "ump")) {
+    static const char *const k_mp5[3] = {
+      "SW_weapons.MP5_1p_Fired1", "SW_weapons.MP5_1p_Fired2", "SW_weapons.MP5_1p_Fired3"
+    };
+    pick = k_mp5[var % 3u];
+  } else if (str_icontains_ci(key, "g36") || str_icontains_ci(name, "g36")) {
+    static const char *const k_g36[3] = {
+      "SW_weapons.G36k_1p_Fired1", "SW_weapons.G36k_1p_Fired2", "SW_weapons.G36k_1p_Fired3"
+    };
+    pick = k_g36[var % 3u];
+  } else if (str_icontains_ci(key, "ak") || str_icontains_ci(name, "ak")) {
+    static const char *const k_ak[3] = {
+      "SW_weapons.AK47_1p_Fired1", "SW_weapons.AK47_1p_Fired2", "SW_weapons.AK47_1p_Fired3"
+    };
+    pick = k_ak[var % 3u];
+  } else if (str_icontains_ci(key, "nova") || str_icontains_ci(name, "nova") ||
+             str_icontains_ci(key, "pump")) {
+    pick = (var & 1u) ? "SW_weapons.NovaPump_1p_Fired2" : "SW_weapons.NovaPump_1p_Fired1";
+  } else if (str_icontains_ci(key, "breach") || str_icontains_ci(name, "breaching")) {
+    pick = "SW_weapons.BreachingSG_Fired1";
+  } else if (str_icontains_ci(key, "benelli") || str_icontains_ci(key, "1187") ||
+             str_icontains_ci(key, "m4super") || (gun && gun->gun_class == SWAT3_GUN_LOOSE_ROUNDS)) {
+    pick = (var & 1u) ? "SW_weapons.M4super90_1p_Fired2" : "SW_weapons.M4super90_1p_Fired1";
+  } else if (str_icontains_ci(key, "9") || str_icontains_ci(key, "glock") ||
+             str_icontains_ci(key, "m9") || str_icontains_ci(name, "9mm")) {
+    pick = "SW_weapons.9mm_1p_Fired1";
+  } else if (str_icontains_ci(key, "taser") || str_icontains_ci(name, "taser")) {
+    pick = "SW_weapons.Taser_Fired1";
+  } else if (str_icontains_ci(key, "pepper") || str_icontains_ci(key, "paint")) {
+    pick = "SW_weapons.Paintball_Fired1";
+  } else if (str_icontains_ci(key, "1911") || str_icontains_ci(key, "pistol") ||
+             (gun && gun->gun_class == SWAT3_GUN_PISTOL)) {
+    static const char *const k_1911[3] = {
+      "SW_weapons.ColtM1911_1p_Fired1", "SW_weapons.ColtM1911_1p_Fired2", "SW_weapons.ColtM1911_1p_Fired3"
+    };
+    pick = k_1911[var % 3u];
+  }
+  const struct swat3_pcm *pcm = clip(a, pick);
+  return pcm ? pcm : clip(a, "SW_weapons.M4A1_1p_Fired1");
+}
+
+static const struct swat3_pcm *s4_event_clip(struct swat3_audio *a, const struct swat3_sim *sim,
+                                             const struct audio_event *e, int stealth, float *gain)
+{
+  const unsigned rot = a->next_dialog_variant++;
+  (void)stealth;
+  switch (e->kind) {
+  case SWAT3_SA_GUNSHOT_UNSUPPRESSED:
+  case SWAT3_SA_GUNSHOT_SUPPRESSED: {
+    const struct swat3_weapon *gun = (e->weapon >= 0) ?
+        swat3_weapon_get(&sim->weapons, (swat3_weapon_id)e->weapon) : NULL;
+    return s4_weapon_fire_clip(a, gun, e->kind == SWAT3_SA_GUNSHOT_SUPPRESSED, rot, gain);
+  }
+  case SWAT3_SA_BREACH_C2:
+    *gain = 0.95f;
+    return clip(a, "SW_hits.ExploC2Charge1S");
+  case SWAT3_SA_FLASHBANG:
+    *gain = 0.92f;
+    if (e->message[0] && str_icontains_ci(e->message, "csg"))
+      return clip(a, "SW_hits.ExploGrenCS1");
+    if (e->message[0] && str_icontains_ci(e->message, "sting"))
+      return clip(a, "SW_hits.ExploGrenSting1S");
+    return clip(a, "SW_hits.ExploGrenFlashbang1S");
+  case SWAT3_SA_DOOR:
+    *gain = 0.78f;
+    if (!strcmp(e->message, "@DOOR:cantopen"))
+      return clip(a, "SW_objects.DoorLocked1");
+    if (!strcmp(e->message, "@DOOR:close"))
+      return clip(a, (rot & 1u) ? "SW_objects.DoorClosed_Wood2" : "SW_objects.DoorClosed_Wood1");
+    return clip(a, (rot & 1u) ? "SW_objects.DoorOpening_Wood2" : "SW_objects.DoorOpening_Wood1");
+  case SWAT3_SA_FOOTSTEP_RUN:
+  case SWAT3_SA_FOOTSTEP_STEALTH: {
+    if (e->message[0]) {
+      if (!SDL_strncasecmp(e->message, "MagOut_", 7u))
+        return clip(a, "SW_weapons.M4A1_MagOut1");
+      if (!SDL_strncasecmp(e->message, "MagIn_", 6u))
+        return clip(a, "SW_weapons.M4A1_MagIn1");
+      if (!SDL_strncasecmp(e->message, "Rack_", 5u) || !SDL_strncasecmp(e->message, "Bolt", 4u))
+        return clip(a, "SW_weapons.M4A1_BoltClosed1");
+      if (!SDL_strncasecmp(e->message, "NoAmmo", 6u))
+        return clip(a, "SW_weapons.M4A1_EmptyFired1");
+      const struct swat3_pcm *msg_pcm = clip(a, e->message);
+      if (msg_pcm) return msg_pcm;
+    }
+    enum swat3_mat_class mat = swat3_sim_floor_material(sim, e->pos);
+    *gain = (e->kind == SWAT3_SA_FOOTSTEP_RUN) ? 0.65f : 0.30f;
+    char s4foot[64];
+    if (mat == SWAT3_MAT_CARPET)
+      snprintf(s4foot, sizeof s4foot, "SW_feet.ft_car_pc%u", (rot % 5u) + 1u);
+    else if (mat == SWAT3_MAT_MUD || mat == SWAT3_MAT_GRAVEL || mat == SWAT3_MAT_BRICK)
+      snprintf(s4foot, sizeof s4foot, "SW_feet.ft_dir_pc%u", (rot % 5u) + 1u);
+    else
+      snprintf(s4foot, sizeof s4foot, "SW_feet.ft_dir_scuff%u", (rot % 6u) + 1u);
+    const struct swat3_pcm *pcm = clip(a, s4foot);
+    return pcm ? pcm : clip(a, "SW_feet.ft_hwo_pc3");
+  }
+  case SWAT3_SA_SHOUT: {
+    *gain = 0.85f;
+    const struct swat3_pcm *pcm = clip(a, "TeamLead/ld_CommandGeneralArrestThem_1.ogg");
+    if (pcm) return pcm;
+    return NULL;
+  }
+  case SWAT3_SA_RADIO: {
+    const char *m = e->message;
+    if (strncmp(m, "@SFX:", 5) == 0) {
+      if (!SDL_strncasecmp(m + 5, "MagOut_", 7u)) return clip(a, "SW_weapons.M4A1_MagOut1");
+      if (!SDL_strncasecmp(m + 5, "MagIn_", 6u))  return clip(a, "SW_weapons.M4A1_MagIn1");
+      if (!SDL_strncasecmp(m + 5, "Rack_", 5u))   return clip(a, "SW_weapons.M4A1_BoltClosed1");
+      if (!SDL_strncasecmp(m + 5, "NoAmmo", 6u))  return clip(a, "SW_weapons.M4A1_EmptyFired1");
+      if (!SDL_strcasecmp(m + 5, "cuff"))         return clip(a, "SW_weapons.Handcuffs_cuffing1");
+    } else if (strncmp(m, "@DLG:", 5) != 0 && strncmp(m, "@SWAT4:", 7) != 0) {
+      const char *s4vo = NULL;
+      if (strstr(m, "fall in"))                  s4vo = "TeamLead/ld_OrderedFallIn_1.ogg";
+      else if (strstr(m, "move and clear"))      s4vo = "TeamLead/ld_OrderedMoveNClear_1.ogg";
+      else if (strstr(m, "open and clear"))      s4vo = "TeamLead/ld_OrderedBreachNMakeEntry_1.ogg";
+      else if (strstr(m, "bang and clear"))      s4vo = "TeamLead/ld_OrderedBangNClear_1.ogg";
+      else if (strstr(m, "hold and cover"))      s4vo = "TeamLead/ld_OrderedCover_1.ogg";
+      else if (strstr(m, "restrain and secure")) s4vo = "TeamLead/ld_OrderedRestrain_suspect_1.ogg";
+      else if (strstr(m, "Suspect down"))        s4vo = "TeamLead/ld_ReportedDeadSuspect_1.ogg";
+      else if (strstr(m, "cuffed") || strstr(m, "restrained"))
+                                                 s4vo = "TeamLead/ld_ReportedSuspectSecured_1.ogg";
+      else if (strstr(m, "Civilian safe"))       s4vo = "TeamLead/ld_ReportedCivilianSecured_1.ogg";
+      else if (strstr(m, "10-David is down"))    s4vo = "TeamLead/ld_ReportedOfficerDownToTOC_1.ogg";
+      if (s4vo) {
+        *gain = 0.85f;
+        const struct swat3_pcm *pcm = clip(a, s4vo);
+        if (pcm) return pcm;
+      }
+    }
+    break;
+  }
+  default:
+    break;
+  }
+  return NULL;
+}
+
 static const struct swat3_pcm *event_clip(struct swat3_audio *a, const struct swat3_sim *sim,
                                           const struct audio_event *e, int stealth, float *gain)
 {
+  if ((sim->swat4.flags & SWAT4_SIM_ACTIVE) != 0u && a->s4_root[0]) {
+    const struct swat3_pcm *s4pcm = s4_event_clip(a, sim, e, stealth, gain);
+    if (s4pcm)
+      return s4pcm;
+    *gain = 1.0f;
+  }
   switch (e->kind) {
   case SWAT3_SA_GUNSHOT_UNSUPPRESSED:
   case SWAT3_SA_GUNSHOT_SUPPRESSED: {
@@ -2552,7 +2919,11 @@ void swat3_audio_set_volumes(struct swat3_audio *a, int sound_vol, int music_vol
 void swat3_audio_menu(struct swat3_audio *a, int activate)
 {
   if (!a || a->paused) return;
-  const struct swat3_pcm *pcm = clip(a, activate ? "Click" : "Rollover");
+  const struct swat3_pcm *pcm = NULL;
+  if (a->s4_root[0])
+    pcm = clip(a, activate ? "SW_meta.ui_BasicButton1" : "SW_meta.ui_MouseOver1");
+  if (!pcm)
+    pcm = clip(a, activate ? "Click" : "Rollover");
   struct swat3_vec3 zero = {0};
   lock(a);
   int v = swat3_sa_trigger_voice(&a->mixer, pcm, SWAT3_SA_RADIO, zero, zero, 0.0f);

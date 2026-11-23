@@ -1750,6 +1750,96 @@ static int test_owner_officer_dialog(const char *game_data)
   return 0;
 }
 
+static int test_owner_audio_fixes(const char *game_data)
+{
+  struct swat3_vfs *vfs = swat3_vfs_create();
+  CHECK(vfs && swat3_vfs_mount_gamedata(vfs, game_data) == 0);
+
+  const char *cmps[2] = { "BriefingDay.cmp", "Click.cmp" };
+  for (size_t i = 0; i < 2u; i++) {
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    CHECK(swat3_vfs_slurp_audio(vfs, "MissionA", cmps[i], &buf, &len) == 0);
+    struct swat3_pcm pcm = {0};
+    int rc = swat3_fmt_load_cmp(buf, len, &pcm);
+    free(buf);
+    CHECK(rc == 0 && pcm.nsamples > 64u);
+    double sum = 0.0, sq = 0.0;
+    size_t clips = 0;
+    for (size_t s = 0; s < pcm.nsamples; s++) {
+      int v = pcm.samples[s];
+      sum += (double)v;
+      sq += (double)v * (double)v;
+      if (v >= 32766 || v <= -32767)
+        clips++;
+    }
+    double dc = sum / (double)pcm.nsamples;
+    double rms = sqrt(sq / (double)pcm.nsamples);
+    swat3_fmt_free_pcm(&pcm);
+    CHECK(clips == 0u && fabs(dc) < 500.0 && rms > 100.0);
+  }
+
+  const char *s4 = getenv("SWAT4_TEST_GAMEDATA");
+  if (!s4 || !*s4)
+    s4 = getenv("SWAT4_GAMEDATA");
+  if (!s4 || !*s4) {
+    struct stat st;
+    if (stat("/srv/storage/games/swat4-gold/Content/System/SwatMissions.ini", &st) == 0)
+      s4 = "/srv/storage/games/swat4-gold";
+  }
+  if (s4 && *s4) {
+    struct swat3_sim *sim = calloc(1, sizeof *sim);
+    struct swat3_audio *aud = swat3_audio_create(vfs);
+    CHECK(sim && aud && swat3_sim_init(sim, vfs) == 0);
+    CHECK(swat3_sim_mount_swat4(sim, s4) == 0);
+    CHECK(swat3_audio_mount_swat4(aud, s4) == 0);
+    sim->sound_sink = swat3_audio_event;
+    sim->sound_ctx = aud;
+
+    swat3_audio_shell_music(aud, "MainMenu");
+    swat3_audio_update(aud, sim, 0, 0);
+    int16_t lr[1024];
+    double menu_sq = 0.0;
+    size_t menu_clips = 0;
+    for (int b = 0; b < 32; b++) {
+      swat3_audio_mix(aud, lr, 512u);
+      for (int k = 0; k < 1024; k++) {
+        menu_sq += (double)lr[k] * (double)lr[k];
+        if (lr[k] >= 32767 || lr[k] <= -32767)
+          menu_clips++;
+      }
+    }
+    CHECK(menu_clips == 0u && sqrt(menu_sq / (32.0 * 1024.0)) > 5.0);
+
+    CHECK(swat3_sim_load_mission(sim, "SP-FoodWall") == 0);
+    swat3_audio_update(aud, sim, 1, 0);
+    struct swat3_vec3 ev_pos = {
+      sim->player.pos.x + 280.0f, sim->player.pos.y, sim->player.pos.z
+    };
+    swat3_audio_event(aud, SWAT3_SA_FOOTSTEP_RUN, ev_pos, -1, "");
+    swat3_audio_event(aud, SWAT3_SA_DOOR, ev_pos, -1, "");
+    swat3_audio_update(aud, sim, 1, 0);
+    double gp_sq = 0.0;
+    size_t gp_clips = 0;
+    for (int b = 0; b < 24; b++) {
+      swat3_audio_mix(aud, lr, 512u);
+      for (int k = 0; k < 1024; k++) {
+        gp_sq += (double)lr[k] * (double)lr[k];
+        if (lr[k] >= 32767 || lr[k] <= -32767)
+          gp_clips++;
+      }
+    }
+    CHECK(sqrt(gp_sq / (24.0 * 1024.0)) > 50.0 && gp_clips == 0u);
+
+    swat3_audio_destroy(aud);
+    swat3_sim_shutdown(sim);
+    free(sim);
+  }
+
+  swat3_vfs_destroy(vfs);
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
   const char *owner_data = getenv("SWAT3_TEST_GAMEDATA");
@@ -1854,6 +1944,7 @@ int main(int argc, char **argv)
   CHECK(!test_mission_cue_coverage());
   if (owner_data && *owner_data) CHECK(!test_owner_room_ambience(owner_data));
   if (owner_data && *owner_data) CHECK(!test_owner_officer_dialog(owner_data));
+  if (owner_data && *owner_data) CHECK(!test_owner_audio_fixes(owner_data));
   SDL_Quit();
   puts("test_audio OK");
   return 0;

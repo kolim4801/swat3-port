@@ -103,7 +103,7 @@ struct swat3_bsp_node {
 #define SWAT3_SCN_SURFACE_REFLECTIVE 0x0040u
 
 struct swat3_scn_poly {
-  char tex_name[32];
+  char tex_name[80];
   float u_off, v_off;
   uint16_t flags, alpha;
   uint16_t lmap_w, lmap_h;
@@ -241,6 +241,7 @@ struct swat3_gsm {
   struct swat3_gsm_corner *corners;
   struct swat3_gsm_tri *tris;
   char tex_names[64][64]; /* diffuse basenames indexed by material ID */
+  uint32_t mat_rgba[64];  /* fallback RGBA color when tex is missing */
   struct swat3_vec3 bmin, bmax;
   struct swat3_bone *bones;
   struct swat3_bone_name_index *bone_names;

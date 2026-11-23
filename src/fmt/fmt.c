@@ -2100,13 +2100,39 @@ int swat3_fmt_load_gsm(const uint8_t *buf, size_t len, struct swat3_gsm *out)
           o += nl;
           uint16_t maps = rd16(buf + o); o += 2u;
           if (o + (size_t)maps * 4u + 59u > len) goto gsm_fail;
+          int got_diffuse = 0;
           for (uint16_t k = 0; k < maps; k++, o += 4u) {
             uint16_t type = rd16(buf + o), tid = rd16(buf + o + 2u);
-            if (type == 1 && tid < ntextures)
+            if (tid >= ntextures || !textures[tid][0])
+              continue;
+            if (type == 1u) {
               memcpy(out->tex_names[id], textures[tid], sizeof textures[tid]);
+              got_diffuse = 1;
+            } else if (!got_diffuse && !out->tex_names[id][0] &&
+                       (type == 9u || type == 0u || type == 2u)) {
+              memcpy(out->tex_names[id], textures[tid], sizeof textures[tid]);
+            }
           }
-          /* map type, diffuse/ambient/specular RGB, falloff/transparency,
-           * two-sided byte, self illumination/shininess/strength. */
+          /* Map flags(2), diffuse RGB f32[3] at +2/+6/+10, ambient/specular, tail. */
+          {
+            float dr = rdf32(buf + o + 2u);
+            float dg = rdf32(buf + o + 6u);
+            float db = rdf32(buf + o + 10u);
+            uint8_t r = 48u, g = 52u, b = 58u;
+            if (isfinite(dr) && isfinite(dg) && isfinite(db)) {
+              float rr = dr < 0.0f ? 0.0f : (dr > 255.0f ? 255.0f : dr);
+              float gg = dg < 0.0f ? 0.0f : (dg > 255.0f ? 255.0f : dg);
+              float bb = db < 0.0f ? 0.0f : (db > 255.0f ? 255.0f : db);
+              r = (uint8_t)(rr + 0.5f);
+              g = (uint8_t)(gg + 0.5f);
+              b = (uint8_t)(bb + 0.5f);
+              if (r < 24u && g < 24u && b < 24u) {
+                r = 28u; g = 30u; b = 34u;
+              }
+            }
+            out->mat_rgba[id] = ((uint32_t)r << 24) | ((uint32_t)g << 16) |
+                                ((uint32_t)b << 8) | 0xffu;
+          }
           o += 59u;
         }
       }
@@ -2447,22 +2473,52 @@ int swat3_gsa_sample(const struct swat3_gsa *a,const struct swat3_gsm *m,
 struct cmp_bits {
   const uint8_t *src;
   size_t len, pos;
-  uint32_t bits;
-  int nbits;
+  uint32_t word;
+  int rem;
+  uint64_t bit_pos;
 };
+
+static uint32_t cmp_next_bit(struct cmp_bits *b)
+{
+  if (b->rem == 0) {
+    if (b->pos >= b->len)
+      return 0u;
+    size_t avail = b->len - b->pos;
+    size_t take = avail >= 4u ? 4u : avail;
+    uint32_t w = 0u;
+    for (size_t k = 0u; k < take; k++)
+      w |= (uint32_t)b->src[b->pos++] << (8u * k);
+    b->word = w;
+    b->rem = (int)(take * 8u);
+  }
+  uint32_t bit = b->word & 1u;
+  b->word >>= 1;
+  b->rem--;
+  return bit;
+}
 
 static uint32_t cmp_get_bits(struct cmp_bits *b, int n)
 {
-  if (n <= 0)
-    return 0;
-  while (b->nbits < n) {
-    uint8_t byte = (b->pos < b->len) ? b->src[b->pos++] : 0;
-    b->bits |= (uint32_t)byte << b->nbits;
-    b->nbits += 8;
+  if (n <= 0 || n >= 32)
+    return 0u;
+  uint32_t v = 0u;
+  int off = (int)(b->bit_pos & 31u);
+  if (off + n > 32) {
+    /* Sierra's DNSE packs fields spanning a 32-bit LE word boundary with high
+     * bits in the trailing part of the current word and low bits in the next. */
+    int n1 = 32 - off;
+    int n2 = n - n1;
+    uint32_t hi = 0u, lo = 0u;
+    for (int i = 0; i < n1; i++)
+      hi |= cmp_next_bit(b) << i;
+    for (int i = 0; i < n2; i++)
+      lo |= cmp_next_bit(b) << i;
+    v = (hi << n2) | lo;
+  } else {
+    for (int i = 0; i < n; i++)
+      v |= cmp_next_bit(b) << i;
   }
-  uint32_t v = b->bits & ((1u << n) - 1u);
-  b->bits >>= n;
-  b->nbits -= n;
+  b->bit_pos += (uint64_t)n;
   return v;
 }
 
@@ -2488,45 +2544,31 @@ int swat3_fmt_load_cmp(const uint8_t *buf, size_t len, struct swat3_pcm *out)
   if (!samples)
     return -1;
 
-  static int32_t step_tbl[4096];
-  static int tbl_ready = 0;
-  if (!tbl_ready) {
-    step_tbl[0] = -65535;
-    step_tbl[4095] = 65535;
-    step_tbl[2047] = 0;
-    for (int k = 1; k <= 2047; k++) {
-      int32_t v = (int32_t)(65535.0 * (double)k / 2047.0);
-      step_tbl[2047 + k] = v;
-      step_tbl[2047 - k] = -v;
-    }
-    tbl_ready = 1;
-  }
-
-  struct cmp_bits cb = { buf + 32u, comp_bytes, 0, 0, 0 };
+  struct cmp_bits cb = { buf + 32u, comp_bytes, 0u, 0u, 0, 0u };
   int w = 0;
-  int step_idx = 2047;
-  int32_t acc = 0;
+  int32_t d2 = 0;
+  int32_t smp = 0;
 
   for (size_t i = 0; i < nsamples; i++) {
-    uint32_t s = cmp_get_bits(&cb, 1);
-    uint32_t m = cmp_get_bits(&cb, w);
-    if (s == 1u && m == 0u) {
-      w = (int)cmp_get_bits(&cb, 4);
+    uint32_t s = 0u, m = 0u;
+    for (int guard = 0; guard < 16; guard++) {
       s = cmp_get_bits(&cb, 1);
       m = cmp_get_bits(&cb, w);
+      if (s == 1u && m == 0u) {
+        w = (int)cmp_get_bits(&cb, 4);
+        continue;
+      }
+      break;
     }
-    int delta = s ? -(int)m : (int)m;
-    step_idx += delta;
-    if (step_idx < 0)
-      step_idx = 0;
-    else if (step_idx > 4095)
-      step_idx = 4095;
-    acc += step_tbl[step_idx];
-    if (acc > 32767)
-      acc = 32767;
-    else if (acc < -32768)
-      acc = -32768;
-    samples[i] = (int16_t)acc;
+    int32_t d1 = s ? -(int32_t)m : (int32_t)m;
+    d2 += d1;
+    smp += d2;
+    int32_t scaled = smp * 32;
+    if (scaled > 32767)
+      scaled = 32767;
+    else if (scaled < -32768)
+      scaled = -32768;
+    samples[i] = (int16_t)scaled;
   }
 
   out->sample_rate = srate;

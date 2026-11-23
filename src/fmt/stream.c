@@ -10,8 +10,24 @@ static unsigned u16(const uint8_t *p){return p[0]|(unsigned)p[1]<<8;}
 
 void swat3_pcm_stream_rewind(struct swat3_pcm_stream *s)
 {
-  s->output_pos=s->decoded=s->byte_pos=0;s->bits=0;s->nbits=s->width=s->acc=s->failed=0;
-  s->step=2047;s->previous=s->current=0;
+  s->output_pos=s->decoded=s->byte_pos=0;s->bits=0;s->bit_pos=0;
+  s->nbits=s->width=s->acc=s->step=s->failed=0;
+  s->previous=s->current=0;
+}
+
+int swat3_pcm_stream_init_s16(struct swat3_pcm_stream *s,const int16_t *pcm,
+                              size_t nsamples,uint32_t input_rate,uint32_t output_rate)
+{
+  if(!s||!pcm||!nsamples||nsamples>32u*1024u*1024u||input_rate<1000||input_rate>192000||!output_rate)
+    return -1;
+  memset(s,0,sizeof *s);
+  s->format=0;s->channels=1;s->depth=16;
+  s->data=(const uint8_t *)pcm;s->bytes=nsamples*2u;
+  s->samples=nsamples;s->rate=input_rate;
+  uint64_t count=(uint64_t)s->samples*output_rate/s->rate;
+  if(!count||count>SIZE_MAX)return -1;
+  s->output_samples=(size_t)count;s->output_rate=output_rate;
+  swat3_pcm_stream_rewind(s);return 0;
 }
 
 int swat3_pcm_stream_init(struct swat3_pcm_stream *s,const uint8_t *data,
@@ -45,13 +61,34 @@ int swat3_pcm_stream_init(struct swat3_pcm_stream *s,const uint8_t *data,
   swat3_pcm_stream_rewind(s);return 0;
 }
 
+static uint32_t next_bit(struct swat3_pcm_stream *s)
+{
+  if(s->nbits==0) {
+    if(s->byte_pos>=s->bytes){s->failed=1;return 0;}
+    size_t avail=s->bytes-s->byte_pos;
+    size_t nbytes=avail>=4u?4u:avail;
+    uint32_t w=0;
+    for(size_t k=0;k<nbytes;k++)w|=(uint32_t)s->data[s->byte_pos++]<<(8u*k);
+    s->bits=w;s->nbits=(int)(nbytes*8u);
+  }
+  uint32_t bit=s->bits&1u;s->bits>>=1;s->nbits--;return bit;
+}
 static uint32_t take(struct swat3_pcm_stream *s,int n)
 {
-  while(s->nbits<n) {
-    if(s->byte_pos==s->bytes){s->failed=1;return 0;}
-    s->bits|=(uint32_t)s->data[s->byte_pos++]<<s->nbits;s->nbits+=8;
+  if(n<=0||n>=32)return 0;
+  uint32_t v=0;
+  int off=(int)(s->bit_pos&31u);
+  if(off+n>32) {
+    int n1=32-off,n2=n-n1;
+    uint32_t hi=0,lo=0;
+    for(int i=0;i<n1;i++)hi|=next_bit(s)<<i;
+    for(int i=0;i<n2;i++)lo|=next_bit(s)<<i;
+    v=(hi<<n2)|lo;
+  } else {
+    for(int i=0;i<n;i++)v|=next_bit(s)<<i;
   }
-  uint32_t value=s->bits&((1u<<n)-1);s->bits>>=n;s->nbits-=n;return value;
+  s->bit_pos+=(uint64_t)n;
+  return v;
 }
 static int16_t sample(struct swat3_pcm_stream *s)
 {
@@ -63,16 +100,19 @@ static int16_t sample(struct swat3_pcm_stream *s)
     }
     return (int16_t)(total/s->channels);
   }
-  unsigned sign=take(s,1),magnitude=take(s,s->width);
-  if(sign&&!magnitude) {
-    s->width=(int)take(s,4);sign=take(s,1);magnitude=take(s,s->width);
+  unsigned sign=0,magnitude=0;
+  for(int guard=0;guard<16;guard++) {
+    sign=take(s,1);magnitude=take(s,s->width);
+    if(s->failed)return 0;
+    if(sign&&!magnitude){s->width=(int)take(s,4);continue;}
+    break;
   }
-  s->step+=sign?-(int)magnitude:(int)magnitude;
-  if(s->step<0)s->step=0;else if(s->step>4095)s->step=4095;
-  int delta=s->step==4095?65535:65535*(s->step-2047)/2047;
-  s->acc+=delta;
-  if(s->acc>32767)s->acc=32767;else if(s->acc< -32768)s->acc=-32768;
-  return (int16_t)s->acc;
+  int32_t d1=sign?-(int32_t)magnitude:(int32_t)magnitude;
+  s->step+=d1;
+  s->acc+=s->step;
+  int32_t scaled=s->acc*32;
+  if(scaled>32767)scaled=32767;else if(scaled< -32768)scaled=-32768;
+  return (int16_t)scaled;
 }
 
 size_t swat3_pcm_stream_read(struct swat3_pcm_stream *s,int16_t *out,size_t count)

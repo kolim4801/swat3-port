@@ -721,6 +721,8 @@ int swat3_sim_can_reach(const struct swat3_sim *sim, struct swat3_vec3 from,
                         struct swat3_vec3 to, float range);
 int swat3_sim_walk(const struct swat3_sim *sim, struct swat3_vec3 *pos,
                     float delta_x, float delta_z);
+int swat3_sim_walk_ai(const struct swat3_sim *sim, struct swat3_vec3 *pos,
+                       float delta_x, float delta_z, float max_step_down);
 void swat3_sim_sync_roster_selection(struct swat3_sim *sim);
 struct swat3_vec3 swat3_sim_officer_eye(const struct swat3_npc *officer);
 void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in);
