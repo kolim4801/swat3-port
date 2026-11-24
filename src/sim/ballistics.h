@@ -226,7 +226,27 @@ void swat3_ballistics_apply_hit(struct swat3_sim *sim, int shooter_npc_idx,
                                 float energy_scale, struct swat3_vec3 hit_pos,
                                 struct swat3_vec3 normal);
 
+#define SWAT3_TRACE_BLOCK_FACES 16u
+
+struct swat3_trace_query {
+  double origin[3], inverse[3], tolerance[3];
+  int active;
+};
+
 void swat3_ballistics_prepare_scene(struct swat3_sim *sim);
+void swat3_ballistics_query_ray(const struct swat3_sim *sim,
+                                struct swat3_vec3 origin,
+                                struct swat3_vec3 delta,
+                                float max_t,
+                                struct swat3_trace_query *out);
+int swat3_ballistics_block_hit(const struct swat3_sim *sim,
+                               uint32_t block_idx,
+                               const struct swat3_trace_query *q,
+                               double min_t, double max_t, float extra_pad);
+int swat3_ballistics_block_column(const struct swat3_sim *sim,
+                                  uint32_t block_idx,
+                                  float x, float z, float min_y, float max_y,
+                                  float pad_xz, float pad_y);
 void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
                            struct swat3_vec3 eye, float yaw_rad, float pitch_rad,
                            const struct swat3_weapon *gun, int ammo_slot,

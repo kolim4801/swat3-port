@@ -159,28 +159,43 @@ static int ai_door_los(const struct swat3_sim *sim, struct swat3_vec3 a,
 {
   if (sim->loaded == 1 && sim->scn.polys && sim->scn.npolys > 0 &&
       sim->scn.planes && sim->scn.verts && sim->scn.indices) {
-    for (uint32_t i = 0; i < sim->scn.npolys; i++) {
-      const struct swat3_scn_poly *p = &sim->scn.polys[i];
-      if (p->num_verts < 3 || p->plane_idx >= sim->scn.nplanes)
-        continue;
-      const struct swat3_plane *pl = &sim->scn.planes[p->plane_idx];
-      float d0 = pl->nx * a.x + pl->ny * a.y + pl->nz * a.z - pl->dist;
-      float d1 = pl->nx * b.x + pl->ny * b.y + pl->nz * b.z - pl->dist;
-      if ((d0 >= 0.0f && d1 <= 0.0f && (d0 > 0.0f || d1 < 0.0f)) ||
-          (d0 <= 0.0f && d1 >= 0.0f && (d0 < 0.0f || d1 > 0.0f))) {
-        float denom = d0 - d1;
-        float t = (fabsf(denom) > 1e-6f) ? (d0 / denom) : 0.0f;
-        if (t < 0.0f) t = 0.0f;
-        else if (t > 1.0f) t = 1.0f;
-        struct swat3_vec3 hp = {
-          a.x + (b.x - a.x) * t,
-          a.y + (b.y - a.y) * t,
-          a.z + (b.z - a.z) * t
-        };
-        if (ai_point_in_poly(hp, pl, p, sim->scn.verts, sim->scn.nverts,
-                             sim->scn.indices, sim->scn.ncorners) &&
-            !ai_nonblocking_poly(p))
-          return 0;
+    struct swat3_trace_query q;
+    const struct swat3_vec3 delta = { b.x - a.x, b.y - a.y, b.z - a.z };
+    swat3_ballistics_query_ray(sim, a, delta, 1.0f, &q);
+    const uint32_t count = sim->scn.npolys;
+    for (uint32_t i = 0; i < count;) {
+      uint32_t end = count;
+      if (q.active) {
+        if (count - i > SWAT3_TRACE_BLOCK_FACES)
+          end = i + SWAT3_TRACE_BLOCK_FACES;
+        if (!swat3_ballistics_block_hit(sim, i / SWAT3_TRACE_BLOCK_FACES, &q, 0.0, 1.0, 0.25f)) {
+          i = end;
+          continue;
+        }
+      }
+      for (; i < end; i++) {
+        const struct swat3_scn_poly *p = &sim->scn.polys[i];
+        if (p->num_verts < 3 || p->plane_idx >= sim->scn.nplanes)
+          continue;
+        const struct swat3_plane *pl = &sim->scn.planes[p->plane_idx];
+        float d0 = pl->nx * a.x + pl->ny * a.y + pl->nz * a.z - pl->dist;
+        float d1 = pl->nx * b.x + pl->ny * b.y + pl->nz * b.z - pl->dist;
+        if ((d0 >= 0.0f && d1 <= 0.0f && (d0 > 0.0f || d1 < 0.0f)) ||
+            (d0 <= 0.0f && d1 >= 0.0f && (d0 < 0.0f || d1 > 0.0f))) {
+          float denom = d0 - d1;
+          float t = (fabsf(denom) > 1e-6f) ? (d0 / denom) : 0.0f;
+          if (t < 0.0f) t = 0.0f;
+          else if (t > 1.0f) t = 1.0f;
+          struct swat3_vec3 hp = {
+            a.x + (b.x - a.x) * t,
+            a.y + (b.y - a.y) * t,
+            a.z + (b.z - a.z) * t
+          };
+          if (ai_point_in_poly(hp, pl, p, sim->scn.verts, sim->scn.nverts,
+                               sim->scn.indices, sim->scn.ncorners) &&
+              !ai_nonblocking_poly(p))
+            return 0;
+        }
       }
     }
   }

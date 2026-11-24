@@ -463,27 +463,42 @@ static int items_has_los(const struct swat3_sim *sim, struct swat3_vec3 a,
   if (!sim) return 0;
   if (sim->loaded == 1 && sim->scn.polys && sim->scn.npolys > 0 &&
       sim->scn.planes && sim->scn.verts && sim->scn.indices) {
-    for (uint32_t i = 0; i < sim->scn.npolys; i++) {
-      const struct swat3_scn_poly *p = &sim->scn.polys[i];
-      if (p->num_verts < 3 || p->plane_idx >= sim->scn.nplanes || i_nonblocking_poly(p))
-        continue;
-      const struct swat3_plane *pl = &sim->scn.planes[p->plane_idx];
-      float d0 = pl->nx * a.x + pl->ny * a.y + pl->nz * a.z - pl->dist;
-      float d1 = pl->nx * b.x + pl->ny * b.y + pl->nz * b.z - pl->dist;
-      if ((d0 >= 0.0f && d1 <= 0.0f && (d0 > 0.0f || d1 < 0.0f)) ||
-          (d0 <= 0.0f && d1 >= 0.0f && (d0 < 0.0f || d1 > 0.0f))) {
-        float denom = d0 - d1;
-        float t = (fabsf(denom) > 1e-6f) ? (d0 / denom) : 0.0f;
-        if (t < 0.0f) t = 0.0f;
-        else if (t > 1.0f) t = 1.0f;
-        struct swat3_vec3 hp = {
-          a.x + (b.x - a.x) * t,
-          a.y + (b.y - a.y) * t,
-          a.z + (b.z - a.z) * t
-        };
-        if (i_point_in_poly3d(hp, pl, p, sim->scn.verts, sim->scn.nverts,
-                              sim->scn.indices, sim->scn.ncorners, 0.25f))
-          return 0;
+    struct swat3_trace_query q;
+    const struct swat3_vec3 delta = { b.x - a.x, b.y - a.y, b.z - a.z };
+    swat3_ballistics_query_ray(sim, a, delta, 1.0f, &q);
+    const uint32_t count = sim->scn.npolys;
+    for (uint32_t i = 0; i < count;) {
+      uint32_t end = count;
+      if (q.active) {
+        if (count - i > SWAT3_TRACE_BLOCK_FACES)
+          end = i + SWAT3_TRACE_BLOCK_FACES;
+        if (!swat3_ballistics_block_hit(sim, i / SWAT3_TRACE_BLOCK_FACES, &q, 0.0, 1.0, 0.25f)) {
+          i = end;
+          continue;
+        }
+      }
+      for (; i < end; i++) {
+        const struct swat3_scn_poly *p = &sim->scn.polys[i];
+        if (p->num_verts < 3 || p->plane_idx >= sim->scn.nplanes || i_nonblocking_poly(p))
+          continue;
+        const struct swat3_plane *pl = &sim->scn.planes[p->plane_idx];
+        float d0 = pl->nx * a.x + pl->ny * a.y + pl->nz * a.z - pl->dist;
+        float d1 = pl->nx * b.x + pl->ny * b.y + pl->nz * b.z - pl->dist;
+        if ((d0 >= 0.0f && d1 <= 0.0f && (d0 > 0.0f || d1 < 0.0f)) ||
+            (d0 <= 0.0f && d1 >= 0.0f && (d0 < 0.0f || d1 > 0.0f))) {
+          float denom = d0 - d1;
+          float t = (fabsf(denom) > 1e-6f) ? (d0 / denom) : 0.0f;
+          if (t < 0.0f) t = 0.0f;
+          else if (t > 1.0f) t = 1.0f;
+          struct swat3_vec3 hp = {
+            a.x + (b.x - a.x) * t,
+            a.y + (b.y - a.y) * t,
+            a.z + (b.z - a.z) * t
+          };
+          if (i_point_in_poly3d(hp, pl, p, sim->scn.verts, sim->scn.nverts,
+                                sim->scn.indices, sim->scn.ncorners, 0.25f))
+            return 0;
+        }
       }
     }
   }
@@ -1339,81 +1354,112 @@ void swat3_items_step_actor(struct swat3_sim *sim, int owner_slot,
   }
 }
 
-static float items_floor_y(const struct swat3_scn *scn, float x, float y_ref, float z)
+static float items_floor_y(const struct swat3_sim *sim, float x, float y_ref, float z)
 {
+  const struct swat3_scn *scn = sim ? &sim->scn : NULL;
   if (!scn || !scn->polys || scn->npolys == 0 || !scn->planes ||
       !scn->verts || scn->nverts == 0 || !scn->indices || scn->ncorners == 0)
     return 0.0f;
   float best_y = -1e9f;
-  for (uint32_t i = 0; i < scn->npolys; i++) {
-    const struct swat3_scn_poly *p = &scn->polys[i];
-    if (p->num_verts < 3 || p->plane_idx >= scn->nplanes || i_nonblocking_poly(p))
-      continue;
-    if ((uint64_t)p->first_corner + p->num_verts > scn->ncorners)
-      continue;
-    const struct swat3_plane *pl = &scn->planes[p->plane_idx];
-    if (pl->ny < 0.65f)
-      continue;
-    int valid = 1;
-    for (uint16_t k = 0; k < p->num_verts; k++) {
-      if (scn->indices[p->first_corner + k] >= scn->nverts) {
-        valid = 0;
-        break;
+  const uint32_t count = scn->npolys;
+  for (uint32_t i = 0; i < count;) {
+    uint32_t end = count;
+    if (sim->trace_blocks) {
+      if (count - i > SWAT3_TRACE_BLOCK_FACES)
+        end = i + SWAT3_TRACE_BLOCK_FACES;
+      if (!swat3_ballistics_block_column(sim, i / SWAT3_TRACE_BLOCK_FACES,
+                                         x, z, best_y, y_ref + 4.0f, 2.0f, 4.0f)) {
+        i = end;
+        continue;
       }
     }
-    if (!valid)
-      continue;
-    float py = (pl->dist - pl->nx * x - pl->nz * z) / pl->ny;
-    if (isfinite(py) && py <= y_ref + 4.0f && py > best_y &&
-        i_point_in_poly3d((struct swat3_vec3){ x, py, z }, pl, p,
-                          scn->verts, scn->nverts, scn->indices, scn->ncorners, 2.0f))
-      best_y = py;
+    for (; i < end; i++) {
+      const struct swat3_scn_poly *p = &scn->polys[i];
+      if (p->num_verts < 3 || p->plane_idx >= scn->nplanes || i_nonblocking_poly(p))
+        continue;
+      if ((uint64_t)p->first_corner + p->num_verts > scn->ncorners)
+        continue;
+      const struct swat3_plane *pl = &scn->planes[p->plane_idx];
+      if (pl->ny < 0.65f)
+        continue;
+      int valid = 1;
+      for (uint16_t k = 0; k < p->num_verts; k++) {
+        if (scn->indices[p->first_corner + k] >= scn->nverts) {
+          valid = 0;
+          break;
+        }
+      }
+      if (!valid)
+        continue;
+      float py = (pl->dist - pl->nx * x - pl->nz * z) / pl->ny;
+      if (isfinite(py) && py <= y_ref + 4.0f && py > best_y &&
+          i_point_in_poly3d((struct swat3_vec3){ x, py, z }, pl, p,
+                            scn->verts, scn->nverts, scn->indices, scn->ncorners, 2.0f))
+        best_y = py;
+    }
   }
   return (best_y > -1e8f) ? best_y : 0.0f;
 }
 
-static int items_hit_wall(const struct swat3_scn *scn, struct swat3_vec3 cur,
+static int items_hit_wall(const struct swat3_sim *sim, struct swat3_vec3 cur,
                           struct swat3_vec3 nxt, struct swat3_vec3 *out_nrm)
 {
+  const struct swat3_scn *scn = sim ? &sim->scn : NULL;
   if (!scn || !scn->polys || scn->npolys == 0 || !scn->planes || !scn->verts || !scn->indices)
     return 0;
   int found = 0;
   float best_t = 2.0f;
   struct swat3_vec3 best_nrm = {0};
-  for (uint32_t i = 0; i < scn->npolys; i++) {
-    const struct swat3_scn_poly *p = &scn->polys[i];
-    if (p->num_verts < 3 || p->plane_idx >= scn->nplanes || i_nonblocking_poly(p))
-      continue;
-    const struct swat3_plane *pl = &scn->planes[p->plane_idx];
-    float d0 = pl->nx * cur.x + pl->ny * cur.y + pl->nz * cur.z - pl->dist;
-    float d1 = pl->nx * nxt.x + pl->ny * nxt.y + pl->nz * nxt.z - pl->dist;
-    int hit = 0;
-    if (fabsf(pl->ny) < 0.65f) {
-      hit = (d0 >= 0.0f && d1 < d0 && d1 < 2.0f) ||
-            (d0 <= 0.0f && d1 > d0 && d1 > -2.0f);
-    } else if (pl->ny <= -0.65f) {
-      hit = (d0 >= 0.0f && d1 < d0 && d1 < 2.0f) ||
-            (d0 <= 0.0f && d1 > d0 && d1 > -2.0f && nxt.y > cur.y);
-    } else {
-      hit = (nxt.y > cur.y && d0 <= 0.0f && d1 > -2.0f);
+  struct swat3_trace_query q;
+  const struct swat3_vec3 delta = { nxt.x - cur.x, nxt.y - cur.y, nxt.z - cur.z };
+  swat3_ballistics_query_ray(sim, cur, delta, 1.0f, &q);
+  const uint32_t count = scn->npolys;
+  for (uint32_t i = 0; i < count;) {
+    uint32_t end = count;
+    if (q.active) {
+      if (count - i > SWAT3_TRACE_BLOCK_FACES)
+        end = i + SWAT3_TRACE_BLOCK_FACES;
+      const double t_lim = best_t < 1.0f ? (double)best_t : 1.0;
+      if (!swat3_ballistics_block_hit(sim, i / SWAT3_TRACE_BLOCK_FACES, &q, 0.0, t_lim, 1.5f)) {
+        i = end;
+        continue;
+      }
     }
-    if (hit) {
-      float denom = d0 - d1;
-      float t = (fabsf(denom) > 1e-5f) ? (d0 / denom) : 0.0f;
-      if (t < 0.0f) t = 0.0f;
-      else if (t > 1.0f) t = 1.0f;
-      struct swat3_vec3 hp = {
-        cur.x + (nxt.x - cur.x) * t,
-        cur.y + (nxt.y - cur.y) * t,
-        cur.z + (nxt.z - cur.z) * t
-      };
-      if (t < best_t &&
-          i_point_in_poly3d(hp, pl, p, scn->verts, scn->nverts,
-                            scn->indices, scn->ncorners, 1.5f)) {
-        float sgn = (d0 < 0.0f) ? -1.0f : 1.0f;
-        best_t = t;
-        best_nrm = (struct swat3_vec3){ pl->nx * sgn, pl->ny * sgn, pl->nz * sgn };
-        found = 1;
+    for (; i < end; i++) {
+      const struct swat3_scn_poly *p = &scn->polys[i];
+      if (p->num_verts < 3 || p->plane_idx >= scn->nplanes || i_nonblocking_poly(p))
+        continue;
+      const struct swat3_plane *pl = &scn->planes[p->plane_idx];
+      float d0 = pl->nx * cur.x + pl->ny * cur.y + pl->nz * cur.z - pl->dist;
+      float d1 = pl->nx * nxt.x + pl->ny * nxt.y + pl->nz * nxt.z - pl->dist;
+      int hit = 0;
+      if (fabsf(pl->ny) < 0.65f) {
+        hit = (d0 >= 0.0f && d1 < d0 && d1 < 2.0f) ||
+              (d0 <= 0.0f && d1 > d0 && d1 > -2.0f);
+      } else if (pl->ny <= -0.65f) {
+        hit = (d0 >= 0.0f && d1 < d0 && d1 < 2.0f) ||
+              (d0 <= 0.0f && d1 > d0 && d1 > -2.0f && nxt.y > cur.y);
+      } else {
+        hit = (nxt.y > cur.y && d0 <= 0.0f && d1 > -2.0f);
+      }
+      if (hit) {
+        float denom = d0 - d1;
+        float t = (fabsf(denom) > 1e-5f) ? (d0 / denom) : 0.0f;
+        if (t < 0.0f) t = 0.0f;
+        else if (t > 1.0f) t = 1.0f;
+        struct swat3_vec3 hp = {
+          cur.x + (nxt.x - cur.x) * t,
+          cur.y + (nxt.y - cur.y) * t,
+          cur.z + (nxt.z - cur.z) * t
+        };
+        if (t < best_t &&
+            i_point_in_poly3d(hp, pl, p, scn->verts, scn->nverts,
+                              scn->indices, scn->ncorners, 1.5f)) {
+          float sgn = (d0 < 0.0f) ? -1.0f : 1.0f;
+          best_t = t;
+          best_nrm = (struct swat3_vec3){ pl->nx * sgn, pl->ny * sgn, pl->nz * sgn };
+          found = 1;
+        }
       }
     }
   }
@@ -1507,7 +1553,7 @@ void swat3_items_step_world(struct swat3_sim *sim)
 
     /* Bounce off blocking SCN walls/ceilings before advancing */
     struct swat3_vec3 wnrm = {0};
-    if (sim->loaded == 1 && items_hit_wall(&sim->scn, ti->pos, nxt, &wnrm)) {
+    if (sim->loaded == 1 && items_hit_wall(sim, ti->pos, nxt, &wnrm)) {
       float vn = ti->vel.x * wnrm.x + ti->vel.y * wnrm.y + ti->vel.z * wnrm.z;
       if (vn < 0.f) {
         ti->vel.x = (ti->vel.x - 2.f * vn * wnrm.x) * 0.35f;
@@ -1537,10 +1583,10 @@ void swat3_items_step_world(struct swat3_sim *sim)
     }
 
     float floor_y = (sim->loaded == 1)
-                  ? items_floor_y(&sim->scn, nxt.x, ti->pos.y, nxt.z) : 0.0f;
+                  ? items_floor_y(sim, nxt.x, ti->pos.y, nxt.z) : 0.0f;
     if (nxt.y <= floor_y + 2.f &&
         (sim->loaded != 1 || floor_y + 2.f <= ti->pos.y + 0.5f ||
-         !items_hit_wall(&sim->scn, ti->pos,
+         !items_hit_wall(sim, ti->pos,
                          (struct swat3_vec3){ nxt.x, floor_y + 2.f, nxt.z }, NULL))) {
       nxt.y = floor_y + 2.f;
       ti->vel.x *= 0.45f;

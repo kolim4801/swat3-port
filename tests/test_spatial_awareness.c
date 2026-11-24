@@ -541,6 +541,64 @@ static int test_echo_limits(void)
   return 0;
 }
 
+static int test_sight_block_culling(void)
+{
+  enum { NPOLYS = 200 };
+  struct swat3_vec3 verts[NPOLYS * 4];
+  uint32_t indices[NPOLYS * 4];
+  struct swat3_plane planes[NPOLYS];
+  struct swat3_scn_poly polys[NPOLYS];
+  memset(polys, 0, sizeof polys);
+  for (int i = 0; i < NPOLYS; i++) {
+    float x = (float)(i * 20 + 20);
+    float z = (float)((i % 5) * 40);
+    verts[i * 4 + 0] = (struct swat3_vec3){ x, 0.f, z };
+    verts[i * 4 + 1] = (struct swat3_vec3){ x, 0.f, z + 30.f };
+    verts[i * 4 + 2] = (struct swat3_vec3){ x, 80.f, z + 30.f };
+    verts[i * 4 + 3] = (struct swat3_vec3){ x, 80.f, z };
+    for (int k = 0; k < 4; k++)
+      indices[i * 4 + k] = (uint32_t)(i * 4 + k);
+    planes[i] = (struct swat3_plane){ 1.f, 0.f, 0.f, x };
+    snprintf(polys[i].tex_name, sizeof polys[i].tex_name, "brick");
+    polys[i].plane_idx = (uint32_t)i;
+    polys[i].first_corner = (uint32_t)(i * 4);
+    polys[i].num_verts = 4;
+    polys[i].alpha = (i == 173) ? 255u : 10u; /* only face 173 blocks sight */
+  }
+  struct swat3_scn scn = {0};
+  scn.npolys = NPOLYS;
+  scn.polys = polys;
+  scn.nplanes = NPOLYS;
+  scn.planes = planes;
+  scn.nverts = NPOLYS * 4;
+  scn.verts = verts;
+  scn.ncorners = NPOLYS * 4;
+  scn.indices = indices;
+
+  struct swat3_sa_world *world = calloc(1, sizeof *world);
+  CHECK(world != NULL);
+  swat3_sa_build_from_scn(world, &scn);
+  CHECK(world->sight_blocks_valid == 1);
+
+  float blocker_x = (float)(173 * 20 + 20);
+  float blocker_z = (float)((173 % 5) * 40) + 15.f;
+  for (int q = 0; q < 24; q++) {
+    struct swat3_vec3 a = { blocker_x - 15.f, 40.f, (float)(q * 10) };
+    struct swat3_vec3 b = { blocker_x + 15.f, 40.f, (float)(q * 10) };
+    int c_fast = swat3_sa_segment_clear(world, &scn, a, b);
+    int c_ref  = swat3_sa_segment_clear(NULL,  &scn, a, b);
+    CHECK(c_fast == c_ref);
+  }
+  CHECK(!swat3_sa_segment_clear(world, &scn,
+                                (struct swat3_vec3){ blocker_x - 10.f, 40.f, blocker_z },
+                                (struct swat3_vec3){ blocker_x + 10.f, 40.f, blocker_z }));
+  CHECK(swat3_sa_segment_clear(world, &scn,
+                               (struct swat3_vec3){ blocker_x - 10.f, 40.f, blocker_z + 60.f },
+                               (struct swat3_vec3){ blocker_x + 10.f, 40.f, blocker_z + 60.f }));
+  free(world);
+  return 0;
+}
+
 int main(void)
 {
   if (test_door_panel_rows() || test_parallel_compiled_passages() || test_parallel_passages_route_to_listener())
@@ -550,5 +608,6 @@ int main(void)
   failure |= test_sight_geometry();
   failure |= test_parallel_portal_order();
   failure |= test_echo_limits();
+  failure |= test_sight_block_culling();
   return failure;
 }

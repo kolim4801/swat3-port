@@ -1488,7 +1488,7 @@ static int point_in_poly3d(struct swat3_vec3 hp, const struct swat3_plane *pl,
   return 1;
 }
 
-enum { TRACE_BLOCK_FACES = 16, TRACE_BLOCK_MIN_FACES = 128 };
+enum { TRACE_BLOCK_FACES = SWAT3_TRACE_BLOCK_FACES, TRACE_BLOCK_MIN_FACES = 128 };
 
 struct swat3_trace_block {
   float lower[3], upper[3];
@@ -1604,6 +1604,77 @@ static int trace_block_reachable(const struct swat3_trace_block *block,
       return 0;
   }
   return 1;
+}
+
+void swat3_ballistics_query_ray(const struct swat3_sim *sim,
+                                struct swat3_vec3 origin,
+                                struct swat3_vec3 delta,
+                                float max_t,
+                                struct swat3_trace_query *out)
+{
+  if (!out)
+    return;
+  out->active = 0;
+  if (!sim || !sim->trace_blocks || sim->loaded != 1 || !bounded_coordinate(max_t) || max_t < 0.0f)
+    return;
+  const float o[3] = { origin.x, origin.y, origin.z };
+  const float d[3] = { delta.x, delta.y, delta.z };
+  for (size_t axis = 0; axis < 3; axis++) {
+    if (!bounded_coordinate(o[axis]) || !bounded_coordinate(d[axis]))
+      return;
+    out->origin[axis] = (double)o[axis];
+    out->inverse[axis] = d[axis] != 0.0f ? 1.0 / (double)d[axis] : 0.0;
+    out->tolerance[axis] = 8.0 * (double)FLT_EPSILON *
+                           (fabs(out->origin[axis]) + fabs((double)d[axis]) * (double)max_t + 1.0);
+  }
+  out->active = 1;
+}
+
+int swat3_ballistics_block_hit(const struct swat3_sim *sim,
+                               uint32_t block_idx,
+                               const struct swat3_trace_query *q,
+                               double min_t, double max_t, float extra_pad)
+{
+  if (!sim || !sim->trace_blocks || !q || !q->active)
+    return 1;
+  const struct swat3_trace_block *block = &sim->trace_blocks[block_idx];
+  if (block->lower[0] > block->upper[0])
+    return 0;
+  const double pad = extra_pad > 0.0f ? (double)extra_pad : 0.0;
+  double start = min_t, end = max_t;
+  for (size_t axis = 0; axis < 3; axis++) {
+    const double low = (double)block->lower[axis] - pad - q->origin[axis] - q->tolerance[axis];
+    const double high = (double)block->upper[axis] + pad - q->origin[axis] + q->tolerance[axis];
+    const double inverse = q->inverse[axis];
+    if (inverse == 0.0) {
+      if (low > 0.0 || high < 0.0)
+        return 0;
+      continue;
+    }
+    const double near_t = (inverse > 0.0 ? low : high) * inverse;
+    const double far_t = (inverse > 0.0 ? high : low) * inverse;
+    if (near_t > start) start = near_t;
+    if (far_t < end) end = far_t;
+    if (start > end)
+      return 0;
+  }
+  return 1;
+}
+
+int swat3_ballistics_block_column(const struct swat3_sim *sim,
+                                  uint32_t block_idx,
+                                  float x, float z, float min_y, float max_y,
+                                  float pad_xz, float pad_y)
+{
+  if (!sim || !sim->trace_blocks || sim->loaded != 1 ||
+      !isfinite(x) || !isfinite(z) || !isfinite(min_y) || !isfinite(max_y))
+    return 1;
+  const struct swat3_trace_block *b = &sim->trace_blocks[block_idx];
+  if (b->lower[0] > b->upper[0])
+    return 0;
+  return x >= b->lower[0] - pad_xz && x <= b->upper[0] + pad_xz &&
+         z >= b->lower[2] - pad_xz && z <= b->upper[2] + pad_xz &&
+         max_y >= b->lower[1] - pad_y && min_y <= b->upper[1] + pad_y;
 }
 
 static struct seg_hit trace_segment(const struct swat3_sim *sim, int shooter_npc_idx,

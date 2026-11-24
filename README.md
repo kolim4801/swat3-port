@@ -8,18 +8,21 @@ first-class handheld support (**MSI Claw**) and the **Khadas VIM1S** as the veri
 minimum hardware target.
 
 > **Status:** Code parity complete across all **28 GOG SWAT 3 TGOTY missions** + optional
-> **SWAT 4 Gold / Stetchkov** campaign & asset bridge (`L0`–`L6` C11 engine: VFS,
-> clean-room `.scn`/`.gsm`/`.cmp`/`.dat`/`.sse`/`.bmp`/`.tga`/`.jpg`/`.ogg`/`.wav`/`.uax`/`.s4m`
+> **SWAT 4 Gold / Stetchkov** campaign, visual, mocap & lightmap bridge (`L0`–`L6` C11 engine:
+> VFS, clean-room `.scn`/`.gsm`/`.gsa`/`.cmp`/`.dat`/`.sse`/`.bmp`/`.tga`/`.jpg`/`.ogg`/`.wav`/`.uax`/`.utx`/`.usx`/`.ukx`/`.s4m`
 > readers, runtime `dlopen` Indeo 5 `.avi` video/audio with non-libav static fallback,
-> perspective-correct Z-buffered 3D renderer + `opengles2` streaming backend, cell-and-portal
-> Spatial Awareness, 5-officer SWAT Element AI & data-driven contextual command menus,
-> Education/`MissionW` training, Credits & Career Medals, suspect/civilian compliance & RoE
-> scoring, Shell/HUD with menus-only touch and mapping-layer controller Aim Assist, and
-> self-hosted 5/10-player Co-op, Team Co-op, Deathmatch, Team DM & LMS with dual-team
-> Observer PiP). **74/74** tests pass in Release & ASan+UBSan+LSan plus ARM64 QEMU builds;
-> only external hardware verification on offline Khadas VIM1S/MSI Claw (`PAR-V1/V2`) and the
-> live Wine `swat.exe` CD-key prompt (`PAR-R1/R2`) remain outside automated CI (see
-> [`ROADMAP.md`](ROADMAP.md) & [`docs/plan/PARITY-GAPS-AGY-20261118.md`](docs/plan/PARITY-GAPS-AGY-20261118.md)).
+> perspective-correct Z-buffered 3D renderer + `opengles2` streaming + ES3 `gpu_world`,
+> baked `.scn`/`.s4m` ray-cast lightmaps, 3D room-lit actors & floor contact shadows,
+> cell-and-portal Spatial Awareness with 3D sight/LOS AABB culling, 5-officer SWAT Element AI
+> & 625-row contextual command menus, Education/`MissionW` training, Credits & Career Medals,
+> suspect/civilian compliance & RoE scoring, Shell/HUD with menus-only touch and mapping-layer
+> controller Aim Assist, and self-hosted 5/10-player Co-op, Team Co-op, Deathmatch, Team DM &
+> LMS with dual-team Observer PiP). **74/74** tests pass in Release & ASan+UBSan+LSan, MSI Claw
+> `[hw]` ES3 benchmarks (`29.4–29.9 fps`, `0.302 ms/tick` 28-map SA) and ARM64 `[box]`/`[proxy]`
+> benchmarks pass; only Wave 12 physical Khadas VIM1S re-confirmation under `vim1s_dev`
+> (`PAR-V1`), original `swat.exe` SA envelope measurements (`PAR-R2`), and owner `D-006` tool
+> scope (`PAR-OWN`) remain external (see [`ROADMAP.md`](ROADMAP.md) &
+> [`docs/HANDOVER.md`](docs/HANDOVER.md)).
 
 ## Binding requirements (owner, 2026-11-17)
 

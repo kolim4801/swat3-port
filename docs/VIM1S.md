@@ -746,3 +746,31 @@ Two paired VIM1S runs sampled 39,808 Mission Y poses each. CPU time fell from
 1.07–1.08 seconds to 0.40–0.41 seconds, and the sampled pose hashes matched.
 The 180-tick gameplay comparison remained near 29 FPS at 320×180 world
 resolution and 800×450 output. The sustained 30 FPS target remains open.
+
+### Wave 12 lighting, shadows, and 3D sight/LOS block culling (2026-11-24)
+
+Wave 12 adds baked `.s4m` ray-cast BSP lightmaps, `StaticMeshInstance` vertex
+colors, 3D room-responsive actor/viewmodel shading (`swat3_floor_light_cache`
+`32×32` XZ floor grid), radial-Gaussian floor contact shadows, LOS-clamped
+teammate flashlights, `uint32_t` SA floor-grid polygon indices above `65,535`
+faces, `256`-face SA sight-block AABB culling (`prepare_sight_blocks`), and
+`16`-face `sim->trace_blocks` AABB culling across AI door LOS, flashlight/item
+LOS, thrown-item bounce/floor probes, and interact raycasts.
+
+* **`[box]` ARM64 VM (`vim1s-vm`, 2× 2.0 GHz ARM64 cores, 972 MiB RAM):**
+  * `sa_bench` across the 8-map / 9-entry Field Campaign: slowest load `1.1 ms`,
+    slowest propagation `0.001 ms/tick` (**SA budget PASS**).
+  * `swat3port-static` @ `--world-percent 40` (`320×240` → `800×600`, lightmaps +
+    floor shadows + `--flashlight`, 600 ticks each on `relayannex`, `signalvault`,
+    `eastgate`): `dropped = 0`, `draw_avg_ms = 10.06–11.90 ms/frame`,
+    `gameplay_cpu_cores = 0.290–0.340`, `process_peak_rss_kib = 19,308–20,908 KiB`
+    (`18.9–20.4 MiB`), `mix_over_budget = 0`.
+  * `swat3port-static` @ `800×600 --world-full`: `dropped = 0`,
+    `draw_avg_ms = 13.82 ms/frame`, `gameplay_cpu_cores = 0.384`,
+    `process_peak_rss_kib = 20,692 KiB`.
+* **`[hw]` Physical Khadas VIM1S status:** the board is currently flashed with
+  the production SPI NOR console OS (`ADR-0013`), which omits `dropbear` SSH
+  until booted from a `vim1s_dev` SD/USB image (`oowow_mode=0x1`). Re-running
+  Wayland/KMSDRM + Mali-G31 Panfrost GLES2/ES3 timing on physical silicon with
+  the Wave 12 build (`dist/swat3-port-0.1.0-arm64.tar.gz`) remains the open
+  on-board hardware confirmation step (`PAR-V1`).

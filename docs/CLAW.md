@@ -106,10 +106,42 @@ gamescope CPU usage in shell and mission. Finish at the shell with the game
 running. A live hardware screenshot and audible playback remain acceptance
 checks; synthetic controller tests and host screenshots do not replace them.
 
-## Current verification limit
+## Wave 12 hardware verification & ES3 benchmarks (2026-11-24, `[hw]`)
 
-The resumed agent session cannot open SSH sockets (`socket: operation not
-permitted`). It has not interrupted, replaced or restarted the owner's game.
-New screenshots in `/srv/storage/tmp/swat3-verify/hud-{soft,gles2}-800x600.png`
-are host captures. Device redeploy, audio listening and CPU measurement remain
-pending in a session with device access.
+Live on-device verification on the MSI Claw (`Intel Core Ultra 7 258V`, 8 cores,
+30 GiB RAM, `Mesa Intel(R) Graphics (LNL)`, Void Linux `labwc`/Wayland, SDL2 2.32,
+`Micro Star International Xbox360 Controller for Windows`) with both retail
+installations mounted (`49` total missions: `28` SWAT 3 GOTY + `21` SWAT 4 Gold /
+Stetchkov `.s4m` maps):
+
+* Launcher `/home/michael/.local/bin/claw-swat3` passes `--gpu-world` before `"$@"`
+  (backup at `claw-swat3.bak-20261124`; passing `--cpu-world` overrides it),
+  enabling Intel Arc Lunar Lake surfaceless OpenGL ES 3 world rendering inside
+  `gamescope` (`800×600` fit-scaled to `1920×1200`).
+* Standalone determinism (`--replay 300`): `7d1c1e2bc932e490` `MATCH`.
+* `sa_bench` across all `28` GOG maps and `53` entrypoints (`[hw]`): slowest load
+  `150.5 ms` (`<= 5,000 ms`), slowest propagation `0.302 ms/tick` (`<= 1.500 ms/tick`,
+  **SA budget PASS**).
+* Gameplay & moving-camera ES3 `--gpu-world` profiles (`800×600` world & output,
+  SWAT 4 textures, UKX 3D characters/helmets/weapons, UE2 mocap, baked lightmaps,
+  floor shadows, and flashlight enabled):
+  * `MissionA` (`18,659` world tris): `29.94 fps` fixed (`22.41 ms` draw, `0` skipped
+    ticks) vs `13.22 fps` CPU-only; `2×180`-tick moving replay `3b80f2c3fb42ccaa`
+    `MATCH` at `29.46 fps` (`sim_cpu = 0.24 ms/tick`, `max = 1.24 ms`,
+    `gpu_world = 3.35 ms`, `0.543` CPU cores, `0` late/over-budget audio callbacks).
+  * `MissionY` (`33,322` world tris): `29.93 fps` fixed and `29.87 fps` moving replay
+    (`6763d9e5a16f4602` `MATCH`, `0` skipped ticks, `sim_cpu = 0.21 ms/tick`,
+    `max = 1.29 ms`, `gpu_world = 2.85 ms`, `0.597` CPU cores).
+  * `SP-FoodWall` (`.s4m`, `65,979` world tris + ray-cast BSP lightmaps +
+    `StaticMeshInstance` vertex colors): `29.43 fps` fixed (`10.65 ms` draw,
+    `0.436` CPU cores) vs `8.32 fps` CPU-only; `2×180`-tick moving replay
+    `28a9b47ebeae2eb9` `MATCH` (`sim_cpu = 0.44 ms/tick`, `max = 2.22 ms` with
+    256-face sight-block and 16-face LOS trace-block culling).
+  * Dense `.s4m` ES3 atlas uploads verified on `SP-RedLibrary` (`66,945` tris,
+    `363.2 ms`), `SP-Hotel` (`66,349` tris, `318.3 ms`), `SP-Hospital` (`66,532`
+    tris, `397.9 ms`), `SP-DNA` (`66,650` tris, `460.3 ms`), and `SP-Warehouse`
+    (`66,765` tris, `666.0 ms`).
+
+Per repository policy, automated verification ran under `SDL_VIDEODRIVER=dummy` +
+surfaceless EGL ES3 without interrupting `claw-launcher`; interactive controller
+and speaker listening via `claw-swat3` remains an owner playtest check.

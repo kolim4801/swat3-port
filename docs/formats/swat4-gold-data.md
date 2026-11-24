@@ -151,6 +151,24 @@ After properties (`Materials` array -> section material names):
 5. `UVStreams`: `FCompactIndex nsets` + per set `(FCompactIndex nuvs + nuvs * 8B + u32 coord_idx + u32 revision)`.
 6. `FRawIndexBuffer`: `FCompactIndex nindices` + `nindices * u16`.
 
+### `StaticMeshInstance` Vertex Lighting & `.s4m` BSP Ray-Cast Lightmap Baker (`src/fmt/swat4_s4m.c`)
+
+- **`StaticMeshInstance` (`(3, 2, 5)` prefix):** Each placed `StaticMeshActor` references a per-instance export carrying Irrational Games' raytraced vertex `ColorStream` (`nverts * 4`B `B,G,R,A` in `MODULATE2X` scale where `128` = `1.0x` diffuse). `decode_smi_colors` maps those colors into `out->scn.corner_rgba` so indoor/outdoor props preserve baked cyan/sodium/sconce bounce and occlusion.
+- **Level Light & Zone Collectors:** `collect_lights_and_zones` walks `Light`, `SpotLight`, `Sunlight` (or `LightEffect == 20` `LE_Sunlight`), and `ZoneInfo` exports, converting UE2 `LightHue`/`LightSaturation`/`LightBrightness`/`LightRadius`/`LightCone` and zone `AmbientBrightness`/`AmbientHue`/`AmbientSaturation` into linear RGB emitters.
+- **Spatial-Grid Shadow Raycaster & `lightmap_rgb` Baker:** `bake_s4_lighting` indexes static world triangles in a `32x32` XZ spatial grid (`s4_occluder_grid`), traces shadow rays across point, spotlight, and full-scene-diagonal sun emitters with exact 3D closest-point-on-triangle sample clamping (`closest_pt_on_tri`), steps `tex_w`/`tex_h` so `lmap_w x lmap_h <= 64x64` covers the full polygon UV span, applies a `3x3` tent penumbra filter, and packs RGB8 patches into `out->scn.lightmap_data`.
+
+## `.ukx` `SkeletalMesh`, `AttachCoords` Sockets & `MeshAnimation` Mocap (`src/fmt/swat4_ukx.{h,c}`)
+
+### `USkeletalMesh` (`MeshVersion = 2`)
+
+- **Materials & Lazy Geometry Arrays:** After `UPrimitive` (`41`B) and `9`B header lies `FCompactIndex nmaterials` (`ObjectProperty` refs resolved via `swat4_ue2_resolve_material_name`), followed by `RefSkeleton` (`FMeshBone`: `FCompactIndex name`, `u32 flags`, `FQuat orientation`, `FVector position`, `f32 length`, `FVector size`, `i32 num_children`, `i32 parent_index`) and four contiguous `TLazyArray` blocks validated by exact byte-stride checks (`Points` `12`B, `Wedges` `10`B, `Faces` `8`B, `Influences` `8`B).
+- **`AttachCoords` Socket Alignment:** Parses authored `AttachAliases` (`GripRhand`, `GripRhandSG`, `GripBack`, `HeadGear`) `AttachBone` + `FCoords` (`Origin`, `XAxis`, `YAxis`, `ZAxis`) tables so 3rd-person `.usx` weapons (`SWATgear_sm.usx`) and `SWATkevlarHelmetGoggles` lock onto posed `Bip01` hands and heads without floating offsets.
+
+### `UMeshAnimation` (`AnimVersion = 0`, `SWATMaleAnimation.ukx`)
+
+- **`RefBones` & `Moves` (`MotionChunk` + `AnalogTrack`):** Each `MeshAnimation` export (`SWATmovement`, `SWATaimPoses`, `SWATfidgets`, `SWATaction`, `SwatHostage`) serializes `RefBones` followed by per-sequence `MotionChunk` headers and per-bone `AnalogTrack` keyframe arrays (`Flags`, `KeyQuat` `16`B, `KeyPos` `12`B, `KeyTime` `4`B) plus `FMeshAnimSeq` metadata (`Name`, `Groups`, `StartFrame`, `NumFrames`, `Rate`).
+- **Upper/Lower Body Mocap Blending:** `swat4_ukx_pose_mocap_gsm` evaluates distance-synchronized lower-body locomotion (`sWalkFWD_stealth`, `sWalkFWD_dynamic`, directional strafes/backsteps, `cWalkFWD_stealth`, `sWalkFWDlimp`) and welds weapon-specific upper-body stances (`LowReady_*`, `AimCenter_M4`/`SMG`/`UMP`/`SG`/`HG`/`MG`, `cAimCenter_*`, `sCuffSP`, `sGetCuffedMP`, `cComply`) at `Bip01_Spine` with quaternion NLERP.
+
 ## Equipment, Less-Lethal Arsenal & Leadership RoE (`SWAT4-4`, `src/sim/swat4_equip.{h,c}`)
 
 - **Equipment Catalogs:** `Content/System/SwatEquipment.ini` and

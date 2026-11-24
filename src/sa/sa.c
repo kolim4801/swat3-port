@@ -91,6 +91,7 @@ static int parse_vec3(const char *s, struct swat3_vec3 *out)
 }
 
 static int resolve_sa_cell_slot(const struct swat3_sa_world *sa, uint32_t cell_id);
+static void prepare_sight_blocks(struct swat3_sa_world *sa, const struct swat3_scn *scn);
 
 void swat3_sa_init(struct swat3_sa_world *sa)
 {
@@ -707,7 +708,7 @@ void swat3_sa_build_from_scn(struct swat3_sa_world *sa, const struct swat3_scn *
   sa->slot_lut_valid = 1;
 
   if (scn->polys && scn->planes && scn->verts && scn->indices &&
-      scn->npolys > 0 && scn->npolys <= (uint32_t)UINT16_MAX) {
+      scn->npolys > 0) {
     float fx0 = 1e30f, fz0 = 1e30f, fx1 = -1e30f, fz1 = -1e30f;
     int any_floor = 0;
     int bad_floor = 0;
@@ -762,15 +763,19 @@ void swat3_sa_build_from_scn(struct swat3_sa_world *sa, const struct swat3_scn *
         const struct swat3_scn_poly *poly = &scn->polys[p];
         if (!is_walkable_floor_poly(scn, poly))
           continue;
-        struct swat3_sa_floor_ref ref = {.polygon = (uint16_t)p};
+        struct swat3_sa_floor_ref ref = {.polygon = p};
         int c0 = 0, c1 = 0, r0 = 0, r1 = 0;
         if (!floor_poly_bounds(scn, poly, &ref) ||
             !sa_poly_xz_grid_span(sa, &ref, &c0, &c1, &r0, &r1)) {
           bad_floor = 1;
           break;
         }
-        for (int rz = r0; rz <= r1; rz++) {
+        for (int rz = r0; rz <= r1 && !bad_floor; rz++) {
           for (int cx = c0; cx <= c1; cx++) {
+            if (total_refs >= SWAT3_SA_FLOOR_GRID_REFS) {
+              bad_floor = 1;
+              break;
+            }
             counts[rz * SWAT3_SA_FLOOR_GRID_DIM + cx]++;
             total_refs++;
           }
@@ -789,7 +794,7 @@ void swat3_sa_build_from_scn(struct swat3_sa_world *sa, const struct swat3_scn *
           const struct swat3_scn_poly *poly = &scn->polys[p];
           if (!is_walkable_floor_poly(scn, poly))
             continue;
-          struct swat3_sa_floor_ref ref = {.polygon = (uint16_t)p};
+          struct swat3_sa_floor_ref ref = {.polygon = p};
           int c0 = 0, c1 = 0, r0 = 0, r1 = 0;
           if (!floor_poly_bounds(scn, poly, &ref) ||
               !sa_poly_xz_grid_span(sa, &ref, &c0, &c1, &r0, &r1))
@@ -939,6 +944,7 @@ void swat3_sa_build_from_scn(struct swat3_sa_world *sa, const struct swat3_scn *
   }
 
   sa->nscene_doors = door_idx;
+  prepare_sight_blocks(sa, scn);
 
   /* Link AssociatedCell pairs (open archways). */
   int has_portal_markers = 0;
@@ -1242,6 +1248,125 @@ static int bounded_sight_vector(struct swat3_vec3 v)
   return fabsf(v.x) <= 0x1p35f && fabsf(v.y) <= 0x1p35f && fabsf(v.z) <= 0x1p35f;
 }
 
+static void prepare_sight_blocks(struct swat3_sa_world *sa, const struct swat3_scn *scn)
+{
+  enum { SIGHT_BLOCK_MIN_FACES = 128 };
+  if (!sa || !scn || !scn->polys || !scn->planes || !scn->verts || !scn->indices ||
+      scn->npolys < SIGHT_BLOCK_MIN_FACES ||
+      scn->npolys > (uint32_t)(SWAT3_SA_SIGHT_BLOCK_FACES * SWAT3_SA_MAX_SIGHT_BLOCKS))
+    return;
+
+  const uint32_t nblocks = (scn->npolys - 1u) / SWAT3_SA_SIGHT_BLOCK_FACES + 1u;
+  for (uint32_t g = 0; g < nblocks; g++) {
+    struct swat3_sa_sight_block *blk = &sa->sight_blocks[g];
+    *blk = (struct swat3_sa_sight_block){
+      { FLT_MAX, FLT_MAX, FLT_MAX }, { -FLT_MAX, -FLT_MAX, -FLT_MAX }
+    };
+    const uint32_t first = g * SWAT3_SA_SIGHT_BLOCK_FACES;
+    const uint32_t limit = scn->npolys - first < SWAT3_SA_SIGHT_BLOCK_FACES
+                         ? scn->npolys : first + SWAT3_SA_SIGHT_BLOCK_FACES;
+    for (uint32_t i = first; i < limit; i++) {
+      const struct swat3_scn_poly *p = &scn->polys[i];
+      if (p->num_verts < 3 || p->plane_idx >= scn->nplanes)
+        continue;
+      if ((uint64_t)p->first_corner + p->num_verts > scn->ncorners)
+        return;
+      const struct swat3_plane *pl = &scn->planes[p->plane_idx];
+      if (!bounded_sight_vector((struct swat3_vec3){ pl->nx, pl->ny, pl->nz }))
+        return;
+      for (uint32_t j = 0; j < p->num_verts; j++) {
+        const uint32_t idx = scn->indices[p->first_corner + j];
+        if (idx >= scn->nverts)
+          return;
+        const struct swat3_vec3 v = scn->verts[idx];
+        if (!bounded_sight_vector(v))
+          return;
+        const float xyz[3] = { v.x, v.y, v.z };
+        for (int ax = 0; ax < 3; ax++) {
+          if (xyz[ax] < blk->lower[ax]) blk->lower[ax] = xyz[ax];
+          if (xyz[ax] > blk->upper[ax]) blk->upper[ax] = xyz[ax];
+        }
+      }
+    }
+    if (blk->lower[0] <= blk->upper[0]) {
+      for (int ax = 0; ax < 3; ax++) {
+        blk->lower[ax] -= 0.5f;
+        blk->upper[ax] += 0.5f;
+      }
+    }
+  }
+  sa->sight_scn_polys = scn->polys;
+  sa->sight_scn_npolys = scn->npolys;
+  sa->sight_blocks_valid = 1;
+}
+
+static int sight_block_reachable(const struct swat3_sa_sight_block *blk,
+                                 const double origin[3], const double inverse[3],
+                                 const double tolerance[3])
+{
+  if (blk->lower[0] > blk->upper[0])
+    return 0;
+  double start = 0.0, end = 1.0;
+  for (int ax = 0; ax < 3; ax++) {
+    const double low = (double)blk->lower[ax] - origin[ax] - tolerance[ax];
+    const double high = (double)blk->upper[ax] - origin[ax] + tolerance[ax];
+    const double inv = inverse[ax];
+    if (inv == 0.0) {
+      if (low > 0.0 || high < 0.0)
+        return 0;
+      continue;
+    }
+    const double near_t = (inv > 0.0 ? low : high) * inv;
+    const double far_t = (inv > 0.0 ? high : low) * inv;
+    if (near_t > start) start = near_t;
+    if (far_t < end) end = far_t;
+    if (start > end)
+      return 0;
+  }
+  return 1;
+}
+
+static int segment_hits_world_polys(const struct swat3_sa_world *sa,
+                                    const struct swat3_scn *scn,
+                                    struct swat3_vec3 a, struct swat3_vec3 b)
+{
+  if (!scn || !scn->polys || !scn->planes || !scn->verts || !scn->indices || !scn->npolys)
+    return 0;
+  if (sa && sa->sight_blocks_valid && sa->scene == scn &&
+      sa->sight_scn_polys == (const void *)scn->polys &&
+      sa->sight_scn_npolys == scn->npolys &&
+      bounded_sight_vector(a) && bounded_sight_vector(b)) {
+    const float a_xyz[3] = { a.x, a.y, a.z };
+    const float d_xyz[3] = { b.x - a.x, b.y - a.y, b.z - a.z };
+    double origin[3], inverse[3], tolerance[3];
+    for (int ax = 0; ax < 3; ax++) {
+      if (!isfinite(d_xyz[ax]))
+        goto fallback;
+      origin[ax] = (double)a_xyz[ax];
+      inverse[ax] = d_xyz[ax] != 0.0f ? 1.0 / (double)d_xyz[ax] : 0.0;
+      tolerance[ax] = 8.0 * (double)FLT_EPSILON *
+                      (fabs(origin[ax]) + fabs((double)d_xyz[ax]) + 1.0);
+    }
+    const uint32_t count = scn->npolys;
+    for (uint32_t first = 0; first < count; first += SWAT3_SA_SIGHT_BLOCK_FACES) {
+      const uint32_t sub = count - first < SWAT3_SA_SIGHT_BLOCK_FACES
+                         ? count - first : SWAT3_SA_SIGHT_BLOCK_FACES;
+      if (!sight_block_reachable(&sa->sight_blocks[first / SWAT3_SA_SIGHT_BLOCK_FACES],
+                                 origin, inverse, tolerance))
+        continue;
+      if (segment_hits_bsp_polys(a, b, sub, &scn->polys[first],
+                                 scn->nplanes, scn->planes, scn->nverts, scn->verts,
+                                 scn->ncorners, scn->indices))
+        return 1;
+    }
+    return 0;
+  }
+fallback:
+  return segment_hits_bsp_polys(a, b, scn->npolys, scn->polys,
+                                scn->nplanes, scn->planes, scn->nverts, scn->verts,
+                                scn->ncorners, scn->indices);
+}
+
 static void prepare_door_panel(struct swat3_sa_door_panel *panel,
                                 const struct swat3_scn_submodel *model)
 {
@@ -1419,8 +1544,7 @@ static int compiled_aperture_connects(const struct swat3_sa_world *sa, const str
     if ((ca >= 0 && ca != a && ca != b) || (cb >= 0 && cb != a && cb != b))
       return 0;
     if (((ca == a && cb == b) || (ca == b && cb == a)) &&
-        !segment_hits_bsp_polys(from, to, scn->npolys, scn->polys, scn->nplanes,
-                               scn->planes, scn->nverts, scn->verts, scn->ncorners, scn->indices))
+        !segment_hits_world_polys(sa, scn, from, to))
       return 1;
   }
   return 0;
@@ -1484,9 +1608,8 @@ static void infer_floor_portals(struct swat3_sa_world *sa, const struct swat3_sc
       int blocked = 0;
       for (size_t h = 0; h < sizeof sample_heights / sizeof sample_heights[0]; h++) {
         from.y = to.y = mid.y + sample_heights[h];
-        if (segment_hits_bsp_polys(from, to, scn->npolys, scn->polys, scn->nplanes,
-                                 scn->planes, scn->nverts, scn->verts, scn->ncorners,
-                                 scn->indices) || scene_hits_door_panels(scn, sa, from, to)) {
+        if (segment_hits_world_polys(sa, scn, from, to) ||
+            scene_hits_door_panels(scn, sa, from, to)) {
           blocked = 1;
           break;
         }
@@ -1505,9 +1628,7 @@ int swat3_sa_segment_clear(const struct swat3_sa_world *sa, const struct swat3_s
 {
   if (!scn)
     return 1;
-  if (segment_hits_bsp_polys(from, to, scn->npolys, scn->polys,
-                            scn->nplanes, scn->planes, scn->nverts, scn->verts,
-                            scn->ncorners, scn->indices))
+  if (segment_hits_world_polys(sa, scn, from, to))
     return 0;
   return !scene_hits_door_panels(scn, sa, from, to);
 }

@@ -32,6 +32,8 @@ enum swat3_sa_event_kind {
 #define SWAT3_SA_MAX_VOICES  16
 #define SWAT3_SA_FLOOR_GRID_DIM  16
 #define SWAT3_SA_FLOOR_GRID_REFS 8192
+#define SWAT3_SA_SIGHT_BLOCK_FACES 256
+#define SWAT3_SA_MAX_SIGHT_BLOCKS  320
 #define SWAT3_SA_SAMPLE_RATE 22050
 #define SWAT3_SA_MAX_ECHOES 3
 #define SWAT3_SA_ECHO_BUFFER (SWAT3_SA_SAMPLE_RATE * SWAT3_SA_MAX_ECHOES + 1)
@@ -90,7 +92,7 @@ struct swat3_sa_voice {
 };
 
 struct swat3_sa_floor_ref {
-  uint16_t polygon;
+  uint32_t polygon;
   float x0, z0, x1, z1;
 };
 
@@ -98,6 +100,10 @@ struct swat3_sa_door_panel {
   uint32_t model;
   float row_lower[2], row_upper[2];
   uint8_t rows;
+};
+
+struct swat3_sa_sight_block {
+  float lower[3], upper[3];
 };
 
 struct swat3_sa_world {
@@ -137,6 +143,10 @@ struct swat3_sa_world {
   float floor_inv_dx, floor_inv_dz;
   uint16_t floor_grid_off[SWAT3_SA_FLOOR_GRID_DIM * SWAT3_SA_FLOOR_GRID_DIM + 1];
   struct swat3_sa_floor_ref floor_grid_refs[SWAT3_SA_FLOOR_GRID_REFS];
+  uint8_t sight_blocks_valid;
+  uint32_t sight_scn_npolys;
+  const void *sight_scn_polys;
+  struct swat3_sa_sight_block sight_blocks[SWAT3_SA_MAX_SIGHT_BLOCKS];
 };
 
 void swat3_sa_init(struct swat3_sa_world *sa);
