@@ -22,6 +22,7 @@ struct swat3_canvas {
   const char *skybox_name; /* Optional skybox for this camera's cell. */
   unsigned skybox_cell; /* One plus the compiled cell index, or zero if unknown. */
   uint32_t *face_priority; /* Optional original face order for depth ties. */
+  float scene_flow_frac; /* Sub-tick interpolation [0, 1) added to scene_tick for water flow. */
 };
 
 int swat3_canvas_init(struct swat3_canvas *c, unsigned w, unsigned h);
@@ -178,8 +179,9 @@ void swat3_canvas_draw_decal(struct swat3_canvas *c, const struct swat3_camera *
                             const struct swat3_vtx3d verts[4], const struct swat3_image *tex,
                             unsigned opacity, int additive);
 
-/* Diffuse U phase, wrapped to one repeat at a fixed simulation tick. */
+/* Diffuse U phase, wrapped to one repeat at a fixed or interpolated simulation tick. */
 float swat3_world_flow_phase(const struct swat3_scn *scene, uint64_t tick);
+float swat3_world_flow_phase_f(const struct swat3_scn *scene, uint64_t tick, float frac);
 
 /* High-level 3D world & mesh rendering */
 void swat3_canvas_draw_scn(struct swat3_canvas *c,

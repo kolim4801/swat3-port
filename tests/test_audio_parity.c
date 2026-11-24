@@ -538,6 +538,104 @@ static int test_dialog_arbitration_and_spatial(void)
   return 0;
 }
 
+static int test_swat3_audio_parity_regressions(void)
+{
+  struct swat3_vfs *v = build_parity_vfs();
+  CHECK(v);
+  static const char extra_dat[] =
+    "Sounds\n{\n"
+    "  shell_bounce1               w_brass   80 0 0 0\n"
+    "  sgshell_bounce1             w_shell   80 0 0 0\n"
+    "  Structural_FrontDoorClose_1 w_fdclose 100 0 0 0\n"
+    "  Click                       w_click   100 0 0 0\n"
+    "  Rollover                    w_roll    100 0 0 0\n"
+    "}\n";
+  CHECK(!mount_zip_mem_entry(v, "extra_sounds", "modsounds.dat",
+                             extra_dat, sizeof extra_dat - 1));
+  CHECK(!mount_wave(v, "w_brass.wav", 6200, 3u));
+  CHECK(!mount_wave(v, "w_shell.wav", 5400, 4u));
+  CHECK(!mount_wave(v, "Structural_FrontDoorClose_1.wav", 4800, 5u));
+  CHECK(!mount_wave(v, "Click.wav", 7000, 2u));
+  CHECK(!mount_wave(v, "Rollover.wav", 5000, 2u));
+
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim && !swat3_sim_init(sim, NULL) && !swat3_sim_load_mission(sim, "synthetic"));
+  CHECK(sim->nmissions >= 1u && sim->missions != NULL);
+  snprintf(sim->missions[0].map_name, sizeof sim->missions[0].map_name, "MissionA");
+  sim->loaded = 1;
+  sim->sa.cells[0].reverb = 0.f;
+
+  struct swat3_audio *a = swat3_audio_create(v);
+  CHECK(a);
+  swat3_audio_set_shell_swat4(a, 0);
+  int16_t lr[512], drain[2048];
+  swat3_audio_shell_music(a, "BriefingDay");
+  swat3_audio_mix(a, lr, 256);
+  CHECK(peak_abs(lr, 256, 0) > 100);
+  swat3_audio_shell_music(a, "none");
+  swat3_audio_menu(a, 1);
+  swat3_audio_mix(a, lr, 256);
+  CHECK(peak_abs(lr, 256, 0) > 100);
+  for (int d = 0; d < 4; d++)
+    swat3_audio_mix(a, drain, 1024);
+
+  swat3_audio_update(a, sim, 1, 0);
+
+  /* 1. SWAT3_SA_RADIO @SFX: event must actually play PCM instead of being skipped. */
+  sim->tick += 30;
+  swat3_audio_event(a, SWAT3_SA_RADIO, sim->player.pos, -1, "@SFX:cuff");
+  swat3_audio_update(a, sim, 1, 0);
+  swat3_audio_mix(a, lr, 128);
+  CHECK(peak_abs(lr, 128, 0) > 100);
+  for (int d = 0; d < 4; d++)
+    swat3_audio_mix(a, drain, 1024);
+
+  /* 2. Unknown rifle reload keys fall back cleanly to MagOut_M4 / MagIn_M4. */
+  sim->tick += 30;
+  swat3_audio_event(a, SWAT3_SA_FOOTSTEP_STEALTH, sim->player.pos, -1, "MagOut_CustomCarbine");
+  swat3_audio_update(a, sim, 1, 0);
+  swat3_audio_mix(a, lr, 128);
+  CHECK(peak_abs(lr, 128, 0) > 100);
+  for (int d = 0; d < 4; d++)
+    swat3_audio_mix(a, drain, 1024);
+
+  sim->tick += 30;
+  swat3_audio_event(a, SWAT3_SA_FOOTSTEP_STEALTH, sim->player.pos, -1, "MagIn_CustomCarbine");
+  swat3_audio_update(a, sim, 1, 0);
+  swat3_audio_mix(a, lr, 128);
+  CHECK(peak_abs(lr, 128, 0) > 100);
+  for (int d = 0; d < 4; d++)
+    swat3_audio_mix(a, drain, 1024);
+
+  /* 3. @DOOR:close without door SoundType falls back to Structural_FrontDoorClose_1. */
+  sim->tick += 30;
+  swat3_audio_event(a, SWAT3_SA_DOOR, sim->player.pos, -1, "@DOOR:close");
+  swat3_audio_update(a, sim, 1, 0);
+  swat3_audio_mix(a, lr, 128);
+  CHECK(peak_abs(lr, 128, 0) > 100);
+  for (int d = 0; d < 4; d++)
+    swat3_audio_mix(a, drain, 1024);
+
+  /* 4. Unsuppressed shot schedules delayed shell_bounce* without mutating sim. */
+  sim->tick += 30;
+  swat3_audio_event(a, SWAT3_SA_GUNSHOT_UNSUPPRESSED, sim->player.pos, -1, "NoSuchGun");
+  swat3_audio_update(a, sim, 1, 0);
+  for (int d = 0; d < 8; d++)
+    swat3_audio_mix(a, drain, 1024); /* Drain shot decay cleanly. */
+  sim->tick += 20; /* Trigger delayed shell bounce (10..14 ticks after shot). */
+  uint64_t h0 = sim_digest(sim);
+  swat3_audio_update(a, sim, 1, 0);
+  swat3_audio_mix(a, lr, 128);
+  CHECK(peak_abs(lr, 128, 0) > 100);
+  CHECK(sim_digest(sim) == h0);
+
+  swat3_audio_destroy(a);
+  swat3_sim_shutdown(sim);
+  free(sim);
+  swat3_vfs_destroy(v);
+  return 0;
+}
+
 static int test_owner_retail_audio_parity(const char *root)
 {
   struct swat3_vfs *v = swat3_vfs_create();
@@ -648,6 +746,7 @@ int main(int argc, char **argv)
     CHECK(!test_materials_doors_and_sfx());
     CHECK(!test_music_escalation_and_shell());
     CHECK(!test_dialog_arbitration_and_spatial());
+    CHECK(!test_swat3_audio_parity_regressions());
     puts("test_audio_parity OK");
     return 0;
   }

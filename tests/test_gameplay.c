@@ -2118,6 +2118,59 @@ static int test_keyboard_capture(void)
   return 0;
 }
 
+static int test_subtick_render_interpolation(void)
+{
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  struct swat3_ui *ui = calloc(1, sizeof *ui);
+  CHECK(sim && ui);
+  CHECK(!swat3_sim_init(sim, NULL) && !swat3_sim_load_mission(sim, "synthetic"));
+  struct swat3_settings st;
+  swat3_settings_defaults(&st);
+  swat3_ui_init(ui);
+  ui->screen = SWAT3_UI_IN_GAME;
+  sim->loaded = 1;
+
+  struct swat3_tex_cache tc;
+  swat3_tex_cache_init(&tc, NULL);
+  struct swat3_canvas c0, c5, c1;
+  CHECK(!swat3_canvas_init(&c0, 160, 120));
+  CHECK(!swat3_canvas_init(&c5, 160, 120));
+  CHECK(!swat3_canvas_init(&c1, 160, 120));
+
+  struct swat3_input_state in = {0};
+  in.move_y = 1.0f;
+  in.look_dx = 16.0f;
+  swat3_ui_capture_interp_prev(ui, sim);
+  swat3_sim_step(sim, &in);
+
+  struct swat3_replay r0, r1;
+  swat3_replay_init(&r0);
+  swat3_sim_mix_replay(sim, &r0);
+  const uint64_t h0 = swat3_replay_digest(&r0);
+
+  swat3_ui_render_world_interp(ui, sim, &st, &c0, NULL, &tc, NULL, 0.0);
+  swat3_ui_render_world_interp(ui, sim, &st, &c5, NULL, &tc, NULL, 0.5);
+  swat3_ui_render_world_interp(ui, sim, &st, &c1, NULL, &tc, NULL, 1.0);
+
+  const size_t bytes = (size_t)c0.w * c0.h * sizeof *c0.fb;
+  CHECK(memcmp(c0.fb, c5.fb, bytes) != 0);
+  CHECK(memcmp(c5.fb, c1.fb, bytes) != 0);
+  CHECK(memcmp(c0.fb, c1.fb, bytes) != 0);
+
+  swat3_replay_init(&r1);
+  swat3_sim_mix_replay(sim, &r1);
+  CHECK(swat3_replay_digest(&r1) == h0);
+
+  swat3_canvas_free(&c0);
+  swat3_canvas_free(&c5);
+  swat3_canvas_free(&c1);
+  swat3_tex_cache_free(&tc);
+  swat3_sim_shutdown(sim);
+  free(ui);
+  free(sim);
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
   if (argc == 2 && !strcmp(argv[1], "--net")) return test_join_addresses() || test_lan_browser() || test_scene_checkpoint_net() || test_net_loopback() ||
@@ -2147,6 +2200,8 @@ int main(int argc, char **argv)
   if (test_pad_flow() != 0)
     return 1;
   if (test_real_mission_perf() != 0)
+    return 1;
+  if (test_subtick_render_interpolation() != 0)
     return 1;
   return 0;
 }

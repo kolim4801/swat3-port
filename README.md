@@ -17,13 +17,17 @@ minimum hardware target.
 > & 625-row contextual command menus, Education/`MissionW` training, Credits & Career Medals,
 > suspect/civilian compliance & RoE scoring, Shell/HUD with menus-only touch and mapping-layer
 > controller Aim Assist, and self-hosted 5/10-player Co-op, Team Co-op, Deathmatch, Team DM &
-> LMS with dual-team Observer PiP). **74/74** tests pass in Release & ASan+UBSan+LSan, MSI Claw
-> `[hw]` live `claw-swat3` Wayland/`gamescope`/ES3/PipeWire/controller playtest (`30.09 fps`,
-> `0` dropped frames, `0` late/over-budget audio callbacks, `0.302 ms/tick` 28-map SA, `PAR-V2`
-> closed) and ARM64 `[box]`/`[proxy]` benchmarks pass; only Wave 12 physical Khadas VIM1S
-> re-confirmation under `vim1s_dev` (`PAR-V1`), original `swat.exe` SA envelope measurements
-> (`PAR-R2`), and owner `D-006` tool scope (`PAR-OWN`) remain external (see
-> [`ROADMAP.md`](ROADMAP.md) & [`docs/HANDOVER.md`](docs/HANDOVER.md)).
+> LMS with dual-team Observer PiP, unlocked 60–120+ FPS sub-tick render interpolation & VRR
+> `--vsync`/`--no-vsync` keeping the deterministic 30 Hz `D-009` simulation tick intact, and full
+> original SWAT 3 audio parity). **74/74** tests pass in Release & ASan+UBSan+LSan, **MSI Claw
+> `[hw]`** (`gamescope -r 120 --adaptive-sync`, `--gpu-world --world-percent 70`) hits
+> **117.15–119.46 FPS** in live Xbox360 pad + PipeWire playtests (`0` dropped frames, `0`
+> late/over-budget audio callbacks, `PAR-V2` closed), and **physical Khadas VIM1S `[hw]`** passes
+> native `--replay 300`, `28`-map/`53`-entry `sa_bench` (`1.225 ms/tick` slowest SA PASS), and
+> live Wayland + Mali-G31 Panfrost ES3 + ALSA playback at **37.33–48.57 FPS** unlocked (`0` ALSA
+> glitches, `PAR-V1` closed). Only original `swat.exe` SA envelope measurements (`PAR-R2`) and
+> owner `D-006` tool scope (`PAR-OWN`) remain external (see [`ROADMAP.md`](ROADMAP.md) &
+> [`docs/HANDOVER.md`](docs/HANDOVER.md)).
 
 ## Binding requirements (owner, 2026-11-17)
 

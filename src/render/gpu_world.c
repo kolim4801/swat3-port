@@ -861,7 +861,7 @@ static int render_world(struct swat3_gpu_world *g, uint64_t revision,
   if (g->nindices) {
     struct gpu_gl *gl = &g->gl;
     swat3_lsan_external_begin();
-    if (cpu_pass && !g->pack_checked)
+    if (!g->pack_checked)
       prepare_packed_readback(g);
     gl->UseProgram(g->shader);
     gl->Uniform3f(g->eye, camera->pos.x, camera->pos.y, camera->pos.z);
@@ -898,7 +898,7 @@ static int render_world(struct swat3_gpu_world *g, uint64_t revision,
     gl->Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     if (profiling) submit = SDL_GetPerformanceCounter();
     gl->DrawElements(GL_TRIANGLES, g->nindices, GL_UNSIGNED_INT, NULL);
-    const int use_pack = cpu_pass && g->pack_shader;
+    const int use_pack = g->pack_shader != 0;
     const int draw_ok = !use_pack || gl->GetError() == GL_NO_ERROR;
     if (use_pack && draw_ok)
       submit_packed_readback(g);
@@ -990,7 +990,7 @@ int swat3_gpu_world_draw_interleaved(struct swat3_gpu_world *g, uint64_t revisio
     return -1;
   const int same_view = same_scene && g->view_valid && same_camera(&g->last_view, camera);
   const float flow_phase = same_scene && !g->has_flowing
-                           ? 0.f : swat3_world_flow_phase(scene, canvas->scene_tick);
+                           ? 0.f : swat3_world_flow_phase_f(scene, canvas->scene_tick, canvas->scene_flow_frac);
   int compare_depth = 0;
   if (!same_view || (g->view_has_flowing && g->last_flow_phase != flow_phase)) {
     if (render_world(g, revision, camera, scene, textures, flow_phase, cpu_pass, cpu_data) != 0)
@@ -1022,6 +1022,18 @@ int swat3_gpu_world_draw_interleaved(struct swat3_gpu_world *g, uint64_t revisio
     }
 #endif
     for (; x < g->width; x++, dst++, src += 4) {
+#if SDL_BYTEORDER == SDL_LIL_ENDIAN
+      uint32_t rgba_le;
+      memcpy(&rgba_le, &g->rgba[src], sizeof rgba_le);
+      if ((rgba_le & 0xff000000u) == 0u)
+        continue;
+      float inverse_depth;
+      memcpy(&inverse_depth, &g->inverse_depth[src], sizeof inverse_depth);
+      if (compare_depth && inverse_depth < canvas->zb[dst])
+        continue;
+      canvas->zb[dst] = inverse_depth;
+      canvas->fb[dst] = __builtin_bswap32(rgba_le) | 255u;
+#else
       const uint8_t *color = &g->rgba[src];
       if (!color[3])
         continue;
@@ -1035,6 +1047,7 @@ int swat3_gpu_world_draw_interleaved(struct swat3_gpu_world *g, uint64_t revisio
       canvas->zb[dst] = inverse_depth;
       canvas->fb[dst] = (uint32_t)color[0] << 24 | (uint32_t)color[1] << 16 |
                         (uint32_t)color[2] << 8 | 255u;
+#endif
     }
   }
   return 0;

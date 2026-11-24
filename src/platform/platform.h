@@ -34,10 +34,15 @@ void swat3_platform_set_event_sink(swat3_event_sink_fn fn, void *ctx);
  * non-fatal — dummy/KMSDRM edge cases). */
 int swat3_platform_set_relative_mouse(int on);
 
+/* Render callback return flags (bitmask). */
+#define SWAT3_RENDER_SCENE_READY 1 /* First frame of a new scene was presented. */
+#define SWAT3_RENDER_ACTIVE      2 /* Interactive gameplay active; present continuously. */
+
 /* Per-tick / per-frame callbacks of the fixed-tick loop. tickno starts at 1.
- * render() receives the interpolation alpha in [0,1]. Return nonzero
- * after presenting the first frame of a new scene to start timing at that
- * presentation. */
+ * render() receives the interpolation alpha in [0,1]. Return a bitmask of
+ * SWAT3_RENDER_* flags: set SWAT3_RENDER_SCENE_READY after presenting the
+ * first frame of a new scene, and SWAT3_RENDER_ACTIVE while live rendering
+ * should run at full display/VRR rate rather than idle menu pacing. */
 struct swat3_loop_callbacks {
   void *ctx;
   void (*tick)(void *ctx, uint64_t tickno);

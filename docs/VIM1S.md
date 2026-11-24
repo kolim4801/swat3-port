@@ -774,3 +774,42 @@ LOS, thrown-item bounce/floor probes, and interact raycasts.
   Wayland/KMSDRM + Mali-G31 Panfrost GLES2/ES3 timing on physical silicon with
   the Wave 12 build (`dist/swat3-port-0.1.0-arm64.tar.gz`) remains the open
   on-board hardware confirmation step (`PAR-V1`).
+
+### Physical Khadas VIM1S hardware verification & unlocked FPS results (2026-11-24, `PAR-V1` closed)
+
+Verified directly on the physical Khadas VIM1S (`Linux vim1s-console 7.0.0+ #3 SMP
+PREEMPT aarch64`, `Buildroot 2025.02.19`, `/run/wayland-0` under
+`vim1s-compositor`, Debian Mesa `Mali-G31 (Panfrost)` ES3, ALSA `plughw:0,0`
+`axg-sound-card`) with full `28`-mission SWAT 3 GOTY assets:
+
+* **On-board determinism (`--replay 300`, `swat3port-static`):**
+  `run1=8c35f757fdf08a60 run2=8c35f757fdf08a60 MATCH` (matches QEMU and `x86_64`).
+* **On-board Spatial Awareness (`sa_bench`, `28` retail maps, `53` entry points):**
+  slowest load **`513.4 ms`** (`missiont` entry 0), slowest steady-state
+  propagation **`1.225 ms/tick`** (`missiont` entry 2, `MissionY` `0.807 ms/tick`)
+  — **`SA budget PASS`**.
+* **Live Wayland + Mali-G31 Panfrost ES3 + ALSA `plughw:0,0` profiles (`240` ticks, `800×600` output unless noted):**
+
+| Mission & options | World size | Gameplay FPS | Draw avg (ms) | Present avg (ms) | Peak RSS (KiB) | ALSA late / over-budget |
+|---|---:|---:|---:|---:|---:|---|
+| `MissionA --gpu-world --world-percent 25 --no-vsync` | 200×150 | **48.57 FPS** | 20.346 | 0.510 | — | `0 / 0` (`365` cb) |
+| `MissionA --gpu-world --world-percent 30 --no-vsync` | 240×180 | **42.55 FPS** | 23.315 | 0.498 | — | `0 / 0` (`366` cb) |
+| `MissionA --gpu-world --world-percent 35 --no-vsync` | 280×210 | **37.33 FPS** | 26.669 | 0.489 | — | `0 / 0` (`366` cb) |
+| `MissionA --gpu-world --world-percent 35 --no-vsync --script interior` (moving, `148` ES3 renders) | 280×210 | **20.74 FPS** | 44.865 | 0.487 | — | `0 / 0` (`366` cb) |
+| `MissionA --gpu-world --world-percent 40 --no-vsync` | 320×240 | **34.17 FPS** | 29.200 | 0.496 | 117,984 | `0 / 0` (`367` cb) |
+| `MissionA --gpu-world --world-percent 40` (VSync 60 Hz) | 320×240 | 29.61 FPS | 29.951 | 4.651 | 120,200 | `0 / 0` (`371` cb) |
+| `MissionA --gpu-world --world-percent 50` (VSync) | 400×300 | 26.08 FPS | 38.367 | 0.586 | 119,064 | `0 / 0` (`367` cb) |
+| `MissionA --gpu-world --world-full` (VSync) | 800×600 | 9.84 FPS | 104.703 | 0.502 | 128,008 | `0 / 0` (`378` cb) |
+| `MissionA --cpu-world --world-percent 40` | 320×240 | 9.59 FPS | 104.478 | 0.517 | 113,884 | `0 / 0` (`368` cb) |
+| `MissionY --gpu-world --world-percent 40` | 320×240 | 19.78 FPS | 52.679 | 0.582 | 133,804 | `0 / 0` (`389` cb) |
+| `AbandonedGOTY --gpu-world --world-percent 35 --no-vsync` | 280×210 | **47.87 FPS** | 20.991 | 0.494 | — | `0 / 0` (`380` cb) |
+| `AbandonedGOTY --gpu-world --world-percent 40` (VSync) | 320×240 | 29.75 FPS | 23.055 | 11.932 | 127,660 | `0 / 0` (`384` cb) |
+| `MissionA --gpu-world --world-percent 40 --no-vsync` (`640×480` out) | 256×192 | **43.88 FPS** | 22.635 | 0.479 | — | `0 / 0` (`366` cb) |
+
+* **Persistent console deployment updated (`/mnt/games/games/SWAT3/`):** opened
+  atomically via `/usr/sbin/storage-mount saves_open_rw`, updated stripped
+  `bin/swat3port` (`1.3M`), `bin/swat3port-static` (`3.5M`), complete `32.3M`
+  `28`-mission `Scenes.res`, and `launch.sh` (`--render gles2 --gpu-world --world-percent 35 --no-vsync`, backup at `launch.sh.bak-20261117`),
+  then re-locked read-only via `saves_close_rw` (`/dev/mmcblk1p1 ext4 ro,noatime`).
+  Screenshots verified cleanly on HDMI/Wayland (`vim1s_missiona.png`,
+  `vim1s_missiona_wp35.png`, `vim1s_missiony.png`, `vim1s_abandoned.png`).

@@ -381,8 +381,12 @@ static void on_sdl_event(void *ctx, const void *sdl_ev)
   apply_pending_mods(a);
   if (swat3_ui_in_mission_menu(&a->ui) && !app_network_active(a))
     swat3_audio_set_paused(a->audio, 1);
-  if (shell && (activate || before != a->ui.screen || selected != a->ui.selected_idx))
+  if (shell && (activate || before != a->ui.screen || selected != a->ui.selected_idx)) {
+    const int use_s4_menu = a->sim.swat4_cat != NULL && a->tc.swat4_root[0] != '\0' &&
+        (a->ui.screen != SWAT3_UI_DEBRIEF || (a->sim.swat4.flags & SWAT4_SIM_ACTIVE) != 0u);
+    swat3_audio_set_shell_swat4(a->audio, use_s4_menu);
     swat3_audio_menu(a->audio, activate || before != a->ui.screen);
+  }
   if (shell != swat3_ui_in_shell(&a->ui)) {
     swat3_input_clear();
     a->pending_key_actions = a->pending_pad_actions = 0;
@@ -776,6 +780,8 @@ static void on_tick(void *ctx, uint64_t tickno)
               coop_slots[s].look_dx = nf.slots[s].look_dx;
               coop_slots[s].look_dy = nf.slots[s].look_dy;
             }
+            if (!a->replay && a->sim.loaded == 1)
+              swat3_ui_capture_interp_prev(&a->ui, &a->sim);
             swat3_sim_step_coop(&a->sim, nf.active_mask, coop_slots,
                                 SWAT3_NET_MAX_PLAYERS);
           }
@@ -790,10 +796,14 @@ static void on_tick(void *ctx, uint64_t tickno)
           swat3_input_clear();
           a->dirty = 1;
         } else {
+          if (!a->replay && a->sim.loaded == 1)
+            swat3_ui_capture_interp_prev(&a->ui, &a->sim);
           swat3_sim_step(&a->sim, &in);
         }
       } else {
         (void)swat3_ui_consume_menu_cmd(&a->ui, &a->sim);
+        if (!a->replay && a->sim.loaded == 1)
+          swat3_ui_capture_interp_prev(&a->ui, &a->sim);
         swat3_sim_step(&a->sim, &in);
       }
       if (start_cpu) {
@@ -841,6 +851,9 @@ static void on_tick(void *ctx, uint64_t tickno)
       const char *shell_cue = "BriefingDay";
       if (a->ui.screen == SWAT3_UI_DEBRIEF)
         shell_cue = a->sim.score.mission_complete ? "MedalMusic" : "BriefingNight";
+      const int use_s4_shell = a->sim.swat4_cat != NULL && a->tc.swat4_root[0] != '\0' &&
+          (a->ui.screen != SWAT3_UI_DEBRIEF || (a->sim.swat4.flags & SWAT4_SIM_ACTIVE) != 0u);
+      swat3_audio_set_shell_swat4(a->audio, use_s4_shell);
       swat3_audio_shell_music(a->audio, shell_cue);
     }
   }
@@ -882,7 +895,6 @@ static void profile_game_present(struct app *a, uint64_t when)
 
 static int on_render(void *ctx, double alpha)
 {
-  (void)alpha;
   struct app *a = ctx;
   if (a->has_game && a->ui.screen == SWAT3_UI_MOVIE_PLAYING &&
       (a->ui.movie_pending_open || a->ui.movie_skip_requested))
@@ -893,16 +905,18 @@ static int on_render(void *ctx, double alpha)
       (a->drawn_screen != SWAT3_UI_IN_GAME || a->drawn_scene != a->sim.scene_generation ||
        a->sim.tick < a->drawn_tick);
   const int live_menu = a->ui.screen == SWAT3_UI_MISSION_MENU && app_network_active(a);
+  const int live_game = a->has_game && !a->replay && a->ui.screen == SWAT3_UI_IN_GAME;
   const int static_menu = swat3_ui_in_shell(&a->ui) && !live_menu;
-  if (a->has_game && !a->dirty && !new_scene && a->drawn_screen == a->ui.screen &&
+  if (a->has_game && !a->dirty && !new_scene && !live_game && a->drawn_screen == a->ui.screen &&
       (static_menu || a->drawn_tick == a->sim.tick))
     return 0;
   struct app_profile *profile = &a->profile;
   const uint64_t start = profile->frequency ? SDL_GetPerformanceCounter() : 0;
   if (a->has_game) {
-    swat3_ui_render_world(&a->ui, &a->sim, &a->st, &a->canvas,
-                          a->world_canvas.fb ? &a->world_canvas : NULL, &a->tc,
-                          swat3_audio_sprite_state(a->audio, &a->sim));
+    swat3_ui_render_world_interp(&a->ui, &a->sim, &a->st, &a->canvas,
+                                 a->world_canvas.fb ? &a->world_canvas : NULL, &a->tc,
+                                 swat3_audio_sprite_state(a->audio, &a->sim),
+                                 live_game ? alpha : 1.0);
     a->scene.fb = a->canvas.fb;
   }
   const int drew = swat3_renderer_draw(a->ren, &a->scene) == 0;
@@ -956,7 +970,8 @@ static int on_render(void *ctx, double alpha)
     a->drawn_tick = a->sim.tick;
     a->drawn_scene = a->sim.scene_generation;
   }
-  return presented && new_scene;
+  return (presented && new_scene ? SWAT3_RENDER_SCENE_READY : 0) |
+         (live_game ? SWAT3_RENDER_ACTIVE : 0);
 }
 
 static void report_profile(struct app *a)
@@ -1167,6 +1182,10 @@ int main(int argc, char **argv)
       }
     } else if (!strcmp(argv[i], "--profile")) {
       profile = 1;
+    } else if (!strcmp(argv[i], "--no-vsync")) {
+      SDL_SetHint(SDL_HINT_RENDER_VSYNC, "0");
+    } else if (!strcmp(argv[i], "--vsync")) {
+      SDL_SetHint(SDL_HINT_RENDER_VSYNC, "1");
     } else if (!strcmp(argv[i], "--gpu-world")) {
       gpu_world = 1;
     } else if (!strcmp(argv[i], "--cpu-world")) {

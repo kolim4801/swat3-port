@@ -186,5 +186,29 @@ PipeWire `sof-hda-dsp Speaker [vol: 0.55]`, `Micro Star International Xbox360 Co
   (`A` to breach porch door, `B` to close picker), dual-stick movement/run (`LS`) +
   smooth look (`aim_assist=auto`), `LB`/`RB` lean, `LT`+`RT` aim/fire, `X` reload
   (`30/120` → `30/117`), `B` compliance shout, `Y` weapon swap, and `Start` → End
-  Mission → Debrief → Headquarters → Exit, then relaunched cleanly at the Main Menu
+  * `Start` → End Mission → Debrief → Headquarters → Exit, then relaunched cleanly at the Main Menu
   shell (`claw-updated-shell.png`).
+
+## Unlocked 60–120 Hz VRR, Sub-Tick Interpolation & SWAT 3 Audio Parity (2026-11-24, `[hw]`)
+
+Following the unlocked FPS, sub-tick interpolation (`D-009` 30 Hz `sim` preserved),
+renderer optimizations (`gpu_world` little-endian compositing + ES3.1 `packUnorm4x8`
+compute readback, compile-time floor-shadow LUT, viewmodel material cache), and
+original SWAT 3 audio parity updates:
+
+* **VRR & launcher (`eDP-1` `1920×1200 @ 120.002 Hz`, `Adaptive Sync: enabled`):**
+  `/home/michael/.local/bin/claw-swat3` (backup `claw-swat3.bak-20261124-pre-vrr`)
+  now launches `gamescope ... -r 120 --adaptive-sync` with
+  `--gpu-world --world-percent 70` on deployed `/home/michael/.local/bin/swat3port`
+  (`SHA-256: b95b80bcb43424b4bd15bc277c0d2571bdb0f07eb6ded213f154802416367207`).
+  Using `--world-percent 70` (`560×420` world = `235,200 px` ≥ the `640×360`
+  packed-compute threshold + native `800×600` HUD) enables GPU ES3.1
+  `packUnorm4x8` readback while keeping CPU compositing under `2.5 ms/frame`.
+* **Measured active-camera & live Xbox360 controller `--profile` telemetry (`[hw]`):**
+  * `SP-FoodWall.s4m` (`--world-full` `800×600`, `--script interior`): **`102.26 FPS`** (`807` packed ES3 renders, `draw_avg=9.281 ms`, `dropped=0`, `late_starts=0`).
+  * `SP-FoodWall.s4m` (`--world-percent 70` `560×420`, `--script interior`): **`114.63 FPS`** (`909` packed ES3 renders, `draw_avg=7.992 ms`, `dropped=0`, `late_starts=0`).
+  * `MissionA` (`--world-percent 70` `560×420`, `--script interior`): **`107.54 FPS`** (`774` packed ES3 renders, `draw_avg=8.678 ms`, `dropped=0`, `late_starts=0`, up from `36.20 FPS` at `--world-full`).
+  * **Live dual-stick Xbox360 pad playtest (`claw_pad_inject`, `360` ticks each with movement, continuous camera panning, firing, reloading, leaning, and weapon swap):**
+    * `SP-FoodWall.s4m`: **`117.15 FPS`** (`1,409` presented, `0` dropped, `1,278` packed ES3 renders, `532` PipeWire callbacks, `0` late/over-budget, `1920×1200` screenshot `claw_live_foodwall.png`).
+    * `MissionA`: **`119.46 FPS`** (`1,436` presented, `0` dropped, `1,133` packed ES3 renders, `522` PipeWire callbacks, `0` late/over-budget, `1920×1200` screenshot `claw_live_missiona.png`).
+* Relaunched cleanly and verified idle at the Main Menu shell (`claw_final_shell.png`).

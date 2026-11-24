@@ -184,9 +184,12 @@ static void *stream_create(void *sdl_window, unsigned w, unsigned h, const char 
     return NULL;
   }
   SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
+  const char *vsync_hint = SDL_GetHint(SDL_HINT_RENDER_VSYNC);
+  const Uint32 ren_flags = (vsync_hint && !strcmp(vsync_hint, "0"))
+                         ? 0u : SDL_RENDERER_PRESENTVSYNC;
   swat3_lsan_external_begin();
-  SDL_Renderer *ren = SDL_CreateRenderer((SDL_Window *)sdl_window, idx, SDL_RENDERER_PRESENTVSYNC);
-  if (!ren) /* Headless/older drivers may not expose swap interval support. */
+  SDL_Renderer *ren = SDL_CreateRenderer((SDL_Window *)sdl_window, idx, ren_flags);
+  if (!ren && ren_flags) /* Headless/older drivers may not expose swap interval support. */
     ren = SDL_CreateRenderer((SDL_Window *)sdl_window, idx, 0);
   swat3_lsan_external_end();
   if (!ren) {

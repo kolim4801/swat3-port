@@ -111,7 +111,6 @@ int swat3_platform_run_loop(const struct swat3_loop_callbacks *cb,
   int hz = 60;
   if (display >= 0 && SDL_GetCurrentDisplayMode(display, &mode) == 0 && mode.refresh_rate > 0)
     hz = mode.refresh_rate;
-  if (hz > 60) hz = 60;
   if (hz < 30) hz = 30;
   int running = 1;
 
@@ -138,7 +137,8 @@ int swat3_platform_run_loop(const struct swat3_loop_callbacks *cb,
       n = (unsigned)(max_ticks - first);
     for (unsigned i = 0; i < n; i++)
       cb->tick(cb->ctx, first + 1u + i);
-    if (cb->render(cb->ctx, swat3_tick_alpha(&clk))) {
+    const int rflags = cb->render(cb->ctx, swat3_tick_alpha(&clk));
+    if (rflags & SWAT3_RENDER_SCENE_READY) {
       /* Mission preparation ends once its first frame is presented. */
       last = SDL_GetPerformanceCounter();
       clk.acc = 0.0;
@@ -148,13 +148,15 @@ int swat3_platform_run_loop(const struct swat3_loop_callbacks *cb,
     if (max_ticks && clk.tick >= max_ticks)
       running = 0;
 
-    /* Present may already have waited for vsync. Charge both render and
-     * present time to this frame, then sleep the balance; never busy-wait.
-     * This clock affects presentation only; the 30 Hz accumulator is unchanged. */
-    double elapsed = (double)(SDL_GetPerformanceCounter() - now) / freq;
-    double remain_ms = (1.0 / (double)hz - elapsed) * 1000.0;
-    if (running && remain_ms > 0.0)
-      SDL_Delay((Uint32)remain_ms + 1u);
+    /* During live gameplay, let VSync / VRR swap intervals pace frames
+     * without an artificial 60 Hz delay ceiling. In idle/shell screens,
+     * sleep the remaining slice so the desktop stays cool. */
+    if (running && !(rflags & SWAT3_RENDER_ACTIVE)) {
+      double elapsed = (double)(SDL_GetPerformanceCounter() - now) / freq;
+      double remain_ms = (1.0 / (double)hz - elapsed) * 1000.0;
+      if (remain_ms > 0.0)
+        SDL_Delay((Uint32)remain_ms + 1u);
+    }
   }
   return 0;
 }

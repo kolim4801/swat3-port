@@ -2078,13 +2078,21 @@ static int brush_behind_world(const struct swat3_canvas *canvas,
   return behind_depth_tiles(canvas, tiles, bounds, 2);
 }
 
-float swat3_world_flow_phase(const struct swat3_scn *scene, uint64_t tick)
+float swat3_world_flow_phase_f(const struct swat3_scn *scene, uint64_t tick, float frac)
 {
-  if (!scene || !tick || !scene->texture_flow_rate || !isfinite(scene->texture_flow_rate))
+  if (!scene || !scene->texture_flow_rate || !isfinite(scene->texture_flow_rate))
+    return 0.f;
+  const double cont = (double)tick + (isfinite(frac) ? (double)frac : 0.0);
+  if (cont <= 0.0)
     return 0.f;
   const double per_tick = fmod(scene->texture_flow_rate / SWAT3_TICK_RATE_HZ, 1.0);
-  const double phase = fmod(per_tick * (double)tick, 1.0);
+  const double phase = fmod(per_tick * cont, 1.0);
   return (float)(phase < 0.0 ? phase + 1.0 : phase);
+}
+
+float swat3_world_flow_phase(const struct swat3_scn *scene, uint64_t tick)
+{
+  return swat3_world_flow_phase_f(scene, tick, 0.f);
 }
 
 struct opaque_brush_pass {
@@ -2200,7 +2208,7 @@ void swat3_canvas_draw_scn_opaque(struct swat3_canvas *c,
   struct swat3_camera_basis cb;
   swat3_camera_basis_init(c, cam, &cb);
 
-  const float flow_u = swat3_world_flow_phase(scn, c->scene_tick);
+  const float flow_u = swat3_world_flow_phase_f(scn, c->scene_tick, c->scene_flow_frac);
   struct opaque_brush_pass brushes = {
     .c = c, .camera = &cb, .scn = scn, .sub_xfms = sub_xfms,
     .nsub_xfms = nsub_xfms, .tc = tc, .flow_u = flow_u
@@ -2436,7 +2444,7 @@ static void draw_translucent_view(struct swat3_canvas *canvas, const struct swat
   const size_t count = (size_t)canvas->w * canvas->h;
   const size_t color_bytes = count * sizeof *canvas->fb, depth_bytes = count * sizeof *canvas->zb;
   const size_t transform_bytes = transform_count * sizeof *transforms;
-  const float phase = swat3_world_flow_phase(scene, canvas->scene_tick);
+  const float phase = swat3_world_flow_phase_f(scene, canvas->scene_tick, canvas->scene_flow_frac);
   const int stationary = same_translucent_view(view, canvas, camera);
   const int phase_changed = view->animated && view->phase != phase;
   if (stationary && view->valid && !phase_changed && view->transform_count == transform_count &&
@@ -3226,8 +3234,7 @@ void swat3_canvas_draw_gsm_viewmodel_lit(struct swat3_canvas *c,
     return;
   /* Clear depth buffer ONLY for viewmodel pass so weapon never clips walls */
   size_t np = (size_t)c->w * c->h;
-  for (size_t i = 0; i < np; i++)
-    c->zb[i] = 0.0f;
+  memset(c->zb, 0, np * sizeof *c->zb);
 
   struct swat3_camera vcam;
   memset(&vcam, 0, sizeof vcam);
@@ -3247,11 +3254,24 @@ void swat3_canvas_draw_gsm_viewmodel_lit(struct swat3_canvas *c,
     env_b = fminf(1.14f, 0.38f + 0.68f * rb + fl_bounce * 0.88f);
   }
 
+  enum { VM_MAT_CACHE = 64 };
+  const struct swat3_image *mat_tex[VM_MAT_CACHE] = {0};
+  uint8_t mat_ready[VM_MAT_CACHE] = {0};
+
   for (uint32_t t = 0; t < gsm->ntris; t++) {
     const struct swat3_gsm_tri *tri = &gsm->tris[t];
     const struct swat3_image *tex = NULL;
-    if (tc && tri->mat_id < gsm->ntex && gsm->tex_names[tri->mat_id][0])
-      tex = swat3_tex_cache_get(tc, gsm->tex_names[tri->mat_id], 0);
+    if (tc && tri->mat_id < gsm->ntex && gsm->tex_names[tri->mat_id][0]) {
+      if (tri->mat_id < VM_MAT_CACHE) {
+        if (!mat_ready[tri->mat_id]) {
+          mat_tex[tri->mat_id] = swat3_tex_cache_get(tc, gsm->tex_names[tri->mat_id], 0);
+          mat_ready[tri->mat_id] = 1u;
+        }
+        tex = mat_tex[tri->mat_id];
+      } else {
+        tex = swat3_tex_cache_get(tc, gsm->tex_names[tri->mat_id], 0);
+      }
+    }
 
     uint16_t cs[3] = { tri->c0, tri->c1, tri->c2 };
     if (cs[0] >= gsm->ncorners || cs[1] >= gsm->ncorners || cs[2] >= gsm->ncorners)

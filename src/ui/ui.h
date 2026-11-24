@@ -166,10 +166,27 @@ struct swat3_ui {
     char prev_clip_name[40];
     char upper_clip_name[40];
     uint8_t clip_loop, prev_clip_loop, comply_done, s4_move_dir;
-    float stride_dist;
+    float stride_dist, last_step_d;
     unsigned death_bones;
     struct swat3_bone_pose death_pose[SWAT3_MAX_BONES];
   } anim[SWAT3_MAX_NPCS];
+  /* Sub-tick render interpolation snapshot captured before each sim step. */
+  struct swat3_render_interp {
+    uint8_t valid;
+    size_t mission;
+    uint64_t scene_generation;
+    uint64_t capture_tick;
+    struct swat3_vec3 player_pos;
+    float player_yaw, player_pitch, player_lean, player_walk_phase, player_recoil;
+    uint8_t player_crouched;
+    struct {
+      uint8_t active, crouched;
+      struct swat3_vec3 pos;
+      float yaw_rad, pitch_rad, lean, recoil;
+    } npcs[SWAT3_MAX_NPCS];
+    uint32_t ndoors;
+    float door_open_deg[SWAT3_MAX_DOORS];
+  } interp;
 };
 
 void swat3_ui_init(struct swat3_ui *ui);
@@ -242,11 +259,19 @@ void swat3_ui_game_camera(const struct swat3_ui *ui, const struct swat3_sim *sim
                           struct swat3_camera *camera);
 
 struct swat3_scene_sprite_state;
+/* Capture render-only previous-tick pose/door snapshot immediately before sim step. */
+void swat3_ui_capture_interp_prev(struct swat3_ui *ui, const struct swat3_sim *sim);
 /* Optional native-resolution HUD over a lower-resolution 3D canvas. */
 void swat3_ui_render_world(struct swat3_ui *ui, const struct swat3_sim *sim,
                           const struct swat3_settings *settings,
                           struct swat3_canvas *output, struct swat3_canvas *world,
                           struct swat3_tex_cache *tc,
                           const struct swat3_scene_sprite_state *sprite_states);
+void swat3_ui_render_world_interp(struct swat3_ui *ui, const struct swat3_sim *sim,
+                                 const struct swat3_settings *settings,
+                                 struct swat3_canvas *output, struct swat3_canvas *world,
+                                 struct swat3_tex_cache *tc,
+                                 const struct swat3_scene_sprite_state *sprite_states,
+                                 double alpha);
 
 #endif
