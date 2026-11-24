@@ -347,6 +347,25 @@ static int test_lighting_dlights_brightness_and_gpu_parity(void)
   int l_hi = mean_luma(c.fb, c.w, c.h);
   CHECK(l_hi > l0 + 10);
 
+  /* 3. Verify 3D actor scene lightmap sampling responds to dark vs lit floors. */
+  struct swat3_vec3 fl_verts[] = {{-40,0,-40}, {-40,0,40}, {40,0,40}, {40,0,-40}};
+  struct swat3_plane fl_plane = {0.f, 1.f, 0.f, 0.f};
+  const uint8_t bright_lm[] = {235, 220, 195};
+  struct swat3_scn_poly fl_poly = {
+    .tex_name = "whitewall", .num_verts = 4, .alpha = 255, .plane_idx = 0,
+    .lightmap_rgb = dark_lm, .lmap_w = 1, .lmap_h = 1, .tex_w = 64, .tex_h = 64
+  };
+  struct swat3_scn fl_scn = {
+    .npolys = 1, .polys = &fl_poly, .nplanes = 1, .planes = &fl_plane,
+    .nverts = 4, .verts = fl_verts, .ncorners = 4, .indices = indices, .uvs = uvs
+  };
+  struct swat3_actor_light al_dark = {0}, al_bright = {0};
+  swat3_scn_sample_actor_light(&fl_scn, (struct swat3_vec3){0.f, 0.f, 0.f}, 0, &al_dark);
+  fl_poly.lightmap_rgb = bright_lm;
+  swat3_scn_sample_actor_light(&fl_scn, (struct swat3_vec3){0.f, 0.f, 0.f}, 0, &al_bright);
+  CHECK(al_dark.active && al_bright.active);
+  CHECK(al_bright.amb_r + al_bright.dir_r > al_dark.amb_r + al_dark.dir_r + 120.f);
+
   swat3_canvas_free(&c);
   swat3_tex_cache_free(tc);
   free(tc);

@@ -337,6 +337,171 @@ static void build_synth_s4m(struct mem_buf *b)
   mb_patch32(b, 28u, 8u);  mb_patch32(b, 32u, (uint32_t)ioff);
 }
 
+static void prop_f32(struct mem_buf *b, int32_t name_idx, float v)
+{
+  mb_ci(b, name_idx);
+  mb_u8(b, 0x24u); /* size_code=2 (4B), type=4 (Float) */
+  mb_f32(b, v);
+}
+static void prop_u8_val(struct mem_buf *b, int32_t name_idx, uint8_t v)
+{
+  mb_ci(b, name_idx);
+  mb_u8(b, 0x01u); /* size_code=0 (1B), type=1 (Byte) */
+  mb_u8(b, v);
+}
+
+static void build_synth_lit_s4m(struct mem_buf *b)
+{
+  enum {
+    NL_NONE, NL_ENGINE, NL_MODELCLS, NL_PSCLS, NL_LIGHTCLS, NL_ZONECLS,
+    NL_SMACLS, NL_SMICLS, NL_SMCLS, NL_TESTSM, NL_PROPBOX,
+    NL_VEC, NL_ROT, NL_LOC, NL_ROTP, NL_SMPROP, NL_SMIPROP,
+    NL_LBRIGHT, NL_LRAD, NL_AMBBRIGHT,
+    NL_M1, NL_PS0, NL_L0, NL_Z0, NL_SMA0, NL_SMI0
+  };
+  const char *names[] = {
+    "None", "Engine", "Model", "SwatPlayerStart", "Light", "ZoneInfo",
+    "StaticMeshActor", "StaticMeshInstance", "StaticMesh", "Test_sm", "PropBox",
+    "Vector", "Rotator", "Location", "Rotation", "StaticMesh", "StaticMeshInstance",
+    "LightBrightness", "LightRadius", "AmbientBrightness",
+    "Model1", "PS0", "Light0", "Zone0", "SMA0", "SMI0"
+  };
+  for (int i = 0; i < 64; i++) mb_u8(b, 0u);
+  size_t noff = b->len;
+  for (int i = 0; i < 26; i++) {
+    int32_t sl = (int32_t)(strlen(names[i]) + 1u);
+    mb_ci(b, sl); mb_push(b, names[i], (size_t)sl); mb_u32(b, 0u);
+  }
+  size_t ioff = b->len;
+  const int32_t cls_names[6] = {
+    NL_MODELCLS, NL_PSCLS, NL_LIGHTCLS, NL_ZONECLS, NL_SMACLS, NL_SMICLS
+  };
+  for (int i = 0; i < 6; i++) {
+    mb_ci(b, NL_ENGINE); mb_ci(b, NL_NONE); mb_u32(b, 0u); mb_ci(b, cls_names[i]);
+  }
+  mb_ci(b, NL_ENGINE); mb_ci(b, NL_NONE); mb_u32(b, 0u); mb_ci(b, NL_TESTSM); /* -7 */
+  mb_ci(b, NL_ENGINE); mb_ci(b, NL_SMCLS); mb_u32(b, -7); mb_ci(b, NL_PROPBOX); /* -8 */
+
+  struct mem_buf ed = {0};
+  uint32_t e_off[6] = {0}, e_sz[6] = {0};
+
+  /* Exp 0: Model1 — lit floor (x=-200..0), solid opaque wall at x=0 (z=0..180),
+   * and occluded floor behind the wall (x=0..200). */
+  e_off[0] = (uint32_t)(b->len + ed.len);
+  mb_vprefix(&ed, 3u, 0u, 1u);
+  mb_ci(&ed, NL_NONE);
+  for (int i = 0; i < 41; i++) mb_u8(&ed, 0u);
+  mb_vprefix(&ed, 3u, 0u, 5u);
+  mb_ci(&ed, 2);
+  mb_f32(&ed, 1.f); mb_f32(&ed, 0.f); mb_f32(&ed, 0.f);
+  mb_f32(&ed, 0.f); mb_f32(&ed, 1.f); mb_f32(&ed, 0.f);
+  mb_ci(&ed, 8);
+  const float pts[8][3] = {
+    { -200.f, -200.f, 0.f }, { 0.f, -200.f, 0.f }, { 0.f, 200.f, 0.f }, { -200.f, 200.f, 0.f },
+    { 200.f, -200.f, 0.f }, { 200.f, 200.f, 0.f },
+    { 0.f, -200.f, 180.f }, { 0.f, 200.f, 180.f }
+  };
+  for (int i = 0; i < 8; i++) for (int k = 0; k < 3; k++) mb_f32(&ed, pts[i][k]);
+  mb_ci(&ed, 3); /* 3 solid nodes: floor_lit, floor_shadow, solid_wall */
+  for (int n = 0; n < 3; n++) {
+    mb_vprefix(&ed, 3u, 2u, 2u);
+    mb_f32(&ed, n == 2 ? -1.f : 0.f); mb_f32(&ed, 0.f); mb_f32(&ed, n == 2 ? 0.f : 1.f); mb_f32(&ed, 0.f);
+    for (int k = 0; k < 9; k++) mb_u8(&ed, 0u);
+    mb_ci(&ed, n * 4); mb_ci(&ed, n);
+    for (int k = 0; k < 5; k++) mb_ci(&ed, -1);
+    for (int k = 0; k < 32; k++) mb_u8(&ed, 0u);
+    mb_u8(&ed, 0u); mb_u8(&ed, 0u); mb_u8(&ed, 4u);
+    for (int k = 35; k < 56; k++) mb_u8(&ed, 0u);
+  }
+  mb_ci(&ed, 3);
+  for (int s = 0; s < 3; s++) {
+    mb_vprefix(&ed, 3u, 1u, 1u);
+    mb_ci(&ed, 0); mb_u32(&ed, 0u);
+    mb_ci(&ed, 0); mb_ci(&ed, 1); mb_ci(&ed, 0); mb_ci(&ed, 1); mb_ci(&ed, -1); mb_ci(&ed, -1);
+    for (int k = 0; k < 20; k++) mb_u8(&ed, 0u);
+  }
+  mb_ci(&ed, 12);
+  /* Winding in UE2->S3: (0,1,2,3) and (1,4,5,2) give +Y floor normal! */
+  const uint16_t vidx[12] = { 0,1,2,3, 1,4,5,2, 1,2,7,6 };
+  for (int v = 0; v < 12; v++) { mb_ci(&ed, vidx[v]); mb_ci(&ed, -1); }
+  e_sz[0] = (uint32_t)(b->len + ed.len) - e_off[0];
+
+  /* Exp 1: SwatPlayerStart (-100, 0, 64) */
+  e_off[1] = (uint32_t)(b->len + ed.len);
+  mb_stack_prefix(&ed);
+  prop_vec3(&ed, NL_LOC, NL_VEC, -100.f, 0.f, 64.f);
+  mb_ci(&ed, NL_NONE);
+  e_sz[1] = (uint32_t)(b->len + ed.len) - e_off[1];
+
+  /* Exp 2: Bright Light at (-80, 0, 90) — blocked from x > 0 floor by solid wall at x=0! */
+  e_off[2] = (uint32_t)(b->len + ed.len);
+  mb_stack_prefix(&ed);
+  prop_vec3(&ed, NL_LOC, NL_VEC, -80.f, 0.f, 90.f);
+  prop_f32(&ed, NL_LBRIGHT, 160.f);
+  prop_f32(&ed, NL_LRAD, 32.f);
+  mb_ci(&ed, NL_NONE);
+  e_sz[2] = (uint32_t)(b->len + ed.len) - e_off[2];
+
+  /* Exp 3: Dark ZoneInfo (AmbientBrightness = 8) */
+  e_off[3] = (uint32_t)(b->len + ed.len);
+  mb_stack_prefix(&ed);
+  prop_u8_val(&ed, NL_AMBBRIGHT, 8u);
+  mb_ci(&ed, NL_NONE);
+  e_sz[3] = (uint32_t)(b->len + ed.len) - e_off[3];
+
+  /* Exp 4: StaticMeshActor referencing SMI0 (exp 6 -> ref +6) */
+  e_off[4] = (uint32_t)(b->len + ed.len);
+  mb_stack_prefix(&ed);
+  prop_obj_name(&ed, NL_SMPROP, SWAT4_PROP_OBJECT, -8);
+  prop_obj_name(&ed, NL_SMIPROP, SWAT4_PROP_OBJECT, 6);
+  prop_vec3(&ed, NL_LOC, NL_VEC, 120.f, 0.f, 0.f);
+  mb_ci(&ed, NL_NONE);
+  e_sz[4] = (uint32_t)(b->len + ed.len) - e_off[4];
+
+  /* Exp 5 (1-based ref 6): StaticMeshInstance with 4 baked FColor vertices */
+  e_off[5] = (uint32_t)(b->len + ed.len);
+  mb_vprefix(&ed, 3u, 0u, 1u);
+  mb_ci(&ed, NL_NONE);
+  mb_vprefix(&ed, 3u, 2u, 5u);
+  mb_ci(&ed, 4); /* 4 vertices matching PropBox */
+  /* B, G, R, A: bright warm (R=112, G=90, B=40) */
+  for (int k = 0; k < 4; k++) {
+    mb_u8(&ed, 40u); mb_u8(&ed, 90u); mb_u8(&ed, 112u); mb_u8(&ed, 255u);
+  }
+  mb_u32(&ed, 2u);
+  e_sz[5] = (uint32_t)(b->len + ed.len) - e_off[5];
+
+  mb_push(b, ed.d, ed.len);
+  free(ed.d);
+
+  size_t exp_off = b->len;
+  const int32_t cls_refs[6] = { -1, -2, -3, -4, -5, -6 };
+  const int32_t nrefs[6] = { NL_M1, NL_PS0, NL_L0, NL_Z0, NL_SMA0, NL_SMI0 };
+  const uint32_t flags[6] = {
+    0x00070001u, 0x02070001u, 0x02070001u, 0x02070001u, 0x02070001u, 0x00070001u
+  };
+  for (int i = 0; i < 6; i++) {
+    mb_ci(b, cls_refs[i]); mb_ci(b, 0); mb_u32(b, 0u); mb_ci(b, nrefs[i]);
+    mb_u32(b, flags[i]); mb_ci(b, (int32_t)e_sz[i]); mb_ci(b, (int32_t)e_off[i]);
+  }
+  mb_patch32(b, 0u, SWAT4_UE2_MAGIC);
+  mb_patch32(b, 4u, 129u | (27u << 16));
+  mb_patch32(b, 12u, 26u); mb_patch32(b, 16u, (uint32_t)noff);
+  mb_patch32(b, 20u, 6u);  mb_patch32(b, 24u, (uint32_t)exp_off);
+  mb_patch32(b, 28u, 8u);  mb_patch32(b, 32u, (uint32_t)ioff);
+}
+
+static int poly_mean_lmap(const struct swat3_scn_poly *p)
+{
+  if (!p || !p->lightmap_rgb || !p->lmap_w || !p->lmap_h)
+    return -1;
+  size_t n = (size_t)p->lmap_w * p->lmap_h;
+  uint64_t s = 0;
+  for (size_t i = 0; i < n * 3u; i++)
+    s += p->lightmap_rgb[i];
+  return (int)(s / (n * 3u));
+}
+
 static int test_synthetic_s4m(void)
 {
   const char *tmp = getenv("TMPDIR");
@@ -417,6 +582,27 @@ static int test_synthetic_s4m(void)
   swat3_canvas_free(&canvas);
 
   swat4_s4m_free_mission(&m);
+
+  /* Verify 2D baked lightmap + shadow wall occlusion + StaticMeshInstance colors */
+  struct mem_buf lit_s4m = {0};
+  build_synth_lit_s4m(&lit_s4m);
+  snprintf(p, sizeof p, "%s/SP-Synth.s4m", cm);
+  CHECK(!write_file_bytes(p, lit_s4m.d, lit_s4m.len));
+  free(lit_s4m.d);
+
+  struct swat4_s4m_mission mlit = {0};
+  CHECK(swat4_s4m_load_mission(root, mi, 1, &mlit) == 0);
+  CHECK(mlit.scn.lightmap_data != NULL && mlit.scn.npolys == 5u);
+  int lit_floor_lum = poly_mean_lmap(&mlit.scn.polys[0]);
+  int occ_floor_lum = poly_mean_lmap(&mlit.scn.polys[1]);
+  CHECK(lit_floor_lum > 95 && occ_floor_lum >= 16 && occ_floor_lum < 48);
+  CHECK(lit_floor_lum > occ_floor_lum + 55);
+  /* StaticMeshInstance warm color (R > G > B) decoded onto PropBox tris */
+  uint32_t sm_c = mlit.scn.corner_rgba[mlit.scn.polys[3].first_corner];
+  unsigned sm_r = (sm_c >> 24) & 0xffu, sm_g = (sm_c >> 16) & 0xffu, sm_b = (sm_c >> 8) & 0xffu;
+  CHECK(sm_r > 180u && sm_r > sm_g && sm_g > sm_b + 30u);
+  swat4_s4m_free_mission(&mlit);
+
   swat4_catalog_free(&cat);
 
   snprintf(p, sizeof p, "%s/SP-Synth.s4m", cm); unlink(p);
@@ -458,7 +644,7 @@ static int test_owner_corpus(void)
     struct swat4_s4m_mission m = {0};
     CHECK(swat4_s4m_load_mission(root, mi, render_sm, &m) == 0);
     swat3_sa_build_from_scn(sa, &m.scn);
-    CHECK(m.scn.npolys >= 50u && m.scn.nverts >= 100u);
+    CHECK(m.scn.npolys >= 50u && m.scn.nverts >= 100u && m.scn.lightmap_data != NULL);
     CHECK(m.nentrypoints >= 1u && m.ndoors >= 1u && sa->ncells >= 1);
     if (mi->campaign != SWAT4_CAMPAIGN_TRAINING)
       CHECK(m.nspawners >= 4u && m.nrosters >= 1u && m.nobjectives >= 2u);

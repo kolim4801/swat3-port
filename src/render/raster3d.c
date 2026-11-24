@@ -156,6 +156,8 @@ void swat3_tex_cache_set_swat4(struct swat3_tex_cache *tc, const char *swat4_roo
   snprintf(tc->swat4_root, sizeof tc->swat4_root, "%s", swat4_root);
 }
 
+static void free_floor_light_cache(struct swat3_floor_light_cache *fc);
+
 void swat3_tex_cache_free(struct swat3_tex_cache *tc)
 {
   if (!tc)
@@ -167,6 +169,8 @@ void swat3_tex_cache_free(struct swat3_tex_cache *tc)
   }
   free(tc->brush_materials);
   swat3_decal_materials_free(tc->decal_materials);
+  free_floor_light_cache(tc->floor_light_cache);
+  free(tc->floor_light_cache);
   swat3_sky_cache_free(tc->sky_cache);
   if (tc->translucent_scene) {
     free_translucent_scene(tc->translucent_scene);
@@ -1181,6 +1185,7 @@ void swat3_camera_basis_init(const struct swat3_canvas *c,
   b->ndlights = cam->ndlights <= SWAT3_MAX_DLIGHTS ? cam->ndlights : SWAT3_MAX_DLIGHTS;
   if (b->ndlights)
     memcpy(b->dlights, cam->dlights, b->ndlights * sizeof b->dlights[0]);
+  b->actor_light = cam->actor_light;
 }
 
 static struct swat3_vec3 unproject_world_pt(const struct swat3_camera_basis *cb,
@@ -2498,8 +2503,435 @@ void swat3_canvas_draw_scn(struct swat3_canvas *canvas, const struct swat3_camer
   swat3_canvas_draw_scn_translucent(canvas, camera, scene, transforms, transform_count, textures);
 }
 
+enum {
+  FLOOR_GRID_N = 32,
+  FLOOR_GRID_CELLS = FLOOR_GRID_N * FLOOR_GRID_N
+};
+
+struct floor_tri_entry {
+  uint32_t poly_idx;
+  uint32_t c0, c1, c2;
+  uint8_t gx0, gx1, gz0, gz1;
+};
+
+struct swat3_floor_light_cache {
+  const struct swat3_scn *scene;
+  const struct swat3_scn_poly *polys;
+  const struct swat3_vec3 *verts;
+  const uint32_t *indices;
+  const struct swat3_vec2 *uvs;
+  const uint8_t *lightmap_data;
+  uint64_t revision;
+  uint32_t npolys, nverts, ncorners;
+  float min_x, min_z, inv_cw, inv_cd;
+  struct floor_tri_entry *tris;
+  size_t ntris;
+  uint32_t *cell_tris;
+  uint32_t cell_head[FLOOR_GRID_CELLS];
+  uint32_t cell_count[FLOOR_GRID_CELLS];
+};
+
+static void free_floor_light_cache(struct swat3_floor_light_cache *fc)
+{
+  if (!fc)
+    return;
+  free(fc->tris);
+  free(fc->cell_tris);
+  memset(fc, 0, sizeof *fc);
+}
+
+static int floor_grid_idx(float coord, float min_c, float inv_step)
+{
+  float f = floorf((coord - min_c) * inv_step);
+  if (!isfinite(f) || f <= 0.0f)
+    return 0;
+  if (f >= (float)(FLOOR_GRID_N - 1))
+    return FLOOR_GRID_N - 1;
+  return (int)f;
+}
+
+static int is_floor_poly_candidate(const struct swat3_scn *scn,
+                                   const struct swat3_scn_poly *p)
+{
+  if (!swat3_bsp_face_drawable(p) || p->alpha < 180u ||
+      p->first_corner > scn->ncorners || p->num_verts > scn->ncorners - p->first_corner)
+    return 0;
+  if (p->plane_idx < scn->nplanes && scn->planes)
+    return scn->planes[p->plane_idx].ny >= 0.48f;
+  return 1;
+}
+
+static int is_upward_floor_tri(const struct swat3_scn *scn,
+                               const struct swat3_scn_poly *p,
+                               struct swat3_vec3 v0,
+                               struct swat3_vec3 v1,
+                               struct swat3_vec3 v2)
+{
+  struct swat3_vec3 e1 = { v1.x - v0.x, v1.y - v0.y, v1.z - v0.z };
+  struct swat3_vec3 e2 = { v2.x - v0.x, v2.y - v0.y, v2.z - v0.z };
+  struct swat3_vec3 cr = {
+    e1.y * e2.z - e1.z * e2.y,
+    e1.z * e2.x - e1.x * e2.z,
+    e1.x * e2.y - e1.y * e2.x
+  };
+  if (fabsf(cr.y) < 1e-3f)
+    return 0;
+  if (p->plane_idx < scn->nplanes && scn->planes)
+    return scn->planes[p->plane_idx].ny >= 0.48f;
+  float len = sqrtf(cr.x * cr.x + cr.y * cr.y + cr.z * cr.z);
+  return len > 1e-3f && (fabsf(cr.y) / len) >= 0.48f;
+}
+
+static void publish_floor_cache_id(struct swat3_floor_light_cache *fc,
+                                   const struct swat3_scn *scn,
+                                   uint64_t revision)
+{
+  fc->scene = scn;
+  fc->polys = scn->polys;
+  fc->verts = scn->verts;
+  fc->indices = scn->indices;
+  fc->uvs = scn->uvs;
+  fc->lightmap_data = scn->lightmap_data;
+  fc->revision = revision;
+  fc->npolys = scn->npolys;
+  fc->nverts = scn->nverts;
+  fc->ncorners = scn->ncorners;
+}
+
+static int prepare_floor_light_cache(struct swat3_floor_light_cache *fc,
+                                     const struct swat3_scn *scn,
+                                     uint64_t revision)
+{
+  if (!fc || !revision || !scn || !scn->polys || !scn->verts || !scn->indices ||
+      !scn->uvs || !scn->npolys || !scn->nverts || !scn->ncorners)
+    return -1;
+  if (fc->scene == scn && fc->revision == revision &&
+      fc->polys == scn->polys && fc->verts == scn->verts &&
+      fc->indices == scn->indices && fc->uvs == scn->uvs &&
+      fc->lightmap_data == scn->lightmap_data &&
+      fc->npolys == scn->npolys && fc->nverts == scn->nverts &&
+      fc->ncorners == scn->ncorners)
+    return 0;
+
+  free_floor_light_cache(fc);
+  float min_x = 1e30f, max_x = -1e30f, min_z = 1e30f, max_z = -1e30f;
+  size_t max_tris = 0;
+  for (uint32_t pi = 0; pi < scn->npolys; pi++) {
+    const struct swat3_scn_poly *p = &scn->polys[pi];
+    if (!is_floor_poly_candidate(scn, p))
+      continue;
+    for (uint16_t k = 0; k < p->num_verts; k++) {
+      uint32_t vi = scn->indices[p->first_corner + k];
+      if (vi >= scn->nverts) continue;
+      struct swat3_vec3 v = scn->verts[vi];
+      if (!isfinite(v.x) || !isfinite(v.z)) continue;
+      if (v.x < min_x) min_x = v.x;
+      if (v.x > max_x) max_x = v.x;
+      if (v.z < min_z) min_z = v.z;
+      if (v.z > max_z) max_z = v.z;
+    }
+    max_tris += (size_t)(p->num_verts - 2u);
+  }
+  if (!max_tris || !(min_x <= max_x) || !(min_z <= max_z)) {
+    publish_floor_cache_id(fc, scn, revision);
+    return 0;
+  }
+
+  float span_x = fmaxf(64.0f, (max_x - min_x) + 4.0f);
+  float span_z = fmaxf(64.0f, (max_z - min_z) + 4.0f);
+  fc->min_x = min_x - 2.0f;
+  fc->min_z = min_z - 2.0f;
+  fc->inv_cw = (float)FLOOR_GRID_N / span_x;
+  fc->inv_cd = (float)FLOOR_GRID_N / span_z;
+
+  fc->tris = malloc(max_tris * sizeof *fc->tris);
+  if (!fc->tris) {
+    free_floor_light_cache(fc);
+    return -1;
+  }
+
+  for (uint32_t pi = 0; pi < scn->npolys; pi++) {
+    const struct swat3_scn_poly *p = &scn->polys[pi];
+    if (!is_floor_poly_candidate(scn, p))
+      continue;
+    uint32_t c0 = p->first_corner, i0 = scn->indices[c0];
+    if (i0 >= scn->nverts) continue;
+    struct swat3_vec3 v0 = scn->verts[i0];
+    if (!isfinite(v0.x) || !isfinite(v0.y) || !isfinite(v0.z)) continue;
+    for (uint16_t k = 1u; k + 1u < p->num_verts; k++) {
+      uint32_t c1 = c0 + k, c2 = c0 + k + 1u;
+      uint32_t i1 = scn->indices[c1], i2 = scn->indices[c2];
+      if (i1 >= scn->nverts || i2 >= scn->nverts) continue;
+      struct swat3_vec3 v1 = scn->verts[i1], v2 = scn->verts[i2];
+      if (!isfinite(v1.x) || !isfinite(v1.y) || !isfinite(v1.z) ||
+          !isfinite(v2.x) || !isfinite(v2.y) || !isfinite(v2.z))
+        continue;
+      if (!is_upward_floor_tri(scn, p, v0, v1, v2))
+        continue;
+      float tx0 = fminf(v0.x, fminf(v1.x, v2.x)) - 0.5f;
+      float tx1 = fmaxf(v0.x, fmaxf(v1.x, v2.x)) + 0.5f;
+      float tz0 = fminf(v0.z, fminf(v1.z, v2.z)) - 0.5f;
+      float tz1 = fmaxf(v0.z, fmaxf(v1.z, v2.z)) + 0.5f;
+      int gx0 = floor_grid_idx(tx0, fc->min_x, fc->inv_cw);
+      int gx1 = floor_grid_idx(tx1, fc->min_x, fc->inv_cw);
+      int gz0 = floor_grid_idx(tz0, fc->min_z, fc->inv_cd);
+      int gz1 = floor_grid_idx(tz1, fc->min_z, fc->inv_cd);
+      struct floor_tri_entry *ft = &fc->tris[fc->ntris++];
+      ft->poly_idx = pi;
+      ft->c0 = c0; ft->c1 = c1; ft->c2 = c2;
+      ft->gx0 = (uint8_t)gx0; ft->gx1 = (uint8_t)gx1;
+      ft->gz0 = (uint8_t)gz0; ft->gz1 = (uint8_t)gz1;
+      for (int gz = gz0; gz <= gz1; gz++)
+        for (int gx = gx0; gx <= gx1; gx++)
+          fc->cell_count[gz * FLOOR_GRID_N + gx]++;
+    }
+  }
+
+  uint32_t total_refs = 0;
+  for (int c = 0; c < FLOOR_GRID_CELLS; c++) {
+    if (fc->cell_count[c] > UINT32_MAX - total_refs) {
+      free_floor_light_cache(fc);
+      return -1;
+    }
+    fc->cell_head[c] = total_refs;
+    total_refs += fc->cell_count[c];
+    fc->cell_count[c] = 0;
+  }
+  if (!total_refs) {
+    free_floor_light_cache(fc);
+    publish_floor_cache_id(fc, scn, revision);
+    return 0;
+  }
+
+  fc->cell_tris = malloc((size_t)total_refs * sizeof *fc->cell_tris);
+  if (!fc->cell_tris) {
+    free_floor_light_cache(fc);
+    return -1;
+  }
+  for (size_t ti = 0; ti < fc->ntris; ti++) {
+    const struct floor_tri_entry *ft = &fc->tris[ti];
+    for (int gz = (int)ft->gz0; gz <= (int)ft->gz1; gz++) {
+      for (int gx = (int)ft->gx0; gx <= (int)ft->gx1; gx++) {
+        int c = gz * FLOOR_GRID_N + gx;
+        fc->cell_tris[fc->cell_head[c] + fc->cell_count[c]++] = (uint32_t)ti;
+      }
+    }
+  }
+  publish_floor_cache_id(fc, scn, revision);
+  return 0;
+}
+
+static void eval_floor_tri_sample(const struct swat3_scn *scn,
+                                  const struct swat3_scn_poly *p,
+                                  uint32_t c0, uint32_t c1, uint32_t c2,
+                                  float x, float y_ref, float z,
+                                  int disable_lightmaps,
+                                  float *best_y, int *found,
+                                  float *out_r, float *out_g, float *out_b,
+                                  float *out_fy)
+{
+  if (c0 >= scn->ncorners || c1 >= scn->ncorners || c2 >= scn->ncorners)
+    return;
+  uint32_t i0 = scn->indices[c0], i1 = scn->indices[c1], i2 = scn->indices[c2];
+  if (i0 >= scn->nverts || i1 >= scn->nverts || i2 >= scn->nverts)
+    return;
+  struct swat3_vec3 v0 = scn->verts[i0];
+  struct swat3_vec3 v1 = scn->verts[i1];
+  struct swat3_vec3 v2 = scn->verts[i2];
+  float min_x = fminf(v0.x, fminf(v1.x, v2.x)) - 0.5f;
+  float max_x = fmaxf(v0.x, fmaxf(v1.x, v2.x)) + 0.5f;
+  if (x < min_x || x > max_x)
+    return;
+  float min_z = fminf(v0.z, fminf(v1.z, v2.z)) - 0.5f;
+  float max_z = fmaxf(v0.z, fmaxf(v1.z, v2.z)) + 0.5f;
+  if (z < min_z || z > max_z)
+    return;
+  float d00 = v1.x - v0.x, d01 = v2.x - v0.x;
+  float d10 = v1.z - v0.z, d11 = v2.z - v0.z;
+  float det = d00 * d11 - d01 * d10;
+  if (fabsf(det) < 1e-3f)
+    return;
+  float inv = 1.0f / det;
+  float px = x - v0.x, pz = z - v0.z;
+  float w1 = (px * d11 - d01 * pz) * inv;
+  float w2 = (d00 * pz - px * d10) * inv;
+  float w0 = 1.0f - w1 - w2;
+  if (w0 < -0.02f || w1 < -0.02f || w2 < -0.02f)
+    return;
+  float fy = w0 * v0.y + w1 * v1.y + w2 * v2.y;
+  if (fy > y_ref + 28.0f || fy < y_ref - 120.0f || fy < *best_y)
+    return;
+  *best_y = fy;
+  *found = 1;
+  if (out_fy)
+    *out_fy = fy;
+  if (!disable_lightmaps && p->lightmap_rgb && p->lmap_w && p->lmap_h &&
+      p->tex_w && p->tex_h) {
+    float u = w0 * scn->uvs[c0].u + w1 * scn->uvs[c1].u + w2 * scn->uvs[c2].u;
+    float v = w0 * scn->uvs[c0].v + w1 * scn->uvs[c1].v + w2 * scn->uvs[c2].v;
+    struct lightmap_cell cell = { .index = SIZE_MAX };
+    sample_lightmap(p, &cell, u, v, out_r, out_g, out_b);
+  } else if (scn->corner_rgba) {
+    uint32_t lc0 = scn->corner_rgba[c0];
+    uint32_t lc1 = scn->corner_rgba[c1];
+    uint32_t lc2 = scn->corner_rgba[c2];
+    float r = (w0 * (float)((lc0 >> 24) & 0xffu) +
+               w1 * (float)((lc1 >> 24) & 0xffu) +
+               w2 * (float)((lc2 >> 24) & 0xffu)) * 1.20f;
+    float g = (w0 * (float)((lc0 >> 16) & 0xffu) +
+               w1 * (float)((lc1 >> 16) & 0xffu) +
+               w2 * (float)((lc2 >> 16) & 0xffu)) * 1.20f;
+    float b = (w0 * (float)((lc0 >> 8)  & 0xffu) +
+               w1 * (float)((lc1 >> 8)  & 0xffu) +
+               w2 * (float)((lc2 >> 8)  & 0xffu)) * 1.20f;
+    *out_r = fminf(255.0f, fmaxf(28.0f, r));
+    *out_g = fminf(255.0f, fmaxf(28.0f, g));
+    *out_b = fminf(255.0f, fmaxf(32.0f, b));
+  } else {
+    *out_r = 160.0f; *out_g = 160.0f; *out_b = 160.0f;
+  }
+}
+
+static int sample_scn_floor_at(const struct swat3_floor_light_cache *fc,
+                               const struct swat3_scn *scn, float x, float y_ref,
+                               float z, int disable_lightmaps, float *out_r,
+                               float *out_g, float *out_b, float *out_fy)
+{
+  if (!scn || !scn->polys || !scn->verts || !scn->indices || !scn->uvs)
+    return 0;
+  float best_y = -1e30f;
+  int found = 0;
+
+  if (fc && fc->scene == scn && fc->cell_tris) {
+    int gx = floor_grid_idx(x, fc->min_x, fc->inv_cw);
+    int gz = floor_grid_idx(z, fc->min_z, fc->inv_cd);
+    int c = gz * FLOOR_GRID_N + gx;
+    uint32_t head = fc->cell_head[c], cnt = fc->cell_count[c];
+    for (uint32_t k = 0; k < cnt; k++) {
+      uint32_t ti = fc->cell_tris[head + k];
+      if (ti >= fc->ntris)
+        continue;
+      const struct floor_tri_entry *ft = &fc->tris[ti];
+      if (ft->poly_idx >= scn->npolys)
+        continue;
+      eval_floor_tri_sample(scn, &scn->polys[ft->poly_idx], ft->c0, ft->c1, ft->c2,
+                            x, y_ref, z, disable_lightmaps, &best_y, &found,
+                            out_r, out_g, out_b, out_fy);
+    }
+    return found;
+  }
+  if (fc && fc->scene == scn && !fc->cell_tris)
+    return 0;
+
+  for (uint32_t pi = 0; pi < scn->npolys; pi++) {
+    const struct swat3_scn_poly *p = &scn->polys[pi];
+    if (!is_floor_poly_candidate(scn, p))
+      continue;
+    uint32_t c0 = p->first_corner;
+    if (scn->indices[c0] >= scn->nverts)
+      continue;
+    struct swat3_vec3 v0 = scn->verts[scn->indices[c0]];
+    for (uint16_t k = 1u; k + 1u < p->num_verts; k++) {
+      uint32_t c1 = c0 + k, c2 = c0 + k + 1u;
+      if (scn->indices[c1] >= scn->nverts || scn->indices[c2] >= scn->nverts)
+        continue;
+      if (!is_upward_floor_tri(scn, p, v0, scn->verts[scn->indices[c1]],
+                               scn->verts[scn->indices[c2]]))
+        continue;
+      eval_floor_tri_sample(scn, p, c0, c1, c2, x, y_ref, z, disable_lightmaps,
+                            &best_y, &found, out_r, out_g, out_b, out_fy);
+    }
+  }
+  return found;
+}
+
+void swat3_scn_sample_actor_light_cached(struct swat3_tex_cache *tc,
+                                         const struct swat3_scn *scn,
+                                         uint64_t revision,
+                                         struct swat3_vec3 foot_pos,
+                                         int disable_lightmaps,
+                                         struct swat3_actor_light *out)
+{
+  if (!out)
+    return;
+  memset(out, 0, sizeof *out);
+  out->floor_y = foot_pos.y;
+  out->dir = (struct swat3_vec3){ 0.30f, 0.88f, 0.36f };
+  if (!scn || !scn->npolys || !isfinite(foot_pos.x) ||
+      !isfinite(foot_pos.y) || !isfinite(foot_pos.z))
+    return;
+
+  struct swat3_floor_light_cache *fc = NULL;
+  if (tc && revision != 0u) {
+    if (!tc->floor_light_cache)
+      tc->floor_light_cache = calloc(1, sizeof *tc->floor_light_cache);
+    if (tc->floor_light_cache &&
+        prepare_floor_light_cache(tc->floor_light_cache, scn, revision) == 0) {
+      fc = tc->floor_light_cache;
+    }
+  }
+
+  float cr = 135.0f, cg = 138.0f, cb_v = 144.0f, fy = foot_pos.y;
+  if (!sample_scn_floor_at(fc, scn, foot_pos.x, foot_pos.y, foot_pos.z,
+                           disable_lightmaps, &cr, &cg, &cb_v, &fy)) {
+    return;
+  }
+
+  out->active = 1u;
+  out->floor_y = fy;
+
+  /* 5-tap spatial filter + 2D lightmap luminance gradient for directional light */
+  static const float k_off[4][2] = {
+    { 26.0f, 0.0f }, { -26.0f, 0.0f }, { 0.0f, 26.0f }, { 0.0f, -26.0f }
+  };
+  float sum_r = cr * 2.0f, sum_g = cg * 2.0f, sum_b = cb_v * 2.0f, wsum = 2.0f;
+  float lum_c = (cr + cg + cb_v) * (1.0f / 3.0f);
+  float lum_xp = lum_c, lum_xn = lum_c, lum_zp = lum_c, lum_zn = lum_c;
+  for (int i = 0; i < 4; i++) {
+    float sr = cr, sg = cg, sb = cb_v;
+    if (sample_scn_floor_at(fc, scn, foot_pos.x + k_off[i][0], fy + 4.0f,
+                            foot_pos.z + k_off[i][1], disable_lightmaps,
+                            &sr, &sg, &sb, NULL)) {
+      sum_r += sr; sum_g += sg; sum_b += sb; wsum += 1.0f;
+      float lm = (sr + sg + sb) * (1.0f / 3.0f);
+      if (i == 0) lum_xp = lm;
+      else if (i == 1) lum_xn = lm;
+      else if (i == 2) lum_zp = lm;
+      else lum_zn = lm;
+    }
+  }
+  float lr = sum_r / wsum, lg = sum_g / wsum, lb = sum_b / wsum;
+  float gx = (lum_xp - lum_xn) * 0.85f;
+  float gz = (lum_zp - lum_zn) * 0.85f;
+  if (fabsf(gx) < 3.0f && fabsf(gz) < 3.0f) {
+    gx = 16.0f;
+    gz = 19.0f;
+  }
+  float dy = 56.0f;
+  float dlen = sqrtf(gx * gx + dy * dy + gz * gz);
+  if (dlen > 1e-4f)
+    out->dir = (struct swat3_vec3){ gx / dlen, dy / dlen, gz / dlen };
+
+  /* Split local room illumination into cool shadow fill + directional highlight */
+  out->amb_r = fminf(185.0f, fmaxf(16.0f, lr * 0.46f + 10.0f));
+  out->amb_g = fminf(188.0f, fmaxf(18.0f, lg * 0.46f + 12.0f));
+  out->amb_b = fminf(195.0f, fmaxf(22.0f, lb * 0.48f + 16.0f));
+  out->dir_r = fminf(220.0f, fmaxf(14.0f, lr * 0.82f + 10.0f));
+  out->dir_g = fminf(220.0f, fmaxf(14.0f, lg * 0.82f + 10.0f));
+  out->dir_b = fminf(220.0f, fmaxf(12.0f, lb * 0.80f + 9.0f));
+}
+
+void swat3_scn_sample_actor_light(const struct swat3_scn *scn,
+                                  struct swat3_vec3 foot_pos,
+                                  int disable_lightmaps,
+                                  struct swat3_actor_light *out)
+{
+  swat3_scn_sample_actor_light_cached(NULL, scn, 0u, foot_pos, disable_lightmaps, out);
+}
+
 struct gsm_camera_vertex {
   struct swat3_vec3 pos;
+  struct swat3_vec3 wpos;
   float shade;
   unsigned outside;
 };
@@ -2521,13 +2953,17 @@ static struct gsm_camera_vertex gsm_camera_vertex(const struct swat3_camera_basi
   const float dx = wp.x - cb->pos.x;
   const float dy = wp.y - cb->pos.y;
   const float dz = wp.z - cb->pos.z;
+  float h_frac = up * (1.0f / 60.0f);
+  if (h_frac < 0.0f) h_frac = 0.0f;
+  else if (h_frac > 1.0f) h_frac = 1.0f;
   struct gsm_camera_vertex vertex = {
     .pos = {
       dx * cb->right.x + dy * cb->right.y + dz * cb->right.z,
       dx * cb->up.x    + dy * cb->up.y    + dz * cb->up.z,
       dx * cb->fwd.x   + dy * cb->fwd.y   + dz * cb->fwd.z
     },
-    .shade = 185.0f + 55.0f * (up / 72.0f)
+    .wpos = wp,
+    .shade = 0.84f + 0.16f * h_frac
   };
   const double x = (double)cb->focal_x * vertex.pos.x;
   const double y = (double)cb->focal_y * vertex.pos.y;
@@ -2588,7 +3024,7 @@ void swat3_canvas_draw_gsm_world_skinned(struct swat3_canvas *c,
                                          swat3_gsm_tex_resolve_fn resolve_tex,
                                          void *resolve_user)
 {
-  if (!c || !cam || !gsm || !gsm->pos || !gsm->tris)
+  if (!c || !cam || !gsm || !gsm->pos || !gsm->tris || !gsm->corners)
     return;
   struct swat3_camera_basis cb;
   swat3_camera_basis_init(c, cam, &cb);
@@ -2622,6 +3058,29 @@ void swat3_canvas_draw_gsm_world_skinned(struct swat3_canvas *c,
   uint8_t mat_ready[64] = { 0 };
   const struct swat3_image *mat_tex[64] = { 0 };
 
+  struct swat3_vec3 cl_up = { cb.right.y, cb.up.y, cb.fwd.y };
+  struct swat3_vec3 cl_dir = { 0.36f, 0.64f, -0.68f };
+  float amb_r = 148.0f, amb_g = 151.0f, amb_b = 156.0f;
+  float dir_r = 96.0f,  dir_g = 94.0f,  dir_b = 90.0f;
+  if (cb.actor_light.active && !cb.disable_lightmaps) {
+    struct swat3_vec3 wd = cb.actor_light.dir;
+    cl_dir = (struct swat3_vec3){
+      wd.x * cb.right.x + wd.y * cb.right.y + wd.z * cb.right.z,
+      wd.x * cb.up.x    + wd.y * cb.up.y    + wd.z * cb.up.z,
+      wd.x * cb.fwd.x   + wd.y * cb.fwd.y   + wd.z * cb.fwd.z
+    };
+    float cl_len = sqrtf(cl_dir.x * cl_dir.x + cl_dir.y * cl_dir.y + cl_dir.z * cl_dir.z);
+    if (cl_len > 1e-4f) {
+      cl_dir.x /= cl_len; cl_dir.y /= cl_len; cl_dir.z /= cl_len;
+    }
+    amb_r = cb.actor_light.amb_r;
+    amb_g = cb.actor_light.amb_g;
+    amb_b = cb.actor_light.amb_b;
+    dir_r = cb.actor_light.dir_r;
+    dir_g = cb.actor_light.dir_g;
+    dir_b = cb.actor_light.dir_b;
+  }
+
   for (uint32_t t = 0; t < gsm->ntris; t++) {
     const struct swat3_gsm_tri *tri = &gsm->tris[t];
     const uint32_t mid = (uint32_t)tri->mat_id;
@@ -2630,18 +3089,24 @@ void swat3_canvas_draw_gsm_world_skinned(struct swat3_canvas *c,
                    mat_ready[mid] || !gsm->tex_names[mid][0]))
       continue;
     uint16_t cs[3] = { tri->c0, tri->c1, tri->c2 };
+    if (cs[0] >= gsm->ncorners || cs[1] >= gsm->ncorners || cs[2] >= gsm->ncorners)
+      continue;
     struct gsm_camera_vertex vertex[3];
-    int front = 0;
+    int front = 0, bad_pos = 0;
     unsigned outside = 15u;
     for (int k = 0; k < 3; k++) {
       const uint16_t pos = gsm->corners[cs[k]].pos_idx;
+      if (pos >= gsm->npos) {
+        bad_pos = 1;
+        break;
+      }
       vertex[k] = cached ? camera_vertices[pos]
                          : gsm_camera_vertex(&cb, gsm, gsm->pos[pos],
                                               foot_pos, fx, fz, cx_m, cz_m, scale_y);
       front |= vertex[k].pos.z >= camera_near;
       outside &= vertex[k].outside;
     }
-    if (!front)
+    if (bad_pos || !front)
       continue;
 
     const struct swat3_image *tex = NULL;
@@ -2662,10 +3127,51 @@ void swat3_canvas_draw_gsm_world_skinned(struct swat3_canvas *c,
     /* Preserve material lookup order even when a triangle is off screen. */
     if (hidden || outside)
       continue;
+
+    /* Per-triangle 3D normal key + hemisphere fill + tactical rim shading */
+    struct swat3_vec3 e1 = {
+      vertex[1].pos.x - vertex[0].pos.x,
+      vertex[1].pos.y - vertex[0].pos.y,
+      vertex[1].pos.z - vertex[0].pos.z
+    };
+    struct swat3_vec3 e2 = {
+      vertex[2].pos.x - vertex[0].pos.x,
+      vertex[2].pos.y - vertex[0].pos.y,
+      vertex[2].pos.z - vertex[0].pos.z
+    };
+    struct swat3_vec3 cn = {
+      e1.y * e2.z - e1.z * e2.y,
+      e1.z * e2.x - e1.x * e2.z,
+      e1.x * e2.y - e1.y * e2.x
+    };
+    float nlen = sqrtf(cn.x * cn.x + cn.y * cn.y + cn.z * cn.z);
+    if (nlen > 1e-5f) {
+      cn.x /= nlen; cn.y /= nlen; cn.z /= nlen;
+      if (cn.x * vertex[0].pos.x + cn.y * vertex[0].pos.y + cn.z * vertex[0].pos.z > 0.0f) {
+        cn.x = -cn.x; cn.y = -cn.y; cn.z = -cn.z;
+      }
+    } else {
+      cn = (struct swat3_vec3){ 0.0f, 0.7f, -0.7f };
+    }
+    float ndotl = cn.x * cl_dir.x + cn.y * cl_dir.y + cn.z * cl_dir.z;
+    if (ndotl < 0.0f)
+      ndotl = 0.0f;
+    float hemi = 0.5f + 0.5f * (cn.x * cl_up.x + cn.y * cl_up.y + cn.z * cl_up.z);
+    float rim = 1.0f - fabsf(cn.z);
+    rim = rim * rim * 0.16f;
+    float tri_r = amb_r * (0.66f + 0.34f * hemi) + dir_r * (0.86f * ndotl + rim);
+    float tri_g = amb_g * (0.66f + 0.34f * hemi) + dir_g * (0.86f * ndotl + rim);
+    float tri_b = amb_b * (0.66f + 0.34f * hemi) + dir_b * (0.86f * ndotl + rim);
+
     float dlr = 0.f, dlg = 0.f, dlb = 0.f;
-    if (cb.ndlights > 0u)
-      eval_dlights(&cb, (struct swat3_vec3){foot_pos.x, foot_pos.y + 32.f, foot_pos.z},
-                   &dlr, &dlg, &dlb);
+    if (cb.ndlights > 0u) {
+      struct swat3_vec3 mid_wp = {
+        (vertex[0].wpos.x + vertex[1].wpos.x + vertex[2].wpos.x) * (1.0f / 3.0f),
+        (vertex[0].wpos.y + vertex[1].wpos.y + vertex[2].wpos.y) * (1.0f / 3.0f),
+        (vertex[0].wpos.z + vertex[1].wpos.z + vertex[2].wpos.z) * (1.0f / 3.0f)
+      };
+      eval_dlights(&cb, mid_wp, &dlr, &dlg, &dlb);
+    }
     float mr = 1.0f, mg = 1.0f, mb = 1.0f;
     if (!tex) {
       uint32_t flat = (mid < 64u && gsm->mat_rgba[mid]) ? gsm->mat_rgba[mid] : 0x384048ffu;
@@ -2679,16 +3185,18 @@ void swat3_canvas_draw_gsm_world_skinned(struct swat3_canvas *c,
       const struct swat3_vec2 uv = gsm->uvs && corner->uv_idx < gsm->nuvs
           ? gsm->uvs[corner->uv_idx] : (struct swat3_vec2){0};
       const struct swat3_vec3 pos = vertex[k].pos;
-      const float shade = vertex[k].shade;
-      float sr = (shade + dlr) * tr * mr;
-      float sg = (shade + dlg) * tg * mg;
-      float sb_v = (shade + dlb) * tb * mb;
+      const float ao = vertex[k].shade;
+      float sr = (tri_r * ao + dlr) * tr * mr;
+      float sg = (tri_g * ao + dlg) * tg * mg;
+      float sb_v = (tri_b * ao + dlb) * tb * mb;
       if (sr > 255.f) sr = 255.f;
       if (sg > 255.f) sg = 255.f;
       if (sb_v > 255.f) sb_v = 255.f;
       cv[k] = (struct cvtx){pos.x, pos.y, pos.z, uv.u, uv.v, sr, sg, sb_v};
     }
-    draw_cam_poly(c, &cb, cv, 3, tex, NULL, UINT32_MAX, NULL, 0, 0.f);
+    struct swat3_camera_basis tri_cb = cb;
+    tri_cb.ndlights = 0u; /* Dynamic lights were already folded into cv[k] */
+    draw_cam_poly(c, &tri_cb, cv, 3, tex, NULL, UINT32_MAX, NULL, 0, 0.f);
   }
 }
 
@@ -2704,14 +3212,17 @@ void swat3_canvas_draw_gsm_world(struct swat3_canvas *c,
                                       tint_rgba, tc, NULL, NULL);
 }
 
-void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
-                                     const struct swat3_gsm *gsm,
-                                     float bob_x, float bob_y,
-                                     float recoil, float length, struct swat3_vec3 render_offset,
-                                     float muzzle_flash,
-                                     struct swat3_tex_cache *tc)
+void swat3_canvas_draw_gsm_viewmodel_lit(struct swat3_canvas *c,
+                                         const struct swat3_gsm *gsm,
+                                         float bob_x, float bob_y,
+                                         float recoil, float length,
+                                         struct swat3_vec3 render_offset,
+                                         float muzzle_flash,
+                                         const struct swat3_actor_light *light,
+                                         int flashlight_on,
+                                         struct swat3_tex_cache *tc)
 {
-  if (!c || !gsm || !gsm->pos || !gsm->tris)
+  if (!c || !c->fb || !c->zb || !gsm || !gsm->pos || !gsm->tris || !gsm->corners)
     return;
   /* Clear depth buffer ONLY for viewmodel pass so weapon never clips walls */
   size_t np = (size_t)c->w * c->h;
@@ -2725,6 +3236,17 @@ void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
   struct swat3_camera_basis cb;
   swat3_camera_basis_init(c, &vcam, &cb);
 
+  float env_r = 1.0f, env_g = 1.0f, env_b = 1.02f;
+  if (light && light->active) {
+    float rr = (light->amb_r + light->dir_r * 0.75f) * (1.0f / 215.0f);
+    float rg = (light->amb_g + light->dir_g * 0.75f) * (1.0f / 215.0f);
+    float rb = (light->amb_b + light->dir_b * 0.75f) * (1.0f / 215.0f);
+    float fl_bounce = flashlight_on ? 0.24f : 0.0f;
+    env_r = fminf(1.12f, 0.36f + 0.68f * rr + fl_bounce);
+    env_g = fminf(1.12f, 0.36f + 0.68f * rg + fl_bounce * 0.96f);
+    env_b = fminf(1.14f, 0.38f + 0.68f * rb + fl_bounce * 0.88f);
+  }
+
   for (uint32_t t = 0; t < gsm->ntris; t++) {
     const struct swat3_gsm_tri *tri = &gsm->tris[t];
     const struct swat3_image *tex = NULL;
@@ -2732,10 +3254,18 @@ void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
       tex = swat3_tex_cache_get(tc, gsm->tex_names[tri->mat_id], 0);
 
     uint16_t cs[3] = { tri->c0, tri->c1, tri->c2 };
+    if (cs[0] >= gsm->ncorners || cs[1] >= gsm->ncorners || cs[2] >= gsm->ncorners)
+      continue;
+    if (gsm->corners[cs[0]].pos_idx >= gsm->npos ||
+        gsm->corners[cs[1]].pos_idx >= gsm->npos ||
+        gsm->corners[cs[2]].pos_idx >= gsm->npos)
+      continue;
     struct cvtx cv[3];
+    float gp_z[3];
     for (int k = 0; k < 3; k++) {
       const struct swat3_gsm_corner *cor = &gsm->corners[cs[k]];
       struct swat3_vec3 gp = gsm->pos[cor->pos_idx];
+      gp_z[k] = gp.z;
       /* Place weapon in lower-right shoulder stance pointing toward crosshair */
       float x = 5.4f + gp.x * 0.85f + bob_x - (-gp.y) * 0.14f;
       float y = -5.6f + gp.z * 0.85f + bob_y + recoil * 1.4f + (-gp.y) * 0.06f;
@@ -2751,16 +3281,38 @@ void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
       } else {
         cv[k].u = cv[k].v = 0.0f;
       }
-      float sh = 195.f + gp.z * 5.f + 60.f * muzzle_flash;
-      if (sh < 110.f) sh = 110.f; else if (sh > 255.f) sh = 255.f;
+    }
+    struct swat3_vec3 e1 = { cv[1].cx - cv[0].cx, cv[1].cy - cv[0].cy, cv[1].cz - cv[0].cz };
+    struct swat3_vec3 e2 = { cv[2].cx - cv[0].cx, cv[2].cy - cv[0].cy, cv[2].cz - cv[0].cz };
+    struct swat3_vec3 cn = {
+      e1.y * e2.z - e1.z * e2.y,
+      e1.z * e2.x - e1.x * e2.z,
+      e1.x * e2.y - e1.y * e2.x
+    };
+    float nlen = sqrtf(cn.x * cn.x + cn.y * cn.y + cn.z * cn.z);
+    float facet = 0.82f;
+    if (nlen > 1e-5f) {
+      cn.x /= nlen; cn.y /= nlen; cn.z /= nlen;
+      if (cn.x * cv[0].cx + cn.y * cv[0].cy + cn.z * cv[0].cz > 0.0f) {
+        cn.x = -cn.x; cn.y = -cn.y; cn.z = -cn.z;
+      }
+      float nd = fmaxf(0.0f, -0.35f * cn.x + 0.78f * cn.y - 0.52f * cn.z);
+      facet = 0.56f + 0.54f * nd;
+    }
+    for (int k = 0; k < 3; k++) {
+      float base = (192.0f + gp_z[k] * 4.0f) * facet;
+      float flash_add = 68.0f * muzzle_flash;
+      float sr = fminf(255.0f, fmaxf(44.0f, base * env_r + flash_add));
+      float sg = fminf(255.0f, fmaxf(44.0f, base * env_g + flash_add * 0.88f));
+      float sb_v = fminf(255.0f, fmaxf(48.0f, base * env_b + flash_add * 0.62f));
       if (!tex) {
         uint32_t flat = (tri->mat_id < 64u && gsm->mat_rgba[tri->mat_id])
                       ? gsm->mat_rgba[tri->mat_id] : 0x383d44ffu;
-        cv[k].r = sh * (float)((flat >> 24) & 0xffu) / 255.0f;
-        cv[k].g = sh * (float)((flat >> 16) & 0xffu) / 255.0f;
-        cv[k].b = sh * (float)((flat >> 8)  & 0xffu) / 255.0f;
+        cv[k].r = sr * (float)((flat >> 24) & 0xffu) / 255.0f;
+        cv[k].g = sg * (float)((flat >> 16) & 0xffu) / 255.0f;
+        cv[k].b = sb_v * (float)((flat >> 8)  & 0xffu) / 255.0f;
       } else {
-        cv[k].r = sh; cv[k].g = sh; cv[k].b = sh * 1.02f > 255.f ? 255.f : sh * 1.02f;
+        cv[k].r = sr; cv[k].g = sg; cv[k].b = sb_v;
       }
     }
     draw_cam_poly(c, &cb, cv, 3, tex, NULL, UINT32_MAX, NULL, 0, 0.f);
@@ -2809,6 +3361,18 @@ void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
       swat3_canvas_fill_rect(c, mx - r, my - r, r * 2, r * 2, 0xffffe0d8u);
     }
   }
+}
+
+void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
+                                     const struct swat3_gsm *gsm,
+                                     float bob_x, float bob_y,
+                                     float recoil, float length,
+                                     struct swat3_vec3 render_offset,
+                                     float muzzle_flash,
+                                     struct swat3_tex_cache *tc)
+{
+  swat3_canvas_draw_gsm_viewmodel_lit(c, gsm, bob_x, bob_y, recoil, length,
+                                      render_offset, muzzle_flash, NULL, 0, tc);
 }
 
 void swat3_canvas_apply_brightness(struct swat3_canvas *c, int brightness)

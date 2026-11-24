@@ -36,6 +36,14 @@ struct swat3_dlight {
   float r, g, b; /* 0..1 additive color scale */
 };
 
+struct swat3_actor_light {
+  uint8_t active;
+  float amb_r, amb_g, amb_b; /* 0..255 room ambient/fill color */
+  float dir_r, dir_g, dir_b; /* 0..255 directional key light color */
+  struct swat3_vec3 dir;     /* unit world vector toward dominant light */
+  float floor_y;             /* detected floor Y beneath actor */
+};
+
 struct swat3_camera {
   struct swat3_vec3 pos;
   float yaw_rad;     /* 0 = +X, pi/2 = +Z (matches .scn angle deg * pi/180) */
@@ -48,6 +56,7 @@ struct swat3_camera {
   int brightness;    /* -50..50 gamma/brightness adjustment */
   unsigned ndlights;
   struct swat3_dlight dlights[SWAT3_MAX_DLIGHTS];
+  struct swat3_actor_light actor_light;
 };
 
 struct swat3_camera_basis {
@@ -60,9 +69,21 @@ struct swat3_camera_basis {
   int brightness;
   unsigned ndlights;
   struct swat3_dlight dlights[SWAT3_MAX_DLIGHTS];
+  struct swat3_actor_light actor_light;
 };
 void swat3_camera_basis_init(const struct swat3_canvas *c, const struct swat3_camera *camera,
                               struct swat3_camera_basis *basis);
+struct swat3_tex_cache;
+void swat3_scn_sample_actor_light(const struct swat3_scn *scn,
+                                  struct swat3_vec3 foot_pos,
+                                  int disable_lightmaps,
+                                  struct swat3_actor_light *out);
+void swat3_scn_sample_actor_light_cached(struct swat3_tex_cache *tc,
+                                         const struct swat3_scn *scn,
+                                         uint64_t revision,
+                                         struct swat3_vec3 foot_pos,
+                                         int disable_lightmaps,
+                                         struct swat3_actor_light *out);
 int swat3_bsp_face_drawable(const struct swat3_scn_poly *p);
 
 /* Texture cache backed by VFS */
@@ -80,6 +101,7 @@ struct swat3_tex_entry {
 };
 struct swat3_brush_material;
 struct swat3_decal_materials;
+struct swat3_floor_light_cache;
 struct swat3_sky_cache;
 struct swat3_translucent_scene;
 struct swat4_tex_source;
@@ -93,6 +115,7 @@ struct swat3_tex_cache {
   struct swat3_tex_entry entries[SWAT3_TEX_CACHE_MAX];
   struct swat3_brush_material *brush_materials;
   struct swat3_decal_materials *decal_materials;
+  struct swat3_floor_light_cache *floor_light_cache;
   struct swat3_sky_cache *sky_cache;
   struct swat3_translucent_scene *translucent_scene;
   const struct swat3_scn *brush_scene;
@@ -207,6 +230,15 @@ void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
                                      float recoil, float length, struct swat3_vec3 render_offset,
                                      float muzzle_flash,
                                      struct swat3_tex_cache *tc);
+void swat3_canvas_draw_gsm_viewmodel_lit(struct swat3_canvas *c,
+                                         const struct swat3_gsm *gsm,
+                                         float bob_x, float bob_y,
+                                         float recoil, float length,
+                                         struct swat3_vec3 render_offset,
+                                         float muzzle_flash,
+                                         const struct swat3_actor_light *light,
+                                         int flashlight_on,
+                                         struct swat3_tex_cache *tc);
 
 /* 2D UI & HUD primitives */
 void swat3_canvas_fill_rect(struct swat3_canvas *c, int x, int y, int w, int h,

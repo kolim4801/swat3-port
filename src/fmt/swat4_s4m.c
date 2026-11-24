@@ -368,6 +368,7 @@ struct geom_builder {
   struct swat3_vec2 *uvs;
   uint32_t *indices;
   uint32_t *crgba;
+  uint8_t *has_smi;
   size_t ncorners, cap_corners;
 };
 
@@ -379,6 +380,7 @@ static void geom_free(struct geom_builder *g)
   free(g->uvs);
   free(g->indices);
   free(g->crgba);
+  free(g->has_smi);
   memset(g, 0, sizeof *g);
 }
 
@@ -409,9 +411,10 @@ static uint32_t shade_normal_rgba(struct swat3_vec3 n, uint8_t alpha)
   return ((uint32_t)r << 24) | ((uint32_t)g << 16) | ((uint32_t)b << 8) | (uint32_t)alpha;
 }
 
-static int geom_add_poly(struct geom_builder *g, const struct swat3_vec3 *v,
-                         const struct swat3_vec2 *uv, uint16_t nv,
-                         const char *tex, uint32_t cell_id, uint8_t alpha)
+static int geom_add_poly_vcol(struct geom_builder *g, const struct swat3_vec3 *v,
+                              const struct swat3_vec2 *uv, const uint32_t *vcol_rgba,
+                              uint16_t nv, const char *tex, uint32_t cell_id,
+                              uint8_t alpha)
 {
   if (nv < 3 || g->npolys >= SWAT4_MAX_WORLD_POLYS)
     return 0;
@@ -441,6 +444,9 @@ static int geom_add_poly(struct geom_builder *g, const struct swat3_vec3 *v,
     uint32_t *nc_rgba = realloc(g->crgba, nc * sizeof *nc_rgba);
     if (!nc_rgba) return -1;
     g->crgba = nc_rgba;
+    uint8_t *nsmi = realloc(g->has_smi, nc * sizeof *nsmi);
+    if (!nsmi) return -1;
+    g->has_smi = nsmi;
     g->cap_corners = nc;
   }
 
@@ -459,14 +465,20 @@ static int geom_add_poly(struct geom_builder *g, const struct swat3_vec3 *v,
 
   uint32_t rgba = shade_normal_rgba(n, alpha);
   uint32_t first_c = (uint32_t)g->ncorners;
+  uint32_t avg_r = 0, avg_g = 0, avg_b = 0;
   for (uint16_t k = 0; k < nv; k++) {
     uint32_t vi = 0;
     if (geom_add_vert(g, v[k], &vi) != 0)
       return -1;
+    uint32_t ck = vcol_rgba ? ((vcol_rgba[k] & 0xffffff00u) | (uint32_t)alpha) : rgba;
     g->indices[g->ncorners] = vi;
     g->uvs[g->ncorners] = uv[k];
-    g->crgba[g->ncorners] = rgba;
+    g->crgba[g->ncorners] = ck;
+    g->has_smi[g->ncorners] = vcol_rgba ? 1u : 0u;
     g->ncorners++;
+    avg_r += (ck >> 24) & 0xffu;
+    avg_g += (ck >> 16) & 0xffu;
+    avg_b += (ck >> 8)  & 0xffu;
   }
 
   uint32_t pl_idx = (uint32_t)g->nplanes;
@@ -485,11 +497,18 @@ static int geom_add_poly(struct geom_builder *g, const struct swat3_vec3 *v,
   p->num_verts = nv;
   p->cell_id = cell_id;
   p->has_vcolor = 1u;
-  p->vcolor_rgba[0] = (uint8_t)(rgba >> 24);
-  p->vcolor_rgba[1] = (uint8_t)(rgba >> 16);
-  p->vcolor_rgba[2] = (uint8_t)(rgba >> 8);
-  p->vcolor_rgba[3] = (uint8_t)rgba;
+  p->vcolor_rgba[0] = (uint8_t)(avg_r / nv);
+  p->vcolor_rgba[1] = (uint8_t)(avg_g / nv);
+  p->vcolor_rgba[2] = (uint8_t)(avg_b / nv);
+  p->vcolor_rgba[3] = alpha;
   return 0;
+}
+
+static int geom_add_poly(struct geom_builder *g, const struct swat3_vec3 *v,
+                         const struct swat3_vec2 *uv, uint16_t nv,
+                         const char *tex, uint32_t cell_id, uint8_t alpha)
+{
+  return geom_add_poly_vcol(g, v, uv, NULL, nv, tex, cell_id, alpha);
 }
 
 struct ent_kv_tmp { char *k; char *v; };
@@ -862,6 +881,7 @@ struct actor_props {
   uint8_t has_loc, has_rot, has_scale3d, has_hinge_l, has_hinge_r, has_knob_l;
   uint8_t is_locked, initially_open, is_exit, b_hidden;
   uint8_t has_light_bright, has_light_rad, has_light_hue, has_light_sat;
+  uint8_t has_light_cone, light_cone, light_type, light_effect;
   uint8_t has_amb_vec, has_amb_bright, use_flashlight, b_corona;
   uint8_t light_hue, light_sat, amb_bright, amb_hue, amb_sat;
   float loc[3], scale3d[3], draw_scale;
@@ -869,6 +889,7 @@ struct actor_props {
   float light_bright, light_rad, amb_vec[3];
   int32_t rot[3];
   int32_t sm_ref;
+  int32_t smi_ref;
   char room_name[48], left_room[48], right_room[48], group_name[64], label[48];
 };
 
@@ -886,6 +907,8 @@ static int actor_prop_cb(const struct swat4_ue2_pkg *pkg,
     ap->has_scale3d = 1u;
   } else if (ieq(pr->name, "StaticMesh") && pr->type == SWAT4_PROP_OBJECT) {
     (void)swat4_ue2_prop_compact_ref(pr, &ap->sm_ref);
+  } else if (ieq(pr->name, "StaticMeshInstance") && pr->type == SWAT4_PROP_OBJECT) {
+    (void)swat4_ue2_prop_compact_ref(pr, &ap->smi_ref);
   } else if (ieq(pr->name, "LightBrightness")) {
     if (swat4_ue2_prop_f32(pr, &ap->light_bright) == 0) {
       ap->has_light_bright = 1u;
@@ -912,6 +935,29 @@ static int actor_prop_cb(const struct swat4_ue2_pkg *pkg,
   } else if (ieq(pr->name, "LightSaturation")) {
     if (swat4_ue2_prop_u8(pr, &ap->light_sat) == 0)
       ap->has_light_sat = 1u;
+  } else if (ieq(pr->name, "LightCone")) {
+    if (swat4_ue2_prop_u8(pr, &ap->light_cone) == 0)
+      ap->has_light_cone = 1u;
+  } else if (ieq(pr->name, "LightType")) {
+    uint8_t b = 1u;
+    int32_t r = 0;
+    if (swat4_ue2_prop_u8(pr, &b) == 0) {
+      ap->light_type = b;
+    } else if (swat4_ue2_prop_compact_ref(pr, &r) == 0) {
+      const char *nm = swat4_ue2_name(pkg, r);
+      if (nm && ieq(nm, "LT_None"))
+        ap->light_type = 0u;
+    }
+  } else if (ieq(pr->name, "LightEffect")) {
+    uint8_t b = 0u;
+    int32_t r = 0;
+    if (swat4_ue2_prop_u8(pr, &b) == 0) {
+      ap->light_effect = b;
+    } else if (swat4_ue2_prop_compact_ref(pr, &r) == 0) {
+      const char *nm = swat4_ue2_name(pkg, r);
+      if (nm && icontains(nm, "Spot"))
+        ap->light_effect = 12u;
+    }
   } else if (ieq(pr->name, "bCorona")) {
     ap->b_corona = pr->bool_val;
   } else if (ieq(pr->name, "AmbientVector") && swat4_ue2_prop_vec3(pr, ap->amb_vec) == 0) {
@@ -1314,7 +1360,8 @@ struct s4_light {
   float radius_in;
   float intensity;
   float r, g, b;
-  uint8_t is_sun;
+  float cos_outer, cos_inner;
+  uint8_t is_sun, is_spot;
 };
 
 struct s4_lighting_info {
@@ -1325,6 +1372,47 @@ struct s4_lighting_info {
   uint8_t use_flashlight;
   char skybox[64];
 };
+
+static uint8_t s4_smi_channel_shade(uint8_t c)
+{
+  /* UE2 Vengeance StaticMeshInstance ColorStream uses MODULATE2X (~128 = 1.0x).
+   * Pre-divide by ~1.28 to match raster3d/gpu_world's corner_rgba * 1.25 * dir_shade. */
+  float lin = (float)c * (1.0f / 112.0f);
+  float v = powf(lin > 0.0f ? lin : 0.0f, 0.78f) * 198.0f;
+  if (v < 18.0f) v = 18.0f;
+  else if (v > 255.0f) v = 255.0f;
+  return (uint8_t)(v + 0.5f);
+}
+
+static uint32_t *decode_smi_colors(const struct swat4_ue2_pkg *pkg,
+                                   int32_t smi_ref, size_t nverts)
+{
+  if (!pkg || smi_ref <= 0 || (size_t)smi_ref > pkg->nexports ||
+      nverts == 0u || nverts > 200000u)
+    return NULL;
+  size_t ip = 0, ie = 0;
+  if (swat4_ue2_export_body(pkg, (size_t)(smi_ref - 1), &ip, &ie) != 0 ||
+      swat4_ue2_walk_props(pkg, &ip, ie, NULL, NULL) != 0)
+    return NULL;
+  if (ie < ip || ie - ip < 12u || rd32(pkg->buf + ip) != 3u)
+    return NULL;
+  ip += 12u; /* Vengeance StaticMeshInstance (3, 2, 5) header */
+  int32_t nc = 0;
+  if (swat4_ue2_read_compact_index(pkg->buf, ie, &ip, &nc) != 0 ||
+      nc <= 0 || (size_t)nc != nverts || (size_t)nc > (ie - ip) / 4u)
+    return NULL;
+  uint32_t *out = malloc(nverts * sizeof *out);
+  if (!out)
+    return NULL;
+  for (size_t k = 0; k < nverts; k++) {
+    const uint8_t *fc = pkg->buf + ip + k * 4u; /* UE2 FColor: B, G, R, A */
+    uint8_t r = s4_smi_channel_shade(fc[2]);
+    uint8_t g = s4_smi_channel_shade(fc[1]);
+    uint8_t b = s4_smi_channel_shade(fc[0]);
+    out[k] = ((uint32_t)r << 24) | ((uint32_t)g << 16) | ((uint32_t)b << 8) | 0xffu;
+  }
+  return out;
+}
 
 static void ue2_hsv_to_rgb(uint8_t hue, uint8_t sat_inv, float *r, float *g, float *b)
 {
@@ -1371,8 +1459,10 @@ static void collect_lights_and_zones(const struct swat4_ue2_pkg *pkg,
     struct actor_props ap;
     memset(&ap, 0, sizeof ap);
     ap.light_bright = 64.0f;
-    ap.light_rad = 18.0f;
+    ap.light_rad = 64.0f; /* UE2 Actor default LightRadius=64 */
     ap.light_sat = 255u;
+    ap.light_type = 1u;   /* LT_Steady default */
+    ap.light_cone = 128u;
     ap.amb_sat = 255u;
     if (swat4_ue2_walk_props(pkg, &pos, end, actor_prop_cb, &ap) != 0)
       continue;
@@ -1387,11 +1477,11 @@ static void collect_lights_and_zones(const struct swat4_ue2_pkg *pkg,
       if (ap.has_amb_vec || ap.has_amb_bright) {
         float lr = 1.0f, lg = 1.0f, lb = 1.0f;
         ue2_hsv_to_rgb(ap.amb_hue, ap.amb_sat, &lr, &lg, &lb);
-        float k = ap.has_amb_bright ? ((float)ap.amb_bright / 64.0f) : 0.25f;
+        float k = ap.has_amb_bright ? ((float)ap.amb_bright / 255.0f) : 0.08f;
         if (ap.has_amb_vec) {
-          ar_sum += fmaxf(ap.amb_vec[0], lr * k);
-          ag_sum += fmaxf(ap.amb_vec[1], lg * k);
-          ab_sum += fmaxf(ap.amb_vec[2], lb * k);
+          ar_sum += fmaxf(ap.amb_vec[0] * 0.45f, lr * k);
+          ag_sum += fmaxf(ap.amb_vec[1] * 0.45f, lg * k);
+          ab_sum += fmaxf(ap.amb_vec[2] * 0.45f, lb * k);
         } else {
           ar_sum += lr * k;
           ag_sum += lg * k;
@@ -1399,42 +1489,61 @@ static void collect_lights_and_zones(const struct swat4_ue2_pkg *pkg,
         }
         namb++;
       }
-    } else if (ap.has_loc && !ap.b_corona && ap.light_bright > 1.0f &&
+    } else if (ap.light_type != 0u && ap.light_bright > 0.5f &&
                li->nlights < SWAT4_MAX_LIGHTS) {
       struct s4_light *l = &li->lights[li->nlights++];
       l->pos = ue2_to_s3_pos(ap.loc[0], ap.loc[1], ap.loc[2]);
-      l->is_sun = (uint8_t)ieq(cn, "SunLight");
-      float rad = ap.has_light_rad ? ap.light_rad : 22.0f;
-      l->radius_in = rad * 26.0f * SWAT4_UU_TO_INCHES;
-      if (l->radius_in < 110.0f) l->radius_in = 110.0f;
-      if (l->radius_in > 1200.0f) l->radius_in = 1200.0f;
-      l->intensity = ap.light_bright / 128.0f;
-      if (l->intensity > 1.8f) l->intensity = 1.8f;
+      l->is_sun = (uint8_t)(ieq(cn, "SunLight") || ap.light_effect == 20u);
+      l->is_spot = (uint8_t)(!l->is_sun &&
+                             (ieq(cn, "SpotLight") || ap.light_effect == 12u));
+      float rad = ap.has_light_rad ? ap.light_rad : 64.0f;
+      l->radius_in = 25.0f * (rad + 1.0f) * SWAT4_UU_TO_INCHES;
+      if (l->radius_in < 96.0f) l->radius_in = 96.0f;
+      if (l->radius_in > 1350.0f) l->radius_in = 1350.0f;
+      l->intensity = (ap.light_bright / 82.0f);
+      if (l->intensity > 2.2f) l->intensity = 2.2f;
       ue2_hsv_to_rgb(ap.light_hue, ap.light_sat, &l->r, &l->g, &l->b);
-      if (l->is_sun && ap.has_rot) {
-        float pitch = (float)ap.rot[0] * (SWAT4_PI / 32768.0f);
+      if (l->is_sun || l->is_spot) {
+        /* UE2 omits default Rotation=(0,0,0), which aims along UE2 +X. */
+        float pitch = rot_yaw_rad(ap.rot[0]);
         float yaw = rot_yaw_rad(ap.rot[1]);
         float cp = cosf(pitch);
-        l->dir = (struct swat3_vec3){ cosf(yaw) * cp, sinf(pitch), -sinf(yaw) * cp };
+        struct swat3_vec3 d = { cosf(yaw) * cp, sinf(pitch), -sinf(yaw) * cp };
+        float dl = sqrtf(d.x * d.x + d.y * d.y + d.z * d.z);
+        l->dir = (dl > 1e-4f) ? (struct swat3_vec3){ d.x / dl, d.y / dl, d.z / dl }
+                              : (struct swat3_vec3){ 1.0f, 0.0f, 0.0f };
       } else {
-        l->dir = (struct swat3_vec3){ 0.35f, -0.82f, 0.45f };
+        l->dir = (struct swat3_vec3){ 0.0f, -1.0f, 0.0f };
+      }
+      if (l->is_spot) {
+        float cone_frac = (float)(ap.has_light_cone ? ap.light_cone : 128u) / 256.0f;
+        if (cone_frac < 0.12f) cone_frac = 0.12f;
+        if (cone_frac > 0.92f) cone_frac = 0.92f;
+        float half_ang = cone_frac * (SWAT4_PI * 0.5f);
+        l->cos_outer = cosf(half_ang);
+        l->cos_inner = cosf(half_ang * 0.62f);
       }
     }
   }
 
-  li->avg_bright = nbright ? (br_sum / (float)nbright) : 20.0f;
+  li->avg_bright = nbright ? (br_sum / (float)nbright) : 16.0f;
   if (namb > 0u) {
-    li->amb_r = ar_sum / (float)namb;
-    li->amb_g = ag_sum / (float)namb;
-    li->amb_b = ab_sum / (float)namb;
+    li->amb_r = 0.075f + 0.65f * (ar_sum / (float)namb);
+    li->amb_g = 0.082f + 0.65f * (ag_sum / (float)namb);
+    li->amb_b = 0.098f + 0.65f * (ab_sum / (float)namb);
+  } else if (li->nlights == 0u) {
+    /* Synthetic maps with zero lights keep a readable ambient baseline. */
+    li->amb_r = 0.24f;
+    li->amb_g = 0.26f;
+    li->amb_b = 0.30f;
   } else {
-    li->amb_r = 0.28f;
-    li->amb_g = 0.30f;
-    li->amb_b = 0.34f;
+    li->amb_r = 0.10f;
+    li->amb_g = 0.11f;
+    li->amb_b = 0.14f;
   }
-  if (li->amb_r < 0.25f) li->amb_r = 0.25f;
-  if (li->amb_g < 0.27f) li->amb_g = 0.27f;
-  if (li->amb_b < 0.31f) li->amb_b = 0.31f;
+  if (li->amb_r > 0.32f) li->amb_r = 0.32f;
+  if (li->amb_g > 0.34f) li->amb_g = 0.34f;
+  if (li->amb_b > 0.38f) li->amb_b = 0.38f;
 
   int is_day = (li->avg_bright >= 28.0f) ||
                (map_name && (icontains(map_name, "Training") ||
@@ -1444,10 +1553,599 @@ static void collect_lights_and_zones(const struct swat4_ue2_pkg *pkg,
            is_day ? "Sky.sky_cityblue01" : "Sky.sky_arms_darksky01");
 }
 
-static void bake_s4_lighting(struct geom_builder *gb, const struct s4_lighting_info *li)
+/* ---- Fast 32x32 XZ Spatial Occluder Grid & Shadowed Lightmap Baker ------- */
+
+enum { S4_OCC_GRID_N = 32, S4_OCC_CELLS = S4_OCC_GRID_N * S4_OCC_GRID_N };
+
+struct s4_occ_tri {
+  struct swat3_vec3 a, e1, e2;
+  float ymin, ymax;
+  float cx, cy, cz;
+  uint32_t src_poly;
+  uint8_t gx0, gx1, gz0, gz1;
+  uint8_t is_prop;
+};
+
+static int s4_grid_idx(float coord, float min_c, float inv_step)
+{
+  float f = floorf((coord - min_c) * inv_step);
+  if (!isfinite(f) || f <= 0.0f)
+    return 0;
+  if (f >= (float)(S4_OCC_GRID_N - 1))
+    return S4_OCC_GRID_N - 1;
+  return (int)f;
+}
+
+struct s4_occ_grid {
+  struct s4_occ_tri *tris;
+  size_t ntris;
+  uint32_t *cell_tris;
+  uint32_t cell_head[S4_OCC_CELLS];
+  uint32_t cell_count[S4_OCC_CELLS];
+  uint32_t *stamp;
+  uint32_t cur_ray;
+  float min_x, min_z, inv_cw, inv_cd, scene_diag;
+};
+
+static void s4_occ_grid_free(struct s4_occ_grid *og)
+{
+  if (!og) return;
+  free(og->tris);
+  free(og->cell_tris);
+  free(og->stamp);
+  memset(og, 0, sizeof *og);
+}
+
+static int s4_occ_grid_build(const struct geom_builder *gb, size_t nbsp_polys,
+                             struct s4_occ_grid *og)
+{
+  memset(og, 0, sizeof *og);
+  if (!gb || gb->npolys == 0u || gb->nverts == 0u)
+    return 0;
+
+  float min_x = gb->verts[0].x, max_x = min_x;
+  float min_y = gb->verts[0].y, max_y = min_y;
+  float min_z = gb->verts[0].z, max_z = min_z;
+  for (size_t i = 1; i < gb->nverts; i++) {
+    if (gb->verts[i].x < min_x) min_x = gb->verts[i].x;
+    if (gb->verts[i].x > max_x) max_x = gb->verts[i].x;
+    if (gb->verts[i].y < min_y) min_y = gb->verts[i].y;
+    if (gb->verts[i].y > max_y) max_y = gb->verts[i].y;
+    if (gb->verts[i].z < min_z) min_z = gb->verts[i].z;
+    if (gb->verts[i].z > max_z) max_z = gb->verts[i].z;
+  }
+  float span_x = fmaxf(64.0f, (max_x - min_x) + 4.0f);
+  float span_y = fmaxf(64.0f, (max_y - min_y) + 4.0f);
+  float span_z = fmaxf(64.0f, (max_z - min_z) + 4.0f);
+  og->min_x = min_x - 2.0f;
+  og->min_z = min_z - 2.0f;
+  float cw = span_x / (float)S4_OCC_GRID_N;
+  float cd = span_z / (float)S4_OCC_GRID_N;
+  og->inv_cw = 1.0f / cw;
+  og->inv_cd = 1.0f / cd;
+  og->scene_diag = sqrtf(span_x * span_x + span_y * span_y + span_z * span_z) + 128.0f;
+
+  size_t max_tris = 0;
+  for (size_t pi = 0; pi < gb->npolys; pi++) {
+    const struct swat3_scn_poly *p = &gb->polys[pi];
+    if (p->num_verts < 3u || p->alpha < 240u || icontains(p->tex_name, "sky") ||
+        icontains(p->tex_name, "glass") || icontains(p->tex_name, "window"))
+      continue;
+    max_tris += (size_t)(p->num_verts - 2u);
+  }
+  if (!max_tris)
+    return 0;
+
+  og->tris = malloc(max_tris * sizeof *og->tris);
+  if (!og->tris)
+    return -1;
+
+  for (size_t pi = 0; pi < gb->npolys; pi++) {
+    const struct swat3_scn_poly *p = &gb->polys[pi];
+    if (p->num_verts < 3u || p->alpha < 240u || icontains(p->tex_name, "sky") ||
+        icontains(p->tex_name, "glass") || icontains(p->tex_name, "window"))
+      continue;
+    uint32_t c0 = p->first_corner;
+    if (c0 >= gb->ncorners || p->num_verts > gb->ncorners - c0)
+      continue;
+    struct swat3_vec3 v0 = gb->verts[gb->indices[c0]];
+    for (uint16_t k = 1u; k + 1u < p->num_verts; k++) {
+      struct swat3_vec3 v1 = gb->verts[gb->indices[c0 + k]];
+      struct swat3_vec3 v2 = gb->verts[gb->indices[c0 + k + 1u]];
+      struct swat3_vec3 e1 = { v1.x - v0.x, v1.y - v0.y, v1.z - v0.z };
+      struct swat3_vec3 e2 = { v2.x - v0.x, v2.y - v0.y, v2.z - v0.z };
+      if (pi >= nbsp_polys) {
+        /* Skip tiny prop detail triangles (< ~7"x7") so lamp bulbs aren't choked */
+        struct swat3_vec3 cr = {
+          e1.y * e2.z - e1.z * e2.y,
+          e1.z * e2.x - e1.x * e2.z,
+          e1.x * e2.y - e1.y * e2.x
+        };
+        float area2 = cr.x * cr.x + cr.y * cr.y + cr.z * cr.z;
+        if (area2 < 96.0f * 96.0f)
+          continue;
+      }
+      struct s4_occ_tri *ot = &og->tris[og->ntris++];
+      ot->a = v0;
+      ot->e1 = e1;
+      ot->e2 = e2;
+      ot->ymin = fminf(v0.y, fminf(v1.y, v2.y));
+      ot->ymax = fmaxf(v0.y, fmaxf(v1.y, v2.y));
+      ot->cx = (v0.x + v1.x + v2.x) * (1.0f / 3.0f);
+      ot->cy = (v0.y + v1.y + v2.y) * (1.0f / 3.0f);
+      ot->cz = (v0.z + v1.z + v2.z) * (1.0f / 3.0f);
+      ot->src_poly = (uint32_t)pi;
+      ot->is_prop = (uint8_t)(pi >= nbsp_polys);
+
+      float tx0 = fminf(v0.x, fminf(v1.x, v2.x));
+      float tx1 = fmaxf(v0.x, fmaxf(v1.x, v2.x));
+      float tz0 = fminf(v0.z, fminf(v1.z, v2.z));
+      float tz1 = fmaxf(v0.z, fmaxf(v1.z, v2.z));
+      int gx0 = s4_grid_idx(tx0, og->min_x, og->inv_cw);
+      int gx1 = s4_grid_idx(tx1, og->min_x, og->inv_cw);
+      int gz0 = s4_grid_idx(tz0, og->min_z, og->inv_cd);
+      int gz1 = s4_grid_idx(tz1, og->min_z, og->inv_cd);
+      ot->gx0 = (uint8_t)gx0;
+      ot->gx1 = (uint8_t)gx1;
+      ot->gz0 = (uint8_t)gz0;
+      ot->gz1 = (uint8_t)gz1;
+      for (int gz = gz0; gz <= gz1; gz++)
+        for (int gx = gx0; gx <= gx1; gx++)
+          og->cell_count[gz * S4_OCC_GRID_N + gx]++;
+    }
+  }
+
+  uint32_t total_refs = 0;
+  for (int c = 0; c < S4_OCC_CELLS; c++) {
+    if (og->cell_count[c] > UINT32_MAX - total_refs) {
+      s4_occ_grid_free(og);
+      return -1;
+    }
+    og->cell_head[c] = total_refs;
+    total_refs += og->cell_count[c];
+    og->cell_count[c] = 0;
+  }
+  if (!total_refs)
+    return 0;
+
+  og->cell_tris = malloc((size_t)total_refs * sizeof *og->cell_tris);
+  og->stamp = calloc(og->ntris, sizeof *og->stamp);
+  if (!og->cell_tris || !og->stamp) {
+    s4_occ_grid_free(og);
+    return -1;
+  }
+
+  for (size_t ti = 0; ti < og->ntris; ti++) {
+    const struct s4_occ_tri *ot = &og->tris[ti];
+    for (int gz = (int)ot->gz0; gz <= (int)ot->gz1; gz++) {
+      for (int gx = (int)ot->gx0; gx <= (int)ot->gx1; gx++) {
+        int c = gz * S4_OCC_GRID_N + gx;
+        og->cell_tris[og->cell_head[c] + og->cell_count[c]++] = (uint32_t)ti;
+      }
+    }
+  }
+  return 0;
+}
+
+static int s4_segment_occluded(struct s4_occ_grid *og, struct swat3_vec3 p0,
+                               struct swat3_vec3 p1, uint32_t ignore_poly,
+                               int is_point_light)
+{
+  if (!og || !og->ntris || !og->cell_tris)
+    return 0;
+  struct swat3_vec3 d = { p1.x - p0.x, p1.y - p0.y, p1.z - p0.z };
+  float ray_len2 = d.x * d.x + d.y * d.y + d.z * d.z;
+  if (!isfinite(ray_len2) || ray_len2 <= 9.0f)
+    return 0;
+  float ray_len = sqrtf(ray_len2);
+  float inv_ray_len = 1.0f / ray_len;
+  float t_min = 1.0f * inv_ray_len;
+
+  og->cur_ray++;
+  if (og->cur_ray == 0u) {
+    memset(og->stamp, 0, og->ntris * sizeof *og->stamp);
+    og->cur_ray = 1u;
+  }
+  uint32_t tag = og->cur_ray;
+  float seg_ymin = fminf(p0.y, p1.y) - 0.5f;
+  float seg_ymax = fmaxf(p0.y, p1.y) + 0.5f;
+  float len_xz = hypotf(d.x, d.z);
+  float cw = 1.0f / og->inv_cw, cd = 1.0f / og->inv_cd;
+  /* Exact 2D support half-width of a cw x cd cell projected normal to (d.x, d.z) */
+  float band = 0.5f * (cw * fabsf(d.z) + cd * fabsf(d.x)) + 1.0f;
+
+  int gx0 = s4_grid_idx(fminf(p0.x, p1.x), og->min_x, og->inv_cw);
+  int gx1 = s4_grid_idx(fmaxf(p0.x, p1.x), og->min_x, og->inv_cw);
+  int gz0 = s4_grid_idx(fminf(p0.z, p1.z), og->min_z, og->inv_cd);
+  int gz1 = s4_grid_idx(fmaxf(p0.z, p1.z), og->min_z, og->inv_cd);
+
+  for (int gz = gz0; gz <= gz1; gz++) {
+    float cell_cz = og->min_z + ((float)gz + 0.5f) * cd - p0.z;
+    for (int gx = gx0; gx <= gx1; gx++) {
+      if (len_xz > 1.0f) {
+        float cell_cx = og->min_x + ((float)gx + 0.5f) * cw - p0.x;
+        if (fabsf(cell_cx * d.z - cell_cz * d.x) > band)
+          continue;
+      }
+      int c = gz * S4_OCC_GRID_N + gx;
+      uint32_t head = og->cell_head[c], cnt = og->cell_count[c];
+      for (uint32_t k = 0; k < cnt; k++) {
+        uint32_t ti = og->cell_tris[head + k];
+        if (og->stamp[ti] == tag)
+          continue;
+        og->stamp[ti] = tag;
+        const struct s4_occ_tri *ot = &og->tris[ti];
+        if (ot->src_poly == ignore_poly || ot->ymax < seg_ymin || ot->ymin > seg_ymax)
+          continue;
+        /* Only skip static-mesh lamp fixture geometry immediately surrounding a bulb */
+        if (is_point_light && ot->is_prop) {
+          float ldx = ot->cx - p1.x, ldy = ot->cy - p1.y, ldz = ot->cz - p1.z;
+          if (ldx * ldx + ldy * ldy + ldz * ldz < 14.0f * 14.0f)
+            continue;
+        }
+        float end_pad = (is_point_light && ot->is_prop) ? 10.0f
+                      : (is_point_light ? 1.5f : 0.5f);
+        float t_max = 1.0f - end_pad * inv_ray_len;
+        if (t_max <= t_min)
+          continue;
+
+        struct swat3_vec3 h = {
+          d.y * ot->e2.z - d.z * ot->e2.y,
+          d.z * ot->e2.x - d.x * ot->e2.z,
+          d.x * ot->e2.y - d.y * ot->e2.x
+        };
+        float det = ot->e1.x * h.x + ot->e1.y * h.y + ot->e1.z * h.z;
+        if (det > -1e-4f && det < 1e-4f)
+          continue;
+        float inv_det = 1.0f / det;
+        struct swat3_vec3 s = { p0.x - ot->a.x, p0.y - ot->a.y, p0.z - ot->a.z };
+        float u = (s.x * h.x + s.y * h.y + s.z * h.z) * inv_det;
+        if (u < 0.0f || u > 1.0f)
+          continue;
+        struct swat3_vec3 q = {
+          s.y * ot->e1.z - s.z * ot->e1.y,
+          s.z * ot->e1.x - s.x * ot->e1.z,
+          s.x * ot->e1.y - s.y * ot->e1.x
+        };
+        float v = (d.x * q.x + d.y * q.y + d.z * q.z) * inv_det;
+        if (v < 0.0f || u + v > 1.0f)
+          continue;
+        float t = (ot->e2.x * q.x + ot->e2.y * q.y + ot->e2.z * q.z) * inv_det;
+        if (t > t_min && t < t_max)
+          return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+static void eval_s4_surface_light(const struct s4_lighting_info *li,
+                                  struct s4_occ_grid *og,
+                                  struct swat3_vec3 v, struct swat3_vec3 n,
+                                  uint32_t ignore_poly,
+                                  uint8_t *out_r, uint8_t *out_g, uint8_t *out_b)
+{
+  float hemi = 0.76f + 0.24f * (0.5f + 0.5f * (n.x * 0.30f + n.y * 0.84f + n.z * 0.38f));
+  float lr = li->amb_r * hemi;
+  float lg = li->amb_g * hemi;
+  float lb = li->amb_b * hemi;
+  struct swat3_vec3 orig = { v.x + n.x * 1.8f, v.y + n.y * 1.8f, v.z + n.z * 1.8f };
+
+  for (size_t li_idx = 0; li_idx < li->nlights; li_idx++) {
+    const struct s4_light *l = &li->lights[li_idx];
+    if (l->is_sun) {
+      float nd = -(n.x * l->dir.x + n.y * l->dir.y + n.z * l->dir.z);
+      if (nd <= 0.02f)
+        continue;
+      float sun_reach = (og && isfinite(og->scene_diag) && og->scene_diag > 1024.0f)
+                      ? og->scene_diag : 16384.0f;
+      struct swat3_vec3 sun_pt = {
+        orig.x - l->dir.x * sun_reach,
+        orig.y - l->dir.y * sun_reach,
+        orig.z - l->dir.z * sun_reach
+      };
+      if (s4_segment_occluded(og, orig, sun_pt, ignore_poly, 0))
+        continue;
+      float c = l->intensity * nd * 0.65f;
+      lr += c * l->r;
+      lg += c * l->g;
+      lb += c * l->b;
+      continue;
+    }
+    float dx = l->pos.x - v.x;
+    if (fabsf(dx) >= l->radius_in) continue;
+    float dy = l->pos.y - v.y;
+    if (fabsf(dy) >= l->radius_in) continue;
+    float dz = l->pos.z - v.z;
+    if (fabsf(dz) >= l->radius_in) continue;
+    float d2 = dx * dx + dy * dy + dz * dz;
+    float r2 = l->radius_in * l->radius_in;
+    if (d2 >= r2)
+      continue;
+    float dist = sqrtf(d2);
+    float nd = (dist > 1.0f) ? ((n.x * dx + n.y * dy + n.z * dz) / dist) : 1.0f;
+    if (nd <= 0.02f)
+      continue;
+    float spot = 1.0f;
+    if (l->is_spot && dist > 1.0f) {
+      float cos_ang = -(dx * l->dir.x + dy * l->dir.y + dz * l->dir.z) / dist;
+      if (cos_ang <= l->cos_outer)
+        continue;
+      if (cos_ang < l->cos_inner && l->cos_inner > l->cos_outer + 1e-4f)
+        spot = (cos_ang - l->cos_outer) / (l->cos_inner - l->cos_outer);
+    }
+    float lin_att = 1.0f - dist / l->radius_in;
+    float att = lin_att * lin_att;
+    /* Prevent wall-mounted sconces 4-10" off a wall from blowing out hot patches */
+    float near_damp = dist < 36.0f ? (0.45f + 0.55f * (dist / 36.0f)) : 1.0f;
+    float c = l->intensity * att * nd * spot * near_damp;
+    if (c <= 0.012f)
+      continue;
+    if (s4_segment_occluded(og, orig, l->pos, ignore_poly, 1))
+      continue;
+    lr += c * l->r;
+    lg += c * l->g;
+    lb += c * l->b;
+  }
+
+  /* Smooth filmic shoulder preserving dark SWAT 4 shadow contrast and bright pools */
+  lr = (lr * 1.15f) / (1.0f + 0.30f * lr);
+  lg = (lg * 1.15f) / (1.0f + 0.30f * lg);
+  lb = (lb * 1.15f) / (1.0f + 0.30f * lb);
+  int ir = (int)(lr * 255.0f + 0.5f);
+  int ig = (int)(lg * 255.0f + 0.5f);
+  int ib = (int)(lb * 255.0f + 0.5f);
+  if (ir < 16) ir = 16; else if (ir > 255) ir = 255;
+  if (ig < 16) ig = 16; else if (ig > 255) ig = 255;
+  if (ib < 20) ib = 20; else if (ib > 255) ib = 255;
+  *out_r = (uint8_t)ir;
+  *out_g = (uint8_t)ig;
+  *out_b = (uint8_t)ib;
+}
+
+static struct swat3_vec3 closest_pt_on_tri(struct swat3_vec3 p,
+                                           struct swat3_vec3 a,
+                                           struct swat3_vec3 b,
+                                           struct swat3_vec3 c)
+{
+  struct swat3_vec3 ab = { b.x - a.x, b.y - a.y, b.z - a.z };
+  struct swat3_vec3 ac = { c.x - a.x, c.y - a.y, c.z - a.z };
+  struct swat3_vec3 ap = { p.x - a.x, p.y - a.y, p.z - a.z };
+  float d1 = ab.x * ap.x + ab.y * ap.y + ab.z * ap.z;
+  float d2 = ac.x * ap.x + ac.y * ap.y + ac.z * ap.z;
+  if (d1 <= 0.0f && d2 <= 0.0f)
+    return a;
+
+  struct swat3_vec3 bp = { p.x - b.x, p.y - b.y, p.z - b.z };
+  float d3 = ab.x * bp.x + ab.y * bp.y + ab.z * bp.z;
+  float d4 = ac.x * bp.x + ac.y * bp.y + ac.z * bp.z;
+  if (d3 >= 0.0f && d4 <= d3)
+    return b;
+
+  float vc = d1 * d4 - d3 * d2;
+  if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+    float v = (d1 - d3 > 1e-6f) ? (d1 / (d1 - d3)) : 0.0f;
+    return (struct swat3_vec3){ a.x + v * ab.x, a.y + v * ab.y, a.z + v * ab.z };
+  }
+
+  struct swat3_vec3 cp = { p.x - c.x, p.y - c.y, p.z - c.z };
+  float d5 = ab.x * cp.x + ab.y * cp.y + ab.z * cp.z;
+  float d6 = ac.x * cp.x + ac.y * cp.y + ac.z * cp.z;
+  if (d6 >= 0.0f && d5 <= d6)
+    return c;
+
+  float vb = d5 * d2 - d1 * d6;
+  if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+    float w = (d2 - d6 > 1e-6f) ? (d2 / (d2 - d6)) : 0.0f;
+    return (struct swat3_vec3){ a.x + w * ac.x, a.y + w * ac.y, a.z + w * ac.z };
+  }
+
+  float va = d3 * d6 - d5 * d4;
+  if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+    float denom = (d4 - d3) + (d5 - d6);
+    float w = (denom > 1e-6f) ? ((d4 - d3) / denom) : 0.0f;
+    return (struct swat3_vec3){
+      b.x + w * (c.x - b.x), b.y + w * (c.y - b.y), b.z + w * (c.z - b.z)
+    };
+  }
+
+  float denom = va + vb + vc;
+  if (denom <= 1e-6f)
+    return a;
+  float inv = 1.0f / denom;
+  float v = vb * inv, w = vc * inv;
+  return (struct swat3_vec3){
+    a.x + ab.x * v + ac.x * w,
+    a.y + ab.y * v + ac.y * w,
+    a.z + ab.z * v + ac.z * w
+  };
+}
+
+static struct swat3_vec3 clamp_pt_to_convex_poly(struct swat3_vec3 wp,
+                                                 const struct geom_builder *gb,
+                                                 const struct swat3_scn_poly *p,
+                                                 struct swat3_vec3 n)
+{
+  (void)n;
+  uint32_t c0 = p->first_corner;
+  if (p->num_verts < 3u || c0 >= gb->ncorners || p->num_verts > gb->ncorners - c0)
+    return wp;
+  struct swat3_vec3 a = gb->verts[gb->indices[c0]];
+  struct swat3_vec3 best = wp;
+  float best_d2 = 1e30f;
+  for (uint16_t k = 1u; k + 1u < p->num_verts; k++) {
+    struct swat3_vec3 b = gb->verts[gb->indices[c0 + k]];
+    struct swat3_vec3 c = gb->verts[gb->indices[c0 + k + 1u]];
+    struct swat3_vec3 cp = closest_pt_on_tri(wp, a, b, c);
+    float dx = wp.x - cp.x, dy = wp.y - cp.y, dz = wp.z - cp.z;
+    float d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 < best_d2) {
+      best_d2 = d2;
+      /* Pull sample slightly inside the winning triangle away from shared wall seams */
+      struct swat3_vec3 ctr = {
+        (a.x + b.x + c.x) * (1.0f / 3.0f),
+        (a.y + b.y + c.y) * (1.0f / 3.0f),
+        (a.z + b.z + c.z) * (1.0f / 3.0f)
+      };
+      float cdx = ctr.x - cp.x, cdy = ctr.y - cp.y, cdz = ctr.z - cp.z;
+      float cd_len = sqrtf(cdx * cdx + cdy * cdy + cdz * cdz);
+      float pull = (cd_len > 1e-3f) ? fminf(0.12f, 1.25f / cd_len) : 0.0f;
+      best = (struct swat3_vec3){
+        cp.x + cdx * pull, cp.y + cdy * pull, cp.z + cdz * pull
+      };
+    }
+  }
+  return best;
+}
+
+static void filter_lightmap_3x3(uint8_t *rgb, int w, int h)
+{
+  enum { MAX_LM_DIM = 64 };
+  if (w < 2 || h < 2 || w > MAX_LM_DIM || h > MAX_LM_DIM)
+    return;
+  uint8_t tmp[MAX_LM_DIM * MAX_LM_DIM * 3];
+  memcpy(tmp, rgb, (size_t)(w * h * 3));
+  static const int kw[3][3] = { { 1, 2, 1 }, { 2, 4, 2 }, { 1, 2, 1 } };
+  for (int y = 0; y < h; y++) {
+    for (int x = 0; x < w; x++) {
+      int sr = 0, sg = 0, sb = 0;
+      for (int dy = -1; dy <= 1; dy++) {
+        int yy = y + dy;
+        if (yy < 0) yy = 0; else if (yy >= h) yy = h - 1;
+        for (int dx = -1; dx <= 1; dx++) {
+          int xx = x + dx;
+          if (xx < 0) xx = 0; else if (xx >= w) xx = w - 1;
+          int wt = kw[dy + 1][dx + 1];
+          const uint8_t *p = tmp + (yy * w + xx) * 3;
+          sr += (int)p[0] * wt;
+          sg += (int)p[1] * wt;
+          sb += (int)p[2] * wt;
+        }
+      }
+      uint8_t *dst = rgb + (y * w + x) * 3;
+      dst[0] = (uint8_t)((sr + 8) >> 4);
+      dst[1] = (uint8_t)((sg + 8) >> 4);
+      dst[2] = (uint8_t)((sb + 8) >> 4);
+    }
+  }
+}
+
+static void bake_s4_lighting(struct geom_builder *gb, size_t nbsp_polys,
+                             struct swat3_scn_submodel *doors, uint32_t ndoors,
+                             const struct s4_lighting_info *li,
+                             uint8_t **out_lm_data)
 {
   if (!gb || !li || gb->npolys == 0u || gb->ncorners == 0u)
     return;
+
+  struct s4_occ_grid og;
+  if (s4_occ_grid_build(gb, nbsp_polys, &og) != 0)
+    memset(&og, 0, sizeof og);
+
+  /* 1) Size and allocate 2D lightmaps for BSP world surfaces (0 .. nbsp_polys-1). */
+  size_t *lm_off = nbsp_polys ? calloc(nbsp_polys, sizeof *lm_off) : NULL;
+  size_t total_lm_bytes = 0;
+  if (lm_off) {
+    for (size_t pi = 0; pi < nbsp_polys && pi < gb->npolys; pi++) {
+      struct swat3_scn_poly *p = &gb->polys[pi];
+      if (p->num_verts < 3u || p->alpha < 180u || icontains(p->tex_name, "sky") ||
+          p->first_corner > gb->ncorners || p->num_verts > gb->ncorners - p->first_corner)
+        continue;
+      float umin = 1e30f, umax = -1e30f, vmin = 1e30f, vmax = -1e30f;
+      struct swat3_vec3 pmin = { 1e30f, 1e30f, 1e30f }, pmax = { -1e30f, -1e30f, -1e30f };
+      for (uint16_t k = 0; k < p->num_verts; k++) {
+        uint32_t ci = p->first_corner + k;
+        struct swat3_vec2 uv = gb->uvs[ci];
+        struct swat3_vec3 vp = gb->verts[gb->indices[ci]];
+        if (uv.u < umin) umin = uv.u;
+        if (uv.u > umax) umax = uv.u;
+        if (uv.v < vmin) vmin = uv.v;
+        if (uv.v > vmax) vmax = uv.v;
+        if (vp.x < pmin.x) pmin.x = vp.x;
+        if (vp.y < pmin.y) pmin.y = vp.y;
+        if (vp.z < pmin.z) pmin.z = vp.z;
+        if (vp.x > pmax.x) pmax.x = vp.x;
+        if (vp.y > pmax.y) pmax.y = vp.y;
+        if (vp.z > pmax.z) pmax.z = vp.z;
+      }
+      float span_u = umax - umin, span_v = vmax - vmin;
+      if (!isfinite(span_u) || !isfinite(span_v) || span_u < 1e-4f || span_v < 1e-4f)
+        continue;
+      float world_diag = sqrtf((pmax.x - pmin.x) * (pmax.x - pmin.x) +
+                               (pmax.y - pmin.y) * (pmax.y - pmin.y) +
+                               (pmax.z - pmin.z) * (pmax.z - pmin.z));
+      if (!isfinite(world_diag) || world_diag < 1.0f)
+        continue;
+      /* Aim for ~14" per lightmap texel while guaranteeing full UV span <= 64x64 */
+      float target_texels = fminf(44.0f, fmaxf(4.0f, world_diag * (1.0f / 14.0f)));
+      float tw_raw = floorf(target_texels * 16.0f / span_u);
+      float th_raw = floorf(target_texels * 16.0f / span_v);
+      float tw_f = isfinite(tw_raw) ? fminf(1024.0f, fmaxf(1.0f, tw_raw)) : 128.0f;
+      float th_f = isfinite(th_raw) ? fminf(1024.0f, fmaxf(1.0f, th_raw)) : 128.0f;
+      p->tex_w = (uint16_t)tw_f;
+      p->tex_h = (uint16_t)th_f;
+      float u_off = 0.0f, v_off = 0.0f, lw_f = 0.0f, lh_f = 0.0f;
+      while (p->tex_w >= 1u) {
+        float su_min = umin * (float)p->tex_w, su_max = umax * (float)p->tex_w;
+        if (!isfinite(su_min) || !isfinite(su_max))
+          break;
+        u_off = floorf(su_min * (1.0f / 16.0f)) * 16.0f;
+        lw_f = ceilf((su_max - u_off) * (1.0f / 16.0f)) + 1.0f;
+        if (!isfinite(u_off) || !isfinite(lw_f) || lw_f <= 64.0f || p->tex_w == 1u)
+          break;
+        p->tex_w = (uint16_t)((p->tex_w > 2u) ? (p->tex_w / 2u) : 1u);
+      }
+      while (p->tex_h >= 1u) {
+        float sv_min = vmin * (float)p->tex_h, sv_max = vmax * (float)p->tex_h;
+        if (!isfinite(sv_min) || !isfinite(sv_max))
+          break;
+        v_off = floorf(sv_min * (1.0f / 16.0f)) * 16.0f;
+        lh_f = ceilf((sv_max - v_off) * (1.0f / 16.0f)) + 1.0f;
+        if (!isfinite(v_off) || !isfinite(lh_f) || lh_f <= 64.0f || p->tex_h == 1u)
+          break;
+        p->tex_h = (uint16_t)((p->tex_h > 2u) ? (p->tex_h / 2u) : 1u);
+      }
+      if (!isfinite(u_off) || !isfinite(v_off) || !isfinite(lw_f) || !isfinite(lh_f) ||
+          lw_f < 1.0f || lh_f < 1.0f || lw_f > 64.0f || lh_f > 64.0f)
+        continue;
+      if (lw_f < 2.0f) lw_f = 2.0f;
+      if (lh_f < 2.0f) lh_f = 2.0f;
+      int lw = (int)lw_f;
+      int lh = (int)lh_f;
+
+      /* Verify invertible UV->world Jacobian before reserving lightmap storage */
+      uint32_t c0 = p->first_corner;
+      float su0 = gb->uvs[c0].u * (float)p->tex_w, sv0 = gb->uvs[c0].v * (float)p->tex_h;
+      float best_det = 0.0f;
+      for (uint16_t k = 1u; k + 1u < p->num_verts; k++) {
+        float dsu1 = gb->uvs[c0 + k].u * (float)p->tex_w - su0;
+        float dsv1 = gb->uvs[c0 + k].v * (float)p->tex_h - sv0;
+        float dsu2 = gb->uvs[c0 + k + 1u].u * (float)p->tex_w - su0;
+        float dsv2 = gb->uvs[c0 + k + 1u].v * (float)p->tex_h - sv0;
+        float det = dsu1 * dsv2 - dsu2 * dsv1;
+        if (fabsf(det) > fabsf(best_det))
+          best_det = det;
+      }
+      if (fabsf(best_det) < 1e-2f)
+        continue;
+
+      size_t patch_bytes = (size_t)lw * (size_t)lh * 3u;
+      if (total_lm_bytes > SIZE_MAX - patch_bytes)
+        continue;
+      p->u_off = u_off;
+      p->v_off = v_off;
+      p->lmap_w = (uint16_t)lw;
+      p->lmap_h = (uint16_t)lh;
+      lm_off[pi] = total_lm_bytes;
+      total_lm_bytes += patch_bytes;
+    }
+  }
+
+  uint8_t *lm_buf = (total_lm_bytes > 0u && out_lm_data) ? malloc(total_lm_bytes) : NULL;
+  if (out_lm_data)
+    *out_lm_data = lm_buf;
+
+  /* 2) Bake 2D ray-shadowed lightmaps + fallback corner colors across world & meshes. */
   for (size_t pi = 0; pi < gb->npolys; pi++) {
     struct swat3_scn_poly *p = &gb->polys[pi];
     struct swat3_vec3 n = (p->plane_idx < gb->nplanes)
@@ -1455,68 +2153,91 @@ static void bake_s4_lighting(struct geom_builder *gb, const struct s4_lighting_i
                                gb->planes[p->plane_idx].ny,
                                gb->planes[p->plane_idx].nz }
         : (struct swat3_vec3){ 0.0f, 1.0f, 0.0f };
-    float hemi = 0.80f + 0.20f * (0.5f + 0.5f * (n.x * 0.35f + n.y * 0.78f + n.z * 0.42f));
-    float base_r = li->amb_r * hemi;
-    float base_g = li->amb_g * hemi;
-    float base_b = li->amb_b * hemi;
+
+    if (lm_buf && lm_off && pi < nbsp_polys && p->lmap_w >= 2u && p->lmap_h >= 2u) {
+      uint32_t c0 = p->first_corner;
+      struct swat3_vec3 p0 = gb->verts[gb->indices[c0]];
+      float su0 = gb->uvs[c0].u * (float)p->tex_w, sv0 = gb->uvs[c0].v * (float)p->tex_h;
+      float best_det = 0.0f;
+      uint16_t bk = 1u;
+      for (uint16_t k = 1u; k + 1u < p->num_verts; k++) {
+        float dsu1 = gb->uvs[c0 + k].u * (float)p->tex_w - su0;
+        float dsv1 = gb->uvs[c0 + k].v * (float)p->tex_h - sv0;
+        float dsu2 = gb->uvs[c0 + k + 1u].u * (float)p->tex_w - su0;
+        float dsv2 = gb->uvs[c0 + k + 1u].v * (float)p->tex_h - sv0;
+        float det = dsu1 * dsv2 - dsu2 * dsv1;
+        if (fabsf(det) > fabsf(best_det)) {
+          best_det = det;
+          bk = k;
+        }
+      }
+      struct swat3_vec3 p1 = gb->verts[gb->indices[c0 + bk]];
+      struct swat3_vec3 p2 = gb->verts[gb->indices[c0 + bk + 1u]];
+      float dsu1 = gb->uvs[c0 + bk].u * (float)p->tex_w - su0;
+      float dsv1 = gb->uvs[c0 + bk].v * (float)p->tex_h - sv0;
+      float dsu2 = gb->uvs[c0 + bk + 1u].u * (float)p->tex_w - su0;
+      float dsv2 = gb->uvs[c0 + bk + 1u].v * (float)p->tex_h - sv0;
+      float inv_det = 1.0f / best_det;
+      struct swat3_vec3 dp_u = {
+        ((p1.x - p0.x) * dsv2 - (p2.x - p0.x) * dsv1) * inv_det,
+        ((p1.y - p0.y) * dsv2 - (p2.y - p0.y) * dsv1) * inv_det,
+        ((p1.z - p0.z) * dsv2 - (p2.z - p0.z) * dsv1) * inv_det
+      };
+      struct swat3_vec3 dp_v = {
+        ((p2.x - p0.x) * dsu1 - (p1.x - p0.x) * dsu2) * inv_det,
+        ((p2.y - p0.y) * dsu1 - (p1.y - p0.y) * dsu2) * inv_det,
+        ((p2.z - p0.z) * dsu1 - (p1.z - p0.z) * dsu2) * inv_det
+      };
+
+      uint8_t *patch = lm_buf + lm_off[pi];
+      int lw = (int)p->lmap_w, lh = (int)p->lmap_h;
+      for (int iy = 0; iy < lh; iy++) {
+        float sv = p->v_off + ((float)iy + 0.5f) * 16.0f - sv0;
+        for (int ix = 0; ix < lw; ix++) {
+          float su = p->u_off + ((float)ix + 0.5f) * 16.0f - su0;
+          struct swat3_vec3 wp = {
+            p0.x + dp_u.x * su + dp_v.x * sv,
+            p0.y + dp_u.y * su + dp_v.y * sv,
+            p0.z + dp_u.z * su + dp_v.z * sv
+          };
+          wp = clamp_pt_to_convex_poly(wp, gb, p, n);
+          uint8_t *tx = patch + (iy * lw + ix) * 3;
+          eval_s4_surface_light(li, &og, wp, n, (uint32_t)pi, &tx[0], &tx[1], &tx[2]);
+        }
+      }
+      filter_lightmap_3x3(patch, lw, lh);
+      p->lightmap_rgb = patch;
+    } else {
+      p->lmap_w = p->lmap_h = 0u;
+      p->lightmap_rgb = NULL;
+    }
 
     uint32_t avg_r = 0, avg_g = 0, avg_b = 0;
     for (uint16_t k = 0; k < p->num_verts; k++) {
       uint32_t ci = p->first_corner + (uint32_t)k;
       if (ci >= gb->ncorners)
         break;
+      if (gb->has_smi && gb->has_smi[ci]) {
+        uint32_t ck = gb->crgba[ci];
+        avg_r += (ck >> 24) & 0xffu;
+        avg_g += (ck >> 16) & 0xffu;
+        avg_b += (ck >> 8)  & 0xffu;
+        continue;
+      }
       uint32_t vi = gb->indices[ci];
       if (vi >= gb->nverts)
         continue;
-      struct swat3_vec3 v = gb->verts[vi];
-      float lr = base_r, lg = base_g, lb = base_b;
-
-      for (size_t li_idx = 0; li_idx < li->nlights; li_idx++) {
-        const struct s4_light *l = &li->lights[li_idx];
-        if (l->is_sun) {
-          float nd = -(n.x * l->dir.x + n.y * l->dir.y + n.z * l->dir.z);
-          if (nd < 0.15f) nd = 0.15f;
-          float c = l->intensity * nd * 0.55f;
-          lr += c * l->r;
-          lg += c * l->g;
-          lb += c * l->b;
-          continue;
-        }
-        float dx = l->pos.x - v.x;
-        if (fabsf(dx) > l->radius_in) continue;
-        float dy = l->pos.y - v.y;
-        if (fabsf(dy) > l->radius_in) continue;
-        float dz = l->pos.z - v.z;
-        if (fabsf(dz) > l->radius_in) continue;
-        float d2 = dx * dx + dy * dy + dz * dz;
-        float r2 = l->radius_in * l->radius_in;
-        if (d2 >= r2)
-          continue;
-        float dist = sqrtf(d2);
-        float att = 1.0f - dist / l->radius_in;
-        att *= att;
-        float nd = (dist > 1.0f) ? ((n.x * dx + n.y * dy + n.z * dz) / dist) : 1.0f;
-        if (nd < 0.35f) nd = 0.35f;
-        float c = l->intensity * att * nd;
-        lr += c * l->r;
-        lg += c * l->g;
-        lb += c * l->b;
-      }
-
-      lr = lr / (1.0f + 0.25f * lr);
-      lg = lg / (1.0f + 0.25f * lg);
-      lb = lb / (1.0f + 0.25f * lb);
-      int ir = (int)(lr * 255.0f + 0.5f);
-      int ig = (int)(lg * 255.0f + 0.5f);
-      int ib = (int)(lb * 255.0f + 0.5f);
-      if (ir < 22) ir = 22; else if (ir > 255) ir = 255;
-      if (ig < 22) ig = 22; else if (ig > 255) ig = 255;
-      if (ib < 24) ib = 24; else if (ib > 255) ib = 255;
+      uint8_t ir = 48u, ig = 48u, ib = 52u;
+      eval_s4_surface_light(li, &og, gb->verts[vi], n, (uint32_t)pi, &ir, &ig, &ib);
+      /* Scale down slightly for corner_rgba's 1.25x shader boost */
+      ir = (uint8_t)((unsigned)ir * 204u / 255u);
+      ig = (uint8_t)((unsigned)ig * 204u / 255u);
+      ib = (uint8_t)((unsigned)ib * 204u / 255u);
       gb->crgba[ci] = ((uint32_t)ir << 24) | ((uint32_t)ig << 16) |
                       ((uint32_t)ib << 8) | (uint32_t)p->alpha;
-      avg_r += (uint32_t)ir;
-      avg_g += (uint32_t)ig;
-      avg_b += (uint32_t)ib;
+      avg_r += ir;
+      avg_g += ig;
+      avg_b += ib;
     }
     if (p->num_verts > 0) {
       p->vcolor_rgba[0] = (uint8_t)(avg_r / p->num_verts);
@@ -1525,6 +2246,42 @@ static void bake_s4_lighting(struct geom_builder *gb, const struct s4_lighting_i
       p->vcolor_rgba[3] = p->alpha;
     }
   }
+
+  /* 3) Shade interactive door submodels so doors sit naturally in doorway light. */
+  for (uint32_t d = 0; d < ndoors && doors; d++) {
+    struct swat3_scn_submodel *sm = &doors[d];
+    for (uint32_t f = 0; f < sm->npolys; f++) {
+      struct swat3_scn_poly *dp = &sm->polys[f];
+      struct swat3_vec3 dn = (dp->plane_idx < sm->nplanes)
+          ? (struct swat3_vec3){ sm->planes[dp->plane_idx].nx,
+                                 sm->planes[dp->plane_idx].ny,
+                                 sm->planes[dp->plane_idx].nz }
+          : (struct swat3_vec3){ 0.0f, 1.0f, 0.0f };
+      uint32_t ar = 0, ag = 0, ab = 0;
+      for (uint16_t k = 0; k < dp->num_verts; k++) {
+        uint32_t ci = dp->first_corner + k;
+        if (ci >= sm->ncorners || sm->indices[ci] >= sm->nverts)
+          continue;
+        uint8_t ir = 64u, ig = 64u, ib = 68u;
+        eval_s4_surface_light(li, &og, sm->verts[sm->indices[ci]], dn, UINT32_MAX,
+                              &ir, &ig, &ib);
+        ir = (uint8_t)((unsigned)ir * 204u / 255u);
+        ig = (uint8_t)((unsigned)ig * 204u / 255u);
+        ib = (uint8_t)((unsigned)ib * 204u / 255u);
+        sm->corner_rgba[ci] = ((uint32_t)ir << 24) | ((uint32_t)ig << 16) |
+                              ((uint32_t)ib << 8) | 0xffu;
+        ar += ir; ag += ig; ab += ib;
+      }
+      if (dp->num_verts > 0) {
+        dp->vcolor_rgba[0] = (uint8_t)(ar / dp->num_verts);
+        dp->vcolor_rgba[1] = (uint8_t)(ag / dp->num_verts);
+        dp->vcolor_rgba[2] = (uint8_t)(ab / dp->num_verts);
+      }
+    }
+  }
+
+  free(lm_off);
+  s4_occ_grid_free(&og);
 }
 
 /* ---- Main .s4m Mission Loader -------------------------------------------- */
@@ -1605,6 +2362,7 @@ int swat4_s4m_load_mission(const char *install_root,
     swat4_ue2_close(&pkg);
     return -1;
   }
+  const size_t nbsp_polys = gb.npolys;
 
   /* Extract actors & rosters. */
   struct sm_cache smc = { .root = install_root, .map_pkg = &pkg };
@@ -1761,6 +2519,7 @@ int swat4_s4m_load_mission(const char *install_root,
       const struct swat4_usx_mesh *sm = mname ? cache_get_mesh(&smc, mpkg, mname) : NULL;
       if (sm && sm->nverts > 0 && sm->nindices >= 3u && sm->nindices / 3u <= 2500u &&
           gb.npolys + sm->nindices / 3u <= SWAT4_MAX_WORLD_POLYS) {
+        uint32_t *smi_cols = decode_smi_colors(&pkg, ap.smi_ref, sm->nverts);
         size_t nsec = sm->nsections ? sm->nsections : 1u;
         for (size_t si = 0; si < nsec; si++) {
           uint16_t first = sm->nsections ? sm->sections[si].first_index : 0u;
@@ -1777,13 +2536,17 @@ int swat4_s4m_load_mission(const char *install_root,
             else { ord[0] = i2; ord[1] = i1; ord[2] = i0; }
             struct swat3_vec3 tv[3];
             struct swat3_vec2 tuv[3];
+            uint32_t tcol[3];
             for (int k = 0; k < 3; k++) {
               tv[k] = apply_ue2_xfm(sm->pos[ord[k]], ap.rot, ap.draw_scale, ap.scale3d, ap.loc);
               tuv[k] = sm->uv[ord[k]];
+              if (smi_cols) tcol[k] = smi_cols[ord[k]];
             }
-            (void)geom_add_poly(&gb, tv, tuv, 3u, mtex, UINT32_MAX, 255u);
+            (void)geom_add_poly_vcol(&gb, tv, tuv, smi_cols ? tcol : NULL,
+                                     3u, mtex, UINT32_MAX, 255u);
           }
         }
+        free(smi_cols);
       }
     }
   }
@@ -1818,7 +2581,10 @@ int swat4_s4m_load_mission(const char *install_root,
     }
   }
 
-  bake_s4_lighting(&gb, lighting);
+  bake_s4_lighting(&gb, nbsp_polys, out->scn.submodels, out->scn.nsubmodels,
+                   lighting, &out->scn.lightmap_data);
+  free(gb.has_smi);
+  gb.has_smi = NULL;
   free(lighting);
   lighting = NULL;
 
