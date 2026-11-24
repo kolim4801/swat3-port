@@ -18,11 +18,12 @@ minimum hardware target.
 > suspect/civilian compliance & RoE scoring, Shell/HUD with menus-only touch and mapping-layer
 > controller Aim Assist, and self-hosted 5/10-player Co-op, Team Co-op, Deathmatch, Team DM &
 > LMS with dual-team Observer PiP). **74/74** tests pass in Release & ASan+UBSan+LSan, MSI Claw
-> `[hw]` ES3 benchmarks (`29.4–29.9 fps`, `0.302 ms/tick` 28-map SA) and ARM64 `[box]`/`[proxy]`
-> benchmarks pass; only Wave 12 physical Khadas VIM1S re-confirmation under `vim1s_dev`
-> (`PAR-V1`), original `swat.exe` SA envelope measurements (`PAR-R2`), and owner `D-006` tool
-> scope (`PAR-OWN`) remain external (see [`ROADMAP.md`](ROADMAP.md) &
-> [`docs/HANDOVER.md`](docs/HANDOVER.md)).
+> `[hw]` live `claw-swat3` Wayland/`gamescope`/ES3/PipeWire/controller playtest (`30.09 fps`,
+> `0` dropped frames, `0` late/over-budget audio callbacks, `0.302 ms/tick` 28-map SA, `PAR-V2`
+> closed) and ARM64 `[box]`/`[proxy]` benchmarks pass; only Wave 12 physical Khadas VIM1S
+> re-confirmation under `vim1s_dev` (`PAR-V1`), original `swat.exe` SA envelope measurements
+> (`PAR-R2`), and owner `D-006` tool scope (`PAR-OWN`) remain external (see
+> [`ROADMAP.md`](ROADMAP.md) & [`docs/HANDOVER.md`](docs/HANDOVER.md)).
 
 ## Binding requirements (owner, 2026-11-17)
 

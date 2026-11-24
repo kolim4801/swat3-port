@@ -3,6 +3,7 @@
  * tactical orders, AI initiative, and subordinate assaulter AI Element Lead (PAR-G1, G2). */
 #define _POSIX_C_SOURCE 200809L
 
+#include <SDL2/SDL_gamecontroller.h>
 #include <SDL2/SDL_scancode.h>
 #include <math.h>
 #include <stdint.h>
@@ -286,6 +287,19 @@ static int run_synthetic_suite(void)
   swat3_ui_render(&ui, sim, &st, &c, NULL);
   CHECK(sim_digest(sim) == h0);
   ui.cmd_menu_open = 0;
+
+  /* Gamepad command picker (Back/D-pad/A/B) stays distinct from keyboard 1-9 tree
+   * even when hud_cat != NULL (caught on MSI Claw playtest). */
+  uint32_t pad_act = 0;
+  CHECK(swat3_ui_pad_nav(&ui, sim, &st, SDL_CONTROLLER_BUTTON_BACK, &pad_act) == 1);
+  CHECK(ui.cmd_menu_open == 1 && ui.cmd_menu_id == 0u && pad_act == 0u);
+  CHECK(swat3_ui_pad_nav(&ui, sim, &st, SDL_CONTROLLER_BUTTON_DPAD_DOWN, &pad_act) == 1);
+  CHECK(swat3_ui_pad_nav(&ui, sim, &st, SDL_CONTROLLER_BUTTON_DPAD_DOWN, &pad_act) == 1);
+  CHECK(ui.cmd_selected == SWAT3_CMD_OPEN_CLEAR);
+  swat3_ui_render(&ui, sim, &st, &c, NULL);
+  CHECK(swat3_ui_pad_nav(&ui, sim, &st, SDL_CONTROLLER_BUTTON_A, &pad_act) == 1);
+  CHECK(ui.cmd_menu_open == 0 && pad_act == SWAT3_ACT_EXT_CMD_BIT(SWAT3_CMD_OPEN_CLEAR));
+  CHECK(sim_digest(sim) == h0);
 
   /* 4. Execute Red PickLock while Blue holds sector, verify PickLock, Mirror, GasClear, BreachBang */
   CHECK(swat3_ui_consume_menu_cmd(&ui, sim) == 1);

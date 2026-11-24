@@ -142,6 +142,49 @@ Stetchkov `.s4m` maps):
     tris, `397.9 ms`), `SP-DNA` (`66,650` tris, `460.3 ms`), and `SP-Warehouse`
     (`66,765` tris, `666.0 ms`).
 
-Per repository policy, automated verification ran under `SDL_VIDEODRIVER=dummy` +
-surfaceless EGL ES3 without interrupting `claw-launcher`; interactive controller
-and speaker listening via `claw-swat3` remains an owner playtest check.
+## Live `claw-swat3` Wayland + `gamescope` + PipeWire + controller playtest (2026-11-24, `PAR-V2` closed)
+
+Interactive on-device playtest via `/home/michael/.local/bin/claw-swat3 --profile`
+(`wayland-0`, `eDP-1` `1920×1200 @ 120 Hz`, `gamescope -w 800 -h 600 -W 1920 -H 1200 -S fit -F linear -r 60`,
+PipeWire `sof-hda-dsp Speaker [vol: 0.55]`, `Micro Star International Xbox360 Controller for Windows`
+`/dev/input/event12`, deployed `/home/michael/.local/bin/swat3port` SHA-256
+`dce5c4a885007cbe7f83b71afb4f2f90773d79cf6b4975e78a0055196780299e`):
+
+* **Hardware issues caught & fixed during live `claw-swat3` playtest:**
+  1. **Nested `gamescope` Xwayland EGL context sharing (`src/platform/platform.c`):**
+     Under `gamescope` (`DISPLAY=:1`), SDL2 defaulted to GLX for `"opengles2"`,
+     causing `swat3_gpu_world_create` to report `ES3 unavailable, using CPU`.
+     Setting `SDL_SetHintWithPriority(SDL_HINT_VIDEO_X11_FORCE_EGL, "1", SDL_HINT_DEFAULT)`
+     on Linux before `SDL_Init(SDL_INIT_VIDEO)` switches X11/Xwayland presentation
+     to native EGL so `gpu_world` activates `Mesa Intel(R) Graphics (LNL)` ES3 inside
+     `gamescope`.
+  2. **Gamepad command picker highlight with retail HUD tables (`src/ui/ui.c`):**
+     Pressing `Back` (`SWAT3_PAD_COMMANDS`) now sets `ui->cmd_menu_id = 0u` while
+     keyboard `[Tab]` sets `ui->cmd_menu_id = 1u`, keeping the 11-row gamepad
+     `COMMANDS [Tab/BACK]` picker (`D-pad` gold row highlight, `A` issue, `B` close,
+     `D-pad Right` cycle utility) distinct from the keyboard `1–9` `UIOfficerLead.dat`
+     submenu tree.
+* **Shell & mission CPU / RSS (`top -b -d 1` on 8-core Lunar Lake):**
+  * **Main Shell (`800×600` fit-scaled to `1920×1200`):** `swat3port` `1.9–2.0%` CPU
+    (`139.2 MiB` RSS), `gamescope-wl` `0.4–2.9%` CPU (`60.6 MiB` RSS).
+  * **`SP-FoodWall.s4m` (`65,979` world tris uploaded to ES3 in `239.1 ms`):**
+    `swat3port` `40.9%` of 1 core (`~5.1%` total 8-core CPU, `669.2 MiB` RSS),
+    `gamescope-wl` `1.0–2.0%` CPU (`60.6 MiB` RSS).
+  * **`MissionA` (*3743 Major Drive*, `18,659` world tris uploaded to ES3 in `121.2 ms`):**
+    `swat3port` `47.9%` of 1 core (`~6.2%` total 8-core CPU, `515.8 MiB` RSS),
+    `gamescope-wl` `1.0%` CPU (`60.6 MiB` RSS).
+* **Live `--profile` & PipeWire audio summary (`SP-FoodWall` + `MissionA` pad session):**
+  * `video=x11 renderer=gles2`, `presented=654`, `dropped=0`, `present_avg_ms=0.222`.
+  * `gpu_world_renders=274` (`submit=0.014 ms`, `color_wait=1.801 ms`, `depth_read=0.993 ms`).
+  * `gameplay_fps=30.09`, `gameplay_cpu_cores=0.432`, `process_peak_rss_kib=705772`.
+  * PipeWire `swat3port > Speaker:playback_FL/FR [active]`: `audio_callbacks=1,681`,
+    `frames=860,672`, `late_starts=0`, `mix_over_budget=0`, `max_gap_ms=32.280`.
+* **Pad-only verification & retained captures (`/srv/storage/tmp/swat3-verify/`, never in Git):**
+  Verified D-pad + `A`/`B` navigation across Main Menu → Single Mission (`49`) →
+  Armory → `SP-FoodWall.s4m` & `MissionA`, Right-Stick Click flashlight `OFF`/`ON`
+  HUD indicator and spotlight falloff, `Back` command picker → `3. Open & Clear`
+  (`A` to breach porch door, `B` to close picker), dual-stick movement/run (`LS`) +
+  smooth look (`aim_assist=auto`), `LB`/`RB` lean, `LT`+`RT` aim/fire, `X` reload
+  (`30/120` → `30/117`), `B` compliance shout, `Y` weapon swap, and `Start` → End
+  Mission → Debrief → Headquarters → Exit, then relaunched cleanly at the Main Menu
+  shell (`claw-updated-shell.png`).

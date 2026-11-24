@@ -37,6 +37,12 @@ const char *swat3_platform_component(void)
 
 int swat3_platform_init(void)
 {
+#if defined(__linux__) && defined(SDL_HINT_VIDEO_X11_FORCE_EGL)
+  /* Under X11/Xwayland (including nested gamescope), SDL defaults to GLX for
+   * OpenGL ES contexts unless told to use EGL, which prevents gpu_world from
+   * sharing thread EGL state cleanly with the presentation renderer. */
+  SDL_SetHintWithPriority(SDL_HINT_VIDEO_X11_FORCE_EGL, "1", SDL_HINT_DEFAULT);
+#endif
   if (SDL_Init(SDL_INIT_VIDEO) != 0) {
     swat3_log(SWAT3_LOG_ERROR, "platform", "SDL_Init: %s", SDL_GetError());
     return -1;

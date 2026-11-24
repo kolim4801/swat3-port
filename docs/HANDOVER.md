@@ -10,10 +10,11 @@
 ## Verification Summary (2026-11-24)
 
 - **Host CI (`x86_64`):** `74/74` Release `ctest` PASS, `74/74` ASan+UBSan+LSan `ctest` PASS, `./tools/check-clean.sh` `clean`.
-- **MSI Claw Handheld (`[hw]`, `Intel Core Ultra 7 258V` / `Mesa Intel(R) Graphics (LNL)`, `docs/CLAW.md`):**
-  - Deployed stripped `x86_64` engine to `/home/michael/.local/bin/swat3port` and enabled `--gpu-world` by default in `/home/michael/.local/bin/claw-swat3` (`claw-swat3.bak-20261124` retained).
+- **MSI Claw Handheld (`[hw]`, `Intel Core Ultra 7 258V` / `Mesa Intel(R) Graphics (LNL)`, `docs/CLAW.md`, `PAR-V2` Closed):**
+  - Deployed stripped `x86_64` engine to `/home/michael/.local/bin/swat3port` (`SHA-256: dce5c4a8...`, including `SDL_HINT_VIDEO_X11_FORCE_EGL` for nested `gamescope` ES3 and gamepad command-picker highlight separation) and enabled `--gpu-world` by default in `/home/michael/.local/bin/claw-swat3` (`claw-swat3.bak-20261124` retained).
+  - Live `claw-swat3 --profile` Wayland + `gamescope` (`800×600` fit-scaled to `1920×1200`) + PipeWire (`sof-hda-dsp Speaker` `[active]`) + Xbox360 pad playtest across `SP-FoodWall.s4m` and `MissionA`: `30.09 fps` (`0` dropped frames, `0.432` gameplay CPU cores), shell `1.9–2.0%` CPU (`139.2 MiB` RSS) + `gamescope` `0.4–2.9%` CPU (`60.6 MiB` RSS), in-mission `swat3port` `40.9–47.9%` of 1 core (`515.8–669.2 MiB` RSS) + `gamescope` `1.0–2.0%` CPU, and `1,681` PipeWire audio callbacks with `late_starts = 0` and `mix_over_budget = 0`. Relaunched and left ready at the Main Menu shell.
   - `sa_bench` (`28` GOG maps, `53` entrypoints): slowest load `150.5 ms`, slowest propagation `0.302 ms/tick` (**SA budget PASS**).
-  - ES3 `--gpu-world` @ `800×600` (`49` missions mounted): `MissionA` `29.94 fps` fixed / `29.46 fps` moving replay (`3b80f2c3fb42ccaa` `MATCH`, `sim_cpu = 0.24 ms/tick`), `MissionY` `29.93 fps` fixed / `29.87 fps` moving replay (`6763d9e5a16f4602` `MATCH`, `0` skipped ticks, `sim_cpu = 0.21 ms/tick`), `SP-FoodWall` `29.43 fps` fixed / `27.44 fps` cold two-pass moving replay (`28a9b47ebeae2eb9` `MATCH`, `sim_cpu = 0.44 ms/tick`, `max = 2.22 ms`).
+  - Headless ES3 `--gpu-world` determinism @ `800×600` (`49` missions mounted): `MissionA` `29.94 fps` fixed / `29.46 fps` moving replay (`3b80f2c3fb42ccaa` `MATCH`, `sim_cpu = 0.24 ms/tick`), `MissionY` `29.93 fps` fixed / `29.87 fps` moving replay (`6763d9e5a16f4602` `MATCH`, `0` skipped ticks, `sim_cpu = 0.21 ms/tick`), `SP-FoodWall` `29.43 fps` fixed / `27.44 fps` cold two-pass moving replay (`28a9b47ebeae2eb9` `MATCH`, `sim_cpu = 0.44 ms/tick`, `max = 2.22 ms`).
 - **Khadas VIM1S ARM64 (`[box]` & `[proxy]`, `docs/VIM1S.md`):**
   - Cross-built dynamic (`build-arm64-current/swat3port`) and static (`build-arm64-static/swat3port`) ARM64 binaries packaged in `dist/swat3-port-0.1.0-arm64.tar.gz`.
   - `vim1s-vm` (`[box]`, 2× 2.0 GHz ARM64, 972 MiB RAM): `sa_bench` 8 maps / 9 entries `0.001 ms/tick` PASS; `swat3port-static --world-percent 40` (`320×240` → `800×600`) `10.06–11.90 ms/frame`, `0` dropped frames, `18.9–20.4 MiB` peak RSS; `--world-full` `800×600` `13.82 ms/frame`, `0` dropped frames.
@@ -21,9 +22,8 @@
 ## Remaining External / Owner-Gated Items
 
 1. **`PAR-V1` (Physical Khadas VIM1S Wave 12 On-Board Re-Run):** Physical VIM1S was previously verified through Wave 9 (`docs/VIM1S.md`) and is currently booted into the production SPI NOR console OS (`ADR-0013`, SSH disabled by design). Booting from a `vim1s_dev` SD/USB image (`oowow_mode=0x1`) enables deploying `dist/swat3-port-0.1.0-arm64.tar.gz` and confirming live Mali-G31 Panfrost ES3 + ALSA cadence on Wave 12.
-2. **`PAR-V2` (Owner Interactive MSI Claw Playtest):** Binary and `--gpu-world` launcher are live on `claw`; interactive pad/audio feel check via `claw-swat3` is left to the owner (agents never open windows over `claw-launcher` unprompted).
-3. **`PAR-R2` (Original `swat.exe` `SA-P01`..`SA-P10` Envelope Measurements):** Side-by-side `MissionA` visual parity was verified against original `swat.exe` on Mac Wine VM `isle-x64`; automated `refcap` Wine harness on `aio-rs` (`docs/REFERENCE-HARNESS.md`) still stops at the `swat.exe` CD-key dialog unless pre-populated interactively, leaving `docs/plan/SA-PROBES.md` original envelope numbers open.
-4. **`PAR-OWN` (`D-006` Auxiliary Tool Scope):** Owner decision whether standalone `Tactics.exe` (`Director .dxr` + `121` QuickTime `.mov`) or `ScenarioEd.exe` should ever be ported as separate companion viewers (`AccountWizard` remains out of scope per `D-005`).
+2. **`PAR-R2` (Original `swat.exe` `SA-P01`..`SA-P10` Envelope Measurements):** Side-by-side `MissionA` visual parity was verified against original `swat.exe` on Mac Wine VM `isle-x64`; automated `refcap` Wine harness on `aio-rs` (`docs/REFERENCE-HARNESS.md`) still stops at the `swat.exe` CD-key dialog unless pre-populated interactively, leaving `docs/plan/SA-PROBES.md` original envelope numbers open.
+3. **`PAR-OWN` (`D-006` Auxiliary Tool Scope):** Owner decision whether standalone `Tactics.exe` (`Director .dxr` + `121` QuickTime `.mov`) or `ScenarioEd.exe` should ever be ported as separate companion viewers (`AccountWizard` remains out of scope per `D-005`).
 
 ## Quick Rebuild & Gate Commands
 

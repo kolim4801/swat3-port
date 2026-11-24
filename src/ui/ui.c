@@ -2550,7 +2550,7 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
         return 0;
       }
     }
-    if (ui->cmd_menu_open && sim && sim->hud_cat) {
+    if (ui->cmd_menu_open && ui->cmd_menu_id > 0u && sim && sim->hud_cat) {
       int digit = -1;
       if (scancode >= SDL_SCANCODE_1 && scancode <= SDL_SCANCODE_9)
         digit = scancode - SDL_SCANCODE_1;
@@ -2922,6 +2922,8 @@ int swat3_ui_pad_nav(struct swat3_ui *ui, struct swat3_sim *sim,
       ui->cmd_menu_open = 0;
     } else if (button >= 0 && button == swat3_input_pad_button(settings, SWAT3_PAD_COMMANDS)) {
       ui->cmd_menu_open = !ui->cmd_menu_open;
+      if (ui->cmd_menu_open)
+        ui->cmd_menu_id = 0u;
     } else if (button >= 0 && button == swat3_input_pad_button(settings, SWAT3_PAD_FLASHLIGHT)) {
       *actions = SWAT3_ACT_EXT_FLASHLIGHT;
     } else if (button >= 0 && button == swat3_input_pad_button(settings, SWAT3_PAD_CROUCH)) {
@@ -5440,7 +5442,7 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
       }
       draw_text_clipped(c, pad + 6 * sc, cy + menu_h - 8 * sc, sc,
                         0x9ec5e8ffu, 206 * sc, "[1-9] SEND  [0] CLOSE");
-    } else if (crt && crt->nmenu > 0u) {
+    } else if (ui->cmd_menu_id > 0u && crt && crt->nmenu > 0u) {
       struct swat3_hud_menu_ctx mctx;
       const struct swat3_hud_menu_row *slots[9];
       swat3_hud_menu_build_ctx(sim, hud_role, ui->cmd_menu_id ? ui->cmd_menu_id : 1u,
