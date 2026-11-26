@@ -47,8 +47,10 @@ struct swat4_archetype_def {
   char mesh[64];
   char primary_weapon[64];
   char backup_weapon[64];
+  char voice_type[32];
   float morale_min, morale_max;
   float aggressive_chance;
+  uint8_t is_female;
 };
 
 struct swat4_roster_entry {
@@ -79,11 +81,19 @@ struct swat4_s4m_entrypoint {
   float yaw_rad;
 };
 
+enum swat4_door_mat {
+  SWAT4_DMAT_WOOD = 0,
+  SWAT4_DMAT_GLASS,
+  SWAT4_DMAT_METAL,
+  SWAT4_DMAT_STEEL
+};
+
 struct swat4_s4m_door {
   char name[48];
   char left_room[48], right_room[48];
   struct swat3_vec3 hinge, latch;
   uint8_t is_locked, initially_open, is_mission_exit, is_double;
+  uint8_t material; /* enum swat4_door_mat */
 };
 
 struct swat4_s4m_mission {

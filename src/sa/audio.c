@@ -156,6 +156,7 @@ struct swat3_audio {
     int valid;
   } s4_uax[8];
   uint64_t s4_uax_seq;
+  uint64_t npc_voice_cd[SWAT3_MAX_NPCS];
   int16_t *movie_ring;
   size_t movie_ring_cap;
   size_t movie_ring_r;
@@ -2425,6 +2426,92 @@ static const struct swat3_pcm *s4_weapon_fire_clip(struct swat3_audio *a,
   return pcm ? pcm : clip(a, "SW_weapons.M4A1_1p_Fired1");
 }
 
+static const char *s4_voice_prefix(const char *folder, const char **norm_folder)
+{
+  static const struct { const char *folder; const char *pfx; } k_map[] = {
+    { "AlexJimenez",     "aj" },
+    { "AliceJenkins",    "alj" },
+    { "AllenKruse",      "ak" },
+    { "AndrewTaronne",   "at" },
+    { "CarlJennings",    "cj" },
+    { "GaryAltman",      "ga" },
+    { "GladysFairfax",   "gf" },
+    { "HadeonKoshka",    "hk" },
+    { "Highground",      "hg" },
+    { "HyunJunPark",     "hjp" },
+    { "JamesBettencourt","jb" },
+    { "JeanTrouffant",   "jt" },
+    { "LawrenceAdams",   "la" },
+    { "LawrenceFairfax", "lf" },
+    { "LianNiu",         "ln" },
+    { "LouieBaccus",     "lb" },
+    { "MelindaKline",    "mk" },
+    { "Sierra1",         "s1" },
+    { "Sierra2",         "s2" },
+    { "SimonGowan",      "sg" },
+    { "TeamLead",        "ld" },
+    { "TheodoreStylins", "ts" },
+    { "TOC",             "toc" },
+    { "VIP",             "vip" },
+    { "WarrenRooney",    "wr" },
+    { "OfficerRedOne",   "r1" },
+    { "OfficerRedTwo",   "r2" },
+    { "OfficerBlueOne",  "b1" },
+    { "OfficerBlueTwo",  "b2" },
+    { "MaleSuspect1",    "ms1" },
+    { "MaleSuspect2",    "ms2" },
+    { "MaleSuspect3",    "ms3" },
+    { "MaleSuspect4",    "ms4" },
+    { "MaleHostage1",    "mh1" },
+    { "MaleHostage2",    "mh2" },
+    { "MaleHostage3",    "mh3" },
+    { "FemaleHostage1",  "fh1" },
+    { "FemaleHostage2",  "fh2" },
+    { "FemaleHostage3",  "fh3" },
+    { "FemaleHostage4",  "fh4" }
+  };
+  static const struct { const char *alias; const char *folder; const char *pfx; } k_alias[] = {
+    { "MS1", "MaleSuspect1",   "ms1" }, { "MS2", "MaleSuspect2",   "ms2" },
+    { "MS3", "MaleSuspect3",   "ms3" }, { "MS4", "MaleSuspect4",   "ms4" },
+    { "MH1", "MaleHostage1",   "mh1" }, { "MH2", "MaleHostage2",   "mh2" },
+    { "MH3", "MaleHostage3",   "mh3" },
+    { "FH1", "FemaleHostage1", "fh1" }, { "FH2", "FemaleHostage2", "fh2" },
+    { "FH3", "FemaleHostage3", "fh3" }, { "FH4", "FemaleHostage4", "fh4" }
+  };
+  if (!folder || !*folder)
+    return NULL;
+  for (size_t i = 0; i < sizeof k_map / sizeof k_map[0]; i++) {
+    if (s4_ieq(folder, k_map[i].folder)) {
+      if (norm_folder) *norm_folder = k_map[i].folder;
+      return k_map[i].pfx;
+    }
+  }
+  for (size_t i = 0; i < sizeof k_alias / sizeof k_alias[0]; i++) {
+    if (s4_ieq(folder, k_alias[i].alias)) {
+      if (norm_folder) *norm_folder = k_alias[i].folder;
+      return k_alias[i].pfx;
+    }
+  }
+  return NULL;
+}
+
+static const struct swat3_pcm *s4_pick_voice_clip(struct swat3_audio *a, const char *folder,
+                                                   const char *ev, unsigned rot)
+{
+  const char *norm = NULL;
+  const char *pfx = s4_voice_prefix(folder, &norm);
+  if (!pfx || !norm || !ev || !*ev)
+    return NULL;
+  char path[128];
+  unsigned v = (rot % 3u) + 1u;
+  snprintf(path, sizeof path, "%s/%s_%s_%u.ogg", norm, pfx, ev, v);
+  const struct swat3_pcm *pcm = clip(a, path);
+  if (pcm || v == 1u)
+    return pcm;
+  snprintf(path, sizeof path, "%s/%s_%s_1.ogg", norm, pfx, ev);
+  return clip(a, path);
+}
+
 static const struct swat3_pcm *s4_event_clip(struct swat3_audio *a, const struct swat3_sim *sim,
                                              const struct audio_event *e, int stealth, float *gain)
 {
@@ -2481,10 +2568,34 @@ static const struct swat3_pcm *s4_event_clip(struct swat3_audio *a, const struct
     return pcm ? pcm : clip(a, "SW_feet.ft_hwo_pc3");
   }
   case SWAT3_SA_SHOUT: {
-    *gain = 0.85f;
-    const struct swat3_pcm *pcm = clip(a, "TeamLead/ld_CommandGeneralArrestThem_1.ogg");
-    if (pcm) return pcm;
-    return NULL;
+    *gain = 0.88f;
+    if (strncmp(e->message, "@S4VO:", 6) == 0) {
+      char folder[32] = "", ev[48] = "";
+      if (sscanf(e->message + 6, "%31[^:]:%47s", folder, ev) == 2) {
+        int npc_idx = (e->weapon >= 0 && e->weapon < SWAT3_MAX_NPCS) ? e->weapon : -1;
+        int urgent = (!strcmp(ev, "ReactedDown") || !strcmp(ev, "AnnouncedRestrained"));
+        if (npc_idx >= 0 && !urgent && a->tick < a->npc_voice_cd[npc_idx])
+          return NULL;
+        const struct swat3_pcm *pcm = s4_pick_voice_clip(
+            a, folder, ev, rot + (unsigned)(npc_idx >= 0 ? npc_idx : 0));
+        if (!pcm && (!strcmp(ev, "ThreatenedHostage") || !strcmp(ev, "AnnouncedBarricade")))
+          pcm = s4_pick_voice_clip(a, folder, "AnnouncedNonCompliant", rot);
+        if (pcm && npc_idx >= 0)
+          a->npc_voice_cd[npc_idx] = a->tick + 45u;
+        return pcm;
+      }
+      return NULL;
+    }
+    if (strncmp(e->message, "@SHOUT:", 7) == 0) {
+      int slot = atoi(e->message + 7);
+      const char *folder = "TeamLead";
+      if (slot == 1) folder = "OfficerRedOne";
+      else if (slot == 2) folder = "OfficerRedTwo";
+      else if (slot == 3) folder = "OfficerBlueOne";
+      else if (slot == 4) folder = "OfficerBlueTwo";
+      return s4_pick_voice_clip(a, folder, "CommandGeneralArrestThem", rot);
+    }
+    return s4_pick_voice_clip(a, "TeamLead", "CommandGeneralArrestThem", rot);
   }
   case SWAT3_SA_RADIO: {
     const char *m = e->message;
@@ -2495,21 +2606,64 @@ static const struct swat3_pcm *s4_event_clip(struct swat3_audio *a, const struct
       if (!SDL_strncasecmp(m + 5, "NoAmmo", 6u))  return clip(a, "SW_weapons.M4A1_EmptyFired1");
       if (!SDL_strcasecmp(m + 5, "cuff"))         return clip(a, "SW_weapons.Handcuffs_cuffing1");
     } else if (strncmp(m, "@DLG:", 5) != 0 && strncmp(m, "@SWAT4:", 7) != 0) {
-      const char *s4vo = NULL;
-      if (strstr(m, "fall in"))                  s4vo = "TeamLead/ld_OrderedFallIn_1.ogg";
-      else if (strstr(m, "move and clear"))      s4vo = "TeamLead/ld_OrderedMoveNClear_1.ogg";
-      else if (strstr(m, "open and clear"))      s4vo = "TeamLead/ld_OrderedBreachNMakeEntry_1.ogg";
-      else if (strstr(m, "bang and clear"))      s4vo = "TeamLead/ld_OrderedBangNClear_1.ogg";
-      else if (strstr(m, "hold and cover"))      s4vo = "TeamLead/ld_OrderedCover_1.ogg";
-      else if (strstr(m, "restrain and secure")) s4vo = "TeamLead/ld_OrderedRestrain_suspect_1.ogg";
-      else if (strstr(m, "Suspect down"))        s4vo = "TeamLead/ld_ReportedDeadSuspect_1.ogg";
-      else if (strstr(m, "cuffed") || strstr(m, "restrained"))
-                                                 s4vo = "TeamLead/ld_ReportedSuspectSecured_1.ogg";
-      else if (strstr(m, "Civilian safe"))       s4vo = "TeamLead/ld_ReportedCivilianSecured_1.ogg";
-      else if (strstr(m, "10-David is down"))    s4vo = "TeamLead/ld_ReportedOfficerDownToTOC_1.ogg";
-      if (s4vo) {
+      const char *folder = "TeamLead";
+      const char *ev = NULL;
+      if (strncmp(m, "TOC:", 4) == 0 || strncmp(m, "TOC ", 4) == 0) {
+        folder = "TOC";
+        if (str_icontains_ci(m, "bomb") || str_icontains_ci(m, "device") || str_icontains_ci(m, "disarm"))
+          ev = "AllBombsDisarmed";
+        else if (str_icontains_ci(m, "officer"))
+          ev = "RepliedOfficerDown";
+        else if (str_icontains_ci(m, "hostage") || str_icontains_ci(m, "civilian"))
+          ev = str_icontains_ci(m, "injur") ? "RepliedInjHostageReported" : "RepliedHostageReported";
+        else if (str_icontains_ci(m, "suspect"))
+          ev = str_icontains_ci(m, "injur") ? "RepliedInjSuspectReported" : "RepliedSuspectReported";
+        else if (str_icontains_ci(m, "fail"))
+          ev = "MissionCompletedFailure";
+        else if (str_icontains_ci(m, "complete") || str_icontains_ci(m, "success"))
+          ev = "MissionCompletedSuccess";
+        else if (str_icontains_ci(m, "Entry authorized"))
+          ev = "RepliedMissionStart";
+        else
+          ev = "ContactedEntryTeam";
+      } else if (strncmp(m, "Red 1:", 6) == 0 || strncmp(m, "Red 2:", 6) == 0 ||
+                 strncmp(m, "Blue 1:", 7) == 0 || strncmp(m, "Blue 2:", 7) == 0 ||
+                 strncmp(m, "Red ", 4) == 0 || strncmp(m, "Blue ", 5) == 0) {
+        if (strncmp(m, "Red 2:", 6) == 0) folder = "OfficerRedTwo";
+        else if (strncmp(m, "Blue 1:", 7) == 0 || strncmp(m, "Blue ", 5) == 0) folder = "OfficerBlueOne";
+        else if (strncmp(m, "Blue 2:", 7) == 0) folder = "OfficerBlueTwo";
+        else folder = "OfficerRedOne";
+        if (str_icontains_ci(m, "fall in")) ev = "RepliedFallIn";
+        else if (str_icontains_ci(m, "move")) ev = "RepliedMoveTo";
+        else if (str_icontains_ci(m, "Suspect down")) ev = "ReportedDeadSuspect";
+        else if (str_icontains_ci(m, "Civilian safe") || str_icontains_ci(m, "civilian"))
+          ev = "ReportedCivilianSecured";
+        else if (str_icontains_ci(m, "cuffed") || str_icontains_ci(m, "restrained") ||
+                 str_icontains_ci(m, "secured"))
+          ev = "ReportedSuspectSecured";
+        else if (str_icontains_ci(m, "clear")) ev = "AnnouncedClear";
+        else if (str_icontains_ci(m, "copy")) ev = "CommandResponseCopyThat";
+        else ev = "CommandResponseRoger";
+      } else {
+        if (str_icontains_ci(m, "fall in"))               ev = "OrderedFallIn";
+        else if (str_icontains_ci(m, "move and clear"))   ev = "OrderedMoveNClear";
+        else if (str_icontains_ci(m, "open and clear"))   ev = "OrderedBreachNMakeEntry";
+        else if (str_icontains_ci(m, "bang and clear"))   ev = "OrderedBangNClear";
+        else if (str_icontains_ci(m, "gas and clear"))    ev = "OrderedGasnClear";
+        else if (str_icontains_ci(m, "hold and cover"))   ev = "OrderedCover";
+        else if (str_icontains_ci(m, "restrain"))         ev = "OrderedRestrain_suspect";
+        else if (str_icontains_ci(m, "Suspect down"))     ev = "ReportedDeadSuspect";
+        else if (str_icontains_ci(m, "cuffed") || str_icontains_ci(m, "restrained"))
+                                                          ev = "ReportedSuspectSecured";
+        else if (str_icontains_ci(m, "Civilian safe"))    ev = "ReportedCivilianSecured";
+        else if (str_icontains_ci(m, "10-David is down") || str_icontains_ci(m, "Officer down"))
+                                                          ev = "ReportedOfficerDownToTOC";
+        else if (str_icontains_ci(m, "Hands up") || str_icontains_ci(m, "Drop your"))
+                                                          ev = "CommandGeneralArrestThem";
+      }
+      if (ev) {
         *gain = 0.85f;
-        const struct swat3_pcm *pcm = clip(a, s4vo);
+        const struct swat3_pcm *pcm = s4_pick_voice_clip(a, folder, ev, rot);
         if (pcm) return pcm;
       }
     }
@@ -2517,6 +2671,44 @@ static const struct swat3_pcm *s4_event_clip(struct swat3_audio *a, const struct
   }
   default:
     break;
+  }
+  return NULL;
+}
+
+static const struct swat3_pcm *s3_pick_npc_clip(struct swat3_audio *a, const char *actor,
+                                                 const char *verb, int stealth, unsigned rot)
+{
+  if (!a || !actor || !*actor || !verb || !*verb)
+    return NULL;
+  const struct swat3_dialog *tables[] = { &a->mission_dialog, &a->shared_dialog, &a->dialog };
+  static const char *const k_rands[3] = { "RANDOM_1", "RANDOM_2", "RANDOM_3" };
+  const char *vars[7] = {
+    k_rands[rot % 3u], k_rands[(rot + 1u) % 3u], k_rands[(rot + 2u) % 3u],
+    "RANDOM", stealth ? "STEALTH" : "DYNAMIC", "ALL", "ARMED"
+  };
+  for (size_t vi = 0; vi < sizeof vars / sizeof vars[0]; vi++) {
+    for (size_t t = 0; t < sizeof tables / sizeof tables[0]; t++) {
+      for (size_t i = 0; i < tables[t]->count; i++) {
+        const struct swat3_dialog_cue *cue = &tables[t]->cues[i];
+        if (swat3_dialog_matches(cue, actor, verb, vars[vi])) {
+          const struct swat3_pcm *pcm = clip(a, cue->wave);
+          if (pcm) return pcm;
+        }
+      }
+    }
+  }
+  const char *waves[16];
+  size_t nwaves = 0u;
+  for (size_t t = 0; t < sizeof tables / sizeof tables[0] && nwaves < 16u; t++) {
+    for (size_t i = 0; i < tables[t]->count && nwaves < 16u; i++) {
+      const struct swat3_dialog_cue *cue = &tables[t]->cues[i];
+      if (SDL_strcasecmp(cue->noun, actor) == 0 && SDL_strcasecmp(cue->verb, verb) == 0)
+        waves[nwaves++] = cue->wave;
+    }
+  }
+  for (size_t k = 0; k < nwaves; k++) {
+    const struct swat3_pcm *pcm = clip(a, waves[(rot + k) % nwaves]);
+    if (pcm) return pcm;
   }
   return NULL;
 }
@@ -2637,7 +2829,59 @@ static const struct swat3_pcm *event_clip(struct swat3_audio *a, const struct sw
       return sfx_message_clip(a, e->message, gain);
     return footstep_clip(a, swat3_sim_floor_material(sim, e->pos),
                          e->kind == SWAT3_SA_FOOTSTEP_RUN, gain);
-  case SWAT3_SA_SHOUT: return dialog(a, "PLAYER", "SUS_COMPLY_1", stealth);
+  case SWAT3_SA_SHOUT: {
+    *gain = 0.90f;
+    if (strncmp(e->message, "@NPC3:", 6) == 0) {
+      char cls[8] = "", verb[32] = "";
+      if (sscanf(e->message + 6, "%7[^:]:%31s", cls, verb) == 2) {
+        int npc_idx = (e->weapon >= 0 && e->weapon < SWAT3_MAX_NPCS) ? e->weapon : -1;
+        int urgent = (!strcmp(verb, "DOWN") || !strcmp(verb, "OFFICER_DOWN") ||
+                      !strcmp(verb, "RESTRAIN"));
+        if (npc_idx >= 0 && !urgent && a->tick < a->npc_voice_cd[npc_idx])
+          return NULL;
+        const char *verbs[5] = { verb, NULL, NULL, NULL, NULL };
+        size_t nv = 1u;
+        if (!strcmp(verb, "NO_COMPLY"))      { verbs[1] = "ATTACK"; verbs[2] = "ENCOUNTER"; nv = 3u; }
+        else if (!strcmp(verb, "SURRENDER")) { verbs[1] = "COMPLY_1"; verbs[2] = "COMPLY_2"; verbs[3] = "COMPLY_3"; nv = 4u; }
+        else if (!strcmp(verb, "FLEE") || !strcmp(verb, "HIDE"))
+                                             { verbs[1] = "ENCOUNTER"; verbs[2] = "NO_COMPLY"; nv = 3u; }
+        else if (!strcmp(verb, "SHOT"))      { verbs[1] = "DOWN"; verbs[2] = "ATTACK"; nv = 3u; }
+        else if (!strcmp(verb, "RESTRAIN"))  { verbs[1] = "COMPLY_1"; verbs[2] = "SURRENDER"; nv = 3u; }
+        const char *actors[4] = { cls, NULL, NULL, NULL };
+        size_t na = 1u;
+        if (strcmp(cls, "TAC") != 0) {
+          if (cls[1] == 'H') { actors[1] = (cls[0] == 'F') ? "FH1" : "MH1"; actors[2] = "MH2"; na = 3u; }
+          else               { actors[1] = "BG1"; actors[2] = "BG2"; na = 3u; }
+        }
+        for (size_t ai = 0; ai < na; ai++) {
+          for (size_t vi = 0; vi < nv; vi++) {
+            const struct swat3_pcm *pcm = s3_pick_npc_clip(
+                a, actors[ai], verbs[vi], stealth, a->next_dialog_variant++);
+            if (pcm) {
+              if (npc_idx >= 0)
+                a->npc_voice_cd[npc_idx] = a->tick + 45u;
+              return pcm;
+            }
+          }
+        }
+      }
+      return NULL;
+    }
+    if (strncmp(e->message, "@SHOUT:", 7) == 0) {
+      int slot = atoi(e->message + 7);
+      const char *actor = (slot == 1) ? "RED_TEAM1"
+                        : (slot == 2) ? "RED_TEAM2"
+                        : (slot == 3) ? "BLUE_TEAM1"
+                        : (slot == 4) ? "BLUE_TEAM2" : "PLAYER";
+      const struct swat3_pcm *pcm = dialog(a, actor, "SUS_COMPLY_1", stealth);
+      if (!pcm && (slot == 1 || slot == 2))
+        pcm = dialog(a, "RED_TEAM", "SUS_COMPLY_1", stealth);
+      else if (!pcm && (slot == 3 || slot == 4))
+        pcm = dialog(a, "BLUE_TEAM", "SUS_COMPLY_1", stealth);
+      return pcm ? pcm : dialog(a, "PLAYER", "SUS_COMPLY_1", stealth);
+    }
+    return dialog(a, "PLAYER", "SUS_COMPLY_1", stealth);
+  }
   case SWAT3_SA_RADIO: {
     const char *m = e->message;
     if (strncmp(m, "@SWAT4:", 7) == 0) {
@@ -2713,6 +2957,7 @@ static void reset_audio_scene(struct swat3_audio *a, const struct swat3_sim *sim
   for (size_t i = 0; i < a->nclips; i++) swat3_fmt_free_pcm(&a->clips[i].pcm);
   swat3_fmt_free_pcm(&a->radio_pcm);
   a->nclips = 0; a->cached_samples = 0; a->nambient = 0;
+  memset(a->npc_voice_cd, 0, sizeof a->npc_voice_cd);
   free_audio_sound_tables(a);
   a->next_sound_variant = 0;
   a->next_dialog_variant = 0;
@@ -3004,7 +3249,8 @@ void swat3_audio_update(struct swat3_audio *a, const struct swat3_sim *sim,
     for (size_t i = 0; i < a->nevents; i++) {
       if (ready[i]) {
         const int is_radio_vo = (a->events[i].kind == SWAT3_SA_RADIO &&
-                                 strncmp(a->events[i].message, "@SFX:", 5) != 0);
+                                 strncmp(a->events[i].message, "@SFX:", 5) != 0) ||
+                                (a->events[i].kind == SWAT3_SA_SHOUT);
         const float vol = is_radio_vo ? a->dialog_gain : a->sfx_gain;
         const int voice = swat3_sa_trigger_voice_in_world(&a->mixer, &sim->sa, ready[i],
             a->events[i].kind, a->events[i].pos, ear, yaw);

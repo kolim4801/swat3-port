@@ -719,6 +719,27 @@ static int test_owner_retail_audio_parity(const char *root)
     }
   }
 
+  /* 3b. Original SWAT 3 NPC & squad SHOUT cues produce non-zero PCM on MissionA. */
+  {
+    static const char *const vo_cues[] = {
+      "@NPC3:BG1:ENCOUNTER",
+      "@NPC3:MH1:SURRENDER",
+      "@NPC3:FH1:HOSTAGE",
+      "@SHOUT:1"
+    };
+    CHECK(!swat3_sim_load_mission(sim, "MissionA"));
+    for (size_t vi = 0; vi < sizeof vo_cues / sizeof vo_cues[0]; vi++) {
+      sim->tick += 120;
+      swat3_audio_event(a, SWAT3_SA_SHOUT, sim->player.pos, -1, vo_cues[vi]);
+      swat3_audio_update(a, sim, 1, 0);
+      swat3_audio_mix(a, lr, 256);
+      if (peak_abs(lr, 256, 0) == 0) {
+        fprintf(stderr, "Missing retail voice parity cue[%zu]=%s\n", vi, vo_cues[vi]);
+        return 1;
+      }
+    }
+  }
+
   /* 4. All retail missions start stealth music cleanly via scene/maps.dat/legacy tables. */
   CHECK(sim->nmissions == 28u);
   for (size_t m = 0; m < sim->nmissions; m++) {

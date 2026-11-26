@@ -444,12 +444,69 @@ static int test_owner_vfx_and_lighting(const char *root)
   return 0;
 }
 
+static int test_decal_multiply_and_door_attach(void)
+{
+  /* 1. SWAT3_DECAL_BLEND_MULTIPLY leaves white corners transparent and darkens center. */
+  struct swat3_canvas c = {0};
+  CHECK(!swat3_canvas_init(&c, 160u, 120u));
+  swat3_canvas_clear(&c, 0x808080ffu);
+  for (size_t p = 0; p < 160u * 120u; p++)
+    c.zb[p] = 0.01f;
+
+  uint32_t tex_px[16u * 16u];
+  for (unsigned y = 0; y < 16u; y++) {
+    for (unsigned x = 0; x < 16u; x++) {
+      int center = (x >= 6u && x <= 9u && y >= 6u && y <= 9u);
+      tex_px[y * 16u + x] = center ? 0x181818ffu : 0xffffffffu;
+    }
+  }
+  struct swat3_image tex = { .w = 16u, .h = 16u, .px = tex_px };
+  struct swat3_camera cam = { .fov_y_deg = 70.f };
+  struct swat3_vtx3d quad[4] = {
+    { .pos = { 40.f, -20.f,  20.f }, .u = 0.f, .v = 1.f, .rgba = 0xffffffffu },
+    { .pos = { 40.f, -20.f, -20.f }, .u = 1.f, .v = 1.f, .rgba = 0xffffffffu },
+    { .pos = { 40.f,  20.f, -20.f }, .u = 1.f, .v = 0.f, .rgba = 0xffffffffu },
+    { .pos = { 40.f,  20.f,  20.f }, .u = 0.f, .v = 0.f, .rgba = 0xffffffffu },
+  };
+  swat3_canvas_draw_decal(&c, &cam, quad, &tex, 255u, SWAT3_DECAL_BLEND_MULTIPLY);
+
+  uint32_t mid = c.fb[60u * 160u + 80u];
+  uint32_t corner = c.fb[52u * 160u + 68u];
+  CHECK(((corner >> 24) & 0xffu) >= 0x7cu);
+  CHECK(((mid >> 24) & 0xffu) < 0x30u);
+  swat3_canvas_free(&c);
+
+  /* 2. swat3_ballistics_push_door_decal records local door coords that track open_deg. */
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim && swat3_sim_init(sim, NULL) == 0);
+  sim->ndoors = 1u;
+  sim->doors[0] = (struct swat3_door){
+    .hinge = { 0.f, 0.f, 0.f },
+    .latch = { 40.f, 0.f, 0.f },
+    .open_deg = 60.f,
+    .target_deg = 60.f,
+    .max_deg = 90.f
+  };
+  const float rad = 60.f * (3.14159265f / 180.f);
+  struct swat3_vec3 hit_w = { 20.f * cosf(rad), 44.f, 20.f * sinf(rad) };
+  struct swat3_vec3 nrm_w = { -sinf(rad), 0.f, cosf(rad) };
+  swat3_ballistics_push_door_decal(sim, 0, "woodshot_med", SWAT3_MAT_WOOD, 0, hit_w, nrm_w);
+  CHECK(sim->ndecals == 1u && sim->decals[0].door_idx == 0);
+  CHECK(fabsf(sim->decals[0].pos.x - 20.f) < 0.25f);
+  CHECK(fabsf(sim->decals[0].pos.z) < 0.25f);
+  CHECK(fabsf(sim->decals[0].normal.x) < 0.05f && sim->decals[0].normal.z > 0.95f);
+  swat3_sim_shutdown(sim);
+  free(sim);
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
   int owner = argc > 1 && !strcmp(argv[1], "--owner");
   if (!owner) {
     CHECK(!test_vfx_blood_toggle_and_replay());
     CHECK(!test_lighting_dlights_brightness_and_gpu_parity());
+    CHECK(!test_decal_multiply_and_door_attach());
     puts("test_vfx_lighting OK");
     return 0;
   }

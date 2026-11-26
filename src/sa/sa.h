@@ -145,6 +145,7 @@ struct swat3_sa_world {
   struct swat3_sa_floor_ref floor_grid_refs[SWAT3_SA_FLOOR_GRID_REFS];
   uint8_t sight_blocks_valid;
   uint32_t sight_scn_npolys;
+  uint32_t sight_block_faces;
   const void *sight_scn_polys;
   struct swat3_sa_sight_block sight_blocks[SWAT3_SA_MAX_SIGHT_BLOCKS];
 };

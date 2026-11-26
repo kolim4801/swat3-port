@@ -175,6 +175,7 @@ struct swat3_decal {
   uint8_t is_exit;
   uint8_t mat;
   uint8_t pad;
+  int16_t door_idx; /* -1 for world surfaces, >= 0 for door-local decals */
   struct swat3_vec3 pos;
   struct swat3_vec3 normal;
   char sprite[32];
@@ -219,6 +220,10 @@ int swat3_ballistics_armor_damage(const struct swat3_ammo_def *ammo,
 void swat3_ballistics_push_decal(struct swat3_sim *sim, const char *sprite,
                                  enum swat3_mat_class mat, int is_exit,
                                  struct swat3_vec3 pos, struct swat3_vec3 normal);
+void swat3_ballistics_push_door_decal(struct swat3_sim *sim, int door_idx,
+                                      const char *sprite, enum swat3_mat_class mat,
+                                      int is_exit, struct swat3_vec3 world_pos,
+                                      struct swat3_vec3 world_normal);
 
 void swat3_ballistics_apply_hit(struct swat3_sim *sim, int shooter_npc_idx,
                                 int target_npc_idx, int ammo_idx,

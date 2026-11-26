@@ -12,14 +12,20 @@ minimum hardware target.
 > VFS, clean-room `.scn`/`.gsm`/`.gsa`/`.cmp`/`.dat`/`.sse`/`.bmp`/`.tga`/`.jpg`/`.ogg`/`.wav`/`.uax`/`.utx`/`.usx`/`.ukx`/`.s4m`
 > readers, runtime `dlopen` Indeo 5 `.avi` video/audio with non-libav static fallback,
 > perspective-correct Z-buffered 3D renderer + `opengles2` streaming + ES3 `gpu_world`,
-> baked `.scn`/`.s4m` ray-cast lightmaps, 3D room-lit actors & floor contact shadows,
-> cell-and-portal Spatial Awareness with 3D sight/LOS AABB culling, 5-officer SWAT Element AI
-> & 625-row contextual command menus, Education/`MissionW` training, Credits & Career Medals,
+> baked `.scn`/`.s4m` ray-cast lightmaps, `SWAT 3 GOTY` 1:1 graphical shell menus paired with
+> 100% SWAT 4 in-game textures, `SwatFXtex`/`Coronas` decals (`MODULATE2X`), 3D `SWATgear_sm.usx`
+> gear, UKX mocap animations, and floor contact shadows across both `.scn` and `.s4m` missions,
+> cell-and-portal Spatial Awareness with adaptive AABB sight/LOS culling across up to
+> `1,000,000`-poly scenes, 5-officer SWAT Element AI (`FALL_IN` breadcrumb/doorway recovery)
+> & 625-row contextual command menus, authentic suspect Enemy AI (patrols, alert investigation,
+> auto bursts, mag reloads, sidearm fallback, morale shock) & original `@NPC3`/`@S4VO` voices,
+> zero-glitch all-73-map parity (28 `.scn` + 21 SP / 24 MP `.s4m`, grounded SWAT van deck &
+> stoop spawns, `8192`/3.6M ES3 `gpu_world` caps), Education/`MissionW` training, Credits & Career Medals,
 > suspect/civilian compliance & RoE scoring, Shell/HUD with menus-only touch and mapping-layer
 > controller Aim Assist, and self-hosted 5/10-player Co-op, Team Co-op, Deathmatch, Team DM &
 > LMS with dual-team Observer PiP, unlocked 60–120+ FPS sub-tick render interpolation & VRR
 > `--vsync`/`--no-vsync` keeping the deterministic 30 Hz `D-009` simulation tick intact, and full
-> original SWAT 3 audio parity). **74/74** tests pass in Release & ASan+UBSan+LSan, **MSI Claw
+> original SWAT 3 audio parity). **74/74** tests pass in Release & ASan+UBSan+LSan (`2026-11-26`), **MSI Claw
 > `[hw]`** (`gamescope -r 120 --adaptive-sync`, `--gpu-world --world-percent 70`) hits
 > **117.15–119.46 FPS** in live Xbox360 pad + PipeWire playtests (`0` dropped frames, `0`
 > late/over-budget audio callbacks, `PAR-V2` closed), and **physical Khadas VIM1S `[hw]`** passes

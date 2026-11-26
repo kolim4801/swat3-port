@@ -174,7 +174,14 @@ void swat3_canvas_draw_poly3d(struct swat3_canvas *c,
                               const struct swat3_vtx3d *verts, int nverts,
                               const struct swat3_image *tex, int double_sided);
 
-/* World-space alpha/additive overlay. Tests depth without writing it. */
+enum swat3_decal_blend {
+  SWAT3_DECAL_BLEND_ALPHA = 0,
+  SWAT3_DECAL_BLEND_ADDITIVE = 1,
+  SWAT3_DECAL_BLEND_MULTIPLY = 2,
+  SWAT3_DECAL_BLEND_MODULATE2X = 3
+};
+
+/* World-space alpha/additive/multiply/mod2x overlay. Tests depth without writing it. */
 void swat3_canvas_draw_decal(struct swat3_canvas *c, const struct swat3_camera *cam,
                             const struct swat3_vtx3d verts[4], const struct swat3_image *tex,
                             unsigned opacity, int additive);

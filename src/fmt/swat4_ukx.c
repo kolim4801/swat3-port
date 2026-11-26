@@ -633,7 +633,18 @@ int swat4_ukx_pose_gsm_ex(const struct swat4_ukx_mesh *ukx,
   int b_r_ca  = find_bone(ukx, "Bip01_R_Calf");
 
   if (pose == SWAT4_UKX_POSE_PRONE) {
+    if (b_pelv >= 0) {
+      for (size_t k = 0; k < ukx->nbones; k++)
+        wp_pose[k][2] -= 30.0f;
+    }
     rotate_subtree(ukx, wq_pose, wp_pose, b_root >= 0 ? b_root : 0, -1.0f, 0.0f, 0.0f, 1.52f);
+    rotate_subtree(ukx, wq_pose, wp_pose, b_l_ua, 0.0f, 1.0f, 0.0f, 1.05f);
+    rotate_subtree(ukx, wq_pose, wp_pose, b_r_ua, 0.0f, -1.0f, 0.0f, 1.05f);
+    rotate_subtree(ukx, wq_pose, wp_pose, b_l_fa, 0.0f, 0.0f, 1.0f, 0.55f);
+    rotate_subtree(ukx, wq_pose, wp_pose, b_r_fa, 0.0f, 0.0f, -1.0f, 0.55f);
+    rotate_subtree(ukx, wq_pose, wp_pose, b_l_th, 1.0f, 0.0f, 0.0f, 0.18f);
+    rotate_subtree(ukx, wq_pose, wp_pose, b_l_ca, 1.0f, 0.0f, 0.0f, -0.35f);
+    rotate_subtree(ukx, wq_pose, wp_pose, b_r_th, 1.0f, 0.0f, 0.0f, -0.10f);
   } else if (pose == SWAT4_UKX_POSE_SURRENDER) {
     /* Hands raised overhead */
     rotate_subtree(ukx, wq_pose, wp_pose, b_l_ua, 0.0f, -1.0f, 0.0f, 0.65f);
@@ -755,6 +766,16 @@ int swat4_ukx_pose_gsm_ex(const struct swat4_ukx_mesh *ukx,
     if (v.y > out_gsm->bmax.y) out_gsm->bmax.y = v.y;
     if (v.z > out_gsm->bmax.z) out_gsm->bmax.z = v.z;
   }
+  if (out_gsm->bmin.y < -1.5f) {
+    float lift = -1.5f - out_gsm->bmin.y;
+    float lift_uu = lift / s;
+    for (size_t i = 0; i < ukx->npoints; i++)
+      out_pos[i].y += lift;
+    out_gsm->bmin.y += lift;
+    out_gsm->bmax.y += lift;
+    for (size_t k = 0; k < ukx->nbones; k++)
+      wp_pose[k][2] += lift_uu;
+  }
 
   if (out_sockets) {
     int hi = (b_head >= 0) ? b_head : 0;
@@ -813,42 +834,55 @@ struct swat4_ukx_track_ref {
   uint16_t nt;
 };
 
+struct swat4_ukx_anim_bone_table {
+  char names[128][40];
+  uint8_t nbones;
+};
+
 struct swat4_ukx_anim_seq {
   char name[40];
   uint16_t nframes;
   float rate;
   float track_time;
+  uint8_t table_idx;
   struct swat4_ukx_track_ref tracks[64];
 };
 
+static int istarts_str(const char *s, const char *prefix)
+{
+  if (!s || !prefix)
+    return 0;
+  while (*prefix) {
+    char ca = (*s >= 'A' && *s <= 'Z') ? (char)(*s + 32) : *s;
+    char cb = (*prefix >= 'A' && *prefix <= 'Z') ? (char)(*prefix + 32) : *prefix;
+    if (!ca || ca != cb)
+      return 0;
+    s++;
+    prefix++;
+  }
+  return 1;
+}
+
 static int want_s4_anim_seq(const char *nm)
 {
-  static const char *const k_keep[] = {
-    "sWalkFWD_stealth", "sWalkBWD_stealth", "sWalkLEFT_stealth", "sWalkRIGHT_stealth",
-    "sWalkFWD_dynamic", "sWalkBWD_dynamic", "sWalkLEFT_dynamic", "sWalkRIGHT_dynamic",
-    "sWalkFWD_normal1", "sWalkBWD_normal", "sRunFWD_normal1",
-    "cWalkFWD_stealth", "cWalkBWD_stealth", "cWalkLEFT_stealth", "cWalkRIGHT_stealth",
-    "sWalkFWDlimp", "sWalkBWDlimp", "cWalkFWDlimp", "cWalkBWDlimp",
-    "sFlashbangWalkFWD1", "sGasWalkFWD1", "sStunnedWalkFWD1",
-    "sGangRunFWD", "sGangRunFWDsmg", "sGangRunFWDsg", "sGangRunFWDhg", "sCrouch",
-    "AimCenter_M4", "AimCenter_SMG", "AimCenter_SG", "AimCenter_HG",
-    "AimCenter_MG", "AimCenter_UMP", "AimCenter_PB", "AimCenter_TA",
-    "cAimCenter_M4", "cAimCenter_SMG", "cAimCenter_SG", "cAimCenter_HG",
-    "cAimCenter_MG", "cAimCenter_UMP", "cAimCenter_PB", "cAimCenter_TA",
-    "LowReady_M4", "LowReady_SMG", "LowReady_SG", "LowReady_HG",
-    "LowReady_MG", "LowReady_UMP", "LowReady_PB", "LowReady_TA",
-    "cLowReady_M4", "cLowReady_SMG", "cLowReady_SG", "cLowReady_HG",
-    "cLowReady_MG", "cLowReady_UMP", "cLowReady_PB", "cLowReady_TA",
-    "AimCenter_Comply", "AimCenter_Cuffed",
-    "sStackUpLowReadyM4A1", "sStackUpLowReadySMG", "sStackUpLowReadySG",
-    "sStackUpLowReadyHG", "sStackUpLowReadyUMP",
-    "sStand1", "cEnemyFidgetNoGun", "cHostageFidget1",
-    "sCuffSP", "sGetCuffedMP", "cComply", "cArmsUp"
+  static const char *const k_pfx[] = {
+    "sDie", "cDie", "complyDie", "Incapacitated", "OnFloor",
+    "sDropWeapon", "cDropWeapon",
+    "sHit", "cHit", "complyHit", "cuffedHit",
+    "sFlinch", "cFlinch", "complyFlinch", "cuffedFlinch",
+    "sFire", "cFire", "reload",
+    "sWalk", "cWalk", "sRun", "cRun", "sGangRun", "sHostage", "cHostage",
+    "AimCenter", "cAimCenter", "LowReady", "cLowReady", "sStackUp", "cStackUp",
+    "sStand", "cStand", "sCrouch",
+    "cFidget", "sFidget", "sEnemyFidget", "cEnemyFidget", "sCivilianFidget",
+    "comply", "cComply", "cuffs", "sCuff", "sGetCuffed",
+    "sReaction", "cReaction", "sLoop", "cLoop", "sTaser", "cTaser",
+    "sFlashbang", "sGas", "sStunned", "cArmsUp", "sArmsUp"
   };
   if (!nm || !*nm)
     return 0;
-  for (size_t i = 0; i < sizeof k_keep / sizeof k_keep[0]; i++) {
-    if (ieq(nm, k_keep[i]))
+  for (size_t i = 0; i < sizeof k_pfx / sizeof k_pfx[0]; i++) {
+    if (istarts_str(nm, k_pfx[i]))
       return 1;
   }
   return 0;
@@ -884,6 +918,7 @@ static int skip_s4_analog_track(const uint8_t *b, size_t e, size_t *q,
 }
 
 static int scan_s4_mesh_anim_export(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
+                                    size_t table_idx,
                                     struct swat4_ukx_anim_set *out,
                                     size_t *io_seq_idx, size_t *io_blob_ofs,
                                     int store_pass)
@@ -904,6 +939,10 @@ static int scan_s4_mesh_anim_export(const struct swat4_ue2_pkg *pkg, size_t exp_
     int32_t ni = 0;
     if (swat4_ue2_read_compact_index(b, e, &q, &ni) != 0 || q > e || e - q < 8u)
       return -1;
+    if (store_pass && out && out->bone_tables && table_idx < out->nbones_tables && i < 128) {
+      copy_str(out->bone_tables[table_idx].names[i], 40u, swat4_ue2_name(pkg, ni));
+      out->bone_tables[table_idx].nbones = (uint8_t)(i + 1);
+    }
     q += 8u;
   }
   int32_t nmoves = 0;
@@ -996,6 +1035,7 @@ static int scan_s4_mesh_anim_export(const struct swat4_ue2_pkg *pkg, size_t exp_
       dst->nframes = (uint16_t)nf;
       dst->rate = (rate > 1.0f) ? rate : 30.0f;
       dst->track_time = track_time;
+      dst->table_idx = (uint8_t)(table_idx < 255u ? table_idx : 255u);
     }
     for (int32_t t = 0; t < ntr; t++) {
       uint32_t raw_bi = (t < nbi) ? rd32(pbi + (size_t)t * 4u) : (uint32_t)t;
@@ -1059,38 +1099,42 @@ int swat4_ukx_load_anim_set(const char *install_root,
   if (swat4_ue2_open_named(install_root, pkg_name, ".ukx", &pkg) != 0)
     return -1;
 
-  size_t nseqs = 0, blob_sz = 0;
+  size_t nseqs = 0, blob_sz = 0, ntables = 0;
   for (size_t i = 0; i < pkg.nexports; i++) {
     const char *cn = swat4_ue2_export_class(&pkg, i);
     if (cn && ieq(cn, "MeshAnimation") && pkg.exports[i].serial_size > 0) {
-      if (scan_s4_mesh_anim_export(&pkg, i, NULL, &nseqs, &blob_sz, 0) != 0) {
+      if (scan_s4_mesh_anim_export(&pkg, i, ntables, NULL, &nseqs, &blob_sz, 0) != 0) {
         swat4_ue2_close(&pkg);
         return -1;
       }
+      ntables++;
     }
   }
   if (nseqs == 0 || blob_sz == 0 || blob_sz > (size_t)UINT32_MAX ||
-      nseqs > SIZE_MAX / sizeof *out->seqs) {
+      nseqs > SIZE_MAX / sizeof *out->seqs || ntables == 0) {
     swat4_ue2_close(&pkg);
     return -1;
   }
   out->seqs = calloc(nseqs, sizeof *out->seqs);
+  out->bone_tables = calloc(ntables, sizeof *out->bone_tables);
+  out->nbones_tables = ntables;
   out->blob = malloc(blob_sz);
-  if (!out->seqs || !out->blob) {
+  if (!out->seqs || !out->bone_tables || !out->blob) {
     swat4_ue2_close(&pkg);
     swat4_ukx_free_anim_set(out);
     return -1;
   }
   out->blob_len = blob_sz;
-  size_t wseq = 0, wofs = 0;
+  size_t wseq = 0, wofs = 0, wtable = 0;
   for (size_t i = 0; i < pkg.nexports; i++) {
     const char *cn = swat4_ue2_export_class(&pkg, i);
     if (cn && ieq(cn, "MeshAnimation") && pkg.exports[i].serial_size > 0) {
-      if (scan_s4_mesh_anim_export(&pkg, i, out, &wseq, &wofs, 1) != 0) {
+      if (scan_s4_mesh_anim_export(&pkg, i, wtable, out, &wseq, &wofs, 1) != 0) {
         swat4_ue2_close(&pkg);
         swat4_ukx_free_anim_set(out);
         return -1;
       }
+      wtable++;
     }
   }
   out->nseqs = wseq;
@@ -1104,6 +1148,7 @@ void swat4_ukx_free_anim_set(struct swat4_ukx_anim_set *set)
   if (!set)
     return;
   free(set->seqs);
+  free(set->bone_tables);
   free(set->blob);
   memset(set, 0, sizeof *set);
 }
@@ -1118,6 +1163,48 @@ static const struct swat4_ukx_anim_seq *find_s4_seq(const struct swat4_ukx_anim_
       return &set->seqs[i];
   }
   return NULL;
+}
+
+static const struct swat4_ukx_anim_seq *find_s4_seq4(const struct swat4_ukx_anim_set *set,
+                                                     const char *a, const char *b,
+                                                     const char *c, const char *d)
+{
+  const struct swat4_ukx_anim_seq *r = NULL;
+  if (a && (r = find_s4_seq(set, a)) != NULL) return r;
+  if (b && (r = find_s4_seq(set, b)) != NULL) return r;
+  if (c && (r = find_s4_seq(set, c)) != NULL) return r;
+  if (d && (r = find_s4_seq(set, d)) != NULL) return r;
+  return NULL;
+}
+
+static void build_s4_bone_map(const struct swat4_ukx_mesh *ukx,
+                              const struct swat4_ukx_anim_set *set,
+                              const struct swat4_ukx_anim_seq *seq,
+                              int8_t map[128])
+{
+  for (size_t i = 0; i < 128u; i++)
+    map[i] = -1;
+  if (!ukx || !set || !seq)
+    return;
+  if (seq->table_idx < set->nbones_tables && set->bone_tables) {
+    const struct swat4_ukx_anim_bone_table *tbl = &set->bone_tables[seq->table_idx];
+    for (size_t i = 0; i < ukx->nbones && i < 128u; i++) {
+      const char *mname = ukx->bones[i].name;
+      if (i < tbl->nbones && ieq(tbl->names[i], mname)) {
+        map[i] = (i < 64u) ? (int8_t)i : -1;
+        continue;
+      }
+      for (uint8_t bi = 0; bi < tbl->nbones && bi < 64u; bi++) {
+        if (ieq(tbl->names[bi], mname)) {
+          map[i] = (int8_t)bi;
+          break;
+        }
+      }
+    }
+  } else {
+    for (size_t i = 0; i < ukx->nbones && i < 64u; i++)
+      map[i] = (int8_t)i;
+  }
 }
 
 static void qnlerp(const float a[4], const float b[4], float t, float out[4])
@@ -1211,14 +1298,18 @@ static void eval_s4_track_span(const struct swat4_ukx_anim_set *set,
 static void sample_s4_track_bone(const struct swat4_ukx_anim_set *set,
                                  const struct swat4_ukx_anim_seq *seq,
                                  const struct swat4_ukx_bone *ref_bone,
-                                 size_t bi, float frame_f, int loop,
+                                 size_t mesh_bi, int anim_bi, float frame_f, int loop,
                                  float out_q[4], float out_p[3])
 {
   memcpy(out_q, ref_bone->quat, 16u);
   memcpy(out_p, ref_bone->pos, 12u);
-  if (!set || !seq || bi >= 64u)
+  if (mesh_bi == 0u) {
+    out_p[0] = 0.0f;
+    out_p[1] = 0.0f;
+  }
+  if (!set || !seq || anim_bi < 0 || anim_bi >= 64)
     return;
-  const struct swat4_ukx_track_ref *tr = &seq->tracks[bi];
+  const struct swat4_ukx_track_ref *tr = &seq->tracks[anim_bi];
   if (tr->nq > 0 && tr->q_ofs <= set->blob_len &&
       (size_t)tr->nq <= (set->blob_len - tr->q_ofs) / 16u) {
     const uint8_t *pq = set->blob + tr->q_ofs;
@@ -1251,7 +1342,7 @@ static void sample_s4_track_bone(const struct swat4_ukx_anim_set *set,
       out_p[1] = rdf32(p0 + 4u) + (rdf32(p1 + 4u) - rdf32(p0 + 4u)) * t;
       out_p[2] = rdf32(p0 + 8u) + (rdf32(p1 + 8u) - rdf32(p0 + 8u)) * t;
     }
-    if (bi == 0u) {
+    if (mesh_bi == 0u) {
       out_p[0] = 0.0f;
       out_p[1] = 0.0f;
     }
@@ -1293,177 +1384,464 @@ static const char *classify_s4_aim_suffix(const char *wkey)
   return "M4";
 }
 
-int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
-                             const struct swat4_ukx_anim_set *anims,
-                             const struct swat4_ukx_mocap_params *mp,
-                             struct swat3_vec3 *out_pos,
-                             size_t max_pos,
-                             struct swat3_gsm *out_gsm,
-                             struct swat4_ukx_sockets *out_sockets)
+struct s4_mocap_desc {
+  const struct swat4_ukx_anim_seq *lo_seq;
+  const struct swat4_ukx_anim_seq *up_seq;
+  const struct swat4_ukx_anim_seq *corpse_seq;
+  float lo_frame, up_frame;
+  float lo_fps, up_fps;
+  float corpse_w;
+  float pitch_rad;
+  int lo_loop, up_loop;
+  int is_aim, low_ready;
+  int use_prone_fallback;
+  uint32_t sig;
+  char lo_name[40];
+  char up_name[40];
+};
+
+static uint32_t s4_fnv1a_str(uint32_t h, const char *s)
 {
-  if (!ukx || !anims || !mp || ukx->nbones < 48u || ukx->nbones > 64u)
-    return -1;
-  /* Incapacitated falls back to flat prone pose on floor. */
+  if (!s) s = "";
+  for (; *s; s++) {
+    uint8_t ch = (uint8_t)((*s >= 'A' && *s <= 'Z') ? (*s + 32) : *s);
+    h ^= ch;
+    h *= 16777619u;
+  }
+  h ^= 0xffu;
+  h *= 16777619u;
+  return h;
+}
+
+static uint32_t s4_fnv1a_u32(uint32_t h, uint32_t v)
+{
+  h ^= v;
+  return h * 16777619u;
+}
+
+static void select_s4_mocap_desc(const struct swat4_ukx_anim_set *anims,
+                                 const struct swat4_ukx_mocap_params *mp,
+                                 struct s4_mocap_desc *out)
+{
+  memset(out, 0, sizeof *out);
+  const char *sfx = classify_s4_aim_suffix(mp->weapon_key);
+  out->pitch_rad = mp->aim_pitch_rad;
+  out->low_ready = mp->low_ready ? 1 : 0;
+
   if (mp->state == 6 /* SWAT3_NPC_INCAPACITATED */) {
-    return swat4_ukx_pose_gsm_ex(ukx, SWAT4_UKX_POSE_PRONE, 0.0f, 0.0f,
-                                 out_pos, max_pos, out_gsm, out_sockets);
+    const int hd = mp->hit_dir & 3;
+    const uint32_t seed = mp->variant_seed;
+    const struct swat4_ukx_anim_seq *die_seq = NULL;
+    if (mp->was_complying) {
+      die_seq = (hd == 2) ? find_s4_seq4(anims, "complyDieBack", "complyDieFront", "cComplyIncapacitated", "sDieFront")
+              : (hd == 1) ? find_s4_seq4(anims, "complyDieRight", "complyDieFront", "cComplyIncapacitated", "sDieFront")
+              : (hd == 3) ? find_s4_seq4(anims, "complyDieLeft", "complyDieFront", "cComplyIncapacitated", "sDieFront")
+                          : find_s4_seq4(anims, "complyDieFront", "cComplyIncapacitated", "sDieFront", NULL);
+    } else if (mp->was_crouched) {
+      die_seq = (hd == 1) ? find_s4_seq4(anims, "cDieRight", "cDieFront", "cDropWeaponIncapacitated", "sDieRight")
+              : (hd == 2) ? find_s4_seq4(anims, "cDieBack", "sDieBack1", "cDieFront", "sDieFront")
+              : (hd == 3) ? find_s4_seq4(anims, "cDieLeft", "sDieLeft1", "cDieFront", "sDieFront")
+                          : find_s4_seq4(anims, "cDieFront", "cDropWeaponIncapacitated", "sDieFront", NULL);
+    } else {
+      if (hd == 0)
+        die_seq = (seed & 1u) ? find_s4_seq4(anims, "sDieFront1", "sDieFront", "sDropWeaponIncapacitated", NULL)
+                              : find_s4_seq4(anims, "sDieFront", "sDieFront1", "sDropWeaponIncapacitated", NULL);
+      else if (hd == 1)
+        die_seq = (seed & 1u) ? find_s4_seq4(anims, "sDieRight1", "sDieRight", "sDieFront", NULL)
+                              : find_s4_seq4(anims, "sDieRight", "sDieRight1", "sDieFront", NULL);
+      else if (hd == 2)
+        die_seq = find_s4_seq4(anims, "sDieBack1", "sDieBack", "sDieFront", NULL);
+      else
+        die_seq = find_s4_seq4(anims, "sDieLeft1", "sDieLeft", "sDieFront", NULL);
+    }
+
+    const struct swat4_ukx_anim_seq *corpse_seq = NULL;
+    if (hd == 0)
+      corpse_seq = (seed & 1u) ? find_s4_seq4(anims, "Incapacitated02", "Incapacitated01", "OnFloor", NULL)
+                               : find_s4_seq4(anims, "Incapacitated01", "Incapacitated02", "OnFloor", NULL);
+    else if (hd == 1)
+      corpse_seq = (seed & 1u) ? find_s4_seq4(anims, "Incapacitated05", "Incapacitated03", "Incapacitated01", "OnFloor")
+                               : find_s4_seq4(anims, "Incapacitated03", "Incapacitated05", "Incapacitated01", "OnFloor");
+    else if (hd == 2)
+      corpse_seq = find_s4_seq4(anims, "Incapacitated08", "Incapacitated04", "Incapacitated01", "OnFloor");
+    else
+      corpse_seq = (seed & 1u) ? find_s4_seq4(anims, "Incapacitated09", "Incapacitated06", "Incapacitated01", "OnFloor")
+                               : find_s4_seq4(anims, "Incapacitated06", "Incapacitated09", "Incapacitated01", "OnFloor");
+
+    if (!die_seq && !corpse_seq) {
+      out->use_prone_fallback = 1;
+      out->sig = 0xdead0001u;
+      return;
+    }
+    if (!die_seq) {
+      die_seq = corpse_seq;
+      corpse_seq = NULL;
+    }
+    out->lo_seq = die_seq;
+    out->corpse_seq = corpse_seq;
+    out->lo_loop = 0;
+    out->lo_fps = (die_seq->rate > 1.0f) ? die_seq->rate : 30.0f;
+    float st_s = fmaxf(0.0f, mp->state_sec);
+    out->lo_frame = fminf(st_s * out->lo_fps, (float)die_seq->nframes);
+    if (corpse_seq) {
+      float die_dur = (float)die_seq->nframes / out->lo_fps;
+      if (die_dur > 1.45f) {
+        out->lo_fps *= (die_dur / 1.45f);
+        out->lo_frame = fminf(st_s * out->lo_fps, (float)die_seq->nframes);
+        die_dur = 1.45f;
+      }
+      float die_frac = st_s / fmaxf(0.45f, die_dur);
+      float w_raw = (die_frac - 0.48f) / 0.56f;
+      if (w_raw < 0.0f) w_raw = 0.0f;
+      else if (w_raw > 1.0f) w_raw = 1.0f;
+      out->corpse_w = w_raw * w_raw * (3.0f - 2.0f * w_raw);
+    }
+    copy_str(out->lo_name, sizeof out->lo_name, die_seq->name);
+    uint32_t h = 2166136261u;
+    h = s4_fnv1a_u32(h, 6u);
+    h = s4_fnv1a_str(h, die_seq->name);
+    h = s4_fnv1a_str(h, corpse_seq ? corpse_seq->name : "");
+    out->sig = h;
+    return;
   }
 
-  const char *sfx = classify_s4_aim_suffix(mp->weapon_key);
-  const char *lo_name = "sStand1";
-  char up_buf[40] = "";
-  const char *up_name = NULL;
-  int lo_loop = 1, up_loop = 1;
-  float lo_frame = 0.0f, up_frame = 0.0f;
-  int is_aim_pose = 0;
+  out->lo_loop = 1;
+  out->up_loop = 1;
+  out->lo_fps = 24.0f;
+  out->up_fps = 24.0f;
 
   if (mp->state == 5 /* SWAT3_NPC_CUFFED */) {
-    lo_name = "sGetCuffedMP";
-    lo_loop = 0;
-    lo_frame = 90.0f;
-    up_name = "AimCenter_Cuffed";
-  } else if (mp->state == 4 /* SWAT3_NPC_SURRENDERING */) {
-    if (mp->state_sec < 1.30f) {
-      lo_name = "cComply";
-      lo_loop = 0;
-      lo_frame = mp->state_sec * 30.0f;
+    if (mp->state_sec < 1.15f) {
+      out->lo_seq = find_s4_seq4(anims, "ComplyCuffed", "cuffsFidget", "sGetCuffedMP", "cComply");
+      out->lo_loop = 0;
+      out->lo_fps = out->lo_seq && out->lo_seq->rate > 1.0f ? out->lo_seq->rate : 30.0f;
+      out->lo_frame = mp->state_sec * out->lo_fps;
     } else {
-      lo_name = "sStand1";
-      lo_frame = mp->idle_sec * 18.0f;
-      up_name = "AimCenter_Comply";
-      up_frame = mp->state_sec * 24.0f;
+      out->lo_seq = (mp->role == 1 && (mp->variant_seed & 1u))
+                  ? find_s4_seq4(anims, "cuffsFidgetAggressive1", "cuffsFidget", "ComplyCuffed", "sGetCuffedMP")
+                  : find_s4_seq4(anims, "cuffsFidget", "cuffsFidgetAggressive2", "ComplyCuffed", "sGetCuffedMP");
+      out->lo_loop = 1;
+      out->lo_fps = 20.0f;
+      out->lo_frame = mp->idle_sec * 20.0f;
+    }
+  } else if (mp->state == 4 /* SWAT3_NPC_SURRENDERING */) {
+    if (mp->state_sec < 1.35f) {
+      out->lo_seq = find_s4_seq4(anims, "sComply", "cComply", "complyFidgetHostage", "ComplyFidget");
+      out->lo_loop = 0;
+      out->lo_fps = out->lo_seq && out->lo_seq->rate > 1.0f ? out->lo_seq->rate : 30.0f;
+      out->lo_frame = mp->state_sec * out->lo_fps;
+    } else {
+      out->lo_seq = (mp->role >= 2)
+                  ? find_s4_seq4(anims, "complyFidgetHostage", "ComplyFidget", "complyFidgetScared1", "cComply")
+                  : find_s4_seq4(anims, "ComplyFidget", "complyFidgetScared1", "cComply", NULL);
+      out->lo_loop = 1;
+      out->lo_fps = 20.0f;
+      out->lo_frame = mp->idle_sec * 20.0f;
     }
   } else if (mp->cuffing) {
-    lo_name = "sCuffSP";
-    lo_loop = 0;
-    lo_frame = mp->state_sec * 30.0f;
+    out->lo_seq = find_s4_seq4(anims, "sCuffSP", "sCuffMP", "sCuffEndSP", "sStand1");
+    out->lo_loop = 0;
+    out->lo_fps = 30.0f;
+    out->lo_frame = mp->state_sec * 30.0f;
   } else {
     const int has_wpn = (mp->role == 0 || (mp->weapon_key && mp->weapon_key[0]));
     if (mp->moving) {
       const int bwd = (mp->move_dir == SWAT4_UKX_DIR_BWD);
       const int lft = (mp->move_dir == SWAT4_UKX_DIR_LEFT);
       const int rgt = (mp->move_dir == SWAT4_UKX_DIR_RIGHT);
-      if (mp->stunned) {
-        lo_name = "sFlashbangWalkFWD1";
+      const char *cand = NULL;
+      if (mp->tased) {
+        out->lo_seq = find_s4_seq4(anims, "sStunnedWalkFWD1", "sFlashbangWalkFWD1", "sLoopStunned", NULL);
+      } else if (mp->stunned) {
+        cand = "sFlashbangWalkFWD1";
       } else if (mp->gassed) {
-        lo_name = "sGasWalkFWD1";
+        cand = "sGasWalkFWD1";
       } else if (mp->limping) {
-        lo_name = mp->crouched ? (bwd ? "cWalkBWDlimp" : "cWalkFWDlimp")
-                               : (bwd ? "sWalkBWDlimp" : "sWalkFWDlimp");
+        cand = mp->crouched ? (bwd ? "cWalkBWDlimp" : "cWalkFWDlimp")
+                            : (bwd ? "sWalkBWDlimp" : "sWalkFWDlimp");
       } else if (mp->crouched) {
-        lo_name = bwd ? "cWalkBWD_stealth" : lft ? "cWalkLEFT_stealth"
-                : rgt ? "cWalkRIGHT_stealth" : "cWalkFWD_stealth";
+        cand = bwd ? "cWalkBWD_stealth" : lft ? "cWalkLEFT_stealth"
+             : rgt ? "cWalkRIGHT_stealth" : "cWalkFWD_stealth";
       } else if (mp->role == 0) {
         if (mp->roe_dynamic || mp->running) {
-          lo_name = bwd ? "sWalkBWD_dynamic" : lft ? "sWalkLEFT_dynamic"
-                  : rgt ? "sWalkRIGHT_dynamic" : "sWalkFWD_dynamic";
+          cand = bwd ? "sWalkBWD_dynamic" : lft ? "sWalkLEFT_dynamic"
+               : rgt ? "sWalkRIGHT_dynamic" : "sWalkFWD_dynamic";
         } else {
-          lo_name = bwd ? "sWalkBWD_stealth" : lft ? "sWalkLEFT_stealth"
-                  : rgt ? "sWalkRIGHT_stealth" : "sWalkFWD_stealth";
+          cand = bwd ? "sWalkBWD_stealth" : lft ? "sWalkLEFT_stealth"
+               : rgt ? "sWalkRIGHT_stealth" : "sWalkFWD_stealth";
         }
       } else if (mp->running) {
-        lo_name = (mp->role == 1 && ieq(sfx, "SMG")) ? "sGangRunFWDsmg"
-                : (mp->role == 1 && ieq(sfx, "SG"))  ? "sGangRunFWDsg"
-                : (mp->role == 1 && ieq(sfx, "HG"))  ? "sGangRunFWDhg"
-                : (mp->role == 1)                    ? "sGangRunFWD"
-                                                     : "sRunFWD_normal1";
+        cand = (mp->role == 1 && ieq(sfx, "SMG")) ? "sGangRunFWDsmg"
+             : (mp->role == 1 && ieq(sfx, "SG"))  ? "sGangRunFWDsg"
+             : (mp->role == 1 && ieq(sfx, "HG"))  ? "sGangRunFWDhg"
+             : (mp->role == 1)                    ? "sGangRunFWD"
+                                                  : "sRunFWD_normal1";
       } else {
-        lo_name = bwd ? "sWalkBWD_normal" : "sWalkFWD_normal1";
+        cand = bwd ? "sWalkBWD_normal" : "sWalkFWD_normal1";
       }
-      if (has_wpn && !mp->stunned && !mp->gassed) {
-        snprintf(up_buf, sizeof up_buf, "%s%s_%s",
-                 mp->crouched ? "c" : "",
-                 mp->low_ready ? "LowReady" : "AimCenter",
-                 sfx);
-        up_name = up_buf;
-        is_aim_pose = 1;
+      if (!out->lo_seq && cand)
+        out->lo_seq = find_s4_seq(anims, cand);
+      if (out->lo_seq) {
+        out->lo_fps = (out->lo_seq->rate > 1.0f) ? out->lo_seq->rate : 30.0f;
+        out->lo_frame = mp->stride_cycles * (float)out->lo_seq->nframes;
       }
     } else {
       /* Stationary idle */
-      if (mp->stunned || mp->gassed) {
-        lo_name = "sStunnedWalkFWD1";
-        lo_frame = mp->idle_sec * 24.0f;
+      if (mp->tased) {
+        if (mp->state_sec < 0.85f) {
+          out->lo_seq = find_s4_seq4(anims, mp->crouched ? "cTaserReaction" : "sTaserReaction",
+                                     "sTaserLoop", "cTaserReaction", "sLoopStunned");
+          out->lo_loop = 0;
+          out->lo_fps = 30.0f;
+          out->lo_frame = mp->state_sec * 30.0f;
+        } else {
+          out->lo_seq = find_s4_seq4(anims, mp->crouched ? "cTaserLoop" : "sTaserLoop",
+                                     "sTaserReaction", "sLoopStunned", NULL);
+          out->lo_loop = 1;
+          out->lo_fps = 24.0f;
+          out->lo_frame = mp->idle_sec * 24.0f;
+        }
+      } else if (mp->gassed) {
+        if (mp->state_sec < 0.85f) {
+          out->lo_seq = find_s4_seq4(anims, mp->crouched ? "cReactionGas"
+                                     : (has_wpn ? "sReactionGas" : "sReactionGasNoWeapon"),
+                                     "sReactionGas", "sLoopGas1", NULL);
+          out->lo_loop = 0;
+          out->lo_fps = 30.0f;
+          out->lo_frame = mp->state_sec * 30.0f;
+        } else {
+          out->lo_seq = find_s4_seq4(anims, mp->crouched ? "cLoopGas1"
+                                     : (has_wpn ? "sLoopGas1" : "sLoopGas1NoWeapon"),
+                                     "sLoopGas1", "sGasWalkFWD1", NULL);
+          out->lo_loop = 1;
+          out->lo_fps = 20.0f;
+          out->lo_frame = mp->idle_sec * 20.0f;
+        }
+      } else if (mp->stunned) {
+        if (mp->state_sec < 0.85f) {
+          out->lo_seq = find_s4_seq4(anims, mp->crouched ? "cReactionFB"
+                                     : (has_wpn ? "sReactionFB" : "sReactionFBnoWeapon"),
+                                     "sReactionFB", "sLoopStunned", NULL);
+          out->lo_loop = 0;
+          out->lo_fps = 30.0f;
+          out->lo_frame = mp->state_sec * 30.0f;
+        } else {
+          out->lo_seq = find_s4_seq4(anims, mp->crouched ? "cLoopStunned" : "sLoopStunned",
+                                     mp->crouched ? "cLoopFB1NoWeapon" : "sLoopFB1noWeapon",
+                                     "sLoopGas1", "sStunnedWalkFWD1");
+          out->lo_loop = 1;
+          out->lo_fps = 20.0f;
+          out->lo_frame = mp->idle_sec * 20.0f;
+        }
       } else if (mp->crouched) {
-        lo_name = "sCrouch";
-        lo_frame = mp->idle_sec * 14.0f;
+        out->lo_seq = has_wpn
+                    ? find_s4_seq4(anims, "cFidgetLOWER", "cFidgetMG", "sCrouch", NULL)
+                    : find_s4_seq4(anims, mp->role == 1 ? "cEnemyFidgetNoGun" : "cHostageFidget1",
+                                   "cFidgetLOWER", "sCrouch", NULL);
+        out->lo_fps = 14.0f;
+        out->lo_frame = mp->idle_sec * 14.0f;
       } else if (mp->role == 0) {
-        lo_name = ieq(sfx, "M4")  ? "sStackUpLowReadyM4A1"
-                : ieq(sfx, "SG")  ? "sStackUpLowReadySG"
-                : ieq(sfx, "HG")  ? "sStackUpLowReadyHG"
-                : ieq(sfx, "UMP") ? "sStackUpLowReadyUMP"
-                                  : "sStackUpLowReadySMG";
-        lo_frame = mp->idle_sec * 22.0f;
+        const char *sname = ieq(sfx, "M4")  ? "sStackUpLowReadyM4A1"
+                          : ieq(sfx, "SG")  ? "sStackUpLowReadySG"
+                          : ieq(sfx, "HG")  ? "sStackUpLowReadyHG"
+                          : ieq(sfx, "UMP") ? "sStackUpLowReadyUMP"
+                                            : "sStackUpLowReadySMG";
+        out->lo_seq = find_s4_seq(anims, sname);
+        out->lo_fps = 22.0f;
+        out->lo_frame = mp->idle_sec * 22.0f;
       } else if (has_wpn) {
-        lo_name = "sStand1";
-        lo_frame = mp->idle_sec * 18.0f;
+        out->lo_seq = find_s4_seq4(anims, "sStand1", "sStand2", NULL, NULL);
+        out->lo_fps = 18.0f;
+        out->lo_frame = mp->idle_sec * 18.0f;
       } else {
-        lo_name = (mp->role == 1) ? "cEnemyFidgetNoGun" : "cHostageFidget1";
-        lo_frame = mp->idle_sec * 20.0f;
+        out->lo_seq = (mp->role == 1)
+                    ? find_s4_seq4(anims, "sEnemyFidgetNoGun", "sStand2", "sStand1", NULL)
+                    : (mp->role == 2)
+                    ? find_s4_seq4(anims, "sHostageCowerFidget1", "sCivilianFidget", "sStand1", NULL)
+                    : find_s4_seq4(anims, "sCivilianFidget", "sStand1", NULL, NULL);
+        out->lo_fps = 16.0f;
+        out->lo_frame = mp->idle_sec * 16.0f;
       }
-      if (has_wpn && !mp->stunned && !mp->gassed) {
+    }
+
+    if (!mp->stunned && !mp->gassed && !mp->tased) {
+      if (mp->hit_flinch && mp->hit_flinch_sec < 0.55f) {
+        const int hd = mp->hit_dir & 3;
+        if (mp->crouched) {
+          out->up_seq = (hd == 1) ? find_s4_seq4(anims, "cHitChestRight", "cHitChestFront", "sHitChestRightQuick", "cFlinch")
+                      : (hd == 2) ? find_s4_seq4(anims, "cHitChestBack", "cHitChestFront", "sHitChestBackQuick", "cFlinch")
+                      : (hd == 3) ? find_s4_seq4(anims, "cHitChestLeft", "cHitChestFront", "sHitChestLeftQuick", "cFlinch")
+                                  : find_s4_seq4(anims, "cHitChestFront", "sHitChestFrontQuick", "cFlinch", NULL);
+        } else {
+          out->up_seq = (hd == 1) ? find_s4_seq4(anims, "sHitChestRightQuick", "sHitChestRight", "sHitChestFrontQuick", "sFlinch")
+                      : (hd == 2) ? find_s4_seq4(anims, "sHitChestBackQuick", "sHitChestBack", "sHitChestFrontQuick", "sFlinch")
+                      : (hd == 3) ? find_s4_seq4(anims, "sHitChestLeftQuick", "sHitChestLeft", "sHitChestFrontQuick", "sFlinch")
+                                  : find_s4_seq4(anims, "sHitChestFrontQuick", "sHitChestFront", "sFlinch", NULL);
+        }
+        out->up_loop = 0;
+        out->up_fps = 30.0f;
+        out->up_frame = mp->hit_flinch_sec * 30.0f;
+        out->is_aim = 0;
+      } else if (mp->reloading && has_wpn) {
+        out->up_seq = ieq(sfx, "HG") ? find_s4_seq4(anims, "reloadHG", "reloadHGempty", "reloadSMG", NULL)
+                    : ieq(sfx, "SG") ? find_s4_seq4(anims, "reloadSG", "reloadSGloop", "reloadM4A1full", NULL)
+                    : ieq(sfx, "MG") ? find_s4_seq4(anims, "reloadMG", "reloadM4A1full", "reloadSMG", NULL)
+                    : ieq(sfx, "TA") ? find_s4_seq4(anims, "reloadTaser", "reloadHG", NULL, NULL)
+                    : ieq(sfx, "M4") ? find_s4_seq4(anims, "reloadM4A1full", "reloadM4A1empty", "reloadSMG", NULL)
+                                     : find_s4_seq4(anims, "reloadSMG", "reloadSMGempty", "reloadM4A1full", NULL);
+        out->up_loop = 0;
+        out->up_fps = 30.0f;
+        out->up_frame = mp->reload_sec * 30.0f;
+        out->is_aim = 0;
+      } else if (has_wpn && mp->firing && mp->fire_sec < 0.25f) {
+        out->up_seq = ieq(sfx, "M4") ? find_s4_seq4(anims, "sFire_M4A1", "sFire_SMG", "AimCenter_M4", NULL)
+                    : ieq(sfx, "SG") ? find_s4_seq4(anims, "sFireSGnova", "sFire_M4A1", "AimCenter_SG", NULL)
+                    : ieq(sfx, "HG") ? find_s4_seq4(anims, "sFire_PythonHG", "sFire_SMG", "AimCenter_HG", NULL)
+                    : ieq(sfx, "MG") ? find_s4_seq4(anims, "sFire_AK47auto", "sFire_M4A1auto", "AimCenter_MG", NULL)
+                                     : find_s4_seq4(anims, "sFire_SMG", "sFire_M4A1", "AimCenter_SMG", NULL);
+        out->up_loop = 0;
+        out->up_fps = 30.0f;
+        out->up_frame = mp->fire_sec * 30.0f;
+        out->is_aim = 1;
+      } else if (has_wpn) {
+        char up_buf[40], fb_buf[40];
         snprintf(up_buf, sizeof up_buf, "%s%s_%s",
                  mp->crouched ? "c" : "",
-                 mp->low_ready ? "LowReady" : "AimCenter",
-                 sfx);
-        up_name = up_buf;
-        is_aim_pose = 1;
+                 mp->low_ready ? "LowReady" : "AimCenter", sfx);
+        snprintf(fb_buf, sizeof fb_buf, "%sAimCenter_%s", mp->crouched ? "c" : "", sfx);
+        out->up_seq = find_s4_seq4(anims, up_buf, fb_buf,
+                                   mp->crouched ? "cAimCenter_M4" : "AimCenter_M4", NULL);
+        out->up_loop = 1;
+        out->up_fps = 24.0f;
+        out->up_frame = 0.0f;
+        out->is_aim = 1;
       }
     }
   }
 
-  const struct swat4_ukx_anim_seq *lo_seq = find_s4_seq(anims, lo_name);
-  if (!lo_seq)
-    lo_seq = find_s4_seq(anims, "sStand1");
-  if (!lo_seq)
-    return -1;
-  if (mp->moving && mp->state != 4 && mp->state != 5 && !mp->cuffing)
-    lo_frame = mp->stride_cycles * (float)lo_seq->nframes;
+  if (!out->lo_seq)
+    out->lo_seq = find_s4_seq(anims, "sStand1");
+  copy_str(out->lo_name, sizeof out->lo_name, out->lo_seq ? out->lo_seq->name : "");
+  copy_str(out->up_name, sizeof out->up_name, out->up_seq ? out->up_seq->name : "");
 
-  const struct swat4_ukx_anim_seq *up_seq = up_name ? find_s4_seq(anims, up_name) : NULL;
-  if (!up_seq && is_aim_pose) {
-    char fb_buf[40];
-    snprintf(fb_buf, sizeof fb_buf, "%sAimCenter_%s", mp->crouched ? "c" : "", sfx);
-    up_seq = find_s4_seq(anims, fb_buf);
-    if (!up_seq)
-      up_seq = find_s4_seq(anims, mp->crouched ? "cAimCenter_M4" : "AimCenter_M4");
+  uint32_t h = 2166136261u;
+  h = s4_fnv1a_u32(h, (uint32_t)mp->state);
+  h = s4_fnv1a_str(h, out->lo_name);
+  h = s4_fnv1a_str(h, out->up_name);
+  h = s4_fnv1a_u32(h, (uint32_t)((out->is_aim & 1) | ((out->low_ready & 1) << 1)));
+  out->sig = h;
+}
+
+static void sample_s4_seq_local_array(const struct swat4_ukx_mesh *ukx,
+                                      const struct swat4_ukx_anim_set *anims,
+                                      const struct swat4_ukx_anim_seq *seq,
+                                      float frame, int loop,
+                                      float out_lq[][4], float out_lp[][3])
+{
+  int8_t bmap[128];
+  build_s4_bone_map(ukx, anims, seq, bmap);
+  for (size_t i = 0; i < ukx->nbones; i++) {
+    float aq[4], ap[3];
+    sample_s4_track_bone(anims, seq, &ukx->bones[i], i, bmap[i], frame, loop, aq, ap);
+    float s = (i == 0u) ? 1.0f : -1.0f;
+    out_lq[i][0] = aq[0] * s;
+    out_lq[i][1] = aq[1] * s;
+    out_lq[i][2] = aq[2] * s;
+    out_lq[i][3] = aq[3];
+    memcpy(out_lp[i], ap, 12u);
+  }
+}
+
+static void eval_s4_pose_local(const struct swat4_ukx_mesh *ukx,
+                               const struct swat4_ukx_anim_set *anims,
+                               const struct s4_mocap_desc *desc,
+                               float out_lq[][4], float out_lp[][3])
+{
+  if (!desc || !desc->lo_seq)
+    return;
+
+  if (desc->corpse_seq && desc->corpse_w > 0.001f) {
+    if (desc->corpse_w >= 0.999f) {
+      sample_s4_seq_local_array(ukx, anims, desc->corpse_seq, 0.0f, 0, out_lq, out_lp);
+      return;
+    }
+    float lq_a[128][4], lp_a[128][3], lq_b[128][4], lp_b[128][3];
+    sample_s4_seq_local_array(ukx, anims, desc->lo_seq, desc->lo_frame, desc->lo_loop, lq_a, lp_a);
+    sample_s4_seq_local_array(ukx, anims, desc->corpse_seq, 0.0f, 0, lq_b, lp_b);
+    const float w = desc->corpse_w;
+    for (size_t i = 0; i < ukx->nbones; i++) {
+      qnlerp(lq_a[i], lq_b[i], w, out_lq[i]);
+      out_lp[i][0] = lp_a[i][0] + (lp_b[i][0] - lp_a[i][0]) * w;
+      out_lp[i][1] = lp_a[i][1] + (lp_b[i][1] - lp_a[i][1]) * w;
+      out_lp[i][2] = lp_a[i][2] + (lp_b[i][2] - lp_a[i][2]) * w;
+    }
+    return;
   }
 
-  float wq_bind[128][4], wp_bind[128][3];
-  float wq_pose[128][4], wp_pose[128][3];
-  float wq_up[128][4], lq_up[128][4], lp_up[128][3];
+  float lq_lo[128][4], lp_lo[128][3];
+  sample_s4_seq_local_array(ukx, anims, desc->lo_seq, desc->lo_frame, desc->lo_loop, lq_lo, lp_lo);
+  if (!desc->up_seq) {
+    memcpy(out_lq, lq_lo, ukx->nbones * sizeof out_lq[0]);
+    memcpy(out_lp, lp_lo, ukx->nbones * sizeof out_lp[0]);
+    return;
+  }
+
+  float lq_up[128][4], lp_up[128][3], wq_up[128][4], wq_lo[128][4];
+  sample_s4_seq_local_array(ukx, anims, desc->up_seq, desc->up_frame, desc->up_loop, lq_up, lp_up);
+  for (size_t i = 0; i < ukx->nbones; i++) {
+    const struct swat4_ukx_bone *b = &ukx->bones[i];
+    if (i == 0u) {
+      memcpy(wq_up[0], lq_up[0], 16u);
+      memcpy(wq_lo[0], lq_lo[0], 16u);
+    } else {
+      qmul(wq_up[b->parent_idx], lq_up[i], wq_up[i]);
+      qmul(wq_lo[b->parent_idx], lq_lo[i], wq_lo[i]);
+    }
+  }
 
   int b_spine = find_exact_bone(ukx, "Bip01_Spine");
-  int b_head  = find_bone(ukx, "Bip01_Head");
-  int b_r_hd  = find_bone(ukx, "Bip01_R_Hand");
-  int b_l_hd  = find_bone(ukx, "Bip01_L_Hand");
-  int b_grip  = find_bone(ukx, "GripRhand");
-
-  if (up_seq) {
-    for (size_t i = 0; i < ukx->nbones; i++) {
-      const struct swat4_ukx_bone *b = &ukx->bones[i];
-      float aq[4], ap[3];
-      sample_s4_track_bone(anims, up_seq, b, i, up_frame, up_loop, aq, ap);
-      float s = (i == 0u) ? 1.0f : -1.0f;
-      lq_up[i][0] = aq[0] * s; lq_up[i][1] = aq[1] * s;
-      lq_up[i][2] = aq[2] * s; lq_up[i][3] = aq[3];
-      memcpy(lp_up[i], ap, 12u);
-      if (i == 0u) {
-        memcpy(wq_up[0], lq_up[0], 16u);
-      } else {
-        qmul(wq_up[b->parent_idx], lq_up[i], wq_up[i]);
-      }
-    }
-  }
-
-  /* AimCenter_* and LowReady_* are authored facing straight along +Y_world
-   * once paired with USkeletalMesh AttachCoords on GripRhand / GripRhandSG;
-   * only apply clamped vertical sight pitch around +X_world. */
   float q_spine_corr[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-  if (up_seq && is_aim_pose && !mp->low_ready) {
-    float pitch_clamped = fmaxf(-0.50f, fminf(0.50f, mp->aim_pitch_rad));
+  if (desc->is_aim && !desc->low_ready) {
+    float pitch_clamped = fmaxf(-0.50f, fminf(0.50f, desc->pitch_rad));
     qaxis(1.0f, 0.0f, 0.0f, pitch_clamped, q_spine_corr);
   }
 
+  for (size_t i = 0; i < ukx->nbones; i++) {
+    const int use_up = (b_spine > 0 && bone_in_subtree(ukx->bones, (int)i, b_spine));
+    if (!use_up) {
+      memcpy(out_lq[i], lq_lo[i], 16u);
+      memcpy(out_lp[i], lp_lo[i], 12u);
+    } else if ((int)i == b_spine) {
+      int par = ukx->bones[i].parent_idx;
+      float wq_target[4];
+      qmul(q_spine_corr, wq_up[i], wq_target);
+      float inv_par[4] = { -wq_lo[par][0], -wq_lo[par][1], -wq_lo[par][2], wq_lo[par][3] };
+      qmul(inv_par, wq_target, out_lq[i]);
+      memcpy(out_lp[i], lp_up[i], 12u);
+    } else {
+      memcpy(out_lq[i], lq_up[i], 16u);
+      memcpy(out_lp[i], lp_up[i], 12u);
+    }
+  }
+}
+
+static int skin_s4_pose_local(const struct swat4_ukx_mesh *ukx,
+                              const char *sfx,
+                              float lq_pose[][4],
+                              float lp_pose[][3],
+                              struct swat3_vec3 *out_pos,
+                              size_t max_pos,
+                              struct swat3_gsm *out_gsm,
+                              struct swat4_ukx_sockets *out_sockets)
+{
+  enum { SWAT4_UKX_MAX_POSE = 8192 };
+  if (!ukx || !out_pos || !out_gsm || ukx->npoints == 0 ||
+      ukx->npoints > max_pos || ukx->npoints > SWAT4_UKX_MAX_POSE ||
+      ukx->nbones == 0 || ukx->nbones > 128u)
+    return -1;
+
+  float wq_bind[128][4], wp_bind[128][3];
+  float wq_pose[128][4], wp_pose[128][3];
   for (size_t i = 0; i < ukx->nbones; i++) {
     const struct swat4_ukx_bone *b = &ukx->bones[i];
     float s = (i == 0u) ? 1.0f : -1.0f;
@@ -1471,48 +1849,23 @@ int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
     if (i == 0u) {
       memcpy(wq_bind[0], cq, 16u);
       memcpy(wp_bind[0], b->pos, 12u);
+      memcpy(wq_pose[0], lq_pose[0], 16u);
+      memcpy(wp_pose[0], lp_pose[0], 12u);
     } else {
       int par = b->parent_idx;
       qmul(wq_bind[par], cq, wq_bind[i]);
-      float rp[3] = { b->pos[0], b->pos[1], b->pos[2] };
-      qrot(wq_bind[par], rp);
-      wp_bind[i][0] = wp_bind[par][0] + rp[0];
-      wp_bind[i][1] = wp_bind[par][1] + rp[1];
-      wp_bind[i][2] = wp_bind[par][2] + rp[2];
-    }
+      float rp_b[3] = { b->pos[0], b->pos[1], b->pos[2] };
+      qrot(wq_bind[par], rp_b);
+      wp_bind[i][0] = wp_bind[par][0] + rp_b[0];
+      wp_bind[i][1] = wp_bind[par][1] + rp_b[1];
+      wp_bind[i][2] = wp_bind[par][2] + rp_b[2];
 
-    const int use_up = (up_seq != NULL && b_spine > 0 &&
-                        bone_in_subtree(ukx->bones, (int)i, b_spine));
-    if (use_up) {
-      int par = b->parent_idx;
-      float rp[3] = { lp_up[i][0], lp_up[i][1], lp_up[i][2] };
-      qrot(wq_pose[par], rp);
-      wp_pose[i][0] = wp_pose[par][0] + rp[0];
-      wp_pose[i][1] = wp_pose[par][1] + rp[1];
-      wp_pose[i][2] = wp_pose[par][2] + rp[2];
-      if ((int)i == b_spine) {
-        /* Weld entire upper-body subtree at Bip01_Spine so legs walk/crouch/strafe
-         * independently while both hands and GripRhand preserve 100% rigid alignment. */
-        qmul(q_spine_corr, wq_up[i], wq_pose[i]);
-      } else {
-        qmul(wq_pose[par], lq_up[i], wq_pose[i]);
-      }
-    } else {
-      float aq[4], ap[3];
-      sample_s4_track_bone(anims, lo_seq, b, i, lo_frame, lo_loop, aq, ap);
-      float pq[4] = { aq[0] * s, aq[1] * s, aq[2] * s, aq[3] };
-      if (i == 0u) {
-        memcpy(wq_pose[0], pq, 16u);
-        memcpy(wp_pose[0], ap, 12u);
-      } else {
-        int par = b->parent_idx;
-        qmul(wq_pose[par], pq, wq_pose[i]);
-        float rp[3] = { ap[0], ap[1], ap[2] };
-        qrot(wq_pose[par], rp);
-        wp_pose[i][0] = wp_pose[par][0] + rp[0];
-        wp_pose[i][1] = wp_pose[par][1] + rp[1];
-        wp_pose[i][2] = wp_pose[par][2] + rp[2];
-      }
+      qmul(wq_pose[par], lq_pose[i], wq_pose[i]);
+      float rp_p[3] = { lp_pose[i][0], lp_pose[i][1], lp_pose[i][2] };
+      qrot(wq_pose[par], rp_p);
+      wp_pose[i][0] = wp_pose[par][0] + rp_p[0];
+      wp_pose[i][1] = wp_pose[par][1] + rp_p[1];
+      wp_pose[i][2] = wp_pose[par][2] + rp_p[2];
     }
   }
 
@@ -1522,10 +1875,6 @@ int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
     qmul(wq_pose[b], inv, dq[b]);
   }
 
-  enum { SWAT4_UKX_MAX_POSE = 8192 };
-  if (!out_pos || !out_gsm || ukx->npoints == 0 || ukx->npoints > max_pos ||
-      ukx->npoints > SWAT4_UKX_MAX_POSE)
-    return -1;
   float wsum[SWAT4_UKX_MAX_POSE];
   struct swat3_vec3 accum[SWAT4_UKX_MAX_POSE];
   memset(wsum, 0, ukx->npoints * sizeof wsum[0]);
@@ -1572,9 +1921,23 @@ int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
     if (v.y > out_gsm->bmax.y) out_gsm->bmax.y = v.y;
     if (v.z > out_gsm->bmax.z) out_gsm->bmax.z = v.z;
   }
+  if (out_gsm->bmin.y < -1.5f) {
+    float lift = -1.5f - out_gsm->bmin.y;
+    float lift_uu = lift / sc;
+    for (size_t i = 0; i < ukx->npoints; i++)
+      out_pos[i].y += lift;
+    out_gsm->bmin.y += lift;
+    out_gsm->bmax.y += lift;
+    for (size_t k = 0; k < ukx->nbones; k++)
+      wp_pose[k][2] += lift_uu;
+  }
 
   if (out_sockets) {
     memset(out_sockets, 0, sizeof *out_sockets);
+    int b_head = find_bone(ukx, "Bip01_Head");
+    int b_r_hd = find_bone(ukx, "Bip01_R_Hand");
+    int b_l_hd = find_bone(ukx, "Bip01_L_Hand");
+    int b_grip = find_bone(ukx, "GripRhand");
     int hi = (b_head >= 0) ? b_head : 0;
     memcpy(out_sockets->head_wq, wq_pose[hi], 16u);
     memcpy(out_sockets->head_wp, wp_pose[hi], 12u);
@@ -1596,7 +1959,7 @@ int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
     }
 
     const struct swat4_ukx_attach_coord *wsc =
-        (ieq(sfx, "SG") && ukx->sock_grip_sg.valid) ? &ukx->sock_grip_sg : &ukx->sock_grip;
+        (sfx && ieq(sfx, "SG") && ukx->sock_grip_sg.valid) ? &ukx->sock_grip_sg : &ukx->sock_grip;
     if (wsc->valid && wsc->bone_idx >= 0 && (size_t)wsc->bone_idx < ukx->nbones) {
       int wb = wsc->bone_idx;
       float o[3] = { wsc->orig[0], wsc->orig[1], wsc->orig[2] };
@@ -1632,6 +1995,159 @@ int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
     out_sockets->valid = 1;
   }
   return 0;
+}
+
+int swat4_ukx_pose_mocap_gsm_blended(const struct swat4_ukx_mesh *ukx,
+                                     const struct swat4_ukx_anim_set *anims,
+                                     const struct swat4_ukx_mocap_params *mp,
+                                     double time_sec,
+                                     struct swat4_ukx_pose_blend *blend,
+                                     struct swat3_vec3 *out_pos,
+                                     size_t max_pos,
+                                     struct swat3_gsm *out_gsm,
+                                     struct swat4_ukx_sockets *out_sockets)
+{
+  if (!ukx || !anims || !mp || ukx->nbones < 48u || ukx->nbones > 128u)
+    return -1;
+
+  struct s4_mocap_desc desc;
+  select_s4_mocap_desc(anims, mp, &desc);
+  if (desc.use_prone_fallback || !desc.lo_seq) {
+    return swat4_ukx_pose_gsm_ex(ukx, SWAT4_UKX_POSE_PRONE, 0.0f, 0.0f,
+                                 out_pos, max_pos, out_gsm, out_sockets);
+  }
+
+  float lq_cur[128][4], lp_cur[128][3];
+  eval_s4_pose_local(ukx, anims, &desc, lq_cur, lp_cur);
+
+  if (blend) {
+    if (!blend->valid) {
+      memset(blend, 0, sizeof *blend);
+      blend->valid = 1u;
+      blend->active_sig = desc.sig;
+      blend->cur_state = (uint8_t)mp->state;
+      blend->prev_state = (uint8_t)mp->state;
+      copy_str(blend->cur_lo, sizeof blend->cur_lo, desc.lo_name);
+      copy_str(blend->cur_up, sizeof blend->cur_up, desc.up_name);
+      blend->cur_lo_frame = desc.lo_frame;
+      blend->cur_up_frame = desc.up_frame;
+      blend->cur_lo_fps = desc.lo_fps;
+      blend->cur_up_fps = desc.up_fps;
+      blend->cur_lo_loop = (uint8_t)desc.lo_loop;
+      blend->cur_up_loop = (uint8_t)desc.up_loop;
+      blend->cur_is_aim = (uint8_t)desc.is_aim;
+      blend->cur_low_ready = (uint8_t)desc.low_ready;
+      blend->cur_pitch = desc.pitch_rad;
+      blend->cur_state_sec = mp->state_sec;
+      blend->cur_was_crouched = (uint8_t)(mp->was_crouched ? 1u : 0u);
+      blend->cur_was_complying = (uint8_t)(mp->was_complying ? 1u : 0u);
+      blend->cur_hit_dir = (uint8_t)(mp->hit_dir & 3);
+      blend->cur_variant_seed = mp->variant_seed;
+      blend->blend_t = 1.0f;
+      blend->blend_dur = 0.20f;
+      blend->last_time_sec = time_sec;
+    } else {
+      double raw_dt = time_sec - blend->last_time_sec;
+      float dt_s = (raw_dt > 0.0 && raw_dt < 0.25) ? (float)raw_dt : 0.0f;
+      blend->last_time_sec = time_sec;
+      if (desc.sig != blend->active_sig) {
+        copy_str(blend->prev_lo, sizeof blend->prev_lo, blend->cur_lo);
+        copy_str(blend->prev_up, sizeof blend->prev_up, blend->cur_up);
+        blend->prev_state = blend->cur_state;
+        blend->prev_lo_frame = blend->cur_lo_frame;
+        blend->prev_up_frame = blend->cur_up_frame;
+        blend->prev_lo_fps = blend->cur_lo_fps;
+        blend->prev_up_fps = blend->cur_up_fps;
+        blend->prev_lo_loop = blend->cur_lo_loop;
+        blend->prev_up_loop = blend->cur_up_loop;
+        blend->prev_is_aim = blend->cur_is_aim;
+        blend->prev_low_ready = blend->cur_low_ready;
+        blend->prev_pitch = blend->cur_pitch;
+        blend->prev_state_sec = blend->cur_state_sec;
+        blend->prev_was_crouched = blend->cur_was_crouched;
+        blend->prev_was_complying = blend->cur_was_complying;
+        blend->prev_hit_dir = blend->cur_hit_dir;
+        blend->prev_variant_seed = blend->cur_variant_seed;
+        blend->active_sig = desc.sig;
+        blend->blend_t = 0.0f;
+        blend->blend_dur = (mp->state == 6) ? 0.14f
+                         : (mp->hit_flinch) ? 0.08f
+                                            : 0.20f;
+      } else if (blend->blend_t < 1.0f && dt_s > 0.0f) {
+        blend->prev_lo_frame += dt_s * blend->prev_lo_fps;
+        blend->prev_up_frame += dt_s * blend->prev_up_fps;
+        blend->prev_state_sec += dt_s;
+      }
+
+      if (blend->blend_t < 1.0f) {
+        float inc = (blend->blend_dur > 1e-4f) ? (dt_s / blend->blend_dur) : 1.0f;
+        blend->blend_t += inc;
+        if (blend->blend_t > 1.0f)
+          blend->blend_t = 1.0f;
+      }
+
+      copy_str(blend->cur_lo, sizeof blend->cur_lo, desc.lo_name);
+      copy_str(blend->cur_up, sizeof blend->cur_up, desc.up_name);
+      blend->cur_state = (uint8_t)mp->state;
+      blend->cur_lo_frame = desc.lo_frame;
+      blend->cur_up_frame = desc.up_frame;
+      blend->cur_lo_fps = desc.lo_fps;
+      blend->cur_up_fps = desc.up_fps;
+      blend->cur_lo_loop = (uint8_t)desc.lo_loop;
+      blend->cur_up_loop = (uint8_t)desc.up_loop;
+      blend->cur_is_aim = (uint8_t)desc.is_aim;
+      blend->cur_low_ready = (uint8_t)desc.low_ready;
+      blend->cur_pitch = desc.pitch_rad;
+      blend->cur_state_sec = mp->state_sec;
+      blend->cur_was_crouched = (uint8_t)(mp->was_crouched ? 1u : 0u);
+      blend->cur_was_complying = (uint8_t)(mp->was_complying ? 1u : 0u);
+      blend->cur_hit_dir = (uint8_t)(mp->hit_dir & 3);
+      blend->cur_variant_seed = mp->variant_seed;
+
+      if (blend->blend_t < 0.999f && blend->prev_lo[0]) {
+        const struct swat4_ukx_anim_seq *plo = find_s4_seq(anims, blend->prev_lo);
+        if (plo) {
+          struct s4_mocap_desc pdesc;
+          memset(&pdesc, 0, sizeof pdesc);
+          pdesc.lo_seq = plo;
+          pdesc.up_seq = blend->prev_up[0] ? find_s4_seq(anims, blend->prev_up) : NULL;
+          pdesc.lo_frame = blend->prev_lo_frame;
+          pdesc.up_frame = blend->prev_up_frame;
+          pdesc.lo_loop = blend->prev_lo_loop;
+          pdesc.up_loop = blend->prev_up_loop;
+          pdesc.is_aim = blend->prev_is_aim;
+          pdesc.low_ready = blend->prev_low_ready;
+          pdesc.pitch_rad = blend->prev_pitch;
+          float lq_prev[128][4], lp_prev[128][3];
+          eval_s4_pose_local(ukx, anims, &pdesc, lq_prev, lp_prev);
+          float w = blend->blend_t * blend->blend_t * (3.0f - 2.0f * blend->blend_t);
+          for (size_t i = 0; i < ukx->nbones; i++) {
+            float bq[4];
+            qnlerp(lq_prev[i], lq_cur[i], w, bq);
+            memcpy(lq_cur[i], bq, 16u);
+            lp_cur[i][0] = lp_prev[i][0] + (lp_cur[i][0] - lp_prev[i][0]) * w;
+            lp_cur[i][1] = lp_prev[i][1] + (lp_cur[i][1] - lp_prev[i][1]) * w;
+            lp_cur[i][2] = lp_prev[i][2] + (lp_cur[i][2] - lp_prev[i][2]) * w;
+          }
+        }
+      }
+    }
+  }
+
+  return skin_s4_pose_local(ukx, classify_s4_aim_suffix(mp->weapon_key),
+                            lq_cur, lp_cur, out_pos, max_pos, out_gsm, out_sockets);
+}
+
+int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
+                             const struct swat4_ukx_anim_set *anims,
+                             const struct swat4_ukx_mocap_params *mp,
+                             struct swat3_vec3 *out_pos,
+                             size_t max_pos,
+                             struct swat3_gsm *out_gsm,
+                             struct swat4_ukx_sockets *out_sockets)
+{
+  return swat4_ukx_pose_mocap_gsm_blended(ukx, anims, mp, 0.0, NULL,
+                                          out_pos, max_pos, out_gsm, out_sockets);
 }
 
 int swat4_ukx_pose_gsm(const struct swat4_ukx_mesh *ukx,

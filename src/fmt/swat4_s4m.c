@@ -12,7 +12,7 @@
 #define SWAT4_SA_MAX_CELLS 96u
 #define SWAT4_SA_MAX_PORTALS 192u
 #define SWAT4_SA_MAX_DOORS 160u
-#define SWAT4_MAX_WORLD_POLYS 65000u
+#define SWAT4_MAX_WORLD_POLYS 1000000u
 
 static uint16_t rd16(const uint8_t *p)
 {
@@ -188,11 +188,11 @@ static int usx_prop_cb(const struct swat4_ue2_pkg *pkg,
       if (ieq(nm, "Material") && tp == SWAT4_PROP_OBJECT && i < 32) {
         size_t x = q;
         int32_t r = 0;
-        if (swat4_ue2_read_compact_index(pr->data, q + sz, &x, &r) == 0 &&
+        if (swat4_ue2_read_compact_index(pr->data, q + sz, &x, &r) == 0 && r != 0 &&
             swat4_ue2_resolve_material_name(pkg, r, up->mat_names[i],
                                             sizeof up->mat_names[i]) != 0) {
           const char *mn = swat4_ue2_obj_name(pkg, r);
-          if (mn)
+          if (mn && !ieq(mn, "None"))
             copy_str(up->mat_names[i], sizeof up->mat_names[i], mn);
         }
       }
@@ -247,12 +247,11 @@ int swat4_usx_load_mesh(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
       out->sections[s].min_vertex = rd16(b + pos + 6u);
       out->sections[s].max_vertex = rd16(b + pos + 8u);
       out->sections[s].num_faces = rd16(b + pos + 12u);
-      if ((size_t)s < up.n_mats && up.mat_names[s][0])
+      if ((size_t)s < up.n_mats && up.mat_names[s][0] && !ieq(up.mat_names[s], "None"))
         copy_str(out->sections[s].material_name, sizeof out->sections[s].material_name,
                  up.mat_names[s]);
       else
-        copy_str(out->sections[s].material_name, sizeof out->sections[s].material_name,
-                 "swat4_mesh");
+        out->sections[s].material_name[0] = '\0';
       pos += 14u;
     }
   }
@@ -414,7 +413,7 @@ static uint32_t shade_normal_rgba(struct swat3_vec3 n, uint8_t alpha)
 static int geom_add_poly_vcol(struct geom_builder *g, const struct swat3_vec3 *v,
                               const struct swat3_vec2 *uv, const uint32_t *vcol_rgba,
                               uint16_t nv, const char *tex, uint32_t cell_id,
-                              uint8_t alpha)
+                              uint8_t alpha, uint16_t flags)
 {
   if (nv < 3 || g->npolys >= SWAT4_MAX_WORLD_POLYS)
     return 0;
@@ -489,6 +488,7 @@ static int geom_add_poly_vcol(struct geom_builder *g, const struct swat3_vec3 *v
   struct swat3_scn_poly *p = &g->polys[g->npolys++];
   memset(p, 0, sizeof *p);
   copy_str(p->tex_name, sizeof p->tex_name, tex && *tex ? tex : "swat4_wall");
+  p->flags = flags;
   p->alpha = alpha;
   p->tex_w = 128u;
   p->tex_h = 128u;
@@ -508,7 +508,7 @@ static int geom_add_poly(struct geom_builder *g, const struct swat3_vec3 *v,
                          const struct swat3_vec2 *uv, uint16_t nv,
                          const char *tex, uint32_t cell_id, uint8_t alpha)
 {
-  return geom_add_poly_vcol(g, v, uv, NULL, nv, tex, cell_id, alpha);
+  return geom_add_poly_vcol(g, v, uv, NULL, nv, tex, cell_id, alpha, 0u);
 }
 
 struct ent_kv_tmp { char *k; char *v; };
@@ -621,10 +621,101 @@ struct bsp_node_rec {
 struct bsp_surf_rec {
   uint32_t poly_flags;
   uint32_t p_base, v_n, v_u, v_v;
+  int32_t mat_ref;
+  float inv_u, inv_v;
   char mat_name[80];
 };
 
-static int load_world_bsp(const struct swat4_ue2_pkg *pkg, size_t model_idx,
+struct utx_dim_cache {
+  const char *root;
+  struct {
+    char name[64];
+    struct swat4_ue2_pkg pkg;
+    int failed;
+  } pkgs[48];
+  size_t npkgs;
+  struct {
+    char mat[80];
+    uint32_t w, h;
+  } mats[512];
+  size_t nmats;
+};
+
+static void utx_dim_cache_free(struct utx_dim_cache *uc)
+{
+  for (size_t i = 0; i < uc->npkgs; i++)
+    if (!uc->pkgs[i].failed) swat4_ue2_close(&uc->pkgs[i].pkg);
+  memset(uc, 0, sizeof *uc);
+}
+
+static void utx_dim_lookup(struct utx_dim_cache *uc, const struct swat4_ue2_pkg *map_pkg,
+                           int32_t mat_ref, const char *mat_name,
+                           uint32_t *out_w, uint32_t *out_h)
+{
+  *out_w = 256u;
+  *out_h = 256u;
+  if (!uc || !uc->root || !*uc->root || !mat_name || !*mat_name)
+    return;
+  for (size_t i = 0; i < uc->nmats; i++) {
+    if (ieq(uc->mats[i].mat, mat_name)) {
+      *out_w = uc->mats[i].w;
+      *out_h = uc->mats[i].h;
+      return;
+    }
+  }
+  uint32_t w = 256u, h = 256u;
+  if (mat_ref > 0 && map_pkg &&
+      swat4_ue2_get_material_size(uc->root, map_pkg, mat_ref, &w, &h) == 0) {
+    /* Resolved directly from map package */
+  } else {
+    const char *rp = (mat_ref < 0 && map_pkg) ? swat4_ue2_obj_package(map_pkg, mat_ref) : NULL;
+    const char *on = (mat_ref < 0 && map_pkg) ? swat4_ue2_obj_name(map_pkg, mat_ref) : NULL;
+    char pkg_buf[64], obj_buf[64];
+    if (!rp || !on) {
+      const char *dot = strchr(mat_name, '.');
+      if (dot && dot > mat_name && dot[1]) {
+        size_t pl = (size_t)(dot - mat_name);
+        if (pl >= sizeof pkg_buf) pl = sizeof pkg_buf - 1u;
+        memcpy(pkg_buf, mat_name, pl);
+        pkg_buf[pl] = '\0';
+        copy_str(obj_buf, sizeof obj_buf, dot + 1);
+        rp = pkg_buf;
+        on = obj_buf;
+      }
+    }
+    if (rp && *rp && on && *on) {
+      const struct swat4_ue2_pkg *up = NULL;
+      for (size_t i = 0; i < uc->npkgs; i++) {
+        if (ieq(uc->pkgs[i].name, rp)) {
+          up = uc->pkgs[i].failed ? NULL : &uc->pkgs[i].pkg;
+          break;
+        }
+      }
+      if (!up && uc->npkgs < 48u) {
+        size_t slot = uc->npkgs++;
+        copy_str(uc->pkgs[slot].name, sizeof uc->pkgs[slot].name, rp);
+        if (swat4_ue2_open_named(uc->root, rp, ".utx", &uc->pkgs[slot].pkg) != 0)
+          uc->pkgs[slot].failed = 1;
+        else
+          up = &uc->pkgs[slot].pkg;
+      }
+      size_t ei = 0;
+      if (up && swat4_ue2_find_export(up, on, NULL, &ei) == 0)
+        (void)swat4_ue2_get_material_size(uc->root, up, (int32_t)(ei + 1u), &w, &h);
+    }
+  }
+  if (uc->nmats < 512u) {
+    copy_str(uc->mats[uc->nmats].mat, sizeof uc->mats[uc->nmats].mat, mat_name);
+    uc->mats[uc->nmats].w = w;
+    uc->mats[uc->nmats].h = h;
+    uc->nmats++;
+  }
+  *out_w = w;
+  *out_h = h;
+}
+
+static int load_world_bsp(const char *install_root,
+                          const struct swat4_ue2_pkg *pkg, size_t model_idx,
                           struct geom_builder *gb,
                           struct swat3_scn_portal **out_portals,
                           size_t *out_nportals,
@@ -730,12 +821,30 @@ static int load_world_bsp(const struct swat4_ue2_pkg *pkg, size_t model_idx,
     surfs[i].v_n = (vn >= 0) ? (uint32_t)vn : UINT32_MAX;
     surfs[i].v_u = (vu >= 0) ? (uint32_t)vu : UINT32_MAX;
     surfs[i].v_v = (vv >= 0) ? (uint32_t)vv : UINT32_MAX;
+    surfs[i].mat_ref = mat;
+    surfs[i].inv_u = 1.0f / 256.0f;
+    surfs[i].inv_v = 1.0f / 256.0f;
     if (swat4_ue2_resolve_material_name(pkg, mat, surfs[i].mat_name,
                                         sizeof surfs[i].mat_name) != 0) {
       const char *mname = swat4_ue2_obj_name(pkg, mat);
       copy_str(surfs[i].mat_name, sizeof surfs[i].mat_name, mname ? mname : "swat4_wall");
     }
     mp += 20u;
+  }
+
+  {
+    struct utx_dim_cache *uc = calloc(1, sizeof *uc);
+    if (uc) {
+      uc->root = install_root;
+      for (int32_t i = 0; i < nsurfs; i++) {
+        uint32_t mw = 256u, mh = 256u;
+        utx_dim_lookup(uc, pkg, surfs[i].mat_ref, surfs[i].mat_name, &mw, &mh);
+        surfs[i].inv_u = 1.0f / (float)mw;
+        surfs[i].inv_v = 1.0f / (float)mh;
+      }
+      utx_dim_cache_free(uc);
+      free(uc);
+    }
   }
 
   if (swat4_ue2_read_compact_index(b, me, &mp, &nverts) != 0 ||
@@ -801,8 +910,8 @@ static int load_world_bsp(const struct swat4_ue2_pkg *pkg, size_t model_idx,
       struct swat3_vec3 sp = ue2_to_s3_pos(up.x, up.y, up.z);
       poly_v[k] = sp;
       float dx = up.x - base.x, dy = up.y - base.y, dz = up.z - base.z;
-      poly_uv[k].u = (dx * vu.x + dy * vu.y + dz * vu.z) * (1.0f / 256.0f);
-      poly_uv[k].v = (dx * vv.x + dy * vv.y + dz * vv.z) * (1.0f / 256.0f);
+      poly_uv[k].u = (dx * vu.x + dy * vu.y + dz * vu.z) * sf->inv_u;
+      poly_uv[k].v = (dx * vv.x + dy * vv.y + dz * vv.z) * sf->inv_v;
       if (sp.x < pmin.x) pmin.x = sp.x;
       if (sp.y < pmin.y) pmin.y = sp.y;
       if (sp.z < pmin.z) pmin.z = sp.z;
@@ -880,6 +989,7 @@ static int load_world_bsp(const struct swat4_ue2_pkg *pkg, size_t model_idx,
 struct actor_props {
   uint8_t has_loc, has_rot, has_scale3d, has_hinge_l, has_hinge_r, has_knob_l;
   uint8_t is_locked, initially_open, is_exit, b_hidden;
+  uint8_t has_collide_actors, b_collide_actors, has_block_actors, b_block_actors;
   uint8_t has_light_bright, has_light_rad, has_light_hue, has_light_sat;
   uint8_t has_light_cone, light_cone, light_type, light_effect;
   uint8_t has_amb_vec, has_amb_bright, use_flashlight, b_corona;
@@ -890,7 +1000,10 @@ struct actor_props {
   int32_t rot[3];
   int32_t sm_ref;
   int32_t smi_ref;
+  int32_t single_leaf_ref;
   char room_name[48], left_room[48], right_room[48], group_name[64], label[48];
+  char skins[8][80];
+  size_t nskins;
 };
 
 static int actor_prop_cb(const struct swat4_ue2_pkg *pkg,
@@ -907,6 +1020,8 @@ static int actor_prop_cb(const struct swat4_ue2_pkg *pkg,
     ap->has_scale3d = 1u;
   } else if (ieq(pr->name, "StaticMesh") && pr->type == SWAT4_PROP_OBJECT) {
     (void)swat4_ue2_prop_compact_ref(pr, &ap->sm_ref);
+  } else if (ieq(pr->name, "OneOfDoubleDoorsSM") && pr->type == SWAT4_PROP_OBJECT) {
+    (void)swat4_ue2_prop_compact_ref(pr, &ap->single_leaf_ref);
   } else if (ieq(pr->name, "StaticMeshInstance") && pr->type == SWAT4_PROP_OBJECT) {
     (void)swat4_ue2_prop_compact_ref(pr, &ap->smi_ref);
   } else if (ieq(pr->name, "LightBrightness")) {
@@ -988,6 +1103,12 @@ static int actor_prop_cb(const struct swat4_ue2_pkg *pkg,
     ap->is_exit = pr->bool_val;
   } else if (ieq(pr->name, "bHidden")) {
     ap->b_hidden = pr->bool_val;
+  } else if (ieq(pr->name, "bCollideActors")) {
+    ap->has_collide_actors = 1u;
+    ap->b_collide_actors = pr->bool_val;
+  } else if (ieq(pr->name, "bBlockActors")) {
+    ap->has_block_actors = 1u;
+    ap->b_block_actors = pr->bool_val;
   } else if (ieq(pr->name, "SpawnerGroup")) {
     if (pr->type == SWAT4_PROP_NAME) {
       int32_t r = 0;
@@ -1016,6 +1137,26 @@ static int actor_prop_cb(const struct swat4_ue2_pkg *pkg,
     int32_t r = 0;
     if (swat4_ue2_prop_compact_ref(pr, &r) == 0)
       copy_str(ap->label, sizeof ap->label, swat4_ue2_name(pkg, r));
+  } else if (ieq(pr->name, "Skins") && pr->type == SWAT4_PROP_ARRAY && pr->data && pr->size > 0) {
+    size_t q = 0;
+    int32_t cnt = 0;
+    if (swat4_ue2_read_compact_index(pr->data, pr->size, &q, &cnt) == 0 && cnt > 0) {
+      for (int32_t i = 0; i < cnt && q < pr->size; i++) {
+        int32_t r = 0;
+        if (swat4_ue2_read_compact_index(pr->data, pr->size, &q, &r) != 0)
+          break;
+        if (i < 8) {
+          if (r != 0 &&
+              swat4_ue2_resolve_material_name(pkg, r, ap->skins[i], sizeof ap->skins[i]) != 0) {
+            const char *mn = swat4_ue2_obj_name(pkg, r);
+            if (mn && !ieq(mn, "None"))
+              copy_str(ap->skins[i], sizeof ap->skins[i], mn);
+          }
+          if ((size_t)(i + 1) > ap->nskins)
+            ap->nskins = (size_t)(i + 1);
+        }
+      }
+    }
   }
   return 0;
 }
@@ -1089,17 +1230,164 @@ static int roster_prop_cb(const struct swat4_ue2_pkg *pkg,
   return 0;
 }
 
-/* ---- Door Submodel Box Builder ------------------------------------------- */
+/* ---- Door Class Defaults & 3D StaticMesh Door Submodel Builder ----------- */
 
-static int build_door_submodel(struct swat3_vec3 hinge, struct swat3_vec3 latch,
-                               struct swat3_scn_submodel *out)
+enum { S4_DOOR_CLASS_MAX = 192 };
+
+struct s4_door_class_def {
+  char cls[64];
+  char sm_pkg[64];
+  char sm_obj[64];
+  char leaf_pkg[64];
+  char leaf_obj[64];
+  char broken_pkg[64];
+  char broken_obj[64];
+  uint8_t is_double;
+};
+
+struct s4_door_build_info {
+  char pkg[64];
+  char obj[64];
+  int32_t rot[3];
+  float loc[3];
+  float draw_scale;
+  float scale3d[3];
+  uint8_t is_double;
+  uint8_t dup_leaf;
+};
+
+static int s4_door_ucls_cb(const struct swat4_ue2_pkg *pkg,
+                           const struct swat4_ue2_prop *pr, void *ctx)
+{
+  struct s4_door_class_def *dc = ctx;
+  int32_t ref = 0;
+  if (pr->type != SWAT4_PROP_OBJECT ||
+      swat4_ue2_prop_compact_ref(pr, &ref) != 0 || ref == 0)
+    return 0;
+  const char *rp = swat4_ue2_obj_package(pkg, ref);
+  const char *rn = swat4_ue2_obj_name(pkg, ref);
+  if (!rn || !*rn)
+    return 0;
+  if (ieq(pr->name, "StaticMesh")) {
+    copy_str(dc->sm_pkg, sizeof dc->sm_pkg, rp ? rp : "");
+    copy_str(dc->sm_obj, sizeof dc->sm_obj, rn);
+  } else if (ieq(pr->name, "OneOfDoubleDoorsSM")) {
+    copy_str(dc->leaf_pkg, sizeof dc->leaf_pkg, rp ? rp : "");
+    copy_str(dc->leaf_obj, sizeof dc->leaf_obj, rn);
+  } else if (ieq(pr->name, "BrokenStaticMesh")) {
+    copy_str(dc->broken_pkg, sizeof dc->broken_pkg, rp ? rp : "");
+    copy_str(dc->broken_obj, sizeof dc->broken_obj, rn);
+  }
+  return 0;
+}
+
+static void strip_damaged_suffix(const char *src, char *dst, size_t cap)
+{
+  copy_str(dst, cap, src);
+  static const char *const k_suf[] = {
+    "_damaged", "Damaged", "_damage", "Damage", "_blown", "_dest"
+  };
+  size_t dl = strlen(dst);
+  for (size_t i = 0; i < sizeof k_suf / sizeof k_suf[0]; i++) {
+    size_t sl = strlen(k_suf[i]);
+    if (dl > sl && ieq(dst + dl - sl, k_suf[i])) {
+      dst[dl - sl] = '\0';
+      return;
+    }
+  }
+}
+
+static void scan_door_uclasses_pkg(const char *root, const char *pkg_name,
+                                   struct s4_door_class_def *defs,
+                                   size_t *ndefs, size_t cap)
+{
+  struct swat4_ue2_pkg upkg = {0};
+  if (swat4_ue2_open_named(root, pkg_name, ".u", &upkg) != 0)
+    return;
+  int32_t ni_sm = -1, ni_one = -1, ni_bsm = -1;
+  for (size_t i = 0; i < upkg.nnames; i++) {
+    const char *nm = swat4_ue2_name(&upkg, (int32_t)i);
+    if (!nm) continue;
+    if (ieq(nm, "StaticMesh")) ni_sm = (int32_t)i;
+    else if (ieq(nm, "OneOfDoubleDoorsSM")) ni_one = (int32_t)i;
+    else if (ieq(nm, "BrokenStaticMesh")) ni_bsm = (int32_t)i;
+  }
+  for (size_t i = 0; i < upkg.nexports && *ndefs < cap; i++) {
+    const char *cn = swat4_ue2_export_class(&upkg, i);
+    const char *on = swat4_ue2_obj_name(&upkg, (int32_t)i + 1);
+    if (!on || (cn && !ieq(cn, "Class")) || !icontains(on, "Door") ||
+        icontains(on, "DoorBuffer") || icontains(on, "DoorwayWithoutDoor") ||
+        icontains(on, "DoorBar"))
+      continue;
+    size_t pos = 0, end = 0;
+    if (swat4_ue2_export_body(&upkg, i, &pos, &end) != 0)
+      continue;
+    for (size_t off = pos; off + 2u < end; off++) {
+      size_t p = off;
+      int32_t ni = 0;
+      if (swat4_ue2_read_compact_index(upkg.buf, end, &p, &ni) != 0)
+        continue;
+      if (ni != ni_sm && ni != ni_one && ni != ni_bsm)
+        continue;
+      size_t tp = off;
+      struct s4_door_class_def dc;
+      memset(&dc, 0, sizeof dc);
+      copy_str(dc.cls, sizeof dc.cls, on);
+      dc.is_double = (uint8_t)icontains(on, "Double");
+      if (swat4_ue2_walk_props(&upkg, &tp, end, s4_door_ucls_cb, &dc) == 0 &&
+          tp == end && (dc.sm_obj[0] || dc.leaf_obj[0] || dc.broken_obj[0])) {
+        int replaced = 0;
+        for (size_t k = 0; k < *ndefs; k++) {
+          if (ieq(defs[k].cls, dc.cls)) {
+            defs[k] = dc;
+            replaced = 1;
+            break;
+          }
+        }
+        if (!replaced)
+          defs[(*ndefs)++] = dc;
+        break;
+      }
+    }
+  }
+  swat4_ue2_close(&upkg);
+}
+
+static const struct s4_door_class_def *find_door_uclass(const struct s4_door_class_def *defs,
+                                                        size_t ndefs, const char *cls)
+{
+  if (!cls || !*cls) return NULL;
+  for (size_t i = 0; i < ndefs; i++) {
+    if (ieq(defs[i].cls, cls))
+      return &defs[i];
+  }
+  return NULL;
+}
+
+static enum swat4_door_mat classify_door_mat(const char *cls, const char *sm_obj)
+{
+  const char *a = cls ? cls : "", *b = sm_obj ? sm_obj : "";
+  if (icontains(a, "Glass") || icontains(a, "Fridge") ||
+      icontains(b, "glass") || icontains(b, "fridge"))
+    return SWAT4_DMAT_GLASS;
+  if (icontains(b, "safe") || icontains(a, "Safe"))
+    return SWAT4_DMAT_STEEL;
+  if (icontains(a, "Metal") || icontains(a, "Vault") || icontains(a, "Jail") ||
+      icontains(a, "Cell") || icontains(b, "metal") || icontains(b, "firedoor") ||
+      icontains(b, "silmetal"))
+    return SWAT4_DMAT_METAL;
+  return SWAT4_DMAT_WOOD;
+}
+
+static int build_door_submodel_fallback(struct swat3_vec3 hinge, struct swat3_vec3 latch,
+                                        struct swat3_scn_submodel *out)
 {
   memset(out, 0, sizeof *out);
   float dx = latch.x - hinge.x, dz = latch.z - hinge.z;
   float len = hypotf(dx, dz);
-  if (len < 4.0f) { dx = 34.0f; dz = 0.0f; len = 34.0f; }
+  if (len < 4.0f) { dx = 42.65f; dz = 0.0f; len = 42.65f; }
   float nx = (-dz / len) * 1.5f, nz = (dx / len) * 1.5f;
-  float y0 = hinge.y, y1 = hinge.y + 72.0f;
+  float y0 = hinge.y, y1 = hinge.y + 159.0f * SWAT4_UU_TO_INCHES;
 
   out->verts = calloc(8, sizeof *out->verts);
   out->uvs = calloc(24, sizeof *out->uvs);
@@ -1182,6 +1470,144 @@ static int build_door_submodel(struct swat3_vec3 hinge, struct swat3_vec3 latch,
   return 0;
 }
 
+static int build_door_submodel_from_usx(const struct swat4_usx_mesh *sm,
+                                        const struct s4_door_build_info *bi,
+                                        struct swat3_scn_submodel *out)
+{
+  if (!sm || !bi || sm->nverts == 0 || sm->nindices < 3u)
+    return -1;
+  const int leaves = bi->dup_leaf ? 2 : 1;
+  const size_t total_tris_max = (sm->nindices / 3u) * (size_t)leaves;
+  if (total_tris_max == 0u || total_tris_max > 6000u)
+    return -1;
+
+  memset(out, 0, sizeof *out);
+  const size_t total_verts = sm->nverts * (size_t)leaves;
+  const size_t total_corners = total_tris_max * 3u;
+  out->verts = calloc(total_verts, sizeof *out->verts);
+  out->uvs = calloc(total_corners, sizeof *out->uvs);
+  out->indices = calloc(total_corners, sizeof *out->indices);
+  out->corner_rgba = calloc(total_corners, sizeof *out->corner_rgba);
+  out->planes = calloc(total_tris_max, sizeof *out->planes);
+  out->polys = calloc(total_tris_max, sizeof *out->polys);
+  if (!out->verts || !out->uvs || !out->indices || !out->corner_rgba ||
+      !out->planes || !out->polys)
+    return -1;
+
+  const float sx = sm->bmax.x - sm->bmin.x;
+  const float mid_x = 0.5f * (sm->bmin.x + sm->bmax.x);
+  const float half_w = 0.5f * sx;
+  const float det = bi->draw_scale * bi->scale3d[0] * bi->scale3d[1] * bi->scale3d[2];
+
+  for (int lf = 0; lf < leaves; lf++) {
+    for (size_t vi = 0; vi < sm->nverts; vi++) {
+      struct swat3_vec3 lp = sm->pos[vi];
+      if (bi->dup_leaf) {
+        float cx = lp.x - mid_x;
+        lp.x = (lf == 0) ? (cx - half_w) : (-cx + half_w);
+      }
+      out->verts[(size_t)lf * sm->nverts + vi] =
+          apply_ue2_xfm(lp, bi->rot, bi->draw_scale, bi->scale3d, bi->loc);
+    }
+  }
+  out->nverts = (uint32_t)total_verts;
+  out->bmin = out->bmax = out->verts[0];
+  for (size_t i = 1; i < total_verts; i++) {
+    struct swat3_vec3 v = out->verts[i];
+    if (v.x < out->bmin.x) out->bmin.x = v.x;
+    if (v.y < out->bmin.y) out->bmin.y = v.y;
+    if (v.z < out->bmin.z) out->bmin.z = v.z;
+    if (v.x > out->bmax.x) out->bmax.x = v.x;
+    if (v.y > out->bmax.y) out->bmax.y = v.y;
+    if (v.z > out->bmax.z) out->bmax.z = v.z;
+  }
+
+  size_t tri_w = 0;
+  size_t corn_w = 0;
+  const size_t nsec = sm->nsections ? sm->nsections : 1u;
+  for (int lf = 0; lf < leaves; lf++) {
+    const uint32_t vbase = (uint32_t)((size_t)lf * sm->nverts);
+    const int flip_wind = (det < 0.0f) ^ (bi->dup_leaf && lf == 1);
+    for (size_t si = 0; si < nsec; si++) {
+      uint16_t first = sm->nsections ? sm->sections[si].first_index : 0u;
+      uint16_t faces = sm->nsections ? sm->sections[si].num_faces
+                                     : (uint16_t)(sm->nindices / 3u);
+      const char *mtex = (sm->nsections && sm->sections[si].material_name[0])
+                       ? sm->sections[si].material_name : NULL;
+      if (!mtex) {
+        for (size_t sj = 0; sj < sm->nsections; sj++) {
+          if (sm->sections[sj].material_name[0]) {
+            mtex = sm->sections[sj].material_name;
+            break;
+          }
+        }
+      }
+      if (!mtex)
+        mtex = "Doors_Tex.door_door01";
+      uint8_t alpha = (icontains(mtex, "glass") || icontains(mtex, "window")) ? 180u : 255u;
+      for (uint16_t f = 0; f < faces && tri_w < total_tris_max; f++) {
+        size_t idx_base = (size_t)first + (size_t)f * 3u;
+        if (idx_base + 2u >= sm->nindices) break;
+        uint16_t i0 = sm->indices[idx_base];
+        uint16_t i1 = sm->indices[idx_base + 1u];
+        uint16_t i2 = sm->indices[idx_base + 2u];
+        if (i0 >= sm->nverts || i1 >= sm->nverts || i2 >= sm->nverts) continue;
+        uint16_t ord[3];
+        if (flip_wind) { ord[0] = i0; ord[1] = i1; ord[2] = i2; }
+        else { ord[0] = i2; ord[1] = i1; ord[2] = i0; }
+        struct swat3_vec3 a = out->verts[vbase + ord[0]];
+        struct swat3_vec3 b = out->verts[vbase + ord[1]];
+        struct swat3_vec3 c = out->verts[vbase + ord[2]];
+        struct swat3_vec3 e1 = { b.x - a.x, b.y - a.y, b.z - a.z };
+        struct swat3_vec3 e2 = { c.x - a.x, c.y - a.y, c.z - a.z };
+        struct swat3_vec3 n = {
+          e1.y * e2.z - e1.z * e2.y,
+          e1.z * e2.x - e1.x * e2.z,
+          e1.x * e2.y - e1.y * e2.x
+        };
+        float l = sqrtf(n.x * n.x + n.y * n.y + n.z * n.z);
+        if (l < 1e-5f)
+          continue;
+        n.x /= l; n.y /= l; n.z /= l;
+        out->planes[tri_w] = (struct swat3_plane){
+          n.x, n.y, n.z, n.x * a.x + n.y * a.y + n.z * a.z
+        };
+        uint32_t rgba = shade_normal_rgba(n, alpha);
+        for (int k = 0; k < 3; k++) {
+          out->indices[corn_w + (size_t)k] = vbase + ord[k];
+          out->uvs[corn_w + (size_t)k] = sm->uv[ord[k]];
+          out->corner_rgba[corn_w + (size_t)k] = rgba;
+        }
+        struct swat3_scn_poly *p = &out->polys[tri_w];
+        copy_str(p->tex_name, sizeof p->tex_name, mtex);
+        p->alpha = alpha;
+        p->tex_w = 128u;
+        p->tex_h = 128u;
+        p->first_corner = (uint32_t)corn_w;
+        p->plane_idx = (uint16_t)tri_w;
+        p->num_verts = 3u;
+        p->has_vcolor = 1u;
+        p->vcolor_rgba[0] = (uint8_t)((rgba >> 24) & 0xffu);
+        p->vcolor_rgba[1] = (uint8_t)((rgba >> 16) & 0xffu);
+        p->vcolor_rgba[2] = (uint8_t)((rgba >> 8) & 0xffu);
+        p->vcolor_rgba[3] = alpha;
+        tri_w++;
+        corn_w += 3u;
+      }
+    }
+  }
+  if (tri_w == 0u) {
+    free(out->verts); free(out->uvs); free(out->indices);
+    free(out->corner_rgba); free(out->planes); free(out->polys);
+    memset(out, 0, sizeof *out);
+    return -1;
+  }
+  out->npolys = (uint32_t)tri_w;
+  out->nplanes = (uint32_t)tri_w;
+  out->ncorners = (uint32_t)corn_w;
+  return 0;
+}
+
 /* ---- .usx Package & Decoded Mesh Cache ----------------------------------- */
 
 struct pkg_slot { char name[64]; struct swat4_ue2_pkg pkg; int failed; };
@@ -1189,9 +1615,9 @@ struct mesh_slot { char pkg_name[64]; char obj_name[64]; struct swat4_usx_mesh m
 struct sm_cache {
   const char *root;
   const struct swat4_ue2_pkg *map_pkg;
-  struct pkg_slot pkgs[48];
+  struct pkg_slot pkgs[128];
   size_t npkgs;
-  struct mesh_slot meshes[256];
+  struct mesh_slot meshes[1024];
   size_t nmeshes;
 };
 
@@ -1204,7 +1630,7 @@ static const struct swat4_usx_mesh *cache_get_mesh(struct sm_cache *c,
     if (ieq(c->meshes[i].pkg_name, pn) && ieq(c->meshes[i].obj_name, obj_name))
       return c->meshes[i].failed ? NULL : &c->meshes[i].mesh;
   }
-  if (c->nmeshes >= 256u)
+  if (c->nmeshes >= 1024u)
     return NULL;
 
   const struct swat4_ue2_pkg *src_pkg = NULL;
@@ -1217,7 +1643,7 @@ static const struct swat4_usx_mesh *cache_get_mesh(struct sm_cache *c,
         break;
       }
     }
-    if (!src_pkg && c->npkgs < 48u) {
+    if (!src_pkg && c->npkgs < 128u) {
       struct pkg_slot *ps = &c->pkgs[c->npkgs++];
       memset(ps, 0, sizeof *ps);
       copy_str(ps->name, sizeof ps->name, pn);
@@ -1343,6 +1769,16 @@ static void populate_archetypes(const char *root, struct swat4_s4m_mission *out)
       if (v) parse_paren_field(v, "Weapon", ad->primary_weapon, sizeof ad->primary_weapon);
       v = swat4_ini_get(sec, "BackupWeapon");
       if (v) parse_paren_field(v, "Weapon", ad->backup_weapon, sizeof ad->backup_weapon);
+      v = swat4_ini_get(sec, "VoiceTypeOverride");
+      if (v) copy_str(ad->voice_type, sizeof ad->voice_type, v);
+      const char *ct = swat4_ini_get(sec, "CharacterType");
+      if ((ct && (icontains(ct, "Female") || icontains(ct, "Woman") || icontains(ct, "Girl"))) ||
+          icontains(aname, "Female") || icontains(aname, "Woman") || icontains(aname, "Girl") ||
+          icontains(aname, "Nurse") || icontains(aname, "Waitress") || icontains(aname, "Mom") ||
+          icontains(ad->mesh, "Female") || icontains(ad->voice_type, "Gladys") ||
+          icontains(ad->voice_type, "Alice") || icontains(ad->voice_type, "Melinda")) {
+        ad->is_female = 1u;
+      }
     }
   }
   for (int i = 0; i < 4; i++) {
@@ -1372,6 +1808,45 @@ struct s4_lighting_info {
   uint8_t use_flashlight;
   char skybox[64];
 };
+
+static void compute_cell_light_props(const struct s4_lighting_info *li,
+                                     struct swat3_vec3 pt,
+                                     const char **out_light_level,
+                                     const char **out_use_fl)
+{
+  if (!li) {
+    *out_light_level = "1";
+    *out_use_fl = "0";
+    return;
+  }
+  float lum = 0.0f;
+  float sample_y = pt.y + 44.0f;
+  for (size_t i = 0; i < li->nlights; i++) {
+    const struct s4_light *l = &li->lights[i];
+    if (l->is_sun) {
+      lum += l->intensity * 0.45f;
+      continue;
+    }
+    float dx = l->pos.x - pt.x;
+    float dy = l->pos.y - sample_y;
+    float dz = l->pos.z - pt.z;
+    float d2 = dx * dx + dy * dy + dz * dz;
+    float eff_r = fmaxf(l->radius_in * 1.35f, 340.0f);
+    if (d2 >= eff_r * eff_r)
+      continue;
+    float d = sqrtf(d2);
+    float att = 1.0f - d / eff_r;
+    lum += l->intensity * att;
+  }
+  float amb_lum = (li->amb_r + li->amb_g + li->amb_b) * 0.333f;
+  if (lum >= 0.08f || amb_lum >= 0.16f || li->avg_bright >= 14.0f) {
+    *out_light_level = "1";
+    *out_use_fl = "0";
+  } else {
+    *out_light_level = "0";
+    *out_use_fl = "1";
+  }
+}
 
 static uint8_t s4_smi_channel_shade(uint8_t c)
 {
@@ -2314,6 +2789,141 @@ static int add_roster(struct swat4_s4m_mission *out, size_t *cap,
   return 0;
 }
 
+static const char *const k_s4_arch_kw[] = {
+  "stair", "step", "ramp", "catwalk", "bridge", "platform", "porch",
+  "balcony", "sidewalk", "curb", "walkway", "floor", "ground",
+  "terrain", "landing", "deck", "roof", "road", "street",
+  "firescape", "fireescape", "elevator", "scaffold", "terrace",
+  "mezzanine", "staircase", "stairway", "overpass", "gangway",
+  "veranda", "pavement", "plank", "grate", "ledge", "railing",
+  "patio", "dock", "corridor", "hall", "entry", "lobby", "garage",
+  "tunnel", "subway", "archway", "swatvan", "trailer", "cave", "stoop"
+};
+
+static const char *const k_s4_noclip_kw[] = {
+  "doorframe", "frame", "jamb", "trim", "molding", "chair", "stool",
+  "broom", "mop", "trash", "garbage", "bottle", "cup", "plate", "pot",
+  "pan", "bowl", "cloth", "towel", "curtain", "blind", "plant", "bush",
+  "shrub", "sign", "poster", "picture", "paint", "clock", "light",
+  "lamp", "sconce", "bulb", "fluor", "switch", "outlet", "phone",
+  "wire", "cord", "cable", "pipe", "duct", "vent", "debris", "paper",
+  "book", "box", "carton", "crate", "bag", "rack", "hose", "cone",
+  "barricade"
+};
+
+static int s4_matches_any_kw(const char *s, const char *const *kws, size_t nkw)
+{
+  if (!s || !*s)
+    return 0;
+  for (size_t k = 0; k < nkw; k++) {
+    if (icontains(s, kws[k]))
+      return 1;
+  }
+  return 0;
+}
+
+static int s4_sm_is_arch(const struct actor_props *ap, const char *mname,
+                         const struct swat4_usx_mesh *sm)
+{
+  const size_t nkw = sizeof(k_s4_arch_kw) / sizeof(k_s4_arch_kw[0]);
+  if (s4_matches_any_kw(mname, k_s4_arch_kw, nkw))
+    return 1;
+  for (size_t si = 0; si < ap->nskins; si++) {
+    if (s4_matches_any_kw(ap->skins[si], k_s4_arch_kw, nkw))
+      return 1;
+  }
+  if (sm) {
+    for (size_t si = 0; si < sm->nsections; si++) {
+      if (s4_matches_any_kw(sm->sections[si].material_name, k_s4_arch_kw, nkw))
+        return 1;
+    }
+  }
+  return 0;
+}
+
+static void emit_s4_static_mesh_actor(const struct swat4_ue2_pkg *pkg,
+                                      const struct actor_props *ap,
+                                      const struct swat4_usx_mesh *sm,
+                                      const char *mname,
+                                      struct geom_builder *gb)
+{
+  if (!sm || sm->nverts == 0 || sm->nindices < 3u || sm->nindices / 3u > 25000u ||
+      gb->npolys + sm->nindices / 3u > SWAT4_MAX_WORLD_POLYS)
+    return;
+  const size_t n_akw = sizeof(k_s4_arch_kw) / sizeof(k_s4_arch_kw[0]);
+  const size_t n_nkw = sizeof(k_s4_noclip_kw) / sizeof(k_s4_noclip_kw[0]);
+  uint32_t *smi_cols = decode_smi_colors(pkg, ap->smi_ref, sm->nverts);
+  int is_arch_mesh = s4_matches_any_kw(mname, k_s4_arch_kw, n_akw);
+  int actor_noclip =
+      (ap->has_collide_actors && !ap->b_collide_actors) ||
+      (ap->has_block_actors && !ap->b_block_actors);
+  int kw_noclip_mesh = s4_matches_any_kw(mname, k_s4_noclip_kw, n_nkw);
+  size_t nsec = sm->nsections ? sm->nsections : 1u;
+  for (size_t si = 0; si < nsec; si++) {
+    uint16_t first = sm->nsections ? sm->sections[si].first_index : 0u;
+    uint16_t faces = sm->nsections ? sm->sections[si].num_faces
+                                   : (uint16_t)(sm->nindices / 3u);
+    const char *mtex = (si < ap->nskins && ap->skins[si][0])
+                     ? ap->skins[si]
+                     : (sm->nsections ? sm->sections[si].material_name : "");
+    if (!mtex || !*mtex || ieq(mtex, "None")) {
+      const char *sib = NULL;
+      for (size_t sj = 0; sj < ap->nskins && !sib; sj++) {
+        if (ap->skins[sj][0] && !ieq(ap->skins[sj], "None"))
+          sib = ap->skins[sj];
+      }
+      for (size_t sj = 0; sj < sm->nsections && !sib; sj++) {
+        if (sm->sections[sj].material_name[0] &&
+            !ieq(sm->sections[sj].material_name, "None"))
+          sib = sm->sections[sj].material_name;
+      }
+      if (sib) {
+        mtex = sib;
+      } else if (icontains(mname, "collision") || icontains(mname, "block") ||
+                 icontains(mname, "clip") || icontains(mname, "trigger") ||
+                 icontains(mname, "nodraw") || icontains(mname, "portal")) {
+        continue;
+      } else {
+        mtex = "MetalShaders.ms_ultra_dull_shader";
+      }
+    }
+    int sec_arch = is_arch_mesh || s4_matches_any_kw(mtex, k_s4_arch_kw, n_akw);
+    int sec_noclip = kw_noclip_mesh ||
+                     (!is_arch_mesh && s4_matches_any_kw(mtex, k_s4_noclip_kw, n_nkw)) ||
+                     (!sec_arch && actor_noclip);
+    uint16_t sm_flags = 0u;
+    if (!sec_arch) sm_flags |= SWAT3_SCN_SURFACE_PROP;
+    if (sec_noclip) sm_flags |= SWAT3_SCN_SURFACE_NOCLIP;
+    uint8_t sm_alpha =
+        (mtex && icontains(mtex, "glass") &&
+         !icontains(mtex, "frame") && !icontains(mtex, "trim") &&
+         !icontains(mtex, "car_"))
+            ? 180u
+            : 255u;
+    for (uint16_t f = 0; f < faces; f++) {
+      size_t bi = (size_t)first + (size_t)f * 3u;
+      if (bi + 2u >= sm->nindices) break;
+      uint16_t i0 = sm->indices[bi], i1 = sm->indices[bi + 1u], i2 = sm->indices[bi + 2u];
+      if (i0 >= sm->nverts || i1 >= sm->nverts || i2 >= sm->nverts) continue;
+      float det = ap->draw_scale * ap->scale3d[0] * ap->scale3d[1] * ap->scale3d[2];
+      uint16_t ord[3];
+      if (det < 0.0f) { ord[0] = i0; ord[1] = i1; ord[2] = i2; }
+      else { ord[0] = i2; ord[1] = i1; ord[2] = i0; }
+      struct swat3_vec3 tv[3];
+      struct swat3_vec2 tuv[3];
+      uint32_t tcol[3];
+      for (int k = 0; k < 3; k++) {
+        tv[k] = apply_ue2_xfm(sm->pos[ord[k]], ap->rot, ap->draw_scale, ap->scale3d, ap->loc);
+        tuv[k] = sm->uv[ord[k]];
+        if (smi_cols) tcol[k] = smi_cols[ord[k]];
+      }
+      (void)geom_add_poly_vcol(gb, tv, tuv, smi_cols ? tcol : NULL,
+                               3u, mtex, UINT32_MAX, sm_alpha, sm_flags);
+    }
+  }
+  free(smi_cols);
+}
+
 int swat4_s4m_load_mission(const char *install_root,
                            const struct swat4_mission_info *info,
                            int include_static_meshes,
@@ -2356,7 +2966,7 @@ int swat4_s4m_load_mission(const char *install_root,
   uint32_t zone_counts[SWAT4_SA_MAX_CELLS];
   uint32_t ncells = 0;
 
-  if (load_world_bsp(&pkg, best_m, &gb, &portals, &nportals,
+  if (load_world_bsp(install_root, &pkg, best_m, &gb, &portals, &nportals,
                      zone_centers, zone_counts, &ncells) != 0) {
     geom_free(&gb);
     swat4_ue2_close(&pkg);
@@ -2365,14 +2975,23 @@ int swat4_s4m_load_mission(const char *install_root,
   const size_t nbsp_polys = gb.npolys;
 
   /* Extract actors & rosters. */
-  struct sm_cache smc = { .root = install_root, .map_pkg = &pkg };
+  struct sm_cache *smc = calloc(1, sizeof *smc);
   size_t sp_cap = 0, rg_cap = 0;
   struct s4_lighting_info *lighting = calloc(1, sizeof *lighting);
-  if (!lighting)
+  struct s4_door_class_def *door_defs = calloc(S4_DOOR_CLASS_MAX, sizeof *door_defs);
+  struct s4_door_build_info *door_builds = calloc(SWAT4_SA_MAX_DOORS, sizeof *door_builds);
+  size_t *deferred_sm = pkg.nexports ? calloc(pkg.nexports, sizeof *deferred_sm) : NULL;
+  size_t ndef_sm = 0u;
+  size_t ndoor_defs = 0;
+  if (!smc || !lighting || !door_defs || !door_builds || (pkg.nexports && !deferred_sm)) {
+    free(smc); free(lighting); free(door_defs); free(door_builds); free(deferred_sm);
     goto fail;
+  }
+  smc->root = install_root;
+  smc->map_pkg = &pkg;
   collect_lights_and_zones(&pkg, out->map_name, lighting);
-  const char *light_level = (lighting->avg_bright < 20.0f) ? "0" : "1";
-  const char *use_fl = (lighting->use_flashlight || lighting->avg_bright < 20.0f) ? "1" : "0";
+  scan_door_uclasses_pkg(install_root, "SwatDesignerClasses", door_defs, &ndoor_defs, S4_DOOR_CLASS_MAX);
+  scan_door_uclasses_pkg(install_root, "SwatDesignerClasses2", door_defs, &ndoor_defs, S4_DOOR_CLASS_MAX);
 
   /* 1) worldspawn entity first */
   size_t ws_e = 0;
@@ -2380,12 +2999,14 @@ int swat4_s4m_load_mission(const char *install_root,
       ent_kv(&eb, ws_e, "classname", "worldspawn") != 0 ||
       ent_kv(&eb, ws_e, "message", out->title) != 0 ||
       ent_kv(&eb, ws_e, "sky", lighting->skybox) != 0)
-    goto fail;
+    goto fail_alloc;
 
-  /* 2) cell entities for SA zone IDs */
+  /* 2) cell entities for SA zone IDs (per-cell light evaluation!) */
   for (uint32_t c = 0; c < ncells; c++) {
     size_t ce = 0;
     char cname[32], cidx[16], corg[64];
+    const char *cell_ll = "1", *cell_fl = "0";
+    compute_cell_light_props(lighting, zone_centers[c], &cell_ll, &cell_fl);
     snprintf(cname, sizeof cname, "zone_%u", c);
     snprintf(cidx, sizeof cidx, "%u", c);
     snprintf(corg, sizeof corg, "%.2f %.2f %.2f",
@@ -2395,11 +3016,26 @@ int swat4_s4m_load_mission(const char *install_root,
         ent_kv(&eb, ce, "targetname", cname) != 0 ||
         ent_kv(&eb, ce, "cell_index", cidx) != 0 ||
         ent_kv(&eb, ce, "origin", corg) != 0 ||
-        ent_kv(&eb, ce, "LightLevel", light_level) != 0 ||
-        ent_kv(&eb, ce, "UseFlashlight", use_fl) != 0 ||
+        ent_kv(&eb, ce, "LightLevel", cell_ll) != 0 ||
+        ent_kv(&eb, ce, "UseFlashlight", cell_fl) != 0 ||
         ent_kv(&eb, ce, "SkyboxName", lighting->skybox) != 0 ||
         ent_kv(&eb, ce, "NoiseLevel", "1") != 0)
-      goto fail;
+      goto fail_alloc;
+  }
+
+  struct swat3_vec3 bsp_min = { 1e9f, 1e9f, 1e9f };
+  struct swat3_vec3 bsp_max = { -1e9f, -1e9f, -1e9f };
+  const int has_bsp_bounds = (gb.nverts > 0u);
+  if (has_bsp_bounds) {
+    for (size_t vi = 0; vi < gb.nverts; vi++) {
+      struct swat3_vec3 v = gb.verts[vi];
+      if (v.x < bsp_min.x) bsp_min.x = v.x;
+      if (v.x > bsp_max.x) bsp_max.x = v.x;
+      if (v.y < bsp_min.y) bsp_min.y = v.y;
+      if (v.y > bsp_max.y) bsp_max.y = v.y;
+      if (v.z < bsp_min.z) bsp_min.z = v.z;
+      if (v.z > bsp_max.z) bsp_max.z = v.z;
+    }
   }
 
   for (size_t i = 0; i < pkg.nexports; i++) {
@@ -2486,81 +3122,141 @@ int swat4_s4m_load_mission(const char *install_root,
         (void)ent_kv(&eb, se, "Role", sp.kind == SWAT4_SPAWN_ENEMY ? "Suspect" : "Hostage");
         (void)ent_kv(&eb, se, "targetname", sp.group_name);
       }
-    } else if (is_door && out->ndoors < SWAT4_SA_MAX_DOORS) {
-      float hx = 0.0f, hy = 0.0f, hz = 0.0f, lx = 0.0f, ly = 0.0f, lz = 0.0f;
-      if (ap.has_hinge_l && ap.has_hinge_r) {
-        hx = 0.5f * (ap.hinge_l[0] + ap.hinge_r[0]);
-        hy = 0.5f * (ap.hinge_l[1] + ap.hinge_r[1]);
-        hz = ap.loc[2] - 64.0f;
-        lx = 2.0f * ap.loc[0] - hx;
-        ly = 2.0f * ap.loc[1] - hy;
-        lz = hz;
-      } else {
-        float yrad = rot_yaw_rad(ap.rot[1]);
-        float cx = cosf(yrad) * 28.0f, cy = sinf(yrad) * 28.0f;
-        hx = ap.loc[0] - cx; hy = ap.loc[1] - cy; hz = ap.loc[2] - 64.0f;
-        lx = ap.loc[0] + cx; ly = ap.loc[1] + cy; lz = hz;
-      }
-      struct swat4_s4m_door *d = &out->doors[out->ndoors++];
+    } else if (is_door && !ap.b_hidden && out->ndoors < SWAT4_SA_MAX_DOORS) {
+      struct swat3_vec3 dpos = ue2_to_s3_pos(ap.loc[0], ap.loc[1], ap.loc[2]);
+      if (has_bsp_bounds &&
+          (dpos.x < bsp_min.x - 256.0f || dpos.x > bsp_max.x + 256.0f ||
+           dpos.y < bsp_min.y - 256.0f || dpos.y > bsp_max.y + 256.0f ||
+           dpos.z < bsp_min.z - 256.0f || dpos.z > bsp_max.z + 256.0f))
+        continue;
+      size_t didx = out->ndoors++;
+      struct swat4_s4m_door *d = &out->doors[didx];
+      struct s4_door_build_info *bi = &door_builds[didx];
       memset(d, 0, sizeof *d);
+      memset(bi, 0, sizeof *bi);
       copy_str(d->name, sizeof d->name, on);
       copy_str(d->left_room, sizeof d->left_room, ap.left_room);
       copy_str(d->right_room, sizeof d->right_room, ap.right_room);
-      d->hinge = ue2_to_s3_pos(hx, hy, hz);
-      d->latch = ue2_to_s3_pos(lx, ly, lz);
       d->is_locked = ap.is_locked;
       d->initially_open = ap.initially_open;
       d->is_mission_exit = (uint8_t)(ap.is_exit || icontains(cn, "MissionExit"));
       d->is_double = (uint8_t)icontains(cn, "Double");
-    } else if (is_sm && include_static_meshes && !ap.b_hidden && ap.sm_ref != 0 &&
-               gb.npolys < SWAT4_MAX_WORLD_POLYS - 12u) {
+
+      bi->rot[0] = ap.rot[0]; bi->rot[1] = ap.rot[1]; bi->rot[2] = ap.rot[2];
+      memcpy(bi->loc, ap.loc, sizeof bi->loc);
+      bi->draw_scale = ap.draw_scale;
+      memcpy(bi->scale3d, ap.scale3d, sizeof bi->scale3d);
+      bi->is_double = d->is_double;
+
+      if (ap.sm_ref != 0) {
+        const char *mpkg = swat4_ue2_obj_package(&pkg, ap.sm_ref);
+        const char *mobj = swat4_ue2_obj_name(&pkg, ap.sm_ref);
+        copy_str(bi->pkg, sizeof bi->pkg, mpkg ? mpkg : "");
+        copy_str(bi->obj, sizeof bi->obj, mobj ? mobj : "");
+      } else if (ap.single_leaf_ref != 0) {
+        const char *mpkg = swat4_ue2_obj_package(&pkg, ap.single_leaf_ref);
+        const char *mobj = swat4_ue2_obj_name(&pkg, ap.single_leaf_ref);
+        copy_str(bi->pkg, sizeof bi->pkg, mpkg ? mpkg : "");
+        copy_str(bi->obj, sizeof bi->obj, mobj ? mobj : "");
+        bi->dup_leaf = d->is_double;
+      } else {
+        const struct s4_door_class_def *dc = find_door_uclass(door_defs, ndoor_defs, cn);
+        if (dc && dc->sm_obj[0]) {
+          copy_str(bi->pkg, sizeof bi->pkg, dc->sm_pkg);
+          copy_str(bi->obj, sizeof bi->obj, dc->sm_obj);
+        } else if (dc && dc->leaf_obj[0]) {
+          copy_str(bi->pkg, sizeof bi->pkg, dc->leaf_pkg);
+          copy_str(bi->obj, sizeof bi->obj, dc->leaf_obj);
+          bi->dup_leaf = 1u;
+        } else if (dc && dc->broken_obj[0]) {
+          copy_str(bi->pkg, sizeof bi->pkg, dc->broken_pkg);
+          strip_damaged_suffix(dc->broken_obj, bi->obj, sizeof bi->obj);
+          bi->dup_leaf = dc->is_double;
+        }
+      }
+      if (!bi->obj[0]) {
+        copy_str(bi->pkg, sizeof bi->pkg, "Doors_sm");
+        copy_str(bi->obj, sizeof bi->obj, d->is_double ? "FusedDoubleDoor" : "door_door01");
+      }
+      if (!bi->pkg[0])
+        copy_str(bi->pkg, sizeof bi->pkg, "Doors_sm");
+
+      const struct swat4_usx_mesh *dsm = cache_get_mesh(smc, bi->pkg, bi->obj);
+      struct swat3_vec3 h_loc, l_loc;
+      if (dsm && dsm->nverts > 0 && dsm->nindices >= 3u) {
+        float sx = dsm->bmax.x - dsm->bmin.x;
+        float sy = dsm->bmax.y - dsm->bmin.y;
+        float my = 0.5f * (dsm->bmin.y + dsm->bmax.y);
+        if (d->is_double && sx > sy && sx < 96.0f)
+          bi->dup_leaf = 1u;
+        if (bi->dup_leaf) {
+          h_loc = (struct swat3_vec3){ -sx, my, dsm->bmin.z };
+          l_loc = (struct swat3_vec3){  sx, my, dsm->bmin.z };
+        } else if (sy > sx + 8.0f) {
+          float mx = 0.5f * (dsm->bmin.x + dsm->bmax.x);
+          int h_at_min = fabsf(dsm->bmin.y) <= fabsf(dsm->bmax.y);
+          h_loc = (struct swat3_vec3){ mx, h_at_min ? dsm->bmin.y : dsm->bmax.y, dsm->bmin.z };
+          l_loc = (struct swat3_vec3){ mx, h_at_min ? dsm->bmax.y : dsm->bmin.y, dsm->bmin.z };
+        } else {
+          int h_at_max = (fabsf(dsm->bmax.x) < 1.0f && fabsf(dsm->bmin.x) > 10.0f);
+          h_loc = (struct swat3_vec3){ h_at_max ? dsm->bmax.x : dsm->bmin.x, my, dsm->bmin.z };
+          l_loc = (struct swat3_vec3){ h_at_max ? dsm->bmin.x : dsm->bmax.x, my, dsm->bmin.z };
+        }
+      } else {
+        float hw = d->is_double ? 78.0f : 39.0f;
+        h_loc = (struct swat3_vec3){ -hw, 0.0f, -79.5f };
+        l_loc = (struct swat3_vec3){  hw, 0.0f, -79.5f };
+      }
+      d->hinge = apply_ue2_xfm(h_loc, bi->rot, bi->draw_scale, bi->scale3d, bi->loc);
+      d->latch = apply_ue2_xfm(l_loc, bi->rot, bi->draw_scale, bi->scale3d, bi->loc);
+      d->material = (uint8_t)classify_door_mat(cn, bi->obj);
+    } else if (is_sm && include_static_meshes && !ap.b_hidden && ap.sm_ref != 0) {
       const char *mname = swat4_ue2_obj_name(&pkg, ap.sm_ref);
       const char *mpkg = swat4_ue2_obj_package(&pkg, ap.sm_ref);
-      const struct swat4_usx_mesh *sm = mname ? cache_get_mesh(&smc, mpkg, mname) : NULL;
-      if (sm && sm->nverts > 0 && sm->nindices >= 3u && sm->nindices / 3u <= 2500u &&
-          gb.npolys + sm->nindices / 3u <= SWAT4_MAX_WORLD_POLYS) {
-        uint32_t *smi_cols = decode_smi_colors(&pkg, ap.smi_ref, sm->nverts);
-        size_t nsec = sm->nsections ? sm->nsections : 1u;
-        for (size_t si = 0; si < nsec; si++) {
-          uint16_t first = sm->nsections ? sm->sections[si].first_index : 0u;
-          uint16_t faces = sm->nsections ? sm->sections[si].num_faces : (uint16_t)(sm->nindices / 3u);
-          const char *mtex = sm->nsections ? sm->sections[si].material_name : mname;
-          for (uint16_t f = 0; f < faces; f++) {
-            size_t bi = (size_t)first + (size_t)f * 3u;
-            if (bi + 2u >= sm->nindices) break;
-            uint16_t i0 = sm->indices[bi], i1 = sm->indices[bi + 1u], i2 = sm->indices[bi + 2u];
-            if (i0 >= sm->nverts || i1 >= sm->nverts || i2 >= sm->nverts) continue;
-            float det = ap.draw_scale * ap.scale3d[0] * ap.scale3d[1] * ap.scale3d[2];
-            uint16_t ord[3];
-            if (det < 0.0f) { ord[0] = i0; ord[1] = i1; ord[2] = i2; }
-            else { ord[0] = i2; ord[1] = i1; ord[2] = i0; }
-            struct swat3_vec3 tv[3];
-            struct swat3_vec2 tuv[3];
-            uint32_t tcol[3];
-            for (int k = 0; k < 3; k++) {
-              tv[k] = apply_ue2_xfm(sm->pos[ord[k]], ap.rot, ap.draw_scale, ap.scale3d, ap.loc);
-              tuv[k] = sm->uv[ord[k]];
-              if (smi_cols) tcol[k] = smi_cols[ord[k]];
-            }
-            (void)geom_add_poly_vcol(&gb, tv, tuv, smi_cols ? tcol : NULL,
-                                     3u, mtex, UINT32_MAX, 255u);
-          }
+      const struct swat4_usx_mesh *sm = mname ? cache_get_mesh(smc, mpkg, mname) : NULL;
+      if (sm && sm->nverts > 0 && sm->nindices >= 3u && sm->nindices / 3u <= 25000u) {
+        if (s4_sm_is_arch(&ap, mname, sm)) {
+          emit_s4_static_mesh_actor(&pkg, &ap, sm, mname, &gb);
+        } else if (deferred_sm && ndef_sm < pkg.nexports) {
+          deferred_sm[ndef_sm++] = i;
         }
-        free(smi_cols);
       }
     }
   }
 
-  /* 3) Build door submodels & "Door" entities aligned 1:1 with out->doors. */
+  for (size_t di = 0; di < ndef_sm && gb.npolys < SWAT4_MAX_WORLD_POLYS - 12u; di++) {
+    size_t exp_i = deferred_sm[di];
+    size_t pos = 0, end = 0;
+    if (swat4_ue2_export_body(&pkg, exp_i, &pos, &end) != 0)
+      continue;
+    struct actor_props ap;
+    memset(&ap, 0, sizeof ap);
+    ap.draw_scale = 1.0f;
+    ap.scale3d[0] = ap.scale3d[1] = ap.scale3d[2] = 1.0f;
+    if (swat4_ue2_walk_props(&pkg, &pos, end, actor_prop_cb, &ap) != 0 ||
+        ap.b_hidden || ap.sm_ref == 0)
+      continue;
+    const char *mname = swat4_ue2_obj_name(&pkg, ap.sm_ref);
+    const char *mpkg = swat4_ue2_obj_package(&pkg, ap.sm_ref);
+    const struct swat4_usx_mesh *sm = mname ? cache_get_mesh(smc, mpkg, mname) : NULL;
+    if (sm)
+      emit_s4_static_mesh_actor(&pkg, &ap, sm, mname, &gb);
+  }
+  free(deferred_sm);
+  deferred_sm = NULL;
+
+  /* 3) Build authentic USX door submodels & "Door" entities aligned 1:1 with out->doors. */
   if (out->ndoors > 0) {
     out->scn.submodels = calloc(out->ndoors, sizeof *out->scn.submodels);
     if (!out->scn.submodels)
-      goto fail;
+      goto fail_alloc;
     out->scn.nsubmodels = (uint32_t)out->ndoors;
     for (size_t d = 0; d < out->ndoors; d++) {
-      if (build_door_submodel(out->doors[d].hinge, out->doors[d].latch,
-                              &out->scn.submodels[d]) != 0)
-        goto fail;
+      const struct swat4_usx_mesh *dsm = cache_get_mesh(smc, door_builds[d].pkg, door_builds[d].obj);
+      if (build_door_submodel_from_usx(dsm, &door_builds[d], &out->scn.submodels[d]) != 0 &&
+          build_door_submodel_fallback(out->doors[d].hinge, out->doors[d].latch,
+                                       &out->scn.submodels[d]) != 0)
+        goto fail_alloc;
       size_t de = 0;
       char s1[64], s2[64], sfl[16];
       uint32_t sf = (out->doors[d].initially_open ? 1u : 0u) |
@@ -2577,9 +3273,13 @@ int swat4_s4m_load_mission(const char *install_root,
           ent_kv(&eb, de, "Origin", s1) != 0 ||
           ent_kv(&eb, de, "Origin2", s2) != 0 ||
           ent_kv(&eb, de, "spawnflags", sfl) != 0)
-        goto fail;
+        goto fail_alloc;
     }
   }
+  free(door_defs);
+  door_defs = NULL;
+  free(door_builds);
+  door_builds = NULL;
 
   bake_s4_lighting(&gb, nbsp_polys, out->scn.submodels, out->scn.nsubmodels,
                    lighting, &out->scn.lightmap_data);
@@ -2623,13 +3323,22 @@ int swat4_s4m_load_mission(const char *install_root,
   }
 
   populate_archetypes(install_root, out);
-  cache_free(&smc);
+  cache_free(smc);
+  free(smc);
+  free(deferred_sm);
   swat4_ue2_close(&pkg);
   return 0;
 
+fail_alloc:
+  free(door_defs);
+  free(door_builds);
 fail:
   free(lighting);
-  cache_free(&smc);
+  free(deferred_sm);
+  if (smc) {
+    cache_free(smc);
+    free(smc);
+  }
   free(portals);
   ent_builder_free(&eb);
   geom_free(&gb);

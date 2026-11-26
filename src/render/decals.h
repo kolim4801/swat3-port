@@ -10,7 +10,7 @@ struct swat3_decal_material {
   const struct swat3_image *image;
   float width, height;
   unsigned opacity;
-  int additive;
+  int additive; /* enum swat3_decal_blend: 0=alpha, 1=additive, 2=multiply */
 };
 
 int swat3_decal_material(struct swat3_tex_cache *cache, const char *map, uint64_t revision,

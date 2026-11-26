@@ -217,6 +217,7 @@ static const char *subdir_for_ext(const char *ext)
   if (ascii_ieq(ext, ".s4m")) return "Maps";
   if (ascii_ieq(ext, ".usx")) return "StaticMeshes";
   if (ascii_ieq(ext, ".ukx")) return "Animations";
+  if (ascii_ieq(ext, ".u")) return "Classes";
   return NULL;
 }
 
@@ -620,22 +621,46 @@ int swat4_ue2_load_sound(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
   return swat3_fmt_load_wav(pkg->buf + pos, (size_t)wav_bytes, out);
 }
 
+static uint32_t pack_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+  return ((uint32_t)r << 24) | ((uint32_t)g << 16) | ((uint32_t)b << 8) | (uint32_t)a;
+}
+
 struct tex_props {
   uint8_t format;
   uint8_t has_format;
   uint8_t masked;
+  uint8_t has_const_col;
+  uint8_t output_blending;
+  uint8_t has_output_blending;
+  uint8_t alpha_tex;
+  uint8_t fb_blending;
+  uint8_t has_fb_blending;
+  uint32_t const_col_rgba;
   int32_t usize;
   int32_t vsize;
   int32_t palette_ref;
   int32_t diffuse_ref;
+  int32_t self_illum_ref;
+  int32_t opacity_ref;
   int32_t material_ref;
+  int32_t faces_ref;
   int32_t fallback_ref;
 };
+
+static int tex_seq_item_cb(const struct swat4_ue2_pkg *pkg,
+                           const struct swat4_ue2_prop *p, void *ctx)
+{
+  (void)pkg;
+  int32_t *out_ref = ctx;
+  if (!*out_ref && ascii_ieq(p->name, "Material") && p->type == SWAT4_PROP_OBJECT)
+    (void)swat4_ue2_prop_compact_ref(p, out_ref);
+  return 0;
+}
 
 static int tex_prop_cb(const struct swat4_ue2_pkg *pkg,
                        const struct swat4_ue2_prop *p, void *ctx)
 {
-  (void)pkg;
   struct tex_props *tp = ctx;
   if (ascii_ieq(p->name, "Format")) {
     if (swat4_ue2_prop_u8(p, &tp->format) == 0)
@@ -648,12 +673,40 @@ static int tex_prop_cb(const struct swat4_ue2_pkg *pkg,
     swat4_ue2_prop_compact_ref(p, &tp->palette_ref);
   } else if (ascii_ieq(p->name, "bMasked")) {
     tp->masked = p->bool_val;
+  } else if (ascii_ieq(p->name, "bAlphaTexture")) {
+    tp->alpha_tex = p->bool_val;
+  } else if (ascii_ieq(p->name, "OutputBlending")) {
+    if (swat4_ue2_prop_u8(p, &tp->output_blending) == 0)
+      tp->has_output_blending = 1;
+  } else if (ascii_ieq(p->name, "FrameBufferBlending")) {
+    if (swat4_ue2_prop_u8(p, &tp->fb_blending) == 0)
+      tp->has_fb_blending = 1;
+  } else if (ascii_ieq(p->name, "Color") && p->type == SWAT4_PROP_STRUCT && p->size == 4u) {
+    tp->has_const_col = 1u;
+    tp->const_col_rgba = pack_rgba(p->data[2], p->data[1], p->data[0], p->data[3]);
   } else if (ascii_ieq(p->name, "Diffuse") && !tp->diffuse_ref) {
     swat4_ue2_prop_compact_ref(p, &tp->diffuse_ref);
+  } else if (ascii_ieq(p->name, "SelfIllumination") && !tp->self_illum_ref) {
+    swat4_ue2_prop_compact_ref(p, &tp->self_illum_ref);
+  } else if (ascii_ieq(p->name, "Opacity") && !tp->opacity_ref) {
+    swat4_ue2_prop_compact_ref(p, &tp->opacity_ref);
   } else if ((ascii_ieq(p->name, "Material") ||
               ascii_ieq(p->name, "Material1") ||
+              ascii_ieq(p->name, "Material2") ||
               ascii_ieq(p->name, "BaseMaterial")) && !tp->material_ref) {
     swat4_ue2_prop_compact_ref(p, &tp->material_ref);
+  } else if (ascii_ieq(p->name, "Faces") && p->type == SWAT4_PROP_OBJECT && !tp->faces_ref) {
+    swat4_ue2_prop_compact_ref(p, &tp->faces_ref);
+  } else if (ascii_ieq(p->name, "SequenceItems") && p->type == SWAT4_PROP_ARRAY &&
+             p->data && p->size > 1u && !tp->material_ref) {
+    size_t sp = 0;
+    int32_t cnt = 0;
+    if (swat4_ue2_read_compact_index(p->data, p->size, &sp, &cnt) == 0 && cnt > 0) {
+      struct swat4_ue2_pkg tmp = *pkg;
+      tmp.buf = p->data;
+      tmp.len = p->size;
+      (void)swat4_ue2_walk_props(&tmp, &sp, p->size, tex_seq_item_cb, &tp->material_ref);
+    }
   } else if (ascii_ieq(p->name, "FallbackMaterial") && !tp->fallback_ref) {
     swat4_ue2_prop_compact_ref(p, &tp->fallback_ref);
   }
@@ -663,13 +716,11 @@ static int tex_prop_cb(const struct swat4_ue2_pkg *pkg,
 static int32_t tex_props_next_ref(const struct tex_props *tp)
 {
   if (tp->diffuse_ref) return tp->diffuse_ref;
+  if (tp->self_illum_ref) return tp->self_illum_ref;
+  if (tp->opacity_ref) return tp->opacity_ref;
   if (tp->material_ref) return tp->material_ref;
+  if (tp->faces_ref) return tp->faces_ref;
   return tp->fallback_ref;
-}
-
-static uint32_t pack_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a)
-{
-  return ((uint32_t)r << 24) | ((uint32_t)g << 16) | ((uint32_t)b << 8) | (uint32_t)a;
 }
 
 static void rgb565_to_rgb8(uint16_t c, uint8_t *r, uint8_t *g, uint8_t *b)
@@ -754,8 +805,10 @@ static int load_palette(const struct swat4_ue2_pkg *pkg, int32_t pal_ref,
 }
 
 static int decode_tex_export(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
-                             struct swat3_image *out)
+                             struct swat3_image *out, uint8_t *out_uses_alpha)
 {
+  if (out_uses_alpha)
+    *out_uses_alpha = 0u;
   size_t pos = 0, end = 0;
   if (swat4_ue2_export_body(pkg, exp_idx, &pos, &end) != 0)
     return -1;
@@ -764,6 +817,8 @@ static int decode_tex_export(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
   memset(&tp, 0, sizeof tp);
   if (swat4_ue2_walk_props(pkg, &pos, end, tex_prop_cb, &tp) != 0)
     return -1;
+  if (out_uses_alpha)
+    *out_uses_alpha = (uint8_t)(tp.masked || tp.alpha_tex);
 
   int32_t mip_count = 0;
   if (swat4_ue2_read_compact_index(pkg->buf, end, &pos, &mip_count) != 0 || mip_count <= 0)
@@ -1007,11 +1062,63 @@ int swat4_ue2_resolve_material_name(const struct swat4_ue2_pkg *pkg,
   return -1;
 }
 
-int swat4_ue2_load_texture_resolved(const char *s4_root,
+static int resolve_and_load_ref(const char *s4_root,
+                                const struct swat4_ue2_pkg *pkg,
+                                int32_t obj_ref,
+                                struct swat3_image *out,
+                                unsigned max_dim)
+{
+  if (!pkg || !out || obj_ref == 0)
+    return -1;
+  if (obj_ref > 0 && (size_t)(obj_ref - 1) < pkg->nexports)
+    return swat4_ue2_load_texture_resolved(s4_root, pkg, (size_t)(obj_ref - 1), out, max_dim);
+  if (obj_ref < 0 && s4_root && *s4_root) {
+    const char *rp = swat4_ue2_obj_package(pkg, obj_ref);
+    const char *on = swat4_ue2_obj_name(pkg, obj_ref);
+    if (!rp || !*rp || !on || !*on)
+      return -1;
+    struct swat4_ue2_pkg np = {0};
+    if (swat4_ue2_open_named(s4_root, rp, ".utx", &np) != 0)
+      return -1;
+    size_t ei = 0;
+    int rc = (swat4_ue2_find_export(&np, on, NULL, &ei) == 0)
+           ? swat4_ue2_load_texture_resolved(s4_root, &np, ei, out, max_dim)
+           : -1;
+    swat4_ue2_close(&np);
+    return rc;
+  }
+  return -1;
+}
+
+static void apply_opacity_mask(struct swat3_image *dst, const struct swat3_image *op)
+{
+  if (!dst || !dst->px || !op || !op->px || !dst->w || !dst->h || !op->w || !op->h)
+    return;
+  int has_alpha_var = 0;
+  size_t on = (size_t)op->w * op->h;
+  for (size_t i = 0; i < on; i++) {
+    if ((op->px[i] & 0xffu) < 250u) { has_alpha_var = 1; break; }
+  }
+  for (unsigned y = 0; y < dst->h; y++) {
+    unsigned oy = (y * op->h) / dst->h;
+    for (unsigned x = 0; x < dst->w; x++) {
+      unsigned ox = (x * op->w) / dst->w;
+      uint32_t opx = op->px[(size_t)oy * op->w + ox];
+      uint32_t a = has_alpha_var
+                 ? (opx & 0xffu)
+                 : ((((opx >> 24) & 0xffu) + ((opx >> 16) & 0xffu) + ((opx >> 8) & 0xffu)) / 3u);
+      uint32_t *dp = &dst->px[(size_t)y * dst->w + x];
+      *dp = (*dp & 0xffffff00u) | (a & 0xffu);
+    }
+  }
+}
+
+static int load_texture_resolved_ex(const char *s4_root,
                                     const struct swat4_ue2_pkg *pkg,
                                     size_t exp_idx,
                                     struct swat3_image *out,
-                                    unsigned max_dim)
+                                    unsigned max_dim,
+                                    int world_mode)
 {
   if (!pkg || !out || exp_idx >= pkg->nexports)
     return -1;
@@ -1022,13 +1129,17 @@ int swat4_ue2_load_texture_resolved(const char *s4_root,
   int owns_pkg = 0;
   size_t cur = exp_idx;
   int rc = -1;
+  int force_opaque = 0;
+  int force_masked = 0;
+  int has_opacity = 0;
+  uint8_t tex_uses_alpha = 0u;
 
   for (int hop = 0; hop < 6; hop++) {
     const char *cname = swat4_ue2_export_class(cur_pkg, cur);
     if (!cname)
       break;
     if (ascii_ieq(cname, "Texture")) {
-      rc = decode_tex_export(cur_pkg, cur, out);
+      rc = decode_tex_export(cur_pkg, cur, out, &tex_uses_alpha);
       break;
     }
     size_t pos = 0, end = 0;
@@ -1038,6 +1149,67 @@ int swat4_ue2_load_texture_resolved(const char *s4_root,
     memset(&tp, 0, sizeof tp);
     if (swat4_ue2_walk_props(cur_pkg, &pos, end, tex_prop_cb, &tp) != 0)
       break;
+    if (ascii_ieq(cname, "ConstantColor")) {
+      uint32_t col = tp.has_const_col ? tp.const_col_rgba : 0xffffffffu;
+      if (force_opaque || (world_mode && !has_opacity && !force_masked)) col |= 0xffu;
+      uint32_t *px = malloc(16u * sizeof *px);
+      if (px) {
+        for (int k = 0; k < 16; k++) px[k] = col;
+        out->w = 4u; out->h = 4u; out->px = px;
+        rc = 0;
+      }
+      break;
+    }
+    if (ascii_ieq(cname, "Shader")) {
+      if (tp.output_blending == 1u) {
+        force_masked = 1;
+        force_opaque = 0;
+      } else if (tp.has_output_blending && tp.output_blending > 1u) {
+        has_opacity = 1;
+        force_opaque = 0;
+      } else if (tp.opacity_ref != 0) {
+        has_opacity = 1;
+        force_opaque = 0;
+      } else if (tp.opacity_ref == 0 && tp.output_blending == 0u) {
+        if (!force_masked && !has_opacity)
+          force_opaque = 1;
+      }
+      if (tp.opacity_ref != 0 && tp.opacity_ref != tp.diffuse_ref) {
+        struct swat3_image diff = {0}, op = {0};
+        int have_diff = (tp.diffuse_ref != 0 &&
+                         resolve_and_load_ref(s4_root, cur_pkg, tp.diffuse_ref, &diff, max_dim) == 0);
+        int have_op = (resolve_and_load_ref(s4_root, cur_pkg, tp.opacity_ref, &op, max_dim) == 0);
+        if (have_diff && have_op) {
+          apply_opacity_mask(&diff, &op);
+          free(op.px);
+          *out = diff;
+          rc = 0;
+          break;
+        }
+        free(diff.px);
+        free(op.px);
+      }
+      if (tex_props_next_ref(&tp) == 0) {
+        uint32_t *px = malloc(256u * sizeof *px);
+        if (px) {
+          for (int k = 0; k < 256; k++) px[k] = 0x6c6c6cffu;
+          out->w = 16u; out->h = 16u; out->px = px;
+          rc = 0;
+        }
+        break;
+      }
+    } else if (ascii_ieq(cname, "FinalBlend")) {
+      if (!tp.has_fb_blending || tp.fb_blending == 0u) {
+        if (!force_masked && !has_opacity)
+          force_opaque = 1;
+      } else {
+        has_opacity = 1;
+        force_opaque = 0;
+      }
+    } else if (ascii_ieq(cname, "TexEnvMap") || ascii_ieq(cname, "Cubemap")) {
+      if (!force_masked && !has_opacity)
+        force_opaque = 1;
+    }
     int32_t next = tex_props_next_ref(&tp);
     if (next > 0 && (size_t)(next - 1) < cur_pkg->nexports) {
       cur = (size_t)(next - 1);
@@ -1069,11 +1241,119 @@ int swat4_ue2_load_texture_resolved(const char *s4_root,
   if (owns_pkg)
     swat4_ue2_close(&owned_pkg);
 
+  if (world_mode && !tex_uses_alpha && !force_masked && !has_opacity)
+    force_opaque = 1;
+
+  if (rc == 0 && out->px && out->w && out->h) {
+    const size_t n = (size_t)out->w * out->h;
+    if (force_opaque && !tex_uses_alpha) {
+      for (size_t i = 0; i < n; i++)
+        out->px[i] |= 0xffu;
+    } else if (force_masked) {
+      for (size_t i = 0; i < n; i++) {
+        uint32_t a = ((out->px[i] & 0xffu) >= 128u) ? 255u : 0u;
+        out->px[i] = (out->px[i] & 0xffffff00u) | a;
+      }
+    }
+  }
+
   if (rc == 0 && max_dim > 0u) {
     while ((out->w > max_dim || out->h > max_dim) &&
            downsample_box_2x(out) == 0)
       ;
   }
+  return rc;
+}
+
+int swat4_ue2_load_texture_resolved(const char *s4_root,
+                                    const struct swat4_ue2_pkg *pkg,
+                                    size_t exp_idx,
+                                    struct swat3_image *out,
+                                    unsigned max_dim)
+{
+  return load_texture_resolved_ex(s4_root, pkg, exp_idx, out, max_dim, 0);
+}
+
+int swat4_ue2_load_texture_world(const char *s4_root,
+                                 const struct swat4_ue2_pkg *pkg,
+                                 size_t exp_idx,
+                                 struct swat3_image *out,
+                                 unsigned max_dim)
+{
+  return load_texture_resolved_ex(s4_root, pkg, exp_idx, out, max_dim, 1);
+}
+
+int swat4_ue2_get_material_size(const char *s4_root,
+                                const struct swat4_ue2_pkg *pkg,
+                                int32_t obj_ref,
+                                uint32_t *out_w, uint32_t *out_h)
+{
+  if (!pkg || obj_ref == 0 || !out_w || !out_h)
+    return -1;
+  const struct swat4_ue2_pkg *cur_pkg = pkg;
+  struct swat4_ue2_pkg owned_pkg = {0};
+  int owns_pkg = 0;
+  size_t cur = 0;
+  int rc = -1;
+
+  int32_t cur_ref = obj_ref;
+  for (int hop = 0; hop < 6; hop++) {
+    if (cur_ref < 0) {
+      if (!s4_root || !*s4_root)
+        break;
+      const char *rp = swat4_ue2_obj_package(cur_pkg, cur_ref);
+      const char *on = swat4_ue2_obj_name(cur_pkg, cur_ref);
+      if (!rp || !*rp || !on || !*on)
+        break;
+      char pkg_copy[64], obj_copy[64];
+      snprintf(pkg_copy, sizeof pkg_copy, "%s", rp);
+      snprintf(obj_copy, sizeof obj_copy, "%s", on);
+      struct swat4_ue2_pkg next_pkg = {0};
+      if (swat4_ue2_open_named(s4_root, pkg_copy, ".utx", &next_pkg) != 0)
+        break;
+      if (owns_pkg)
+        swat4_ue2_close(&owned_pkg);
+      owned_pkg = next_pkg;
+      owns_pkg = 1;
+      cur_pkg = &owned_pkg;
+      if (swat4_ue2_find_export(cur_pkg, obj_copy, NULL, &cur) != 0)
+        break;
+    } else if ((size_t)(cur_ref - 1) < cur_pkg->nexports) {
+      cur = (size_t)(cur_ref - 1);
+    } else {
+      break;
+    }
+
+    const char *cname = swat4_ue2_export_class(cur_pkg, cur);
+    if (!cname)
+      break;
+    size_t pos = 0, end = 0;
+    struct tex_props tp;
+    memset(&tp, 0, sizeof tp);
+    if (swat4_ue2_export_body(cur_pkg, cur, &pos, &end) != 0 ||
+        swat4_ue2_walk_props(cur_pkg, &pos, end, tex_prop_cb, &tp) != 0)
+      break;
+    if (ascii_ieq(cname, "Texture")) {
+      if (tp.usize >= 16 && tp.usize <= 4096 && tp.vsize >= 16 && tp.vsize <= 4096) {
+        *out_w = (uint32_t)tp.usize;
+        *out_h = (uint32_t)tp.vsize;
+        rc = 0;
+      }
+      break;
+    }
+    if (ascii_ieq(cname, "ConstantColor")) {
+      *out_w = 256u;
+      *out_h = 256u;
+      rc = 0;
+      break;
+    }
+    cur_ref = tex_props_next_ref(&tp);
+    if (cur_ref == 0)
+      break;
+  }
+
+  if (owns_pkg)
+    swat4_ue2_close(&owned_pkg);
   return rc;
 }
 

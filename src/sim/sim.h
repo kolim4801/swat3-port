@@ -558,12 +558,22 @@ struct swat3_sim {
   int has_arrest_selectors; /* A different spawn seed can change their bindings. */
   size_t squad_waypoint_count;
   struct swat3_squad_waypoint squad_waypoints[SWAT3_MAX_SQUAD_WAYPOINTS];
+  struct swat3_vec3 player_trail[24];
+  uint8_t player_trail_count;
+  uint8_t player_trail_head;
+  uint8_t officer_stuck_ticks[SWAT3_MAX_NPCS];
+  struct swat3_vec3 npc_alert_pos[SWAT3_MAX_NPCS];
+  uint8_t npc_has_alert[SWAT3_MAX_NPCS];
+  uint8_t npc_burst_left[SWAT3_MAX_NPCS];
+  uint8_t npc_shots_in_mag[SWAT3_MAX_NPCS];
+  uint8_t npc_reload_ticks[SWAT3_MAX_NPCS];
+  uint8_t npc_patrol_pause[SWAT3_MAX_NPCS];
   struct swat3_scn scn;
-  struct swat3_floor_surface *floor_surfaces;
-  uint32_t nfloor_surfaces;
+  struct swat3_floor_surface *floor_surfaces, *ceil_surfaces;
+  uint32_t nfloor_surfaces, nceil_surfaces;
   struct swat3_wall_surface *wall_surfaces;
   uint32_t nwall_surfaces;
-  struct swat3_move_grid *floor_grid, *wall_grid;
+  struct swat3_move_grid *floor_grid, *ceil_grid, *wall_grid;
   struct swat3_trace_block *trace_blocks;
   uint64_t scene_generation;
   struct swat3_sa_world sa;
@@ -673,6 +683,29 @@ struct swat3_sim {
   struct swat3_credits credits;
   int has_credits;
 };
+
+enum swat3_npc_voice_event {
+  SWAT3_VO_SPOTTED_SWAT = 0,
+  SWAT3_VO_NON_COMPLIANT,
+  SWAT3_VO_SURRENDER,
+  SWAT3_VO_FLEE,
+  SWAT3_VO_HIDE,
+  SWAT3_VO_HOSTAGE,
+  SWAT3_VO_SCREAM,
+  SWAT3_VO_BANG,
+  SWAT3_VO_GAS,
+  SWAT3_VO_STING,
+  SWAT3_VO_TASER,
+  SWAT3_VO_BEANBAG,
+  SWAT3_VO_INJURED,
+  SWAT3_VO_DOWN,
+  SWAT3_VO_RESTRAINED
+};
+
+void swat3_sim_emit_npc_voice(struct swat3_sim *sim, const struct swat3_npc *n,
+                              enum swat3_npc_voice_event ev);
+int swat3_sim_segment_blocked_by_wall(const struct swat3_sim *sim,
+                                      struct swat3_vec3 a, struct swat3_vec3 b);
 
 const struct swat3_inv_anim *swat3_sim_find_inv_anim(const struct swat3_sim *sim,
                                                      const char *item_key);

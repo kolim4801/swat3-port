@@ -527,10 +527,42 @@ static void init_swat4_ammo(const char *key, struct swat3_ammo_def *a)
     else if (m == SWAT3_MAT_GLASS) den = 5u;
     else if (m == SWAT3_MAT_PLASTER) den = 6u;
     a->mat[m].density_pct = is_ltl ? 100u : den;
-    eq_copy(a->mat[m].entry_decal, sizeof a->mat[m].entry_decal,
-            m == SWAT3_MAT_GLASS ? "glassblast_med" : "bullet_med");
-    eq_copy(a->mat[m].exit_decal, sizeof a->mat[m].exit_decal,
-            m == SWAT3_MAT_GLASS ? "glassblastexit_med" : "woodexit_med");
+
+    const char *ent_d = "bullet_med";
+    const char *ext_d = "woodexit_med";
+    if (is_ltl) {
+      ent_d = "bullet_ltl";
+      ext_d = "";
+    } else if (m == SWAT3_MAT_GLASS) {
+      ent_d = "glassblast_med";
+      ext_d = "glassblastexit_med";
+    } else if (m == SWAT3_MAT_WOOD || m == SWAT3_MAT_CREAKY_WOOD) {
+      ent_d = "woodshot_med";
+      ext_d = "woodexit_med";
+    } else if (m == SWAT3_MAT_BRICK) {
+      ent_d = "brickshot_med";
+      ext_d = "brickexit_med";
+    } else if (m == SWAT3_MAT_PLASTER) {
+      ent_d = "plastershot_med";
+      ext_d = "plasterexit_med";
+    } else if (m == SWAT3_MAT_STEEL) {
+      ent_d = "metal_shot_med";
+      ext_d = "shtmetlext_med";
+    } else if (m == SWAT3_MAT_SHEET_METAL) {
+      ent_d = "shtmetlent_med";
+      ext_d = "shtmetlext_med";
+    } else if (m == SWAT3_MAT_CARPET) {
+      ent_d = "carpetshot_med";
+      ext_d = "woodexit_med";
+    } else if (m == SWAT3_MAT_GRAVEL) {
+      ent_d = "gravelshot_med";
+      ext_d = "woodexit_med";
+    } else if (m == SWAT3_MAT_MUD) {
+      ent_d = "mudshot_med";
+      ext_d = "woodexit_med";
+    }
+    eq_copy(a->mat[m].entry_decal, sizeof a->mat[m].entry_decal, ent_d);
+    eq_copy(a->mat[m].exit_decal, sizeof a->mat[m].exit_decal, ext_d);
   }
 }
 

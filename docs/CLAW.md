@@ -212,3 +212,17 @@ original SWAT 3 audio parity updates:
     * `SP-FoodWall.s4m`: **`117.15 FPS`** (`1,409` presented, `0` dropped, `1,278` packed ES3 renders, `532` PipeWire callbacks, `0` late/over-budget, `1920×1200` screenshot `claw_live_foodwall.png`).
     * `MissionA`: **`119.46 FPS`** (`1,436` presented, `0` dropped, `1,133` packed ES3 renders, `522` PipeWire callbacks, `0` late/over-budget, `1920×1200` screenshot `claw_live_missiona.png`).
 * Relaunched cleanly and verified idle at the Main Menu shell (`claw_final_shell.png`).
+
+## SWAT 3 GOTY 1:1 Menu Shell & Full In-Game SWAT 4 Assets / Mocap Deploy (2026-11-24, `[hw]`)
+
+* **Atomic engine update (`/home/michael/.local/bin/swat3port`, `SHA-256: cf327b69f9408d259d7c09d03013247c0c9539440e53035ed1644b93d51593ca`):**
+  * Restores the **1:1 SWAT 3 GOTY graphical menu shell** across Main Menu, Mission Briefing, Armory, Debrief, Loading, Options, KeyMapping, Roster, Education, Credits, Multiplayer, and Quit overlays even when SWAT 4 Gold is mounted.
+  * Upgrades **100% of in-game visuals** across both `.scn` and `.s4m` maps to SWAT 4 assets: border-keyed HUD equipment cutouts (zero white rectangular boxes), UE2 `MODULATE2X` `SwatFXtex` decals (rotating cleanly with hinged doors), single-frame `CloudWhite`/`MuzzleFlashFront` impact/smoke FX, 3D `SWATgear_sm.usx` gadgets, complete `guns.dat` SWAT 4 weapon mappings, and UKX mocap animations with crisp SWAT 3 tactical AI behavior.
+  * Live Wayland/`gamescope` captures verified on Claw display (`claw_verify_menu.png` Main Menu shell and `claw_verify_missiona.png` `MissionA --gpu-world --flashlight`), then left running cleanly at the Main Menu.
+
+## All-73-Map Parity, Teammate Pathing, Voices & Enemy AI Overhaul Deploy (2026-11-26)
+
+* **Atomic engine update (`/home/michael/.local/bin/swat3port`, `1,720,096` bytes, `SHA-256: 5faaf76909bbc7e445db1e652c67af9391bd7d72cd57aecc20d0b6476ebb9a41`):**
+  * **Zero-glitch all-73-map parity:** opaque UE2 `Shader`/`Combiner`/`FinalBlend`/`MaterialSequence`/`TexOscillator`/`Cubemap` material resolution, `StaticMeshActor` `Skins` overrides, orphaned void-door filtering, walkable SWAT van deck (`Cars_sm.swatvan`), stoop/trailer/cave floor grounding, adaptive 320-block sight culling, and raised `1,000,000`-poly / `8192`-atlas / `3.6M`-index ES3 `gpu_world` caps across all 28 `.scn`, 21 SP `.s4m`, and 24 MP `.s4m` maps (`MP-MeatBarn` `890,744` polys).
+  * **Teammate `FALL_IN` pathing & Enemy AI overhaul:** breadcrumb trail following, wall/noclip segment pruning, auto-opening unlocked doors on rejoin, stuck-officer relocation, authentic suspect patrols, gunshot alert investigation, auto-weapon bursts, mag reloads & sidearm swaps, cover-seeking, comrade-down morale shock, and original `@NPC3`/`@S4VO`/`@SHOUT` voices.
+  * Deployed atomically via `claw-cp push` + `mv -f`; verified idle process closed (`CLOSED`, `pgrep -a swat3port` empty).

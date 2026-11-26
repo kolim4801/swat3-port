@@ -592,6 +592,7 @@ void swat3_items_detonate_flashbang(struct swat3_sim *sim, struct swat3_vec3 pos
         n->state = SWAT3_NPC_SURRENDERING;
         swat3_sim_drop_npc_weapons(sim, n);
       }
+      swat3_sim_emit_npc_voice(sim, n, SWAT3_VO_BANG);
     }
   }
   if (sim->player.health > 0 && fabsf(sim->player.pos.y - pos.y) <= 96.f) {
@@ -705,6 +706,7 @@ void swat3_items_detonate_stinger(struct swat3_sim *sim, struct swat3_vec3 pos)
         n->state = SWAT3_NPC_SURRENDERING;
         swat3_sim_drop_npc_weapons(sim, n);
       }
+      swat3_sim_emit_npc_voice(sim, n, SWAT3_VO_STING);
     }
   }
   if (sim->player.health > 1 && fabsf(sim->player.pos.y - pos.y) <= 96.f) {
@@ -916,6 +918,7 @@ static void detonate_c2_door(struct swat3_sim *sim, int door_idx)
           n->state = SWAT3_NPC_INCAPACITATED;
           n->inj.incap_lethal = 2;
           swat3_sim_drop_npc_weapons(sim, n);
+          swat3_sim_emit_npc_voice(sim, n, SWAT3_VO_DOWN);
           if (n->role == SWAT3_ROLE_SUSPECT && !n->friendly)
             sim->score.suspects_killed++;
           else if (swat3_role_is_noncombatant(n->role)) {
@@ -925,6 +928,9 @@ static void detonate_c2_door(struct swat3_sim *sim, int door_idx)
         } else if (n->state != SWAT3_NPC_CUFFED) {
           n->state = SWAT3_NPC_SURRENDERING;
           swat3_sim_drop_npc_weapons(sim, n);
+          swat3_sim_emit_npc_voice(sim, n, SWAT3_VO_BANG);
+        } else {
+          swat3_sim_emit_npc_voice(sim, n, SWAT3_VO_BANG);
         }
       }
     }
@@ -1627,8 +1633,11 @@ void swat3_items_step_world(struct swat3_sim *sim)
       float dx = n->pos.x - gc->pos.x, dz = n->pos.z - gc->pos.z;
       if (dx * dx + dz * dz <= r2 && fabsf(n->pos.y - gc->pos.y) <= 84.f &&
           items_has_los(sim, g_src, ntgt, -1)) {
+        int was_gas = n->inj.gas_ticks;
         n->inj.gas_ticks = (gc->pad0[0] == 1u) ? 90 : 45;
         n->stun_sec = fmaxf(n->stun_sec, (gc->pad0[0] == 1u) ? 2.5f : 1.5f);
+        if (was_gas == 0)
+          swat3_sim_emit_npc_voice(sim, n, SWAT3_VO_GAS);
         n->morale -= (gc->pad0[0] == 1u) ? 0.06f : 0.025f;
         if (n->morale < 0.f) n->morale = 0.f;
         n->ai_flags = (uint8_t)((n->ai_flags & ~SWAT3_AI_FLAG_ANIM_EV_MASK) |

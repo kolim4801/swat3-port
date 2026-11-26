@@ -1252,19 +1252,23 @@ static void prepare_sight_blocks(struct swat3_sa_world *sa, const struct swat3_s
 {
   enum { SIGHT_BLOCK_MIN_FACES = 128 };
   if (!sa || !scn || !scn->polys || !scn->planes || !scn->verts || !scn->indices ||
-      scn->npolys < SIGHT_BLOCK_MIN_FACES ||
-      scn->npolys > (uint32_t)(SWAT3_SA_SIGHT_BLOCK_FACES * SWAT3_SA_MAX_SIGHT_BLOCKS))
+      scn->npolys < SIGHT_BLOCK_MIN_FACES)
     return;
 
-  const uint32_t nblocks = (scn->npolys - 1u) / SWAT3_SA_SIGHT_BLOCK_FACES + 1u;
+  uint32_t stride = SWAT3_SA_SIGHT_BLOCK_FACES;
+  if (scn->npolys > stride * (uint32_t)SWAT3_SA_MAX_SIGHT_BLOCKS)
+    stride = (scn->npolys - 1u) / (uint32_t)SWAT3_SA_MAX_SIGHT_BLOCKS + 1u;
+  const uint32_t nblocks = (scn->npolys - 1u) / stride + 1u;
+  if (nblocks > (uint32_t)SWAT3_SA_MAX_SIGHT_BLOCKS)
+    return;
   for (uint32_t g = 0; g < nblocks; g++) {
     struct swat3_sa_sight_block *blk = &sa->sight_blocks[g];
     *blk = (struct swat3_sa_sight_block){
       { FLT_MAX, FLT_MAX, FLT_MAX }, { -FLT_MAX, -FLT_MAX, -FLT_MAX }
     };
-    const uint32_t first = g * SWAT3_SA_SIGHT_BLOCK_FACES;
-    const uint32_t limit = scn->npolys - first < SWAT3_SA_SIGHT_BLOCK_FACES
-                         ? scn->npolys : first + SWAT3_SA_SIGHT_BLOCK_FACES;
+    const uint32_t first = g * stride;
+    const uint32_t limit = scn->npolys - first < stride
+                         ? scn->npolys : first + stride;
     for (uint32_t i = first; i < limit; i++) {
       const struct swat3_scn_poly *p = &scn->polys[i];
       if (p->num_verts < 3 || p->plane_idx >= scn->nplanes)
@@ -1297,6 +1301,7 @@ static void prepare_sight_blocks(struct swat3_sa_world *sa, const struct swat3_s
   }
   sa->sight_scn_polys = scn->polys;
   sa->sight_scn_npolys = scn->npolys;
+  sa->sight_block_faces = stride;
   sa->sight_blocks_valid = 1;
 }
 
@@ -1335,6 +1340,7 @@ static int segment_hits_world_polys(const struct swat3_sa_world *sa,
   if (sa && sa->sight_blocks_valid && sa->scene == scn &&
       sa->sight_scn_polys == (const void *)scn->polys &&
       sa->sight_scn_npolys == scn->npolys &&
+      sa->sight_block_faces > 0u &&
       bounded_sight_vector(a) && bounded_sight_vector(b)) {
     const float a_xyz[3] = { a.x, a.y, a.z };
     const float d_xyz[3] = { b.x - a.x, b.y - a.y, b.z - a.z };
@@ -1348,10 +1354,12 @@ static int segment_hits_world_polys(const struct swat3_sa_world *sa,
                       (fabs(origin[ax]) + fabs((double)d_xyz[ax]) + 1.0);
     }
     const uint32_t count = scn->npolys;
-    for (uint32_t first = 0; first < count; first += SWAT3_SA_SIGHT_BLOCK_FACES) {
-      const uint32_t sub = count - first < SWAT3_SA_SIGHT_BLOCK_FACES
-                         ? count - first : SWAT3_SA_SIGHT_BLOCK_FACES;
-      if (!sight_block_reachable(&sa->sight_blocks[first / SWAT3_SA_SIGHT_BLOCK_FACES],
+    const uint32_t stride = sa->sight_block_faces;
+    for (uint32_t first = 0, blk = 0;
+         first < count && blk < (uint32_t)SWAT3_SA_MAX_SIGHT_BLOCKS;
+         first += stride, blk++) {
+      const uint32_t sub = count - first < stride ? count - first : stride;
+      if (!sight_block_reachable(&sa->sight_blocks[blk],
                                  origin, inverse, tolerance))
         continue;
       if (segment_hits_bsp_polys(a, b, sub, &scn->polys[first],

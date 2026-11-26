@@ -554,6 +554,82 @@ static int test_owner_retail(const char *gamedata)
   return 0;
 }
 
+static float ai_test_angle_diff(float a, float b)
+{
+  float d = fmodf(a - b, 6.28318530718f);
+  if (d > 3.14159265359f) d -= 6.28318530718f;
+  else if (d < -3.14159265359f) d += 6.28318530718f;
+  return fabsf(d);
+}
+
+static int test_smooth_yaw_and_suspect_los(void)
+{
+  /* 1. Officer yaw turn is bounded per tick (never 180-deg flicker snap). */
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim && swat3_sim_init(sim, NULL) == 0);
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  sim->player.pos = (struct swat3_vec3){ 0.0f, 0.0f, 0.0f };
+  sim->player.yaw_rad = 3.1415926f;
+  sim->npcs[0].pos = (struct swat3_vec3){ -50.0f, 0.0f, 0.0f };
+  sim->npcs[0].yaw_rad = 0.0f;
+  float y0 = sim->npcs[0].yaw_rad;
+  step_n(sim, 1);
+  CHECK(ai_test_angle_diff(sim->npcs[0].yaw_rad, y0) <= 0.80f);
+
+  /* 2. Armed suspect detects Lead at ~2.2m (86") even 90 deg off-axis + alerts accomplice. */
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  swat3_sim_set_difficulty(sim, 1);
+  sim->player.pos = (struct swat3_vec3){ 0.0f, 0.0f, 86.0f };
+  sim->player.yaw_rad = -1.570796f;
+  sim->npcs[0].pos = (struct swat3_vec3){ 1000.0f, 0.0f, 1000.0f };
+  sim->npcs[1].pos = (struct swat3_vec3){ 1000.0f, 0.0f, 1000.0f };
+  sim->npcs[2].pos = (struct swat3_vec3){ 0.0f, 0.0f, 0.0f };
+  sim->npcs[2].yaw_rad = 0.0f; /* +X, player is 90 deg off-axis at +Z */
+  sim->npcs[2].state = SWAT3_NPC_IDLE;
+  sim->npcs[2].ai_mode = SWAT3_AI_MODE_NORMAL;
+  sim->npcs[2].ai_flags = 0u;
+  sim->npcs[2].armed = 1;
+  sim->npcs[2].morale = 0.90f;
+  if (sim->nnpcs < 4u) {
+    sim->npcs[3] = sim->npcs[2];
+    sim->nnpcs = 4u;
+  }
+  sim->npcs[3].active = 1u;
+  sim->npcs[3].role = SWAT3_ROLE_SUSPECT;
+  sim->npcs[3].friendly = 0u;
+  sim->npcs[3].pos = (struct swat3_vec3){ -220.0f, 0.0f, 0.0f };
+  sim->npcs[3].yaw_rad = 3.1415926f;
+  sim->npcs[3].state = SWAT3_NPC_IDLE;
+  sim->npcs[3].armed = 1;
+  sim->npcs[3].morale = 0.90f;
+  step_n(sim, 4);
+  CHECK(sim->npcs[2].state == SWAT3_NPC_ENGAGING);
+  CHECK(sinf(sim->npcs[2].yaw_rad) > 0.70f);
+  CHECK(sim->npcs[3].state >= SWAT3_NPC_ALERTED);
+
+  /* 3. Armed suspect also detects AI teammate at ~2.2m when Lead is away. */
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  swat3_sim_set_difficulty(sim, 1);
+  sim->player.pos = (struct swat3_vec3){ 1200.0f, 0.0f, 1200.0f };
+  sim->npcs[0].pos = (struct swat3_vec3){ 0.0f, 0.0f, 86.0f };
+  sim->npcs[0].health = 100;
+  sim->npcs[1].pos = (struct swat3_vec3){ 1200.0f, 0.0f, 1200.0f };
+  sim->npcs[2].pos = (struct swat3_vec3){ 0.0f, 0.0f, 0.0f };
+  sim->npcs[2].yaw_rad = 0.0f;
+  sim->npcs[2].state = SWAT3_NPC_IDLE;
+  sim->npcs[2].ai_mode = SWAT3_AI_MODE_NORMAL;
+  sim->npcs[2].ai_flags = 0u;
+  sim->npcs[2].armed = 1;
+  sim->npcs[2].morale = 0.90f;
+  step_n(sim, 4);
+  CHECK(sim->npcs[2].state == SWAT3_NPC_ENGAGING);
+  CHECK(sinf(sim->npcs[2].yaw_rad) > 0.70f);
+
+  swat3_sim_shutdown(sim);
+  free(sim);
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
   if (sizeof(struct swat3_npc) != 1252 || sizeof(struct swat3_sim_snapshot) > 98816) {
@@ -573,6 +649,7 @@ int main(int argc, char **argv)
   if (test_difficulty_and_combat_rates() != 0) return 1;
   if (test_hide_flee_hostage_rearm() != 0) return 1;
   if (test_replay_and_snapshot_sanitization() != 0) return 1;
+  if (test_smooth_yaw_and_suspect_los() != 0) return 1;
   printf("ai_behaviors synthetic: OK\n");
   return 0;
 }

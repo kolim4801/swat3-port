@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 #include "core/settings.h"
+#include "fmt/swat4_ukx.h"
 #include "net/net.h"
 #include "render/raster3d.h"
 #include "sim/sim.h"
@@ -166,10 +167,18 @@ struct swat3_ui {
     char prev_clip_name[40];
     char upper_clip_name[40];
     uint8_t clip_loop, prev_clip_loop, comply_done, s4_move_dir;
+    uint8_t move_hold, dir_hold, death_was_crouched, death_was_complying, death_hit_dir;
+    float vel_x, vel_z;
+    uint64_t reload_started, fire_started;
     float stride_dist, last_step_d;
+    struct swat4_ukx_pose_blend s4_blend;
     unsigned death_bones;
     struct swat3_bone_pose death_pose[SWAT3_MAX_BONES];
   } anim[SWAT3_MAX_NPCS];
+  uint64_t lead_anim_started;
+  int lead_last_state;
+  uint8_t lead_death_was_crouched, lead_death_was_complying, lead_death_hit_dir;
+  struct swat4_ukx_pose_blend lead_s4_blend;
   /* Sub-tick render interpolation snapshot captured before each sim step. */
   struct swat3_render_interp {
     uint8_t valid;

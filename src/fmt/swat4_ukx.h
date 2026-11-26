@@ -64,8 +64,19 @@ struct swat4_ukx_mocap_params {
   int running;           /* 0/1 */
   int cuffing;           /* 0/1 officer performing restraint */
   int limping;           /* 0/1 leg injury */
-  int stunned;           /* 0/1 flashbang/taser stun */
+  int stunned;           /* 0/1 flashbang stun */
   int gassed;            /* 0/1 CS gas reaction */
+  int tased;             /* 0/1 Taser reaction */
+  int hit_dir;           /* 0=front, 1=right, 2=back, 3=left */
+  int was_crouched;      /* 0/1 pre-incap crouch state */
+  int was_complying;     /* 0/1 pre-incap surrender state */
+  int hit_flinch;        /* 0/1 active non-lethal hit reaction */
+  float hit_flinch_sec;  /* elapsed seconds since hit reaction */
+  int reloading;         /* 0/1 reload overlay */
+  float reload_sec;      /* elapsed seconds in reload */
+  int firing;            /* 0/1 weapon recoil / firing pulse */
+  float fire_sec;        /* elapsed seconds since shot */
+  uint32_t variant_seed; /* deterministic per-NPC variant selector */
   enum swat4_ukx_move_dir move_dir;
   float stride_cycles;   /* continuous distance-locked stride cycle count */
   float idle_sec;        /* continuous idle time in seconds */
@@ -74,10 +85,38 @@ struct swat4_ukx_mocap_params {
   const char *weapon_key;/* equipped weapon key ("m4", "mp5", "benelli", "1911", ...) */
 };
 
+struct swat4_ukx_pose_blend {
+  uint8_t valid;
+  uint8_t prev_state, cur_state;
+  uint8_t prev_lo_loop, cur_lo_loop;
+  uint8_t prev_up_loop, cur_up_loop;
+  uint8_t prev_is_aim, cur_is_aim;
+  uint8_t prev_low_ready, cur_low_ready;
+  uint8_t prev_was_crouched, cur_was_crouched;
+  uint8_t prev_was_complying, cur_was_complying;
+  uint8_t prev_hit_dir, cur_hit_dir;
+  uint32_t cur_variant_seed, prev_variant_seed;
+  uint32_t active_sig;
+  char prev_lo[40], cur_lo[40];
+  char prev_up[40], cur_up[40];
+  float prev_lo_frame, cur_lo_frame;
+  float prev_up_frame, cur_up_frame;
+  float prev_lo_fps, cur_lo_fps;
+  float prev_up_fps, cur_up_fps;
+  float prev_pitch, cur_pitch;
+  float prev_state_sec, cur_state_sec;
+  float blend_t;
+  float blend_dur;
+  double last_time_sec;
+};
+
 struct swat4_ukx_anim_seq;
+struct swat4_ukx_anim_bone_table;
 struct swat4_ukx_anim_set {
   struct swat4_ukx_anim_seq *seqs;
   size_t nseqs;
+  struct swat4_ukx_anim_bone_table *bone_tables;
+  size_t nbones_tables;
   uint8_t *blob;
   size_t blob_len;
 };
@@ -169,6 +208,16 @@ int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
                              size_t max_pos,
                              struct swat3_gsm *out_gsm,
                              struct swat4_ukx_sockets *out_sockets);
+
+int swat4_ukx_pose_mocap_gsm_blended(const struct swat4_ukx_mesh *ukx,
+                                     const struct swat4_ukx_anim_set *anims,
+                                     const struct swat4_ukx_mocap_params *mp,
+                                     double time_sec,
+                                     struct swat4_ukx_pose_blend *blend,
+                                     struct swat3_vec3 *out_pos,
+                                     size_t max_pos,
+                                     struct swat3_gsm *out_gsm,
+                                     struct swat4_ukx_sockets *out_sockets);
 
 int swat4_ukx_transform_head_gear(const struct swat3_gsm *gear_ue2,
                                   const struct swat4_ukx_sockets *sockets,

@@ -914,26 +914,46 @@ enum swat3_mat_class swat3_ballistics_classify_texture(const char *tex_name,
   float thick = 16.0f;
   enum swat3_mat_class mat = SWAT3_MAT_DEFAULT;
   if (tex_name && *tex_name) {
-    if (b_icontains(tex_name, "glass") || b_icontains(tex_name, "win")) {
+    if (b_icontains(tex_name, "glass") || b_icontains(tex_name, "win") ||
+        b_icontains(tex_name, "mirror") || b_icontains(tex_name, "pane")) {
       mat = SWAT3_MAT_GLASS; thick = 0.5f;
     } else if (b_icontains(tex_name, "creak")) {
       mat = SWAT3_MAT_CREAKY_WOOD; thick = 2.0f;
     } else if (b_icontains(tex_name, "wood") || b_icontains(tex_name, "door") ||
-               b_icontains(tex_name, "cab") || b_icontains(tex_name, "desk")) {
+               b_icontains(tex_name, "cab") || b_icontains(tex_name, "desk") ||
+               b_icontains(tex_name, "oak") || b_icontains(tex_name, "pine") ||
+               b_icontains(tex_name, "plank") || b_icontains(tex_name, "trim") ||
+               b_icontains(tex_name, "panel") || b_icontains(tex_name, "frame") ||
+               b_icontains(tex_name, "shutter") || b_icontains(tex_name, "fence") ||
+               b_icontains(tex_name, "bench") || b_icontains(tex_name, "table") ||
+               b_icontains(tex_name, "chair")) {
       mat = SWAT3_MAT_WOOD; thick = 2.0f;
+    } else if (b_icontains(tex_name, "carpet") || b_icontains(tex_name, "rug")) {
+      mat = SWAT3_MAT_CARPET; thick = 1.0f;
     } else if (b_icontains(tex_name, "steel") || b_icontains(tex_name, "armor") ||
                b_icontains(tex_name, "safe")) {
       mat = SWAT3_MAT_STEEL; thick = 6.0f;
     } else if (b_icontains(tex_name, "metal") || b_icontains(tex_name, "vent") ||
-               b_icontains(tex_name, "duct") || b_icontains(tex_name, "locker")) {
+               b_icontains(tex_name, "duct") || b_icontains(tex_name, "locker") ||
+               b_icontains(tex_name, "iron") || b_icontains(tex_name, "chrome") ||
+               b_icontains(tex_name, "alum") || b_icontains(tex_name, "pipe") ||
+               b_icontains(tex_name, "grate") || b_icontains(tex_name, "fridge") ||
+               b_icontains(tex_name, "freezer") || b_icontains(tex_name, "oven") ||
+               b_icontains(tex_name, "sink") || b_icontains(tex_name, "car_") ||
+               b_icontains(tex_name, "sedan") || b_icontains(tex_name, "truck") ||
+               b_icontains(tex_name, "van_") || b_icontains(tex_name, "minivan")) {
       mat = SWAT3_MAT_SHEET_METAL; thick = 0.8f;
     } else if (b_icontains(tex_name, "brick") || b_icontains(tex_name, "conc") ||
-               b_icontains(tex_name, "stone") || b_icontains(tex_name, "cinder")) {
+               b_icontains(tex_name, "stone") || b_icontains(tex_name, "cinder") ||
+               b_icontains(tex_name, "tile") || b_icontains(tex_name, "marble") ||
+               b_icontains(tex_name, "granite") || b_icontains(tex_name, "asphalt") ||
+               b_icontains(tex_name, "stucco") || b_icontains(tex_name, "cement") ||
+               b_icontains(tex_name, "pave") || b_icontains(tex_name, "curb")) {
       mat = SWAT3_MAT_BRICK; thick = 6.0f;
-    } else if (b_icontains(tex_name, "carpet") || b_icontains(tex_name, "rug")) {
-      mat = SWAT3_MAT_CARPET; thick = 1.0f;
     } else if (b_icontains(tex_name, "plaster") || b_icontains(tex_name, "wall") ||
-               b_icontains(tex_name, "ceil") || b_icontains(tex_name, "dry")) {
+               b_icontains(tex_name, "ceil") || b_icontains(tex_name, "dry") ||
+               b_icontains(tex_name, "sheetrock") || b_icontains(tex_name, "gypsum") ||
+               b_icontains(tex_name, "paint") || b_icontains(tex_name, "wallpaper")) {
       mat = SWAT3_MAT_PLASTER; thick = 3.0f;
     } else if (b_icontains(tex_name, "water") || b_icontains(tex_name, "pool") ||
                b_icontains(tex_name, "liq")) {
@@ -1004,9 +1024,10 @@ int swat3_ballistics_armor_damage(const struct swat3_ammo_def *ammo,
   return dmg;
 }
 
-void swat3_ballistics_push_decal(struct swat3_sim *sim, const char *sprite,
-                                 enum swat3_mat_class mat, int is_exit,
-                                 struct swat3_vec3 pos, struct swat3_vec3 normal)
+static void push_decal_slot(struct swat3_sim *sim, int16_t door_idx,
+                            const char *sprite, enum swat3_mat_class mat,
+                            int is_exit, struct swat3_vec3 pos,
+                            struct swat3_vec3 normal)
 {
   if (!sim || !sprite || !*sprite) return;
   size_t idx = sim->decal_cursor % SWAT3_MAX_DECALS;
@@ -1017,9 +1038,46 @@ void swat3_ballistics_push_decal(struct swat3_sim *sim, const char *sprite,
   dc->is_exit = (uint8_t)(is_exit ? 1 : 0);
   dc->mat = (uint8_t)mat;
   dc->pad = 0;
+  dc->door_idx = door_idx;
   dc->pos = pos;
   dc->normal = normal;
   b_copy(dc->sprite, sizeof dc->sprite, sprite);
+}
+
+void swat3_ballistics_push_decal(struct swat3_sim *sim, const char *sprite,
+                                 enum swat3_mat_class mat, int is_exit,
+                                 struct swat3_vec3 pos, struct swat3_vec3 normal)
+{
+  push_decal_slot(sim, -1, sprite, mat, is_exit, pos, normal);
+}
+
+void swat3_ballistics_push_door_decal(struct swat3_sim *sim, int door_idx,
+                                      const char *sprite, enum swat3_mat_class mat,
+                                      int is_exit, struct swat3_vec3 world_pos,
+                                      struct swat3_vec3 world_normal)
+{
+  if (!sim || door_idx < 0 || (size_t)door_idx >= sim->ndoors ||
+      door_idx > INT16_MAX) {
+    swat3_ballistics_push_decal(sim, sprite, mat, is_exit, world_pos, world_normal);
+    return;
+  }
+  const struct swat3_door *d = &sim->doors[door_idx];
+  struct swat3_vec3 lpos = world_pos;
+  struct swat3_vec3 lnrm = world_normal;
+  if (d->door_flags & SWAT3_DOOR_SLIDING) {
+    struct swat3_vec3 ofs = swat3_door_offset(d);
+    lpos.x -= ofs.x; lpos.y -= ofs.y; lpos.z -= ofs.z;
+  } else if (fabsf(d->open_deg) > 0.05f) {
+    float rad = -d->open_deg * (3.14159265f / 180.0f);
+    float c = cosf(rad), s = sinf(rad);
+    float dx = lpos.x - d->hinge.x, dz = lpos.z - d->hinge.z;
+    lpos.x = d->hinge.x + dx * c - dz * s;
+    lpos.z = d->hinge.z + dx * s + dz * c;
+    float nx = lnrm.x, nz = lnrm.z;
+    lnrm.x = nx * c - nz * s;
+    lnrm.z = nx * s + nz * c;
+  }
+  push_decal_slot(sim, (int16_t)door_idx, sprite, mat, is_exit, lpos, lnrm);
 }
 
 static const char *wound_sprite(const struct swat3_armor_def *armor,
@@ -1201,6 +1259,10 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
       t->state = SWAT3_NPC_SURRENDERING;
       swat3_sim_drop_npc_weapons(sim, t);
     }
+    swat3_sim_emit_npc_voice(sim, t,
+                             is_taser ? SWAT3_VO_TASER
+                           : is_pepper ? SWAT3_VO_GAS
+                                       : SWAT3_VO_BEANBAG);
     if (cell->health_pct > 0 && dmg > 0 && (is_swat4_ltl || zone <= SWAT3_ZONE_NECK)) {
       int sub = dmg / 2;
       if (sub < 1) sub = 1;
@@ -1276,6 +1338,7 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
       swat3_mp_on_incap(sim, shooter_slot, target_slot, target_npc_idx);
     swat3_sim_drop_npc_weapons(sim, t);
     swat3_sim_emit_sound(sim, SWAT3_SA_FOOTSTEP_STEALTH, t->pos, -1, "Bodyfall_*");
+    swat3_sim_emit_npc_voice(sim, t, SWAT3_VO_DOWN);
     if (!is_adv) {
       if (swat3_role_is_noncombatant(t->role)) {
         if (lethal == 2) {
@@ -1285,10 +1348,31 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
       } else if (t->role == SWAT3_ROLE_OFFICER) {
         sim->score.officers_down++;
         swat3_sim_note_officer_down(sim, target_slot, t->pos);
-      } else if (lethal == 2 && !t->friendly) {
-        sim->score.suspects_killed++;
+      } else if (t->role == SWAT3_ROLE_SUSPECT && !t->friendly) {
+        if (lethal == 2)
+          sim->score.suspects_killed++;
+        for (size_t k = 0; k < sim->nnpcs; k++) {
+          if ((int)k == target_npc_idx)
+            continue;
+          struct swat3_npc *ally = &sim->npcs[k];
+          if (!ally->active || ally->role != SWAT3_ROLE_SUSPECT || ally->friendly ||
+              ally->state >= SWAT3_NPC_SURRENDERING || !ally->armed)
+            continue;
+          if (fabsf(ally->pos.y - t->pos.y) > 96.0f)
+            continue;
+          float dx = ally->pos.x - t->pos.x, dz = ally->pos.z - t->pos.z;
+          if (dx * dx + dz * dz <= 320.0f * 320.0f) {
+            ally->morale = fmaxf(0.0f, ally->morale - 0.14f);
+            if (ally->state < SWAT3_NPC_ALERTED)
+              ally->state = SWAT3_NPC_ALERTED;
+            sim->npc_alert_pos[k] = t->pos;
+            sim->npc_has_alert[k] = 1u;
+          }
+        }
       }
     }
+  } else if (!is_ltl && dmg > 0) {
+    swat3_sim_emit_npc_voice(sim, t, SWAT3_VO_INJURED);
   }
   {
     float fx = cosf(t->yaw_rad), fz = sinf(t->yaw_rad);
@@ -2029,8 +2113,8 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
 
       if (hit.kind == SEG_DOOR && hit.idx >= 0 && (size_t)hit.idx < sim->ndoors) {
         struct swat3_door *d = &sim->doors[hit.idx];
-        swat3_ballistics_push_decal(sim, ammo->mat[hit.mat].entry_decal,
-                                    hit.mat, 0, hit.pos, hit.normal);
+        swat3_ballistics_push_door_decal(sim, hit.idx, ammo->mat[hit.mat].entry_decal,
+                                         hit.mat, 0, hit.pos, hit.normal);
         swat3_sim_push_vfx(sim, SWAT3_VFX_BULLET_SPARK,
                            (hit.mat == SWAT3_MAT_STEEL || hit.mat == SWAT3_MAT_SHEET_METAL)
                                ? "bullet_spark" : "smokepuff",
@@ -2098,8 +2182,12 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
           hit.pos.z + dir.z * clear_d
         };
         struct swat3_vec3 exit_nrm = { dir.x, dir.y, dir.z };
-        swat3_ballistics_push_decal(sim, ammo->mat[hit.mat].exit_decal,
-                                    hit.mat, 1, exit_pos, exit_nrm);
+        if (hit.kind == SEG_DOOR)
+          swat3_ballistics_push_door_decal(sim, hit.idx, ammo->mat[hit.mat].exit_decal,
+                                           hit.mat, 1, exit_pos, exit_nrm);
+        else
+          swat3_ballistics_push_decal(sim, ammo->mat[hit.mat].exit_decal,
+                                      hit.mat, 1, exit_pos, exit_nrm);
         float adv = hit.dist + clear_d;
         cur_eye = exit_pos;
         traveled += adv;

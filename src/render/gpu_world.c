@@ -104,7 +104,7 @@ struct egl_binding {
   egl_handle display, draw, read, context;
 };
 
-enum { GPU_ATLAS_LIMIT = 4096, GPU_INDEX_LIMIT = 600000 };
+enum { GPU_ATLAS_LIMIT = 8192, GPU_INDEX_LIMIT = 3600000 };
 _Static_assert(GPU_ATLAS_LIMIT < INT16_MAX, "signed atlas rectangles must fit");
 struct swat3_gpu_world {
   void *egl_lib, *gl_lib;

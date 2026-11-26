@@ -813,3 +813,21 @@ PREEMPT aarch64`, `Buildroot 2025.02.19`, `/run/wayland-0` under
   then re-locked read-only via `saves_close_rw` (`/dev/mmcblk1p1 ext4 ro,noatime`).
   Screenshots verified cleanly on HDMI/Wayland (`vim1s_missiona.png`,
   `vim1s_missiona_wp35.png`, `vim1s_missiony.png`, `vim1s_abandoned.png`).
+
+### SWAT 3 1:1 Menu Shell & Full In-Game SWAT 4 Visual / Mocap Update (2026-11-24, `[hw]`)
+
+* Atomically updated stripped binaries under `/mnt/games/games/SWAT3/bin/` via `storage-mount saves_open_rw` / `saves_close_rw`:
+  * `bin/swat3port` (`1,445,736` bytes, `SHA-256: dc8fe691aa1eb54030679310e9a58d0cc2193f39b7cb49d9f04f2dd7f38e4fd8`)
+  * `bin/swat3port-static` (`3,700,144` bytes, `SHA-256: 1ff626cd374a4b60e5c09a4d1a65eeb5fa1a003ea88fc33ec49790efa6206a8d`)
+* Hardware determinism re-verified on VIM1S after deployment (`MissionA --replay 300`):
+  * Dynamic (`ld-linux-aarch64.so.1` + `/mnt/programs`): `run1=c71932cb8d2e4b21 run2=c71932cb8d2e4b21 MATCH`.
+  * Static (`swat3port-static`): `run1=c71932cb8d2e4b21 run2=c71932cb8d2e4b21 MATCH`.
+
+### All-73-Map Parity, Teammate Pathing, Voices & Enemy AI Overhaul Update (2026-11-26, `[hw]`)
+
+* Atomically updated stripped binaries under `/mnt/games/games/SWAT3/bin/` via `board-cp push` (`saves_open_rw` / `saves_close_rw`):
+  * `bin/swat3port` (`1,511,272` bytes, `SHA-256: cf57a97dbc25d42249f4c82f0a112e20d8b43bc7738313d907223f20e5264f3c`)
+  * `bin/swat3port-static` (`3,700,144` bytes, `SHA-256: 0516322c997ae3c1f156d244232daedc9ad9ac6c4f6fcc9f9e588095e227953a`)
+* Hardware determinism verified bit-identical to `x86_64` on VIM1S after deployment (`MissionA --replay 300`):
+  * Dynamic (`ld-linux-aarch64.so.1` + `/mnt/programs`): `run1=a0191095b132649d run2=a0191095b132649d MATCH`.
+  * Static (`swat3port-static`): `run1=a0191095b132649d run2=a0191095b132649d MATCH`.

@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #define _POSIX_C_SOURCE 200809L
+#include "ai/ai.h"
 #include "core/replay.h"
 #include "fmt/fmt.h"
 #include "fmt/swat4_ukx.h"
 #include "fmt/ue2pkg.h"
 #include "net/net.h"
+#include "render/decals.h"
 #include "render/raster3d.h"
 #include "sa/audio.h"
 #include "sim/sim.h"
@@ -647,7 +649,9 @@ static int test_owner_swat4_sim(int argc, char **argv)
       if (te->img.w <= 32u && te->img.h <= 32u)
         fb32++;
     }
-    CHECK(nseen > 50u && fb32 <= 5u);
+    /* Full un-truncated 256k-poly SP-FoodWall exposes ~368 unique materials including
+     * 9 genuine retail 32x32 flat-white/switch/cable .utx textures + ms_ultra_dull_shader. */
+    CHECK(nseen > 200u && fb32 <= 16u);
   }
   {
     const struct swat4_ukx_mesh *wpn = swat3_tex_cache_get_swat4_weapon_ukx(tc, "M4A1MG");
@@ -825,9 +829,70 @@ static int test_owner_swat4_sim(int argc, char **argv)
         CHECK(g_posed.bmin.z < msocks.r_hand_gsm.z - 8.0f);
 
         mps.state = SWAT3_NPC_INCAPACITATED;
+        mps.state_sec = 2.40f;
         CHECK(swat4_ukx_pose_mocap_gsm(off_chr, anims, &mps, w1_pts, 8192u,
                                        &m_posed1, &msocks) == 0);
         CHECK((m_posed1.bmax.y - m_posed1.bmin.y) < 32.0f);
+
+        /* Regression: 2-stage death fall (sDieFront -> Incapacitated01) collapses
+         * smoothly onto the floor, crouched idle holds cFidgetLOWER steady, and
+         * surrender/cuffed states stay kneeling instead of popping standing. */
+        struct swat4_ukx_mocap_params mp_die = {
+          .role = SWAT3_ROLE_SUSPECT, .state = SWAT3_NPC_INCAPACITATED,
+          .hit_dir = 0, .state_sec = 0.05f, .variant_seed = 0u
+        };
+        CHECK(swat4_ukx_pose_mocap_gsm(off_chr, anims, &mp_die, w1_pts, 8192u,
+                                       &m_posed1, &msocks) == 0);
+        float h_start = m_posed1.bmax.y - m_posed1.bmin.y;
+        mp_die.state_sec = 2.40f;
+        CHECK(swat4_ukx_pose_mocap_gsm(off_chr, anims, &mp_die, w1_pts, 8192u,
+                                       &m_posed1, &msocks) == 0);
+        float h_end = m_posed1.bmax.y - m_posed1.bmin.y;
+        CHECK(h_start > 45.0f && h_end < 20.0f && h_end < h_start * 0.45f);
+
+        struct swat4_ukx_mocap_params mp_cr = {
+          .role = SWAT3_ROLE_OFFICER, .state = SWAT3_NPC_IDLE,
+          .crouched = 1, .idle_sec = 0.8f, .weapon_key = "m4"
+        };
+        CHECK(swat4_ukx_pose_mocap_gsm(off_chr, anims, &mp_cr, w1_pts, 8192u,
+                                       &m_posed1, &msocks) == 0);
+        float h_cr1 = m_posed1.bmax.y - m_posed1.bmin.y;
+        mp_cr.idle_sec = 2.0f;
+        CHECK(swat4_ukx_pose_mocap_gsm(off_chr, anims, &mp_cr, w1_pts, 8192u,
+                                       &m_posed1, &msocks) == 0);
+        float h_cr2 = m_posed1.bmax.y - m_posed1.bmin.y;
+        CHECK(h_cr1 < 56.0f && h_cr2 < 56.0f && fabsf(h_cr1 - h_cr2) < 6.0f);
+
+        struct swat4_ukx_mocap_params mp_sur = {
+          .role = SWAT3_ROLE_SUSPECT, .state = SWAT3_NPC_SURRENDERING,
+          .state_sec = 2.60f, .idle_sec = 2.60f
+        };
+        CHECK(swat4_ukx_pose_mocap_gsm(off_chr, anims, &mp_sur, w1_pts, 8192u,
+                                       &m_posed1, &msocks) == 0);
+        CHECK((m_posed1.bmax.y - m_posed1.bmin.y) < 59.0f);
+
+        struct swat4_ukx_mocap_params mp_cuf = {
+          .role = SWAT3_ROLE_SUSPECT, .state = SWAT3_NPC_CUFFED,
+          .state_sec = 2.40f, .idle_sec = 2.40f
+        };
+        CHECK(swat4_ukx_pose_mocap_gsm(off_chr, anims, &mp_cuf, w1_pts, 8192u,
+                                       &m_posed1, &msocks) == 0);
+        CHECK((m_posed1.bmax.y - m_posed1.bmin.y) < 56.0f);
+
+        /* Crossfade blend transitions smoothly across states without failing. */
+        struct swat4_ukx_pose_blend bl = {0};
+        struct swat4_ukx_mocap_params mp_b = {
+          .role = SWAT3_ROLE_OFFICER, .state = SWAT3_NPC_IDLE, .weapon_key = "m4"
+        };
+        CHECK(swat4_ukx_pose_mocap_gsm_blended(off_chr, anims, &mp_b, 1.0, &bl,
+                                               w1_pts, 8192u, &m_posed1, &msocks) == 0);
+        mp_b.crouched = 1;
+        CHECK(swat4_ukx_pose_mocap_gsm_blended(off_chr, anims, &mp_b, 1.05, &bl,
+                                               w1_pts, 8192u, &m_posed1, &msocks) == 0);
+        CHECK(bl.blend_t < 0.99f);
+        CHECK(swat4_ukx_pose_mocap_gsm_blended(off_chr, anims, &mp_b, 1.25, &bl,
+                                               w1_pts, 8192u, &m_posed1, &msocks) == 0);
+        CHECK(bl.blend_t >= 0.99f);
       }
       free(w1_pts);
       free(w0_pts);
@@ -839,6 +904,309 @@ static int test_owner_swat4_sim(int argc, char **argv)
     struct swat3_vec3 porch_b = porch_a;
     CHECK(swat3_sim_walk(sim, &porch_a, 0.0f, -40.0f) == 1 && porch_a.y < -26.0f);
     CHECK(swat3_sim_walk_ai(sim, &porch_b, 0.0f, -40.0f, 18.0f) == 0);
+
+    /* Regression: SP-FoodWall swing doors match mesh dims (~87" tall) & lit SA cells exist. */
+    CHECK(swat3_sim_load_mission(sim, "SP-FoodWall") == 0);
+    {
+      int door_ok = 0;
+      for (size_t di = 0; di < sim->ndoors; di++) {
+        const struct swat3_door *dr = &sim->doors[di];
+        if (swat3_door_is_deleted(dr) || swat3_door_is_trigger_only(dr) ||
+            (dr->door_flags & SWAT3_DOOR_SLIDING))
+          continue;
+        if (dr->submodel_idx < 0 || (uint32_t)dr->submodel_idx >= sim->scn.nsubmodels)
+          continue;
+        const struct swat3_scn_submodel *sm = &sim->scn.submodels[dr->submodel_idx];
+        if (sm->nverts < 4u)
+          continue;
+        float miny = 1e9f, maxy = -1e9f;
+        for (uint32_t vi = 0; vi < sm->nverts; vi++) {
+          if (sm->verts[vi].y < miny) miny = sm->verts[vi].y;
+          if (sm->verts[vi].y > maxy) maxy = sm->verts[vi].y;
+        }
+        float dh = maxy - miny;
+        float dw = hypotf(dr->latch.x - dr->hinge.x, dr->latch.z - dr->hinge.z);
+        CHECK(dh >= 50.0f && dh <= 98.0f);
+        CHECK(dw >= 28.0f && dw <= 96.0f);
+        if (sm->nverts >= 16u) {
+          CHECK(dh >= 78.0f && dh <= 98.0f);
+          door_ok++;
+        }
+      }
+      CHECK(door_ok >= 10);
+
+      int lit_cells = 0;
+      for (int ci = 0; ci < sim->sa.ncells; ci++) {
+        if (sim->sa.cells[ci].light_level >= 0.70f)
+          lit_cells++;
+      }
+      CHECK(lit_cells >= 1);
+    }
+  }
+
+  /* Regression: 1:1 SWAT 3 shell menus remain active even with SWAT 4 mounted,
+   * while MissionA uses upgraded SWAT 4 world textures and SwatFXtex decals. */
+  CHECK(swat3_sim_load_mission(sim, "MissionA") == 0);
+  swat3_tex_cache_use_map(tc, sim->loaded_map);
+  {
+    struct swat3_canvas shell_c = {0};
+    struct swat3_ui *shell_ui = calloc(1, sizeof *shell_ui);
+    struct swat3_settings shell_st;
+    CHECK(shell_ui && swat3_canvas_init(&shell_c, 800u, 600u) == 0);
+    swat3_ui_init(shell_ui);
+    swat3_settings_defaults(&shell_st);
+
+    shell_ui->career.next = 1;
+    shell_ui->screen = SWAT3_UI_MAIN_MENU;
+    swat3_ui_render(shell_ui, sim, &shell_st, &shell_c, tc);
+    const struct swat3_image *mm_bg =
+        swat3_tex_cache_get(tc, "SWATDATA/Shellart/MainMenu/menumenu_background.bmp", 0);
+    CHECK(mm_bg && mm_bg->px && shell_ui->nbtns == 5);
+    CHECK(shell_c.fb[0] == mm_bg->px[0]);
+
+    shell_ui->screen = SWAT3_UI_MISSION_SELECT;
+    swat3_ui_render(shell_ui, sim, &shell_st, &shell_c, tc);
+    const struct swat3_image *pb_bg =
+        swat3_tex_cache_get(tc, "SWATDATA/Shellart/PreAssault/PreBriefing/PreBrief_background.bmp", 0);
+    CHECK(pb_bg && pb_bg->px && shell_ui->nbtns >= 5 && shell_c.fb[0] == pb_bg->px[0]);
+
+    shell_ui->screen = SWAT3_UI_ARMORY;
+    swat3_ui_render(shell_ui, sim, &shell_st, &shell_c, tc);
+    const struct swat3_image *gr_bg =
+        swat3_tex_cache_get(tc, "SWATDATA/Shellart/Metro/Gear/Gear_background.bmp", 0);
+    CHECK(gr_bg && gr_bg->px && shell_ui->nbtns >= 5 && shell_c.fb[0] == gr_bg->px[0]);
+
+    shell_ui->screen = SWAT3_UI_OPTIONS;
+    swat3_ui_render(shell_ui, sim, &shell_st, &shell_c, tc);
+    const struct swat3_image *op_bg =
+        swat3_tex_cache_get(tc, "SWATDATA/Shellart/Options/Op_background.bmp", 0);
+    CHECK(op_bg && op_bg->px && shell_ui->nbtns >= 8 && shell_c.fb[0] == op_bg->px[0]);
+
+    shell_ui->screen = SWAT3_UI_DEBRIEF;
+    swat3_ui_render(shell_ui, sim, &shell_st, &shell_c, tc);
+    CHECK(shell_ui->nbtns == 2);
+
+    swat3_canvas_free(&shell_c);
+    free(shell_ui);
+  }
+  {
+    int upgraded = 0;
+    for (uint32_t pi = 0; pi < sim->scn.npolys; pi++) {
+      const struct swat3_scn_poly *p = &sim->scn.polys[pi];
+      if (!swat3_bsp_face_drawable(p) || p->alpha < 255u)
+        continue;
+      const struct swat3_image *im = swat3_tex_cache_get_world(tc, p->tex_name);
+      if (im && im->w >= 128u && im->h >= 128u)
+        upgraded++;
+    }
+    CHECK(upgraded >= 100);
+
+    struct swat3_decal_material dm_scorch = {0}, dm_blood = {0}, dm_flash = {0};
+    CHECK(swat3_decal_material(tc, sim->loaded_map, sim->scene_generation,
+                               "fb_blast", &dm_scorch) &&
+          dm_scorch.image && dm_scorch.additive == SWAT3_DECAL_BLEND_MODULATE2X);
+    CHECK(swat3_decal_material(tc, sim->loaded_map, sim->scene_generation,
+                               "bleed_sm", &dm_blood) &&
+          dm_blood.image && dm_blood.image->px &&
+          (dm_blood.image->px[0] & 0xffu) == 0u &&
+          dm_blood.additive == SWAT3_DECAL_BLEND_ALPHA);
+    CHECK(swat3_decal_sprite_frame(tc, sim->loaded_map, sim->scene_generation,
+                                   "gun_flashA", 0.0, &dm_flash) &&
+          dm_flash.image && dm_flash.additive == SWAT3_DECAL_BLEND_ADDITIVE);
+  }
+
+  /* Regressions: opaque UE2 materials/cubemap, SWAT van & stoop grounded spawns,
+   * zero "None" polys or void doors, FALL_IN teammate walk-out, Enemy AI & @S4VO voices. */
+  {
+    CHECK(swat3_sim_load_mission_ex(sim, "SP-FoodWall", 0, 0u) == 0);
+    swat3_tex_cache_use_map(tc, sim->loaded_map);
+    const struct swat3_tex_entry *bw = swat3_tex_cache_world_entry(tc, "Bar_Tex.bar_wall01_shader");
+    const struct swat3_tex_entry *bc = swat3_tex_cache_world_entry(tc, "Bar_Tex.bar_chairred_shader");
+    CHECK(bw && bw->img.px && bw->has_opaque_alpha && !bw->has_partial_alpha);
+    CHECK(bc && bc->img.px && bc->has_opaque_alpha && !bc->has_partial_alpha);
+    const struct swat3_image *cenv = swat3_tex_cache_get_world(tc, "AutoGarage_Tex.repo_catwalk_cubemap_env");
+    CHECK(cenv && cenv->px && cenv->w > 32u && cenv->h > 32u);
+
+    /* Van deck & rear ramp keep player and officers well above the -87.5" street. */
+    CHECK(sim->player.pos.y >= -75.0f && sim->player.pos.y <= -55.0f);
+    for (size_t oi = 0; oi < 4u && oi < sim->nnpcs; oi++) {
+      CHECK(sim->npcs[oi].role == SWAT3_ROLE_OFFICER);
+      CHECK(sim->npcs[oi].pos.y >= -75.0f && sim->npcs[oi].pos.y <= -55.0f);
+    }
+
+    /* Advance player down rear ramp onto street and verify FALL_IN officers follow cleanly. */
+    for (int t = 0; t < 45; t++) {
+      struct swat3_input_state walk_in = { .move_y = 1.0f };
+      swat3_sim_step(sim, &walk_in);
+    }
+    swat3_sim_issue_command(sim, SWAT3_CMD_FALL_IN);
+    for (int t = 0; t < 90; t++)
+      swat3_sim_step(sim, &idle);
+    for (size_t oi = 0; oi < sim->nnpcs; oi++) {
+      if (!sim->npcs[oi].active || sim->npcs[oi].role != SWAT3_ROLE_OFFICER ||
+          sim->npcs[oi].state == SWAT3_NPC_INCAPACITATED)
+        continue;
+      float od = hypotf(sim->npcs[oi].pos.x - sim->player.pos.x,
+                        sim->npcs[oi].pos.z - sim->player.pos.z);
+      CHECK(od <= 240.0f);
+    }
+
+    /* Original SWAT 4 @S4VO officer / suspect / hostage voices render non-zero PCM. */
+    static const char *const k_s4_vo[] = {
+      "@S4VO:OfficerRedOne:AnnouncedSpottedOfficer",
+      "@S4VO:MaleSuspect1:AnnouncedNonCompliant",
+      "@S4VO:FemaleHostage1:AnnouncedCompliant"
+    };
+    for (size_t vi = 0; vi < sizeof k_s4_vo / sizeof k_s4_vo[0]; vi++) {
+      sim->tick += 120;
+      swat3_audio_event(audio, SWAT3_SA_SHOUT, sim->player.pos, -1, k_s4_vo[vi]);
+      swat3_audio_update(audio, sim, 1, 0);
+      int16_t pcm[512] = {0};
+      swat3_audio_mix(audio, pcm, 256);
+      int16_t peak = 0;
+      for (size_t s = 0; s < 512u; s++) {
+        int16_t a = pcm[s] < 0 ? (int16_t)-pcm[s] : pcm[s];
+        if (a > peak) peak = a;
+      }
+      CHECK(peak > 0);
+    }
+
+    /* Grounded spawns across SWAT 4 + Stetchkov maps, zero "None" polys, zero void doors. */
+    static const struct { const char *map; int ep; } k_chk_maps[] = {
+      { "SP-FoodWall", 0 },
+      { "SP-Tenement", 0 },
+      { "SP-Tenement", 1 },
+      { "SP-HalfwayHouse", 0 },
+      { "SP-Hotel", 0 },
+      { "SP-Hotel", 1 },
+      { "SP-AutoGarage", 1 },
+      { "SP-Training", 0 },
+      { "SP-DNA", 0 }
+    };
+    for (size_t mi = 0; mi < sizeof k_chk_maps / sizeof k_chk_maps[0]; mi++) {
+      CHECK(swat3_sim_load_mission_ex(sim, k_chk_maps[mi].map, k_chk_maps[mi].ep, 0u) == 0);
+      struct swat3_vec3 gp = sim->player.pos;
+      CHECK(swat3_sim_walk_ai(sim, &gp, 0.0f, 0.0f, 0.0f) == 1 &&
+            fabsf(gp.y - sim->player.pos.y) <= 4.5f);
+      for (size_t ni = 0; ni < sim->nnpcs; ni++) {
+        if (!sim->npcs[ni].active || sim->npcs[ni].state == SWAT3_NPC_INCAPACITATED)
+          continue;
+        struct swat3_vec3 np = sim->npcs[ni].pos;
+        CHECK(swat3_sim_walk_ai(sim, &np, 0.0f, 0.0f, 0.0f) == 1 &&
+              fabsf(np.y - sim->npcs[ni].pos.y) <= 4.5f);
+      }
+      if (strcmp(k_chk_maps[mi].map, "SP-Tenement") == 0 && k_chk_maps[mi].ep == 1)
+        CHECK(sim->player.pos.y > -224.0f);
+      if (strcmp(k_chk_maps[mi].map, "SP-HalfwayHouse") == 0)
+        CHECK(sim->player.pos.y > -115.0f);
+      if (strcmp(k_chk_maps[mi].map, "SP-Training") == 0) {
+        for (uint32_t pi = 0; pi < sim->scn.npolys; pi++) {
+          if (!swat3_bsp_face_drawable(&sim->scn.polys[pi]))
+            continue;
+          CHECK(strcasecmp(sim->scn.polys[pi].tex_name, "None") != 0);
+        }
+      }
+      if (strcmp(k_chk_maps[mi].map, "SP-DNA") == 0) {
+        struct swat3_vec3 bmin = { 1e9f, 1e9f, 1e9f }, bmax = { -1e9f, -1e9f, -1e9f };
+        for (uint32_t vi = 0; vi < sim->scn.nverts; vi++) {
+          struct swat3_vec3 v = sim->scn.verts[vi];
+          if (v.x < bmin.x) bmin.x = v.x; if (v.x > bmax.x) bmax.x = v.x;
+          if (v.y < bmin.y) bmin.y = v.y; if (v.y > bmax.y) bmax.y = v.y;
+          if (v.z < bmin.z) bmin.z = v.z; if (v.z > bmax.z) bmax.z = v.z;
+        }
+        CHECK(sim->scn.nverts > 0u);
+        for (size_t di = 0; di < sim->ndoors; di++) {
+          const struct swat3_door *dr = &sim->doors[di];
+          if (swat3_door_is_deleted(dr) || swat3_door_is_trigger_only(dr))
+            continue;
+          CHECK(dr->hinge.x >= bmin.x - 256.0f && dr->hinge.x <= bmax.x + 256.0f);
+          CHECK(dr->hinge.y >= bmin.y - 256.0f && dr->hinge.y <= bmax.y + 256.0f);
+          CHECK(dr->hinge.z >= bmin.z - 256.0f && dr->hinge.z <= bmax.z + 256.0f);
+        }
+      }
+    }
+
+    /* Authentic Enemy AI regressions: patrol, gunshot alert, auto bursts/reload/swap, cover shout. */
+    CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+    swat3_sim_set_difficulty(sim, 1);
+    sim->player.pos = (struct swat3_vec3){ 900.0f, 0.0f, 900.0f };
+    sim->npcs[0].pos = (struct swat3_vec3){ 900.0f, 0.0f, 940.0f };
+    sim->npcs[1].pos = (struct swat3_vec3){ 940.0f, 0.0f, 900.0f };
+    sim->npcs[2].pos = (struct swat3_vec3){ -100.0f, 0.0f, -100.0f };
+    sim->npcs[2].yaw_rad = 0.0f;
+    sim->npcs[2].state = SWAT3_NPC_PATROL;
+    sim->npcs[2].ai_mode = SWAT3_AI_MODE_NORMAL;
+    sim->npcs[2].starting_mode = 0u;
+    sim->npc_patrol_pause[2] = 0u;
+    struct swat3_vec3 pat0 = sim->npcs[2].pos;
+    for (int t = 0; t < 20; t++) swat3_sim_step(sim, &idle);
+    CHECK(hypotf(sim->npcs[2].pos.x - pat0.x, sim->npcs[2].pos.z - pat0.z) > 5.0f);
+    CHECK(fabsf(sim->npcs[2].pos.y) <= 4.5f);
+
+    CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+    swat3_sim_set_difficulty(sim, 1);
+    sim->player.pos = (struct swat3_vec3){ 900.0f, 0.0f, 900.0f };
+    sim->npcs[0].pos = (struct swat3_vec3){ 900.0f, 0.0f, 940.0f };
+    sim->npcs[1].pos = (struct swat3_vec3){ 940.0f, 0.0f, 900.0f };
+    sim->npcs[2].pos = (struct swat3_vec3){ 220.0f, 0.0f, 0.0f };
+    sim->npcs[2].state = SWAT3_NPC_IDLE;
+    sim->npcs[2].ai_mode = SWAT3_AI_MODE_NORMAL;
+    swat3_ai_notify_event(sim, SWAT3_SA_GUNSHOT_UNSUPPRESSED, (struct swat3_vec3){ 0.0f, 0.0f, 0.0f });
+    CHECK(sim->npc_has_alert[2] == 1u && sim->npcs[2].state >= SWAT3_NPC_ALERTED);
+
+    CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+    swat3_sim_set_difficulty(sim, 1);
+    sim->npcs[0].pos = (struct swat3_vec3){ 1200.0f, 0.0f, 1200.0f };
+    sim->npcs[1].pos = (struct swat3_vec3){ 1200.0f, 0.0f, 1240.0f };
+    sim->npcs[0].fire_cooldown = 500;
+    sim->npcs[1].fire_cooldown = 500;
+    sim->player.pos = (struct swat3_vec3){ 0.0f, 0.0f, 0.0f };
+    sim->player.health = 500;
+    sim->npcs[2].pos = (struct swat3_vec3){ 0.0f, 0.0f, 180.0f };
+    sim->npcs[2].yaw_rad = -1.5707963f;
+    sim->npcs[2].state = SWAT3_NPC_ENGAGING;
+    sim->npcs[2].armed = 1;
+    sim->npcs[2].morale = 0.95f;
+    sim->npcs[2].primary_wpn = sim->weapons.primary;
+    sim->npcs[2].primary_ammo = 2u;
+    sim->npcs[2].secondary_wpn = sim->weapons.sidearm;
+    sim->npcs[2].secondary_ammo = 8u;
+    sim->npcs[2].fire_cooldown = 0;
+    sim->npc_reload_ticks[2] = 0u;
+    sim->npc_burst_left[2] = 0u;
+    int saw_burst = 0, saw_reload = 0, saw_swap = 0;
+    for (int t = 0; t < 25; t++) {
+      swat3_sim_step(sim, &idle);
+      if (sim->npc_burst_left[2] > 0u) saw_burst = 1;
+      if (sim->npc_reload_ticks[2] > 0u) saw_reload = 1;
+      if (sim->npcs[2].primary_ammo == 0u &&
+          swat3_npc_active_weapon(sim, &sim->npcs[2]) == sim->npcs[2].secondary_wpn)
+        saw_swap = 1;
+    }
+    CHECK(saw_burst && saw_reload && saw_swap);
+
+    CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+    swat3_sim_set_difficulty(sim, 1);
+    sim->player.pos = (struct swat3_vec3){ -220.0f, 0.0f, 0.0f };
+    sim->npcs[0].pos = (struct swat3_vec3){ 1200.0f, 0.0f, 1200.0f };
+    sim->npcs[1].pos = (struct swat3_vec3){ 1200.0f, 0.0f, 1240.0f };
+    sim->npcs[2].pos = (struct swat3_vec3){ 0.0f, 0.0f, 0.0f };
+    sim->npcs[2].morale = 0.90f;
+    sim->npcs[2].state = SWAT3_NPC_IDLE;
+    swat3_ai_notify_event(sim, SWAT3_SA_SHOUT, sim->player.pos);
+    float drop_solo = 0.90f - sim->npcs[2].morale;
+
+    CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+    swat3_sim_set_difficulty(sim, 1);
+    sim->player.pos = (struct swat3_vec3){ -220.0f, 0.0f, 0.0f };
+    sim->npcs[0].pos = (struct swat3_vec3){ -220.0f, 0.0f, -40.0f };
+    sim->npcs[1].pos = (struct swat3_vec3){ -220.0f, 0.0f,  40.0f };
+    sim->npcs[2].pos = (struct swat3_vec3){ 0.0f, 0.0f, 0.0f };
+    sim->npcs[2].morale = 0.90f;
+    sim->npcs[2].state = SWAT3_NPC_IDLE;
+    swat3_ai_notify_event(sim, SWAT3_SA_SHOUT, sim->player.pos);
+    float drop_cover = 0.90f - sim->npcs[2].morale;
+    CHECK(drop_cover > drop_solo + 0.05f);
   }
 
   swat3_tex_cache_free(tc);

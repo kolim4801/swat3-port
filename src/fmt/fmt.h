@@ -101,6 +101,8 @@ struct swat3_bsp_node {
 };
 
 #define SWAT3_SCN_SURFACE_REFLECTIVE 0x0040u
+#define SWAT3_SCN_SURFACE_PROP       0x1000u /* non-walkable StaticMesh furniture/prop */
+#define SWAT3_SCN_SURFACE_NOCLIP     0x2000u /* non-blocking trim/frame/clutter StaticMesh */
 
 struct swat3_scn_poly {
   char tex_name[80];

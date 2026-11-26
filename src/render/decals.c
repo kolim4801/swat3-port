@@ -302,6 +302,182 @@ static struct swat3_decal_materials *current_materials(struct swat3_tex_cache *c
   return defs;
 }
 
+static int decal_is_white_backed(const struct swat3_image *im)
+{
+  if (!im || !im->px || im->w < 4u || im->h < 4u)
+    return 0;
+  const unsigned corners[4][2] = {
+    { 0u, 0u }, { im->w - 1u, 0u }, { 0u, im->h - 1u }, { im->w - 1u, im->h - 1u }
+  };
+  for (int i = 0; i < 4; i++) {
+    uint32_t px = im->px[(size_t)corners[i][1] * im->w + corners[i][0]];
+    if (((px >> 24) & 0xffu) < 240u || ((px >> 16) & 0xffu) < 240u ||
+        ((px >> 8) & 0xffu) < 240u || (px & 0xffu) < 240u)
+      return 0;
+  }
+  /* Require dark interior ink so light emissives/dust aren't inverted. */
+  const size_t n = (size_t)im->w * im->h;
+  for (size_t i = 0; i < n; i++) {
+    uint32_t px = im->px[i];
+    unsigned lum = (((px >> 24) & 0xffu) + ((px >> 16) & 0xffu) + ((px >> 8) & 0xffu)) / 3u;
+    if (lum < 180u)
+      return 1;
+  }
+  return 0;
+}
+
+static int decal_is_modulate2x_backed(const struct swat3_image *im)
+{
+  if (!im || !im->px || im->w < 4u || im->h < 4u)
+    return 0;
+  const unsigned corners[4][2] = {
+    { 0u, 0u }, { im->w - 1u, 0u }, { 0u, im->h - 1u }, { im->w - 1u, im->h - 1u }
+  };
+  for (int i = 0; i < 4; i++) {
+    uint32_t px = im->px[(size_t)corners[i][1] * im->w + corners[i][0]];
+    unsigned r = (px >> 24) & 0xffu, g = (px >> 16) & 0xffu, b = (px >> 8) & 0xffu;
+    unsigned a = px & 0xffu;
+    if (a < 240u || r < 110u || r > 144u || g < 110u || g > 144u || b < 110u || b > 144u)
+      return 0;
+  }
+  const size_t n = (size_t)im->w * im->h;
+  for (size_t i = 0; i < n; i++) {
+    uint32_t px = im->px[i];
+    unsigned lum = (((px >> 24) & 0xffu) + ((px >> 16) & 0xffu) + ((px >> 8) & 0xffu)) / 3u;
+    if (lum < 96u)
+      return 1;
+  }
+  return 0;
+}
+
+static int decal_is_black_emissive(const struct swat3_image *im)
+{
+  if (!im || !im->px || im->w < 4u || im->h < 4u)
+    return 0;
+  const unsigned corners[4][2] = {
+    { 0u, 0u }, { im->w - 1u, 0u }, { 0u, im->h - 1u }, { im->w - 1u, im->h - 1u }
+  };
+  for (int i = 0; i < 4; i++) {
+    uint32_t px = im->px[(size_t)corners[i][1] * im->w + corners[i][0]];
+    unsigned r = (px >> 24) & 0xffu, g = (px >> 16) & 0xffu, b = (px >> 8) & 0xffu;
+    if ((px & 0xffu) < 240u || r > 14u || g > 14u || b > 14u)
+      return 0;
+  }
+  const size_t n = (size_t)im->w * im->h;
+  for (size_t i = 0; i < n; i++) {
+    uint32_t px = im->px[i];
+    unsigned lum = (((px >> 24) & 0xffu) + ((px >> 16) & 0xffu) + ((px >> 8) & 0xffu)) / 3u;
+    if (lum > 100u)
+      return 1;
+  }
+  return 0;
+}
+
+static int d_icontains(const char *hay, const char *needle)
+{
+  if (!hay || !needle || !*needle)
+    return 0;
+  size_t nl = strlen(needle);
+  for (const char *p = hay; *p; p++) {
+    if (!strncasecmp(p, needle, nl))
+      return 1;
+  }
+  return 0;
+}
+
+static const struct swat3_image *s4_decal_image(struct swat3_tex_cache *cache,
+                                                const char *id, const char *sprite_name,
+                                                int *out_force_add)
+{
+  if (!cache || !cache->swat4_root[0])
+    return NULL;
+  const char *key = (id && *id) ? id : sprite_name;
+  if (!key || !*key)
+    return NULL;
+
+  uint32_t h = 2166136261u;
+  for (const char *p = key; *p; p++)
+    h = (h ^ (uint8_t)tolower((unsigned char)*p)) * 16777619u;
+
+  const char *pkg = "SwatFXtex";
+  const char *obj = NULL;
+  int force_add = 0;
+
+  if (d_icontains(key, "blood") || d_icontains(key, "bleed") ||
+      d_icontains(key, "splat")) {
+    static const char *const k_blood[4] = {
+      "BloodSplat1", "BloodSplat2", "BloodSplat3", "BloodSplat4"
+    };
+    obj = k_blood[h & 3u];
+  } else if (d_icontains(key, "wood")) {
+    obj = (h & 1u) ? "BulletDecalWood2" : "BulletDecalWood1";
+  } else if (d_icontains(key, "brick") || d_icontains(key, "conc") ||
+             d_icontains(key, "cement") || d_icontains(key, "stone")) {
+    obj = (h & 1u) ? "BulletDecalConcrete2" : "BulletDecalConcrete1";
+  } else if (d_icontains(key, "glass")) {
+    obj = (h & 1u) ? "BulletDecalGlass2" : "BulletDecalGlass1";
+  } else if (d_icontains(key, "plaster") || d_icontains(key, "carpet") ||
+             d_icontains(key, "mud") || d_icontains(key, "gravel")) {
+    obj = "BulletDecalPlaster";
+  } else if (d_icontains(key, "sheetmetal") || d_icontains(key, "bullet_ltl")) {
+    obj = "BulletDecalThinMetal";
+  } else if (d_icontains(key, "metal") || d_icontains(key, "steel")) {
+    obj = (h & 1u) ? "BulletDecalThickMetal2" : "BulletDecalThickMetal";
+  } else if (d_icontains(key, "bullet") || d_icontains(key, "buckshot") ||
+             d_icontains(key, "vest") || d_icontains(key, "helmet")) {
+    obj = "BulletDecalDefault";
+  } else if (d_icontains(key, "blast") || d_icontains(key, "breaching")) {
+    obj = "fbScorchMark";
+  } else if (d_icontains(key, "gun_flash") || d_icontains(key, "muzflash")) {
+    obj = (h & 1u) ? "MuzzleFlashFront" : "MuzzleFlash";
+    force_add = 1;
+  } else if (d_icontains(key, "cs_smoke") || d_icontains(key, "gas_smoke") ||
+             d_icontains(key, "smoke")) {
+    obj = "CloudWhite";
+  } else if (d_icontains(key, "fb_spark") || d_icontains(key, "bullet_spark") ||
+             d_icontains(key, "flame") || d_icontains(key, "flashbang") ||
+             d_icontains(key, "semtex") || d_icontains(key, "cs_detonate")) {
+    obj = "MuzzleFlashFront";
+    force_add = 1;
+  } else if (d_icontains(key, "corona")) {
+    pkg = "Coronas";
+    obj = "Corona1";
+    force_add = 1;
+  } else if (sprite_name && d_icontains(sprite_name, "flame")) {
+    obj = "MuzzleFlashFront";
+    force_add = 1;
+  }
+
+  if (!obj)
+    return NULL;
+  const struct swat3_image *im = swat3_tex_cache_get_swat4_ui(cache, pkg, obj);
+  if (!im && !strcmp(pkg, "Coronas"))
+    im = swat3_tex_cache_get_swat4_ui(cache, "SwatFXtex", "coronaFX1");
+  if (im && out_force_add)
+    *out_force_add = force_add;
+  return im;
+}
+
+static void classify_decal_blend(const struct swat3_image *im, int force_add,
+                                 unsigned *io_additive, unsigned *io_opacity)
+{
+  if (!im)
+    return;
+  if (force_add || decal_is_black_emissive(im)) {
+    *io_additive = SWAT3_DECAL_BLEND_ADDITIVE;
+    if (io_opacity && *io_opacity < 200u)
+      *io_opacity = 220u;
+    return;
+  }
+  if (decal_is_modulate2x_backed(im)) {
+    *io_additive = SWAT3_DECAL_BLEND_MODULATE2X;
+    return;
+  }
+  if (decal_is_white_backed(im)) {
+    *io_additive = SWAT3_DECAL_BLEND_MULTIPLY;
+  }
+}
+
 int swat3_decal_material(struct swat3_tex_cache *cache, const char *map, uint64_t revision,
                          const char *id, struct swat3_decal_material *out)
 {
@@ -316,7 +492,21 @@ int swat3_decal_material(struct swat3_tex_cache *cache, const char *map, uint64_
     return 0;
 
   if (def->material.opacity && !def->tried) {
-    def->material.image = read_sprite(cache, map, def, 0, NULL);
+    int s4_add = 0;
+    const struct swat3_image *s4 = s4_decal_image(cache, id, def->name, &s4_add);
+    if (s4) {
+      def->material.image = s4;
+      unsigned add_mode = (unsigned)def->material.additive;
+      unsigned op = def->material.opacity;
+      classify_decal_blend(s4, s4_add, &add_mode, &op);
+      def->material.additive = (int)add_mode;
+      def->material.opacity = op;
+    } else {
+      def->material.image = read_sprite(cache, map, def, 0, NULL);
+      if (def->material.additive == SWAT3_DECAL_BLEND_ALPHA &&
+          decal_is_white_backed(def->material.image))
+        def->material.additive = SWAT3_DECAL_BLEND_MULTIPLY;
+    }
     def->tried = 1;
   }
   *out = def->material;
@@ -345,6 +535,18 @@ int swat3_decal_sprite_frame(struct swat3_tex_cache *cache, const char *map, uin
   struct decal_definition *def = find_def(defs, alias ? alias->name : id, 0);
   if (!def)
     return 0;
+  int s4_add = 0;
+  const struct swat3_image *s4 = s4_decal_image(cache, id, def->name, &s4_add);
+  if (s4) {
+    *out = def->material;
+    out->image = s4;
+    unsigned add_mode = (unsigned)out->additive;
+    unsigned op = out->opacity ? out->opacity : 220u;
+    classify_decal_blend(s4, s4_add, &add_mode, &op);
+    out->additive = (int)add_mode;
+    out->opacity = op;
+    return 1;
+  }
   const int frame = sprite_frame(def, age_seconds);
   if (def->current_frame != frame) {
     def->frame_image = read_sprite(cache, map, def, frame, &def->frame_has_alpha);
