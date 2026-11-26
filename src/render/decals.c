@@ -523,6 +523,24 @@ static int sprite_frame(const struct decal_definition *def, double seconds)
   return frame >= def->frames ? def->frames - 1 : (int)frame;
 }
 
+static int load_s4_decal(struct swat3_tex_cache *cache, const char *id,
+                         const struct decal_definition *def,
+                         struct swat3_decal_material *out)
+{
+  int s4_add = 0;
+  const struct swat3_image *s4 = s4_decal_image(cache, id, def->name, &s4_add);
+  if (!s4)
+    return 0;
+  *out = def->material;
+  out->image = s4;
+  unsigned add_mode = (unsigned)out->additive;
+  unsigned op = out->opacity ? out->opacity : 220u;
+  classify_decal_blend(s4, s4_add, &add_mode, &op);
+  out->additive = (int)add_mode;
+  out->opacity = op;
+  return 1;
+}
+
 int swat3_decal_sprite_frame(struct swat3_tex_cache *cache, const char *map, uint64_t revision,
                              const char *id, double age_seconds, struct swat3_decal_material *out)
 {
@@ -535,28 +553,27 @@ int swat3_decal_sprite_frame(struct swat3_tex_cache *cache, const char *map, uin
   struct decal_definition *def = find_def(defs, alias ? alias->name : id, 0);
   if (!def)
     return 0;
-  int s4_add = 0;
-  const struct swat3_image *s4 = s4_decal_image(cache, id, def->name, &s4_add);
-  if (s4) {
-    *out = def->material;
-    out->image = s4;
-    unsigned add_mode = (unsigned)out->additive;
-    unsigned op = out->opacity ? out->opacity : 220u;
-    classify_decal_blend(s4, s4_add, &add_mode, &op);
-    out->additive = (int)add_mode;
-    out->opacity = op;
+  /* SWAT 4 decal overrides are single-frame textures; preserve animated frame
+   * progression for multi-frame sprites and fall back to SWAT 4 only if absent. */
+  if (def->frames <= 1 && load_s4_decal(cache, id, def, out))
     return 1;
-  }
   const int frame = sprite_frame(def, age_seconds);
   if (def->current_frame != frame) {
     def->frame_image = read_sprite(cache, map, def, frame, &def->frame_has_alpha);
     def->current_frame = frame;
   }
+  if (def->frame_image) {
+    *out = def->material;
+    out->image = def->frame_image;
+    if (def->frame_has_alpha)
+      out->opacity = 255u;
+    return 1;
+  }
+  if (def->frames > 1 && load_s4_decal(cache, id, def, out))
+    return 1;
   *out = def->material;
-  out->image = def->frame_image;
-  if (def->frame_has_alpha)
-    out->opacity = 255u;
-  return out->image != NULL;
+  out->image = NULL;
+  return 0;
 }
 
 static int parse_origin(const char *text, struct swat3_vec3 *pos)

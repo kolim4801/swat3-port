@@ -1011,6 +1011,46 @@ static int downsample_box_2x(struct swat3_image *img)
   return 0;
 }
 
+#define UE2_MAT_MAX_DEPTH 64u
+#define UE2_MAT_MAX_VISITS 1024u
+
+struct ue2_mat_visit {
+  const uint8_t *root_buf;
+  char pkg_name[64];
+  size_t exp_idx;
+};
+
+struct ue2_mat_stack {
+  struct ue2_mat_visit entries[UE2_MAT_MAX_DEPTH];
+  size_t count;
+  size_t visits;
+};
+
+static int ue2_mat_stack_push(struct ue2_mat_stack *stack,
+                              const uint8_t *root_buf,
+                              const char *pkg_name,
+                              size_t exp_idx)
+{
+  if (!stack || stack->count >= UE2_MAT_MAX_DEPTH ||
+      stack->visits >= UE2_MAT_MAX_VISITS)
+    return -1;
+  for (size_t i = 0; i < stack->count; i++) {
+    const struct ue2_mat_visit *e = &stack->entries[i];
+    if (e->exp_idx != exp_idx)
+      continue;
+    if ((pkg_name && *pkg_name && e->pkg_name[0])
+            ? ascii_ieq(pkg_name, e->pkg_name)
+            : (e->root_buf == root_buf))
+      return -1;
+  }
+  struct ue2_mat_visit *dst = &stack->entries[stack->count++];
+  dst->root_buf = root_buf;
+  snprintf(dst->pkg_name, sizeof dst->pkg_name, "%s", pkg_name ? pkg_name : "");
+  dst->exp_idx = exp_idx;
+  stack->visits++;
+  return 0;
+}
+
 int swat4_ue2_resolve_material_name(const struct swat4_ue2_pkg *pkg,
                                     int32_t obj_ref,
                                     char *out, size_t out_sz)
@@ -1020,7 +1060,8 @@ int swat4_ue2_resolve_material_name(const struct swat4_ue2_pkg *pkg,
   out[0] = '\0';
 
   int32_t cur = obj_ref;
-  for (int hop = 0; hop < 6; hop++) {
+  struct ue2_mat_stack visited = {0};
+  for (size_t hop = 0; hop < UE2_MAT_MAX_DEPTH; hop++) {
     if (cur < 0) {
       const char *rp = swat4_ue2_obj_package(pkg, cur);
       const char *on = swat4_ue2_obj_name(pkg, cur);
@@ -1035,6 +1076,8 @@ int swat4_ue2_resolve_material_name(const struct swat4_ue2_pkg *pkg,
     size_t ei = (size_t)(cur - 1);
     if (ei >= pkg->nexports)
       return -1;
+    if (ue2_mat_stack_push(&visited, pkg->buf, "", ei) != 0)
+      break;
     const char *cname = swat4_ue2_export_class(pkg, ei);
     const char *oname = swat4_ue2_obj_name(pkg, cur);
     if (cname && ascii_ieq(cname, "Texture")) {
@@ -1062,16 +1105,28 @@ int swat4_ue2_resolve_material_name(const struct swat4_ue2_pkg *pkg,
   return -1;
 }
 
-static int resolve_and_load_ref(const char *s4_root,
-                                const struct swat4_ue2_pkg *pkg,
-                                int32_t obj_ref,
-                                struct swat3_image *out,
-                                unsigned max_dim)
+static int load_texture_resolved_dfs(const char *s4_root,
+                                     const struct swat4_ue2_pkg *pkg,
+                                     size_t exp_idx,
+                                     struct swat3_image *out,
+                                     unsigned max_dim,
+                                     int world_mode,
+                                     const char *pkg_name,
+                                     struct ue2_mat_stack *visited);
+
+static int resolve_and_load_ref_dfs(const char *s4_root,
+                                    const struct swat4_ue2_pkg *pkg,
+                                    const char *pkg_name,
+                                    int32_t obj_ref,
+                                    struct swat3_image *out,
+                                    unsigned max_dim,
+                                    struct ue2_mat_stack *visited)
 {
-  if (!pkg || !out || obj_ref == 0)
+  if (!pkg || !out || obj_ref == 0 || !visited)
     return -1;
   if (obj_ref > 0 && (size_t)(obj_ref - 1) < pkg->nexports)
-    return swat4_ue2_load_texture_resolved(s4_root, pkg, (size_t)(obj_ref - 1), out, max_dim);
+    return load_texture_resolved_dfs(s4_root, pkg, (size_t)(obj_ref - 1),
+                                     out, max_dim, 0, pkg_name, visited);
   if (obj_ref < 0 && s4_root && *s4_root) {
     const char *rp = swat4_ue2_obj_package(pkg, obj_ref);
     const char *on = swat4_ue2_obj_name(pkg, obj_ref);
@@ -1082,7 +1137,7 @@ static int resolve_and_load_ref(const char *s4_root,
       return -1;
     size_t ei = 0;
     int rc = (swat4_ue2_find_export(&np, on, NULL, &ei) == 0)
-           ? swat4_ue2_load_texture_resolved(s4_root, &np, ei, out, max_dim)
+           ? load_texture_resolved_dfs(s4_root, &np, ei, out, max_dim, 0, rp, visited)
            : -1;
     swat4_ue2_close(&np);
     return rc;
@@ -1113,28 +1168,35 @@ static void apply_opacity_mask(struct swat3_image *dst, const struct swat3_image
   }
 }
 
-static int load_texture_resolved_ex(const char *s4_root,
-                                    const struct swat4_ue2_pkg *pkg,
-                                    size_t exp_idx,
-                                    struct swat3_image *out,
-                                    unsigned max_dim,
-                                    int world_mode)
+static int load_texture_resolved_dfs(const char *s4_root,
+                                     const struct swat4_ue2_pkg *pkg,
+                                     size_t exp_idx,
+                                     struct swat3_image *out,
+                                     unsigned max_dim,
+                                     int world_mode,
+                                     const char *pkg_name,
+                                     struct ue2_mat_stack *visited)
 {
-  if (!pkg || !out || exp_idx >= pkg->nexports)
+  if (!pkg || !out || exp_idx >= pkg->nexports || !visited)
     return -1;
   memset(out, 0, sizeof *out);
 
+  const size_t saved_count = visited->count;
   const struct swat4_ue2_pkg *cur_pkg = pkg;
   struct swat4_ue2_pkg owned_pkg = {0};
   int owns_pkg = 0;
   size_t cur = exp_idx;
+  char cur_pkg_name[64];
+  snprintf(cur_pkg_name, sizeof cur_pkg_name, "%s", pkg_name ? pkg_name : "");
   int rc = -1;
   int force_opaque = 0;
   int force_masked = 0;
   int has_opacity = 0;
   uint8_t tex_uses_alpha = 0u;
 
-  for (int hop = 0; hop < 6; hop++) {
+  for (;;) {
+    if (ue2_mat_stack_push(visited, cur_pkg->buf, cur_pkg_name, cur) != 0)
+      break;
     const char *cname = swat4_ue2_export_class(cur_pkg, cur);
     if (!cname)
       break;
@@ -1177,8 +1239,13 @@ static int load_texture_resolved_ex(const char *s4_root,
       if (tp.opacity_ref != 0 && tp.opacity_ref != tp.diffuse_ref) {
         struct swat3_image diff = {0}, op = {0};
         int have_diff = (tp.diffuse_ref != 0 &&
-                         resolve_and_load_ref(s4_root, cur_pkg, tp.diffuse_ref, &diff, max_dim) == 0);
-        int have_op = (resolve_and_load_ref(s4_root, cur_pkg, tp.opacity_ref, &op, max_dim) == 0);
+                         resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name,
+                                                  tp.diffuse_ref, &diff, max_dim,
+                                                  visited) == 0);
+        int have_op = (have_diff &&
+                       resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name,
+                                                tp.opacity_ref, &op, max_dim,
+                                                visited) == 0);
         if (have_diff && have_op) {
           apply_opacity_mask(&diff, &op);
           free(op.px);
@@ -1186,8 +1253,15 @@ static int load_texture_resolved_ex(const char *s4_root,
           rc = 0;
           break;
         }
-        free(diff.px);
         free(op.px);
+        if (have_diff) {
+          /* has_opacity or force_masked is already set, so world_mode has no effect here. */
+          *out = diff;
+          rc = 0;
+          break;
+        }
+        if (!have_diff && tp.diffuse_ref != 0 && tex_props_next_ref(&tp) == tp.diffuse_ref)
+          break;
       }
       if (tex_props_next_ref(&tp) == 0) {
         uint32_t *px = malloc(256u * sizeof *px);
@@ -1228,6 +1302,7 @@ static int load_texture_resolved_ex(const char *s4_root,
         break;
       if (owns_pkg)
         swat4_ue2_close(&owned_pkg);
+      snprintf(cur_pkg_name, sizeof cur_pkg_name, "%s", pkg_copy);
       owned_pkg = next_pkg;
       owns_pkg = 1;
       cur_pkg = &owned_pkg;
@@ -1262,6 +1337,7 @@ static int load_texture_resolved_ex(const char *s4_root,
            downsample_box_2x(out) == 0)
       ;
   }
+  visited->count = saved_count;
   return rc;
 }
 
@@ -1271,7 +1347,8 @@ int swat4_ue2_load_texture_resolved(const char *s4_root,
                                     struct swat3_image *out,
                                     unsigned max_dim)
 {
-  return load_texture_resolved_ex(s4_root, pkg, exp_idx, out, max_dim, 0);
+  struct ue2_mat_stack visited = {0};
+  return load_texture_resolved_dfs(s4_root, pkg, exp_idx, out, max_dim, 0, "", &visited);
 }
 
 int swat4_ue2_load_texture_world(const char *s4_root,
@@ -1280,7 +1357,8 @@ int swat4_ue2_load_texture_world(const char *s4_root,
                                  struct swat3_image *out,
                                  unsigned max_dim)
 {
-  return load_texture_resolved_ex(s4_root, pkg, exp_idx, out, max_dim, 1);
+  struct ue2_mat_stack visited = {0};
+  return load_texture_resolved_dfs(s4_root, pkg, exp_idx, out, max_dim, 1, "", &visited);
 }
 
 int swat4_ue2_get_material_size(const char *s4_root,
@@ -1297,7 +1375,9 @@ int swat4_ue2_get_material_size(const char *s4_root,
   int rc = -1;
 
   int32_t cur_ref = obj_ref;
-  for (int hop = 0; hop < 6; hop++) {
+  struct ue2_mat_stack visited = {0};
+  char cur_pkg_name[64] = {0};
+  for (size_t hop = 0; hop < UE2_MAT_MAX_DEPTH; hop++) {
     if (cur_ref < 0) {
       if (!s4_root || !*s4_root)
         break;
@@ -1313,6 +1393,7 @@ int swat4_ue2_get_material_size(const char *s4_root,
         break;
       if (owns_pkg)
         swat4_ue2_close(&owned_pkg);
+      snprintf(cur_pkg_name, sizeof cur_pkg_name, "%s", pkg_copy);
       owned_pkg = next_pkg;
       owns_pkg = 1;
       cur_pkg = &owned_pkg;
@@ -1324,6 +1405,8 @@ int swat4_ue2_get_material_size(const char *s4_root,
       break;
     }
 
+    if (ue2_mat_stack_push(&visited, cur_pkg->buf, cur_pkg_name, cur) != 0)
+      break;
     const char *cname = swat4_ue2_export_class(cur_pkg, cur);
     if (!cname)
       break;

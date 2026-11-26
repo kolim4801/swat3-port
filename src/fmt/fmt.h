@@ -110,9 +110,9 @@ struct swat3_scn_poly {
   uint16_t flags, alpha;
   uint16_t lmap_w, lmap_h;
   uint16_t tex_w, tex_h;
-  uint32_t first_corner;
-  uint16_t plane_idx;
   uint16_t num_verts;
+  uint32_t first_corner;
+  uint32_t plane_idx;
   uint32_t cell_id;
   uint8_t vcolor_rgba[4]; /* average/base vertex tint when vcolor styles > 0 */
   uint8_t has_vcolor, flowing;

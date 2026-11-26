@@ -107,6 +107,10 @@ struct swat4_ukx_pose_blend {
   float prev_state_sec, cur_state_sec;
   float blend_t;
   float blend_dur;
+  uint8_t use_snap;
+  uint16_t snap_nbones;
+  float snap_lq[128][4];
+  float snap_lp[128][3];
   double last_time_sec;
 };
 

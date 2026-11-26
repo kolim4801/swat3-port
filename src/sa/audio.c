@@ -2630,8 +2630,8 @@ static const struct swat3_pcm *s4_event_clip(struct swat3_audio *a, const struct
                  strncmp(m, "Blue 1:", 7) == 0 || strncmp(m, "Blue 2:", 7) == 0 ||
                  strncmp(m, "Red ", 4) == 0 || strncmp(m, "Blue ", 5) == 0) {
         if (strncmp(m, "Red 2:", 6) == 0) folder = "OfficerRedTwo";
-        else if (strncmp(m, "Blue 1:", 7) == 0 || strncmp(m, "Blue ", 5) == 0) folder = "OfficerBlueOne";
         else if (strncmp(m, "Blue 2:", 7) == 0) folder = "OfficerBlueTwo";
+        else if (strncmp(m, "Blue 1:", 7) == 0 || strncmp(m, "Blue ", 5) == 0) folder = "OfficerBlueOne";
         else folder = "OfficerRedOne";
         if (str_icontains_ci(m, "fall in")) ev = "RepliedFallIn";
         else if (str_icontains_ci(m, "move")) ev = "RepliedMoveTo";

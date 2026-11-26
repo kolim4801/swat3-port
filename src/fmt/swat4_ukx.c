@@ -1752,39 +1752,34 @@ static void sample_s4_seq_local_array(const struct swat4_ukx_mesh *ukx,
   }
 }
 
-static void eval_s4_pose_local(const struct swat4_ukx_mesh *ukx,
+static int eval_s4_pose_local(const struct swat4_ukx_mesh *ukx,
                                const struct swat4_ukx_anim_set *anims,
                                const struct s4_mocap_desc *desc,
                                float out_lq[][4], float out_lp[][3])
 {
-  if (!desc || !desc->lo_seq)
-    return;
+  if (ukx->nbones > 128u || !desc->lo_seq)
+    return 0;
 
   if (desc->corpse_seq && desc->corpse_w > 0.001f) {
     if (desc->corpse_w >= 0.999f) {
       sample_s4_seq_local_array(ukx, anims, desc->corpse_seq, 0.0f, 0, out_lq, out_lp);
-      return;
+      return 1;
     }
-    float lq_a[128][4], lp_a[128][3], lq_b[128][4], lp_b[128][3];
-    sample_s4_seq_local_array(ukx, anims, desc->lo_seq, desc->lo_frame, desc->lo_loop, lq_a, lp_a);
-    sample_s4_seq_local_array(ukx, anims, desc->corpse_seq, 0.0f, 0, lq_b, lp_b);
+    float lq_corpse[128][4], lp_corpse[128][3];
+    sample_s4_seq_local_array(ukx, anims, desc->lo_seq, desc->lo_frame, desc->lo_loop, out_lq, out_lp);
+    sample_s4_seq_local_array(ukx, anims, desc->corpse_seq, 0.0f, 0, lq_corpse, lp_corpse);
     const float w = desc->corpse_w;
     for (size_t i = 0; i < ukx->nbones; i++) {
-      qnlerp(lq_a[i], lq_b[i], w, out_lq[i]);
-      out_lp[i][0] = lp_a[i][0] + (lp_b[i][0] - lp_a[i][0]) * w;
-      out_lp[i][1] = lp_a[i][1] + (lp_b[i][1] - lp_a[i][1]) * w;
-      out_lp[i][2] = lp_a[i][2] + (lp_b[i][2] - lp_a[i][2]) * w;
+      qnlerp(out_lq[i], lq_corpse[i], w, out_lq[i]);
+      for (size_t j = 0; j < 3u; j++)
+        out_lp[i][j] += (lp_corpse[i][j] - out_lp[i][j]) * w;
     }
-    return;
+    return 1;
   }
 
-  float lq_lo[128][4], lp_lo[128][3];
-  sample_s4_seq_local_array(ukx, anims, desc->lo_seq, desc->lo_frame, desc->lo_loop, lq_lo, lp_lo);
-  if (!desc->up_seq) {
-    memcpy(out_lq, lq_lo, ukx->nbones * sizeof out_lq[0]);
-    memcpy(out_lp, lp_lo, ukx->nbones * sizeof out_lp[0]);
-    return;
-  }
+  sample_s4_seq_local_array(ukx, anims, desc->lo_seq, desc->lo_frame, desc->lo_loop, out_lq, out_lp);
+  if (!desc->up_seq)
+    return 1;
 
   float lq_up[128][4], lp_up[128][3], wq_up[128][4], wq_lo[128][4];
   sample_s4_seq_local_array(ukx, anims, desc->up_seq, desc->up_frame, desc->up_loop, lq_up, lp_up);
@@ -1792,10 +1787,10 @@ static void eval_s4_pose_local(const struct swat4_ukx_mesh *ukx,
     const struct swat4_ukx_bone *b = &ukx->bones[i];
     if (i == 0u) {
       memcpy(wq_up[0], lq_up[0], 16u);
-      memcpy(wq_lo[0], lq_lo[0], 16u);
+      memcpy(wq_lo[0], out_lq[0], 16u);
     } else {
       qmul(wq_up[b->parent_idx], lq_up[i], wq_up[i]);
-      qmul(wq_lo[b->parent_idx], lq_lo[i], wq_lo[i]);
+      qmul(wq_lo[b->parent_idx], out_lq[i], wq_lo[i]);
     }
   }
 
@@ -1808,21 +1803,20 @@ static void eval_s4_pose_local(const struct swat4_ukx_mesh *ukx,
 
   for (size_t i = 0; i < ukx->nbones; i++) {
     const int use_up = (b_spine > 0 && bone_in_subtree(ukx->bones, (int)i, b_spine));
-    if (!use_up) {
-      memcpy(out_lq[i], lq_lo[i], 16u);
-      memcpy(out_lp[i], lp_lo[i], 12u);
-    } else if ((int)i == b_spine) {
+    if (!use_up)
+      continue;
+    if ((int)i == b_spine) {
       int par = ukx->bones[i].parent_idx;
       float wq_target[4];
       qmul(q_spine_corr, wq_up[i], wq_target);
       float inv_par[4] = { -wq_lo[par][0], -wq_lo[par][1], -wq_lo[par][2], wq_lo[par][3] };
       qmul(inv_par, wq_target, out_lq[i]);
-      memcpy(out_lp[i], lp_up[i], 12u);
     } else {
       memcpy(out_lq[i], lq_up[i], 16u);
-      memcpy(out_lp[i], lp_up[i], 12u);
     }
+    memcpy(out_lp[i], lp_up[i], 12u);
   }
+  return 1;
 }
 
 static int skin_s4_pose_local(const struct swat4_ukx_mesh *ukx,
@@ -1997,6 +1991,77 @@ static int skin_s4_pose_local(const struct swat4_ukx_mesh *ukx,
   return 0;
 }
 
+static int eval_s4_blend_pose(const struct swat4_ukx_mesh *ukx,
+                              const struct swat4_ukx_anim_set *anims,
+                              const struct swat4_ukx_pose_blend *blend, int current,
+                              float lq[128][4], float lp[128][3])
+{
+  const int state = current ? blend->cur_state : blend->prev_state;
+  struct s4_mocap_desc desc = {0};
+  if (state == 6 /* SWAT3_NPC_INCAPACITATED */) {
+    const struct swat4_ukx_mocap_params mp = {
+      .state = state,
+      .state_sec = current ? blend->cur_state_sec : blend->prev_state_sec,
+      .was_crouched = current ? blend->cur_was_crouched : blend->prev_was_crouched,
+      .was_complying = current ? blend->cur_was_complying : blend->prev_was_complying,
+      .hit_dir = current ? blend->cur_hit_dir : blend->prev_hit_dir,
+      .variant_seed = current ? blend->cur_variant_seed : blend->prev_variant_seed
+    };
+    select_s4_mocap_desc(anims, &mp, &desc);
+    return eval_s4_pose_local(ukx, anims, &desc, lq, lp);
+  }
+
+  desc.lo_seq = find_s4_seq(anims, current ? blend->cur_lo : blend->prev_lo);
+  if (!desc.lo_seq)
+    return 0;
+  const char *up = current ? blend->cur_up : blend->prev_up;
+  desc.up_seq = up[0] ? find_s4_seq(anims, up) : NULL;
+  desc.lo_frame = current ? blend->cur_lo_frame : blend->prev_lo_frame;
+  desc.up_frame = current ? blend->cur_up_frame : blend->prev_up_frame;
+  desc.lo_loop = current ? blend->cur_lo_loop : blend->prev_lo_loop;
+  desc.up_loop = current ? blend->cur_up_loop : blend->prev_up_loop;
+  desc.is_aim = current ? blend->cur_is_aim : blend->prev_is_aim;
+  desc.low_ready = current ? blend->cur_low_ready : blend->prev_low_ready;
+  desc.pitch_rad = current ? blend->cur_pitch : blend->prev_pitch;
+  return eval_s4_pose_local(ukx, anims, &desc, lq, lp);
+}
+
+/* Output may alias either input pose, including the saved transition source. */
+static void blend_s4_local_poses(size_t nbones,
+                                 float src_lq[128][4], float src_lp[128][3],
+                                 float cur_lq[128][4], float cur_lp[128][3],
+                                 float w, float out_lq[128][4], float out_lp[128][3])
+{
+  for (size_t i = 0; i < nbones; i++) {
+    float q[4];
+    qnlerp(src_lq[i], cur_lq[i], w, q);
+    memcpy(out_lq[i], q, sizeof q);
+    for (size_t j = 0; j < 3u; j++)
+      out_lp[i][j] = src_lp[i][j] + (cur_lp[i][j] - src_lp[i][j]) * w;
+  }
+}
+
+static void s4_blend_current_to_previous(struct swat4_ukx_pose_blend *blend)
+{
+  copy_str(blend->prev_lo, sizeof blend->prev_lo, blend->cur_lo);
+  copy_str(blend->prev_up, sizeof blend->prev_up, blend->cur_up);
+  blend->prev_state = blend->cur_state;
+  blend->prev_lo_frame = blend->cur_lo_frame;
+  blend->prev_up_frame = blend->cur_up_frame;
+  blend->prev_lo_fps = blend->cur_lo_fps;
+  blend->prev_up_fps = blend->cur_up_fps;
+  blend->prev_lo_loop = blend->cur_lo_loop;
+  blend->prev_up_loop = blend->cur_up_loop;
+  blend->prev_is_aim = blend->cur_is_aim;
+  blend->prev_low_ready = blend->cur_low_ready;
+  blend->prev_pitch = blend->cur_pitch;
+  blend->prev_state_sec = blend->cur_state_sec;
+  blend->prev_was_crouched = blend->cur_was_crouched;
+  blend->prev_was_complying = blend->cur_was_complying;
+  blend->prev_hit_dir = blend->cur_hit_dir;
+  blend->prev_variant_seed = blend->cur_variant_seed;
+}
+
 int swat4_ukx_pose_mocap_gsm_blended(const struct swat4_ukx_mesh *ukx,
                                      const struct swat4_ukx_anim_set *anims,
                                      const struct swat4_ukx_mocap_params *mp,
@@ -2013,12 +2078,15 @@ int swat4_ukx_pose_mocap_gsm_blended(const struct swat4_ukx_mesh *ukx,
   struct s4_mocap_desc desc;
   select_s4_mocap_desc(anims, mp, &desc);
   if (desc.use_prone_fallback || !desc.lo_seq) {
+    if (blend)
+      blend->valid = 0u;
     return swat4_ukx_pose_gsm_ex(ukx, SWAT4_UKX_POSE_PRONE, 0.0f, 0.0f,
                                  out_pos, max_pos, out_gsm, out_sockets);
   }
 
   float lq_cur[128][4], lp_cur[128][3];
-  eval_s4_pose_local(ukx, anims, &desc, lq_cur, lp_cur);
+  if (!eval_s4_pose_local(ukx, anims, &desc, lq_cur, lp_cur))
+    return -1;
 
   if (blend) {
     if (!blend->valid) {
@@ -2048,42 +2116,55 @@ int swat4_ukx_pose_mocap_gsm_blended(const struct swat4_ukx_mesh *ukx,
       blend->last_time_sec = time_sec;
     } else {
       double raw_dt = time_sec - blend->last_time_sec;
-      float dt_s = (raw_dt > 0.0 && raw_dt < 0.25) ? (float)raw_dt : 0.0f;
+      float dt_s = (raw_dt > 0.0) ? (raw_dt > 0.25 ? 0.25f : (float)raw_dt) : 0.0f;
       blend->last_time_sec = time_sec;
-      if (desc.sig != blend->active_sig) {
-        copy_str(blend->prev_lo, sizeof blend->prev_lo, blend->cur_lo);
-        copy_str(blend->prev_up, sizeof blend->prev_up, blend->cur_up);
-        blend->prev_state = blend->cur_state;
-        blend->prev_lo_frame = blend->cur_lo_frame;
-        blend->prev_up_frame = blend->cur_up_frame;
-        blend->prev_lo_fps = blend->cur_lo_fps;
-        blend->prev_up_fps = blend->cur_up_fps;
-        blend->prev_lo_loop = blend->cur_lo_loop;
-        blend->prev_up_loop = blend->cur_up_loop;
-        blend->prev_is_aim = blend->cur_is_aim;
-        blend->prev_low_ready = blend->cur_low_ready;
-        blend->prev_pitch = blend->cur_pitch;
-        blend->prev_state_sec = blend->cur_state_sec;
-        blend->prev_was_crouched = blend->cur_was_crouched;
-        blend->prev_was_complying = blend->cur_was_complying;
-        blend->prev_hit_dir = blend->cur_hit_dir;
-        blend->prev_variant_seed = blend->cur_variant_seed;
+      const int transitioned = (desc.sig != blend->active_sig);
+      if (blend->blend_t < 1.0f) {
+        if (!blend->use_snap) {
+          blend->prev_lo_frame += dt_s * blend->prev_lo_fps;
+          blend->prev_up_frame += dt_s * blend->prev_up_fps;
+          blend->prev_state_sec += dt_s;
+        }
+        float inc = (blend->blend_dur > 1e-4f) ? (dt_s / blend->blend_dur) : 1.0f;
+        blend->blend_t = fminf(1.0f, blend->blend_t + inc);
+      }
+      if (transitioned) {
+        blend->cur_lo_frame += dt_s * blend->cur_lo_fps;
+        blend->cur_up_frame += dt_s * blend->cur_up_fps;
+        blend->cur_state_sec += dt_s;
+        blend->use_snap = blend->use_snap && blend->snap_nbones == ukx->nbones;
+        if (blend->blend_t < 0.999f) {
+          float lq_old[128][4], lp_old[128][3];
+          if (eval_s4_blend_pose(ukx, anims, blend, 1, lq_old, lp_old)) {
+            if (blend->use_snap ||
+                eval_s4_blend_pose(ukx, anims, blend, 0, blend->snap_lq, blend->snap_lp)) {
+              float w_cur = blend->blend_t * blend->blend_t * (3.0f - 2.0f * blend->blend_t);
+              blend_s4_local_poses(ukx->nbones, blend->snap_lq, blend->snap_lp, lq_old, lp_old,
+                                    w_cur, blend->snap_lq, blend->snap_lp);
+            } else {
+              memcpy(blend->snap_lq, lq_old, ukx->nbones * sizeof lq_old[0]);
+              memcpy(blend->snap_lp, lp_old, ukx->nbones * sizeof lp_old[0]);
+            }
+            blend->snap_nbones = (uint16_t)ukx->nbones;
+            blend->use_snap = 1u;
+          } else {
+            s4_blend_current_to_previous(blend);
+            blend->use_snap = 0u;
+          }
+        } else {
+          blend->use_snap = 0u;
+          s4_blend_current_to_previous(blend);
+        }
         blend->active_sig = desc.sig;
         blend->blend_t = 0.0f;
         blend->blend_dur = (mp->state == 6) ? 0.14f
                          : (mp->hit_flinch) ? 0.08f
                                             : 0.20f;
-      } else if (blend->blend_t < 1.0f && dt_s > 0.0f) {
-        blend->prev_lo_frame += dt_s * blend->prev_lo_fps;
-        blend->prev_up_frame += dt_s * blend->prev_up_fps;
-        blend->prev_state_sec += dt_s;
       }
 
-      if (blend->blend_t < 1.0f) {
-        float inc = (blend->blend_dur > 1e-4f) ? (dt_s / blend->blend_dur) : 1.0f;
-        blend->blend_t += inc;
-        if (blend->blend_t > 1.0f)
-          blend->blend_t = 1.0f;
+      if (blend->blend_t >= 1.0f) {
+        blend->blend_t = 1.0f;
+        blend->use_snap = 0u;
       }
 
       copy_str(blend->cur_lo, sizeof blend->cur_lo, desc.lo_name);
@@ -2104,31 +2185,16 @@ int swat4_ukx_pose_mocap_gsm_blended(const struct swat4_ukx_mesh *ukx,
       blend->cur_hit_dir = (uint8_t)(mp->hit_dir & 3);
       blend->cur_variant_seed = mp->variant_seed;
 
-      if (blend->blend_t < 0.999f && blend->prev_lo[0]) {
-        const struct swat4_ukx_anim_seq *plo = find_s4_seq(anims, blend->prev_lo);
-        if (plo) {
-          struct s4_mocap_desc pdesc;
-          memset(&pdesc, 0, sizeof pdesc);
-          pdesc.lo_seq = plo;
-          pdesc.up_seq = blend->prev_up[0] ? find_s4_seq(anims, blend->prev_up) : NULL;
-          pdesc.lo_frame = blend->prev_lo_frame;
-          pdesc.up_frame = blend->prev_up_frame;
-          pdesc.lo_loop = blend->prev_lo_loop;
-          pdesc.up_loop = blend->prev_up_loop;
-          pdesc.is_aim = blend->prev_is_aim;
-          pdesc.low_ready = blend->prev_low_ready;
-          pdesc.pitch_rad = blend->prev_pitch;
+      if (blend->blend_t < 0.999f) {
+        float w = blend->blend_t * blend->blend_t * (3.0f - 2.0f * blend->blend_t);
+        if (blend->use_snap && blend->snap_nbones == ukx->nbones) {
+          blend_s4_local_poses(ukx->nbones, blend->snap_lq, blend->snap_lp,
+                                lq_cur, lp_cur, w, lq_cur, lp_cur);
+        } else if (blend->prev_lo[0]) {
           float lq_prev[128][4], lp_prev[128][3];
-          eval_s4_pose_local(ukx, anims, &pdesc, lq_prev, lp_prev);
-          float w = blend->blend_t * blend->blend_t * (3.0f - 2.0f * blend->blend_t);
-          for (size_t i = 0; i < ukx->nbones; i++) {
-            float bq[4];
-            qnlerp(lq_prev[i], lq_cur[i], w, bq);
-            memcpy(lq_cur[i], bq, 16u);
-            lp_cur[i][0] = lp_prev[i][0] + (lp_cur[i][0] - lp_prev[i][0]) * w;
-            lp_cur[i][1] = lp_prev[i][1] + (lp_cur[i][1] - lp_prev[i][1]) * w;
-            lp_cur[i][2] = lp_prev[i][2] + (lp_cur[i][2] - lp_prev[i][2]) * w;
-          }
+          if (eval_s4_blend_pose(ukx, anims, blend, 0, lq_prev, lp_prev))
+            blend_s4_local_poses(ukx->nbones, lq_prev, lp_prev,
+                                  lq_cur, lp_cur, w, lq_cur, lp_cur);
         }
       }
     }

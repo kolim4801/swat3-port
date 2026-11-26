@@ -493,7 +493,7 @@ static int geom_add_poly_vcol(struct geom_builder *g, const struct swat3_vec3 *v
   p->tex_w = 128u;
   p->tex_h = 128u;
   p->first_corner = first_c;
-  p->plane_idx = (uint16_t)(pl_idx & 0xffffu);
+  p->plane_idx = pl_idx;
   p->num_verts = nv;
   p->cell_id = cell_id;
   p->has_vcolor = 1u;
@@ -1461,7 +1461,7 @@ static int build_door_submodel_fallback(struct swat3_vec3 hinge, struct swat3_ve
     p->tex_w = 64u;
     p->tex_h = 64u;
     p->first_corner = (uint32_t)(f * 4);
-    p->plane_idx = (uint16_t)f;
+    p->plane_idx = (uint32_t)f;
     p->num_verts = 4u;
     p->has_vcolor = 1u;
     p->vcolor_rgba[0] = 0xd0u; p->vcolor_rgba[1] = 0xccu;
@@ -1491,8 +1491,12 @@ static int build_door_submodel_from_usx(const struct swat4_usx_mesh *sm,
   out->planes = calloc(total_tris_max, sizeof *out->planes);
   out->polys = calloc(total_tris_max, sizeof *out->polys);
   if (!out->verts || !out->uvs || !out->indices || !out->corner_rgba ||
-      !out->planes || !out->polys)
+      !out->planes || !out->polys) {
+    free(out->verts); free(out->uvs); free(out->indices);
+    free(out->corner_rgba); free(out->planes); free(out->polys);
+    memset(out, 0, sizeof *out);
     return -1;
+  }
 
   const float sx = sm->bmax.x - sm->bmin.x;
   const float mid_x = 0.5f * (sm->bmin.x + sm->bmax.x);
@@ -1584,7 +1588,7 @@ static int build_door_submodel_from_usx(const struct swat4_usx_mesh *sm,
         p->tex_w = 128u;
         p->tex_h = 128u;
         p->first_corner = (uint32_t)corn_w;
-        p->plane_idx = (uint16_t)tri_w;
+        p->plane_idx = (uint32_t)tri_w;
         p->num_verts = 3u;
         p->has_vcolor = 1u;
         p->vcolor_rgba[0] = (uint8_t)((rgba >> 24) & 0xffu);
@@ -2795,15 +2799,18 @@ static const char *const k_s4_arch_kw[] = {
   "terrain", "landing", "deck", "roof", "road", "street",
   "firescape", "fireescape", "elevator", "scaffold", "terrace",
   "mezzanine", "staircase", "stairway", "overpass", "gangway",
-  "veranda", "pavement", "plank", "grate", "ledge", "railing",
+  "veranda", "pavement", "plank", "grate", "ledge",
   "patio", "dock", "corridor", "hall", "entry", "lobby", "garage",
   "tunnel", "subway", "archway", "swatvan", "trailer", "cave", "stoop"
 };
 
+static const char *const k_s4_frame_kw[] = { "doorframe", "jamb" };
+
 static const char *const k_s4_noclip_kw[] = {
-  "doorframe", "frame", "jamb", "trim", "molding", "chair", "stool",
-  "broom", "mop", "trash", "garbage", "bottle", "cup", "plate", "pot",
-  "pan", "bowl", "cloth", "towel", "curtain", "blind", "plant", "bush",
+  "frame", "trim", "molding", "chair", "stool",
+  "broom", "mop", "trash", "garbage", "bottle", "cup", "plate",
+  "fryingpan", "saucepan", "flowerpot", "teapot",
+  "bowl", "cloth", "towel", "curtain", "blind", "plant", "bush",
   "shrub", "sign", "poster", "picture", "paint", "clock", "light",
   "lamp", "sconce", "bulb", "fluor", "switch", "outlet", "phone",
   "wire", "cord", "cable", "pipe", "duct", "vent", "debris", "paper",
@@ -2852,12 +2859,15 @@ static void emit_s4_static_mesh_actor(const struct swat4_ue2_pkg *pkg,
     return;
   const size_t n_akw = sizeof(k_s4_arch_kw) / sizeof(k_s4_arch_kw[0]);
   const size_t n_nkw = sizeof(k_s4_noclip_kw) / sizeof(k_s4_noclip_kw[0]);
+  const size_t n_fkw = sizeof(k_s4_frame_kw) / sizeof(k_s4_frame_kw[0]);
   uint32_t *smi_cols = decode_smi_colors(pkg, ap->smi_ref, sm->nverts);
   int is_arch_mesh = s4_matches_any_kw(mname, k_s4_arch_kw, n_akw);
   int actor_noclip =
       (ap->has_collide_actors && !ap->b_collide_actors) ||
       (ap->has_block_actors && !ap->b_block_actors);
-  int kw_noclip_mesh = s4_matches_any_kw(mname, k_s4_noclip_kw, n_nkw);
+  int actor_blocks = !actor_noclip && ap->has_block_actors && ap->b_block_actors;
+  int kw_noclip_mesh = s4_matches_any_kw(mname, k_s4_frame_kw, n_fkw) ||
+                       s4_matches_any_kw(mname, k_s4_noclip_kw, n_nkw);
   size_t nsec = sm->nsections ? sm->nsections : 1u;
   for (size_t si = 0; si < nsec; si++) {
     uint16_t first = sm->nsections ? sm->sections[si].first_index : 0u;
@@ -2889,7 +2899,8 @@ static void emit_s4_static_mesh_actor(const struct swat4_ue2_pkg *pkg,
     }
     int sec_arch = is_arch_mesh || s4_matches_any_kw(mtex, k_s4_arch_kw, n_akw);
     int sec_noclip = kw_noclip_mesh ||
-                     (!is_arch_mesh && s4_matches_any_kw(mtex, k_s4_noclip_kw, n_nkw)) ||
+                     (!actor_blocks && s4_matches_any_kw(mtex, k_s4_frame_kw, n_fkw)) ||
+                     (!actor_blocks && !is_arch_mesh && s4_matches_any_kw(mtex, k_s4_noclip_kw, n_nkw)) ||
                      (!sec_arch && actor_noclip);
     uint16_t sm_flags = 0u;
     if (!sec_arch) sm_flags |= SWAT3_SCN_SURFACE_PROP;
@@ -2983,10 +2994,8 @@ int swat4_s4m_load_mission(const char *install_root,
   size_t *deferred_sm = pkg.nexports ? calloc(pkg.nexports, sizeof *deferred_sm) : NULL;
   size_t ndef_sm = 0u;
   size_t ndoor_defs = 0;
-  if (!smc || !lighting || !door_defs || !door_builds || (pkg.nexports && !deferred_sm)) {
-    free(smc); free(lighting); free(door_defs); free(door_builds); free(deferred_sm);
-    goto fail;
-  }
+  if (!smc || !lighting || !door_defs || !door_builds || (pkg.nexports && !deferred_sm))
+    goto fail_alloc;
   smc->root = install_root;
   smc->map_pkg = &pkg;
   collect_lights_and_zones(&pkg, out->map_name, lighting);

@@ -247,6 +247,60 @@ static void prop_obj(struct mem_buf *b, int32_t name_idx, int32_t ref)
   free(tmp.d);
 }
 
+static int test_shader_graph_depth_and_cycles(void)
+{
+  /* Parsed in-memory package tables with synthetic serialized export bodies. */
+  char *names[] = {"None", "Shader", "ConstantColor", "Diffuse", "Opacity", "Color"};
+  struct swat4_ue2_import imports[2] = {{.object_name = 1}, {.object_name = 2}};
+  for (int graph = 0; graph < 3; graph++) {
+    struct mem_buf body = {0};
+    struct swat4_ue2_export exports[17] = {{0}};
+    const int n = graph == 0 ? 17 : (graph == 1 ? 5 : 2);
+    for (int i = 0; i < n; i++) {
+      const int leaf = graph == 0 ? i >= 15 : (graph == 1 && i == 4);
+      exports[i].class_idx = leaf ? -2 : -1;
+      exports[i].object_name = leaf ? 2 : 1;
+      exports[i].serial_offset = (int32_t)body.len;
+      if (leaf) {
+        mb_ci(&body, 5); /* Color: four-byte struct, BGRA */
+        mb_u8(&body, 0x2au);
+        mb_ci(&body, 5); /* struct name */
+        mb_u32(&body, i == 16 ? 0x80404040u : 0xffa0b0c0u);
+      } else if (graph == 0) {
+        /* Eight diffuse shaders, each sharing a seven-wrapper opacity chain. */
+        prop_obj(&body, 3, i < 7 ? i + 2 : (i == 7 ? 16 : (i < 14 ? i + 2 : 17)));
+        if (i < 8) prop_obj(&body, 4, 9);
+      } else if (graph == 1) {
+        /* root -> two branches -> shared shader -> shared leaf */
+        prop_obj(&body, 3, i == 0 ? 2 : (i < 3 ? 4 : 5));
+        if (i == 0) prop_obj(&body, 4, 3);
+      } else {
+        prop_obj(&body, 3, i == 0 ? 2 : 1);
+      }
+      prop_none(&body, 0);
+      exports[i].serial_size = (int32_t)(body.len - (size_t)exports[i].serial_offset);
+    }
+    struct swat4_ue2_pkg pkg = {
+      .buf = body.d, .len = body.len, .names = names, .nnames = 6,
+      .imports = imports, .nimports = 2, .exports = exports, .nexports = (size_t)n
+    };
+    struct swat3_image img = {0};
+    int rc = swat4_ue2_load_texture_resolved(NULL, &pkg, 0, &img, 0);
+    if (graph == 2) {
+      CHECK(rc == -1 && img.px == NULL);
+    } else {
+      CHECK(rc == 0 && img.px != NULL && img.w == 4u && img.h == 4u);
+      if (graph == 0) {
+        CHECK(img.px[0] == 0xa0b0c040u); /* opacity wrappers force leaf opaque: RGB mask */
+        CHECK(img.px[15] == img.px[0]);
+      }
+    }
+    swat3_fmt_free_image(&img);
+    free(body.d);
+  }
+  return 0;
+}
+
 static int test_synthetic_ue2_pkg(void)
 {
   struct mem_buf b = {0};
@@ -595,5 +649,6 @@ int main(int argc, char **argv)
     return test_owner_corpus();
   return test_synthetic_ini_and_catalog() ||
          test_compact_index_vectors() ||
-         test_synthetic_ue2_pkg();
+         test_synthetic_ue2_pkg() ||
+         test_shader_graph_depth_and_cycles();
 }

@@ -1558,20 +1558,26 @@ static void raster_tri_projected(struct swat3_canvas *c,
           }
           if ((overlay & BSP_BLEND_TEXELS) && opacity == 255u && ta_c == 255u)
             goto skip_px;
+          if (overlay & DECAL_MULTIPLY) {
+            unsigned eff_op = (opacity * ta_c + 127u) / 255u;
+            if (!eff_op)
+              goto skip_px;
+            fb_row[x] = mul_decal_px(fb_row[x], tr, tg, tb_c, eff_op);
+            goto skip_px;
+          }
+          if (overlay & DECAL_MODULATE2X) {
+            unsigned eff_op = (opacity * ta_c + 127u) / 255u;
+            if (!eff_op)
+              goto skip_px;
+            fb_row[x] = mod2x_decal_px(fb_row[x], tr, tg, tb_c, eff_op);
+            goto skip_px;
+          }
+
           if (!opacity) {
             zb_row[x] = cur_iz;
             if (priority)
               priority[x] = face;
           }
-          if (overlay & DECAL_MULTIPLY) {
-            fb_row[x] = mul_decal_px(fb_row[x], tr, tg, tb_c, opacity);
-            goto skip_px;
-          }
-          if (overlay & DECAL_MODULATE2X) {
-            fb_row[x] = mod2x_decal_px(fb_row[x], tr, tg, tb_c, opacity);
-            goto skip_px;
-          }
-
           float lr = r, lg = g, lb = b_col;
           if (lightmap)
             sample_lightmap(lightmap, &light, u, v, &lr, &lg, &lb);
