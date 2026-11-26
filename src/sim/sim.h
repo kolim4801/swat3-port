@@ -31,6 +31,7 @@ struct swat3_anim_catalog;
 #define SWAT3_MAX_DROPS       80
 #define SWAT3_MAX_ENTRYPOINTS 8
 #define SWAT3_MAX_SKIN_GSMS   96u
+#define SWAT3_PLAYER_TRAIL_MAX 24
 
 /* Extended deterministic lockstep action bits (bits 16..31 of in->actions) */
 #define SWAT3_ACT_EXT_CMD_BASE   SWAT3_DIRECT_ACTION_BITS
@@ -384,6 +385,20 @@ struct swat3_trig_sched {
   uint16_t rem_lo;  /* rem_ticks[15:0] */
 };
 
+#define SWAT3_AI_SNAP_VERSION 1u
+
+struct swat3_ai_snap {
+  struct swat3_vec3 trail_pos[SWAT3_PLAYER_TRAIL_MAX];
+  struct swat3_vec3 npc_alert_pos[SWAT3_MAX_NPCS];
+  uint8_t trail_count, trail_head, officer_stuck[SWAT3_MAX_NPCS];
+  uint8_t npc_has_alert[SWAT3_MAX_NPCS];
+  uint8_t npc_burst_left[SWAT3_MAX_NPCS];
+  uint8_t npc_shots_in_mag[SWAT3_MAX_NPCS];
+  uint8_t npc_reload_ticks[SWAT3_MAX_NPCS];
+  uint8_t npc_patrol_pause[SWAT3_MAX_NPCS];
+  uint16_t version;
+};
+
 /* POD state snapshot for late-join lockstep synchronization */
 struct swat3_sim_snapshot {
   char map_name[64];
@@ -436,6 +451,7 @@ struct swat3_sim_snapshot {
   struct swat4_sim_state swat4;
   struct swat3_command_snap cmd_snap;
   struct swat3_mp_state mp;
+  struct swat3_ai_snap ai_snap;
 };
 
 struct swat3_skin_gsm_entry {
@@ -558,7 +574,7 @@ struct swat3_sim {
   int has_arrest_selectors; /* A different spawn seed can change their bindings. */
   size_t squad_waypoint_count;
   struct swat3_squad_waypoint squad_waypoints[SWAT3_MAX_SQUAD_WAYPOINTS];
-  struct swat3_vec3 player_trail[24];
+  struct swat3_vec3 player_trail[SWAT3_PLAYER_TRAIL_MAX];
   uint8_t player_trail_count;
   uint8_t player_trail_head;
   uint8_t officer_stuck_ticks[SWAT3_MAX_NPCS];
@@ -756,6 +772,9 @@ int swat3_sim_walk(const struct swat3_sim *sim, struct swat3_vec3 *pos,
                     float delta_x, float delta_z);
 int swat3_sim_walk_ai(const struct swat3_sim *sim, struct swat3_vec3 *pos,
                        float delta_x, float delta_z, float max_step_down);
+int swat3_sim_segment_has_floor(const struct swat3_sim *sim,
+                                 struct swat3_vec3 a, struct swat3_vec3 b,
+                                 float max_step_down);
 void swat3_sim_sync_roster_selection(struct swat3_sim *sim);
 struct swat3_vec3 swat3_sim_officer_eye(const struct swat3_npc *officer);
 void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in);

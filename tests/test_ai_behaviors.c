@@ -630,9 +630,147 @@ static int test_smooth_yaw_and_suspect_los(void)
   return 0;
 }
 
+static int test_fall_in_corner_recovery(void)
+{
+  enum { OPEN_CORNER, LOCKED_DOOR, FLOOR_GAP, ALTERNATE_PORTAL };
+  for (int scenario = OPEN_CORNER; scenario <= ALTERNATE_PORTAL; scenario++) {
+    struct swat3_sim *sim = calloc(1, sizeof *sim);
+    CHECK(sim && swat3_sim_init(sim, NULL) == 0);
+    /* Start with a finite obstacle and a broad floor. */
+    struct swat3_plane planes[] = {
+      {1.f, 0.f, 0.f, 100.f}, {0.f, 1.f, 0.f, 0.f}, {1.f, 0.f, 0.f, 150.f}
+    };
+    struct swat3_vec3 verts[12] = {
+      {100.f, 0.f, -80.f}, {100.f, 100.f, -80.f},
+      {100.f, 100.f, 120.f}, {100.f, 0.f, 120.f},
+      {-1000.f, 0.f, -1000.f}, {-1000.f, 0.f, 1000.f},
+      {1000.f, 0.f, 1000.f}, {1000.f, 0.f, -1000.f}
+    };
+    uint32_t indices[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    struct swat3_scn_poly polys[] = {
+      {.num_verts = 4, .first_corner = 0, .plane_idx = 0, .alpha = 255u},
+      {.num_verts = 4, .first_corner = 4, .plane_idx = 1, .alpha = 255u},
+      {.num_verts = 4, .first_corner = 8, .plane_idx = 2, .alpha = 255u}
+    };
+    sim->loaded = 1;
+    sim->scn.planes = planes; sim->scn.nplanes = 2;
+    sim->scn.verts = verts; sim->scn.nverts = 8;
+    sim->scn.indices = indices; sim->scn.ncorners = 8;
+    sim->scn.polys = polys; sim->scn.npolys = 2;
+    sim->sa.ncells = sim->sa.nportals = 0;
+    sim->squad_waypoint_count = 0;
+    sim->nnpcs = 1;
+    sim->npcs[0] = (struct swat3_npc){
+      .active = 1, .role = SWAT3_ROLE_OFFICER, .state = SWAT3_NPC_IDLE,
+      .health = 100, .pos = {0.f, 0.f, 0.f}
+    };
+    /* Immobilize the synthetic officer so the 90-tick recovery gate is isolated. */
+    sim->npcs[0].inj.leg_injury = 200;
+    sim->cmd_state.elem_order = SWAT3_ORDER_FALL_IN;
+    sim->player.pos = (struct swat3_vec3){260.f, 0.f, 200.f};
+    struct swat3_vec3 breadcrumb = {200.f, 0.f, 200.f};
+    if (scenario == ALTERNATE_PORTAL)
+      sim->player.pos.z = breadcrumb.z = 0.f;
+    sim->player.yaw_rad = 0.f;
+    sim->player_trail_count = SWAT3_PLAYER_TRAIL_MAX;
+    sim->player_trail_head = SWAT3_PLAYER_TRAIL_MAX - 1;
+    for (int k = 0; k < SWAT3_PLAYER_TRAIL_MAX - 1; k++)
+      sim->player_trail[k] = breadcrumb;
+    sim->player_trail[sim->player_trail_head] = sim->player.pos;
+    if (scenario == LOCKED_DOOR) {
+      /* Spans every candidate pivot: no walkable route through this door. */
+      sim->ndoors = 1;
+      sim->doors[0] = (struct swat3_door){
+        .submodel_idx = -1, .hinge = {100.f, 0.f, -1000.f},
+        .latch = {100.f, 0.f, 1000.f}, .max_deg = 90.f, .locked = 1
+      };
+    }
+    struct swat3_vec3 start = sim->npcs[0].pos;
+    if (scenario == FLOOR_GAP) {
+      /* Two standing floors with an 80-inch gap and no wall. */
+      verts[8] = verts[4]; verts[8].x = 140.f;
+      verts[9] = verts[5]; verts[9].x = 140.f;
+      verts[10] = verts[6]; verts[11] = verts[7];
+      verts[6].x = verts[7].x = 60.f;
+      polys[2].plane_idx = 1;
+      sim->scn.polys = &polys[1];
+      sim->scn.nverts = sim->scn.ncorners = 12;
+      CHECK(swat3_sim_segment_has_floor(sim, start, start, 36.f));
+      CHECK(swat3_sim_segment_has_floor(sim, breadcrumb, breadcrumb, 36.f));
+      CHECK(swat3_sim_segment_has_floor(sim, start, breadcrumb, 36.f) == 0);
+    } else if (scenario == ALTERNATE_PORTAL) {
+      /* The divider spans every local pivot. An exit wall blocks the north portal. */
+      verts[0].z = verts[1].z = -240.f;
+      verts[2].z = verts[3].z = 240.f;
+      verts[8] = (struct swat3_vec3){150.f, 0.f, -240.f};
+      verts[9] = (struct swat3_vec3){150.f, 100.f, -240.f};
+      verts[10] = (struct swat3_vec3){150.f, 100.f, -60.f};
+      verts[11] = (struct swat3_vec3){150.f, 0.f, -60.f};
+      sim->scn.nplanes = sim->scn.npolys = 3;
+      sim->scn.nverts = sim->scn.ncorners = 12;
+      sim->sa.ncells = 2;
+      sim->sa.cells[0] = (struct swat3_sa_cell){
+        .bmin = {-1000.f, 0.f, -1000.f}, .bmax = {100.f, 100.f, 1000.f}
+      };
+      sim->sa.cells[1] = (struct swat3_sa_cell){
+        .bmin = {100.f, 0.f, -1000.f}, .bmax = {1000.f, 100.f, 1000.f}
+      };
+      /* Open archways exercise SA routing without the standalone door shortcut. */
+      for (int pi = 0; pi < 2; pi++) {
+        sim->sa.portals[pi] = (struct swat3_sa_portal){
+          .cell_a = 0, .cell_b = 1, .door_idx = -1, .open_fraction = 1.f,
+          .pos = {100.f, 0.f, pi == 0 ? -300.f : 300.f}
+        };
+        struct swat3_vec3 portal = sim->sa.portals[pi].pos;
+        CHECK(!swat3_sim_segment_blocked_by_wall(sim, start, portal));
+        CHECK(swat3_sim_segment_blocked_by_wall(sim, portal, breadcrumb) == (pi == 0));
+      }
+      sim->sa.nportals = 1; /* First try with only the north portal available. */
+    } else {
+      for (int k = 0; k < SWAT3_PLAYER_TRAIL_MAX; k++)
+        CHECK(swat3_sim_segment_blocked_by_wall(sim, sim->npcs[0].pos,
+                                               sim->player_trail[k]));
+      struct swat3_vec3 pivot = {0.f, 0.f, 200.f};
+      CHECK(swat3_sim_walk_ai(sim, &pivot, 0.f, 0.f, 36.f));
+      CHECK(!swat3_sim_segment_blocked_by_wall(sim, sim->npcs[0].pos, pivot));
+      CHECK(!swat3_sim_segment_blocked_by_wall(sim, pivot, sim->player_trail[0]));
+    }
+    for (int tick = 0; tick < 89; tick++) swat3_ai_step(sim);
+    CHECK(sim->officer_stuck_ticks[0] == 89u);
+    CHECK(sim->npcs[0].pos.x == 0.f && sim->npcs[0].pos.z == 0.f);
+    swat3_ai_step(sim);
+    CHECK(sim->officer_stuck_ticks[0] == 0u);
+    if (scenario == LOCKED_DOOR) {
+      CHECK(sim->npcs[0].pos.x == 0.f && sim->npcs[0].pos.z == 0.f);
+      CHECK(sim->doors[0].locked);
+    } else if (scenario == OPEN_CORNER) {
+      CHECK(fabsf(sim->npcs[0].pos.x - 200.f) < .01f);
+      CHECK(fabsf(sim->npcs[0].pos.z - 200.f) < .01f);
+    } else {
+      CHECK(sim->npcs[0].pos.x == start.x && sim->npcs[0].pos.y == start.y &&
+            sim->npcs[0].pos.z == start.z);
+      if (scenario == ALTERNATE_PORTAL) {
+        sim->sa.nportals = 2;
+        sim->officer_stuck_ticks[0] = 89u;
+        swat3_ai_step(sim);
+        CHECK(sim->officer_stuck_ticks[0] == 0u);
+        CHECK(fabsf(sim->npcs[0].pos.x - breadcrumb.x) < .01f &&
+              fabsf(sim->npcs[0].pos.y - breadcrumb.y) < .01f &&
+              fabsf(sim->npcs[0].pos.z - breadcrumb.z) < .01f);
+      }
+    }
+    /* Scene arrays above are borrowed from this fixture's stack. */
+    memset(&sim->scn, 0, sizeof sim->scn);
+    sim->loaded = 0;
+    swat3_sim_shutdown(sim);
+    free(sim);
+  }
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
-  if (sizeof(struct swat3_npc) != 1252 || sizeof(struct swat3_sim_snapshot) > 98816) {
+  if (sizeof(struct swat3_npc) != 1252 || sizeof(struct swat3_sim_snapshot) > 100352u) {
     fprintf(stderr, "FAIL: struct sizes npc=%zu snap=%zu\n",
             sizeof(struct swat3_npc), sizeof(struct swat3_sim_snapshot));
     return 1;
@@ -645,6 +783,7 @@ int main(int argc, char **argv)
     }
     return test_owner_retail(gd);
   }
+  if (test_fall_in_corner_recovery() != 0) return 1;
   if (test_config_parsing() != 0) return 1;
   if (test_difficulty_and_combat_rates() != 0) return 1;
   if (test_hide_flee_hostage_rearm() != 0) return 1;

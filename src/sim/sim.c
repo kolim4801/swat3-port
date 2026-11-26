@@ -36,7 +36,9 @@ _Static_assert(SWAT3_SUB_RESP_COUNT <= 8,
                "subordinate responses must fit in 3 bits");
 _Static_assert(SWAT3_MAX_DOORS <= 254,
                "door_p1 must fit in uint8_t");
-_Static_assert(sizeof(struct swat3_sim_snapshot) <= 98816,
+_Static_assert(sizeof(struct swat3_ai_snap) == 1444u,
+               "swat3_ai_snap must remain 1444 bytes");
+_Static_assert(sizeof(struct swat3_sim_snapshot) <= 100352u,
                "simulation snapshot exceeds the MP world-state budget");
 _Static_assert(SWAT3_MAX_NPCS + 1 < SWAT3_MAX_SKIN_GSMS,
                "skin_gsms cache must exceed max active actors");
@@ -53,6 +55,51 @@ static uint32_t next_spawn_rng(uint32_t *state)
   z = (z ^ (z >> 16)) * 0x85ebca6bu;
   z = (z ^ (z >> 13)) * 0xc2b2ae35u;
   return z ^ (z >> 16);
+}
+
+static void clear_ai_runtime_state(struct swat3_sim *sim)
+{
+  memset(sim->player_trail, 0, sizeof sim->player_trail);
+  sim->player_trail_count = 0u;
+  sim->player_trail_head = 0u;
+  memset(sim->officer_stuck_ticks, 0, sizeof sim->officer_stuck_ticks);
+  memset(sim->npc_alert_pos, 0, sizeof sim->npc_alert_pos);
+  memset(sim->npc_has_alert, 0, sizeof sim->npc_has_alert);
+  memset(sim->npc_burst_left, 0, sizeof sim->npc_burst_left);
+  memset(sim->npc_shots_in_mag, 0, sizeof sim->npc_shots_in_mag);
+  memset(sim->npc_reload_ticks, 0, sizeof sim->npc_reload_ticks);
+  memset(sim->npc_patrol_pause, 0, sizeof sim->npc_patrol_pause);
+}
+
+static int ai_pos_finite(struct swat3_vec3 p)
+{
+  return isfinite(p.x) && isfinite(p.y) && isfinite(p.z);
+}
+
+static struct swat3_vec3 sanitize_ai_pos(struct swat3_vec3 p)
+{
+  if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z))
+    return (struct swat3_vec3){ 0.f, 0.f, 0.f };
+  return (struct swat3_vec3){ p.x == 0.f ? 0.f : p.x,
+                             p.y == 0.f ? 0.f : p.y,
+                             p.z == 0.f ? 0.f : p.z };
+}
+
+static void reset_ai_runtime_state(struct swat3_sim *sim)
+{
+  clear_ai_runtime_state(sim);
+  sim->player_trail[0] = sanitize_ai_pos(sim->player.pos);
+  sim->player_trail_count = 1u;
+}
+
+static int is_active_ai_officer(const struct swat3_npc *npc)
+{
+  return npc->active && npc->role == SWAT3_ROLE_OFFICER && !npc->human_controlled;
+}
+
+static size_t trail_index(uint8_t head, size_t age)
+{
+  return (head + SWAT3_PLAYER_TRAIL_MAX - age) % SWAT3_PLAYER_TRAIL_MAX;
 }
 
 const char *swat3_sim_component(void)
@@ -2792,9 +2839,11 @@ static void cache_movement_surfaces(struct swat3_sim *sim)
                                    sim->nwall_surfaces);
 }
 
-static int find_floor_probe_opt(const struct swat3_sim *sim, float x, float y_ref, float z,
-                                enum swat3_mat_class *out_mat, float *out_y)
+static int find_floor_probe_ex(const struct swat3_sim *sim, float x, float y_ref, float z,
+                               enum swat3_mat_class *out_mat, float *out_y,
+                               uint32_t *out_poly)
 {
+  uint32_t best_poly = UINT32_MAX;
   if (out_mat)
     *out_mat = SWAT3_MAT_DEFAULT;
   const struct swat3_scn *scn = &sim->scn;
@@ -2835,12 +2884,14 @@ static int find_floor_probe_opt(const struct swat3_sim *sim, float x, float y_re
         }
       }
       if (!blocked_by_ceil) {
+      best_poly = floor->poly_idx;
         best_y = floor->height;
         best_mat = (enum swat3_mat_class)floor->material;
       }
     }
   }
   if (best_y > -1e8f) {
+    if (out_poly) *out_poly = best_poly;
     if (out_mat)
       *out_mat = best_mat;
     if (out_y)
@@ -2848,6 +2899,12 @@ static int find_floor_probe_opt(const struct swat3_sim *sim, float x, float y_re
     return 1;
   }
   return 0;
+}
+
+static int find_floor_probe_opt(const struct swat3_sim *sim, float x, float y_ref, float z,
+                                enum swat3_mat_class *out_mat, float *out_y)
+{
+  return find_floor_probe_ex(sim, x, y_ref, z, out_mat, out_y, NULL);
 }
 
 static float find_floor_probe(const struct swat3_sim *sim, float x, float y_ref, float z,
@@ -4598,17 +4655,7 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
   } else {
     sim->player.pos = ground_s4m_pos(sim, sim->player.pos);
   }
-  memset(sim->player_trail, 0, sizeof sim->player_trail);
-  sim->player_trail[0] = sim->player.pos;
-  sim->player_trail_head = 0u;
-  sim->player_trail_count = 1u;
-  memset(sim->officer_stuck_ticks, 0, sizeof sim->officer_stuck_ticks);
-  memset(sim->npc_alert_pos, 0, sizeof sim->npc_alert_pos);
-  memset(sim->npc_has_alert, 0, sizeof sim->npc_has_alert);
-  memset(sim->npc_burst_left, 0, sizeof sim->npc_burst_left);
-  memset(sim->npc_shots_in_mag, 0, sizeof sim->npc_shots_in_mag);
-  memset(sim->npc_reload_ticks, 0, sizeof sim->npc_reload_ticks);
-  memset(sim->npc_patrol_pause, 0, sizeof sim->npc_patrol_pause);
+  reset_ai_runtime_state(sim);
 
   static const char *const slot_tags[4] = { "Red 1", "Red 2", "Blue 1", "Blue 2" };
   static const char *const slot_skins[4] = { "swt_red", "swt_red", "swt_blue", "swt_blue" };
@@ -5227,6 +5274,7 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
     snprintf(sim->loaded_map, sizeof sim->loaded_map, "synthetic");
     sim->loaded = 2;
     swat3_sim_push_radio(sim, "TOC to 10-David: Entry authorized. Maintain RoE.");
+    reset_ai_runtime_state(sim);
     return 0;
   }
 
@@ -5429,17 +5477,7 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
     sim->evidence_required = (int)(staged_objectives.evidence_objective_required < avail
                                    ? staged_objectives.evidence_objective_required : avail);
   }
-  memset(sim->player_trail, 0, sizeof sim->player_trail);
-  sim->player_trail[0] = sim->player.pos;
-  sim->player_trail_head = 0u;
-  sim->player_trail_count = 1u;
-  memset(sim->officer_stuck_ticks, 0, sizeof sim->officer_stuck_ticks);
-  memset(sim->npc_alert_pos, 0, sizeof sim->npc_alert_pos);
-  memset(sim->npc_has_alert, 0, sizeof sim->npc_has_alert);
-  memset(sim->npc_burst_left, 0, sizeof sim->npc_burst_left);
-  memset(sim->npc_shots_in_mag, 0, sizeof sim->npc_shots_in_mag);
-  memset(sim->npc_reload_ticks, 0, sizeof sim->npc_reload_ticks);
-  memset(sim->npc_patrol_pause, 0, sizeof sim->npc_patrol_pause);
+  reset_ai_runtime_state(sim);
   swat3_sim_push_radio(sim, entry_radio && *entry_radio ? entry_radio :
                        "TOC to 10-David: High-Risk Warrant active. Proceed.");
   swat3_sim_push_radio(sim, "Red 1: Element stacked and ready on your command.");
@@ -7217,6 +7255,29 @@ static int is_narrow_elevated_rail(const struct swat3_sim *sim, float x, float z
   return 0;
 }
 
+static int ai_floor_under_rail_ex(const struct swat3_sim *sim, float x, float z,
+                                  float base_y, float *next_y,
+                                  uint32_t *next_poly)
+{
+  if ((*next_y - base_y) <= 2.0f || !is_narrow_elevated_rail(sim, x, z, *next_y))
+    return 1;
+  /* Stay on the floor under a narrow handrail or banister cap if present. */
+  return find_floor_probe_ex(sim, x, base_y - 14.0f, z, NULL, next_y, next_poly);
+}
+
+static int ai_floor_under_rail(const struct swat3_sim *sim, float x, float z,
+                               float base_y, float *next_y)
+{
+  return ai_floor_under_rail_ex(sim, x, z, base_y, next_y, NULL);
+}
+
+static int has_floor_geometry(const struct swat3_sim *sim)
+{
+  return sim->floor_surfaces != NULL ||
+         (sim->scn.polys != NULL && sim->scn.planes != NULL &&
+          sim->scn.verts != NULL && sim->scn.indices != NULL);
+}
+
 int swat3_sim_walk_ai(const struct swat3_sim *sim, struct swat3_vec3 *pos,
                        float delta_x, float delta_z, float max_step_down)
 {
@@ -7226,26 +7287,14 @@ int swat3_sim_walk_ai(const struct swat3_sim *sim, struct swat3_vec3 *pos,
   if (blocked_by_door_or_wall(sim, *pos, next))
     return 0;
   if (sim->loaded == 1) {
-    const int has_floor_geom =
-        sim->floor_surfaces != NULL ||
-        (sim->scn.polys != NULL && sim->scn.planes != NULL &&
-         sim->scn.verts != NULL && sim->scn.indices != NULL);
-    if (has_floor_geom) {
+    if (has_floor_geometry(sim)) {
       float next_y = pos->y;
       int next_ok = find_floor_probe_opt(sim, next.x, pos->y, next.z, NULL, &next_y);
       float cur_y = pos->y;
       const int cur_ok = find_floor_probe_opt(sim, pos->x, pos->y, pos->z, NULL, &cur_y);
       const float base_y = cur_ok ? cur_y : pos->y;
-      if (next_ok && (next_y - base_y) > 2.0f &&
-          is_narrow_elevated_rail(sim, next.x, next.z, next_y)) {
-        /* Overhanging handrail/banister/post cap (< 24" ridge with > 16" sheer drop on
-         * both opposite sides): stay on the floor underneath if present, else block. */
-        float under_y = base_y;
-        if (find_floor_probe_opt(sim, next.x, base_y - 14.0f, next.z, NULL, &under_y))
-          next_y = under_y;
-        else
-          return 0;
-      }
+      if (next_ok && !ai_floor_under_rail(sim, next.x, next.z, base_y, &next_y))
+        return 0;
       if (!next_ok) {
         if (cur_ok)
           return 0;
@@ -7263,6 +7312,181 @@ int swat3_sim_walk_ai(const struct swat3_sim *sim, struct swat3_vec3 *pos,
   }
   *pos = next;
   return 1;
+}
+
+static int poly_strict_inside_xz(const struct swat3_scn *scn,
+                                 const struct swat3_scn_poly *p,
+                                 float x, float z)
+{
+  int inside = 0;
+  for (uint16_t a = 0; a < p->num_verts; a++) {
+    uint16_t b = (uint16_t)((a + 1u) % p->num_verts);
+    uint32_t ia = scn->indices[p->first_corner + a];
+    uint32_t ib = scn->indices[p->first_corner + b];
+    if (ia >= scn->nverts || ib >= scn->nverts)
+      return 0;
+    const struct swat3_vec3 va = scn->verts[ia], vb = scn->verts[ib];
+    if ((va.z > z) != (vb.z > z)) {
+      float ix = va.x + (z - va.z) * (vb.x - va.x) / (vb.z - va.z);
+      if (x < ix)
+        inside = !inside;
+    }
+  }
+  return inside;
+}
+
+static int clip_slab_1d(float p0, float dp, float lo, float hi,
+                        float *t0, float *t1)
+{
+  if (fabsf(dp) < 1e-8f)
+    return p0 >= lo && p0 <= hi;
+  float a = (lo - p0) / dp, b = (hi - p0) / dp;
+  if (a > b) { float sw = a; a = b; b = sw; }
+  if (a > *t0) *t0 = a;
+  if (b < *t1) *t1 = b;
+  return *t0 <= *t1;
+}
+
+static float floor_poly_ray_exit_t(const struct swat3_scn *scn, uint32_t poly_idx,
+                                   float ax, float az, float dx, float dz,
+                                   float t_cur)
+{
+  const float len2 = dx * dx + dz * dz;
+  if (!scn || poly_idx >= scn->npolys || !scn->polys || !scn->indices ||
+      !scn->verts || len2 < 1e-8f)
+    return 1.0f;
+  const struct swat3_scn_poly *p = &scn->polys[poly_idx];
+  if (p->num_verts < 3 || p->first_corner > scn->ncorners ||
+      p->num_verts > scn->ncorners - p->first_corner)
+    return t_cur;
+
+  float t_best = t_cur;
+  const int in_start = poly_strict_inside_xz(scn, p, ax + t_cur * dx, az + t_cur * dz);
+  const float eps = fminf(1.0f - t_cur, 1e-4f);
+  if (in_start ||
+      (eps > 0.0f &&
+       poly_strict_inside_xz(scn, p, ax + (t_cur + eps) * dx,
+                             az + (t_cur + eps) * dz))) {
+    const float t_min = in_start ? t_cur : (t_cur + eps);
+    float min_exit = 2.0f;
+    for (uint16_t a = 0; a < p->num_verts; a++) {
+      uint16_t b = (uint16_t)((a + 1u) % p->num_verts);
+      uint32_t ia = scn->indices[p->first_corner + a];
+      uint32_t ib = scn->indices[p->first_corner + b];
+      if (ia >= scn->nverts || ib >= scn->nverts) continue;
+      const struct swat3_vec3 va = scn->verts[ia], vb = scn->verts[ib];
+      float ex = vb.x - va.x, ez = vb.z - va.z;
+      float denom = dx * ez - dz * ex;
+      if (fabsf(denom) < 1e-7f) continue;
+      float rx = va.x - ax, rz = va.z - az;
+      float te = (rx * ez - rz * ex) / denom;
+      float u = (rx * dz - rz * dx) / denom;
+      if (te > t_min && te <= 1.0f + 1e-5f && u >= -1e-4f && u <= 1.0f + 1e-4f) {
+        if (te < min_exit) min_exit = te;
+      }
+    }
+    if (min_exit > 1.5f && poly_strict_inside_xz(scn, p, ax + dx, az + dz))
+      return 1.0f;
+    if (min_exit <= 1.0f + 1e-5f && min_exit > t_best)
+      t_best = fminf(1.0f, min_exit);
+  }
+
+  for (int pass = 0; pass < 2 && t_best < 1.0f; pass++) {
+    for (uint16_t a = 0; a < p->num_verts; a++) {
+      uint16_t b = (uint16_t)((a + 1u) % p->num_verts);
+      uint32_t ia = scn->indices[p->first_corner + a];
+      uint32_t ib = scn->indices[p->first_corner + b];
+      if (ia >= scn->nverts || ib >= scn->nverts) continue;
+      const struct swat3_vec3 va = scn->verts[ia], vb = scn->verts[ib];
+      float ox = ax - va.x, oz = az - va.z;
+      float hb = ox * dx + oz * dz;
+      float c = ox * ox + oz * oz - 2.25f;
+      float disc = hb * hb - len2 * c;
+      if (disc >= 0.0f) {
+        float sq = sqrtf(disc);
+        float c0 = (-hb - sq) / len2, c1 = (-hb + sq) / len2;
+        if (c0 <= t_best + 1e-4f && c1 > t_best)
+          t_best = fminf(1.0f, c1);
+      }
+      float ex = vb.x - va.x, ez = vb.z - va.z;
+      float elen = hypotf(ex, ez);
+      if (elen > 1e-4f) {
+        float ux = ex / elen, uz = ez / elen;
+        float nx = -uz, nz = ux;
+        float s0 = t_cur, s1 = 1.0f;
+        if (clip_slab_1d(ox * ux + oz * uz, dx * ux + dz * uz, 0.0f, elen, &s0, &s1) &&
+            clip_slab_1d(ox * nx + oz * nz, dx * nx + dz * nz, -1.5f, 1.5f, &s0, &s1) &&
+            s0 <= t_best + 1e-4f && s1 > t_best)
+          t_best = fminf(1.0f, s1);
+      }
+    }
+  }
+  return t_best;
+}
+
+int swat3_sim_segment_has_floor(const struct swat3_sim *sim,
+                                 struct swat3_vec3 a, struct swat3_vec3 b,
+                                 float max_step_down)
+{
+  if (!sim || sim->loaded != 1 || !has_floor_geometry(sim))
+    return 1;
+
+  float dx = b.x - a.x, dz = b.z - a.z, dist = hypotf(dx, dz);
+  if (!isfinite(a.x) || !isfinite(a.y) || !isfinite(a.z) ||
+      !isfinite(b.x) || !isfinite(b.y) || !isfinite(b.z) ||
+      !isfinite(dx) || !isfinite(dz) ||
+      !isfinite(dist) || dist > 4096.0f)
+    return 0;
+  float cur_y = a.y;
+  uint32_t cur_poly = UINT32_MAX;
+  if (!find_floor_probe_ex(sim, a.x, a.y, a.z, NULL, &cur_y, &cur_poly) ||
+      !ai_floor_under_rail_ex(sim, a.x, a.z, a.y, &cur_y, &cur_poly) ||
+      fabsf(cur_y - a.y) > 15.0f)
+    return 0;
+  if (dist > 1e-3f) {
+    float t = 0.0f;
+    while (t < 1.0f) {
+      float t_exit = floor_poly_ray_exit_t(&sim->scn, cur_poly, a.x, a.z, dx, dz, t);
+      if (t_exit < t) t_exit = t;
+      float span = (t_exit - t) * dist;
+      int sub = span > 1.0f ? (int)ceilf(span / 16.0f) : 1;
+      for (int k = 1; k <= sub; k++) {
+        float ts = t + (t_exit - t) * ((float)k / (float)sub);
+        float sx = a.x + dx * ts, sz = a.z + dz * ts;
+        float ny = cur_y;
+        uint32_t np = cur_poly;
+        if (!find_floor_probe_ex(sim, sx, cur_y, sz, NULL, &ny, &np) ||
+            !ai_floor_under_rail_ex(sim, sx, sz, cur_y, &ny, &np) ||
+            (max_step_down > 0.0f && (cur_y - ny) > max_step_down) ||
+            (ny - cur_y) > 15.0f)
+          return 0;
+        cur_y = ny;
+        cur_poly = np;
+      }
+      if (t_exit >= 1.0f - 1e-5f) {
+        t = 1.0f;
+        break;
+      }
+      float t_next = t_exit + (0.01f / dist);
+      if (t_next > 1.0f) t_next = 1.0f;
+      float sx = a.x + dx * t_next, sz = a.z + dz * t_next;
+      float ny = cur_y;
+      uint32_t np = UINT32_MAX;
+      if (!find_floor_probe_ex(sim, sx, cur_y, sz, NULL, &ny, &np) ||
+          !ai_floor_under_rail_ex(sim, sx, sz, cur_y, &ny, &np) ||
+          (max_step_down > 0.0f && (cur_y - ny) > max_step_down) ||
+          (ny - cur_y) > 15.0f)
+        return 0;
+      cur_y = ny;
+      cur_poly = np;
+      t = t_next;
+    }
+  }
+  float dest_y = b.y;
+  if (!find_floor_probe_opt(sim, b.x, b.y, b.z, NULL, &dest_y) ||
+      !ai_floor_under_rail(sim, b.x, b.z, cur_y, &dest_y))
+    return 0;
+  return fabsf(b.y - cur_y) <= 15.0f && fabsf(dest_y - cur_y) <= 15.0f;
 }
 
 enum { FOOTSTEP_TICKS = SWAT3_TICK_RATE_HZ / 2 };
@@ -7605,6 +7829,14 @@ static void mix_inj(struct swat3_replay *r, const struct swat3_injury_state *inj
                                 (uint32_t)inj->incap_lethal);
 }
 
+static void mix_pos(struct swat3_replay *r, uint8_t tag, struct swat3_vec3 pos)
+{
+  pos = sanitize_ai_pos(pos);
+  swat3_replay_mix_f32(r, tag, pos.x);
+  swat3_replay_mix_f32(r, tag, pos.y);
+  swat3_replay_mix_f32(r, tag, pos.z);
+}
+
 void swat3_sim_mix_replay(const struct swat3_sim *sim, struct swat3_replay *r)
 {
   if (!sim || !r)
@@ -7814,6 +8046,25 @@ void swat3_sim_mix_coop_replay(const struct swat3_sim *sim, struct swat3_replay 
   if (!sim || !r)
     return;
   swat3_sim_mix_replay(sim, r);
+  swat3_replay_mix_u8(r, 0xa0, sim->player_trail_count);
+  swat3_replay_mix_u8(r, 0xa1, sim->player_trail_head);
+  for (size_t age = 0; age < sim->player_trail_count && age < SWAT3_PLAYER_TRAIL_MAX; age++)
+    mix_pos(r, 0xa2, sim->player_trail[trail_index(sim->player_trail_head, age)]);
+  for (size_t i = 0; i < sim->nnpcs && i < SWAT3_MAX_NPCS; i++) {
+    if (!sim->npcs[i].active)
+      continue;
+    if (is_active_ai_officer(&sim->npcs[i]))
+      swat3_replay_mix_u8(r, 0xa3, sim->officer_stuck_ticks[i]);
+    const uint8_t has_alert =
+        (uint8_t)(sim->npc_has_alert[i] != 0u && ai_pos_finite(sim->npc_alert_pos[i]));
+    swat3_replay_mix_u8(r, 0xa4, has_alert);
+    if (has_alert)
+      mix_pos(r, 0xa5, sim->npc_alert_pos[i]);
+    swat3_replay_mix_u8(r, 0xa6, sim->npc_burst_left[i]);
+    swat3_replay_mix_u8(r, 0xa7, sim->npc_shots_in_mag[i]);
+    swat3_replay_mix_u8(r, 0xa8, sim->npc_reload_ticks[i]);
+    swat3_replay_mix_u8(r, 0xa9, sim->npc_patrol_pause[i]);
+  }
   swat3_replay_mix_u32(r, 0x7d, pack_officer_report(&sim->player.report));
   for (size_t i = 0; i < sim->nnpcs; i++) {
     const struct swat3_npc *officer = &sim->npcs[i];
@@ -8199,6 +8450,65 @@ void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
   swat3_sim_step(sim, &slots[0]);
 }
 
+static uint8_t clamp_u8(uint8_t value, uint8_t max)
+{
+  return value <= max ? value : max;
+}
+
+static void export_ai_snapshot(const struct swat3_sim *sim, struct swat3_ai_snap *ai)
+{
+  ai->version = SWAT3_AI_SNAP_VERSION;
+  ai->trail_count = clamp_u8(sim->player_trail_count, SWAT3_PLAYER_TRAIL_MAX);
+  ai->trail_head = ai->trail_count
+      ? clamp_u8(sim->player_trail_head, SWAT3_PLAYER_TRAIL_MAX - 1) : 0u;
+  for (size_t age = 0; age < ai->trail_count; age++) {
+    const size_t i = trail_index(ai->trail_head, age);
+    ai->trail_pos[i] = sanitize_ai_pos(sim->player_trail[i]);
+  }
+  for (size_t i = 0; i < sim->nnpcs && i < SWAT3_MAX_NPCS; i++) {
+    if (!sim->npcs[i].active)
+      continue;
+    if (is_active_ai_officer(&sim->npcs[i]))
+      ai->officer_stuck[i] = sim->officer_stuck_ticks[i];
+    const unsigned has_alert =
+        sim->npc_has_alert[i] != 0u && ai_pos_finite(sim->npc_alert_pos[i]);
+    ai->npc_has_alert[i] = (uint8_t)has_alert;
+    ai->npc_burst_left[i] = sim->npc_burst_left[i];
+    ai->npc_shots_in_mag[i] = sim->npc_shots_in_mag[i];
+    ai->npc_reload_ticks[i] = sim->npc_reload_ticks[i];
+    ai->npc_patrol_pause[i] = sim->npc_patrol_pause[i];
+    if (has_alert)
+      ai->npc_alert_pos[i] = sanitize_ai_pos(sim->npc_alert_pos[i]);
+  }
+}
+
+static void import_ai_snapshot(struct swat3_sim *sim, const struct swat3_ai_snap *ai)
+{
+  clear_ai_runtime_state(sim);
+  if (ai->version == 0u)
+    return;
+  sim->player_trail_count = clamp_u8(ai->trail_count, SWAT3_PLAYER_TRAIL_MAX);
+  if (sim->player_trail_count)
+    sim->player_trail_head = clamp_u8(ai->trail_head, SWAT3_PLAYER_TRAIL_MAX - 1);
+  for (size_t age = 0; age < sim->player_trail_count; age++) {
+    const size_t i = trail_index(sim->player_trail_head, age);
+    sim->player_trail[i] = sanitize_ai_pos(ai->trail_pos[i]);
+  }
+  for (size_t i = 0; i < sim->nnpcs && i < SWAT3_MAX_NPCS; i++) {
+    if (!sim->npcs[i].active)
+      continue;
+    if (is_active_ai_officer(&sim->npcs[i]))
+      sim->officer_stuck_ticks[i] = ai->officer_stuck[i];
+    sim->npc_reload_ticks[i] = ai->npc_reload_ticks[i];
+    sim->npc_burst_left[i] = ai->npc_burst_left[i];
+    sim->npc_shots_in_mag[i] = ai->npc_shots_in_mag[i];
+        sim->npc_has_alert[i] = ai->npc_has_alert[i] != 0u;
+    sim->npc_patrol_pause[i] = ai->npc_patrol_pause[i];
+    if (sim->npc_has_alert[i])
+      sim->npc_alert_pos[i] = sanitize_ai_pos(ai->npc_alert_pos[i]);
+  }
+}
+
 void swat3_sim_export_snapshot(const struct swat3_sim *sim,
                                struct swat3_sim_snapshot *out)
 {
@@ -8295,6 +8605,7 @@ void swat3_sim_export_snapshot(const struct swat3_sim *sim,
       ? (uint8_t)(cs->ai_lead_door_idx + 1) : 0u;
   out->cmd_snap.ai_lead_timer = (uint8_t)(cs->ai_lead_timer > 255u ? 255u : cs->ai_lead_timer);
   out->mp = sim->mp;
+  export_ai_snapshot(sim, &out->ai_snap);
 }
 
 static void sanitize_kit(struct swat3_kit *kit, const struct swat3_weapon_catalog *catalog)
@@ -8364,8 +8675,25 @@ static void sanitize_officer_report(struct swat3_officer_report *report)
 int swat3_sim_import_snapshot(struct swat3_sim *sim,
                               const struct swat3_sim_snapshot *snap)
 {
-  if (!sim || !snap || snap->weapon_signature != sim_catalog_signature(sim))
+  if (!sim || !snap || snap->weapon_signature != sim_catalog_signature(sim) ||
+      snap->ai_snap.version > SWAT3_AI_SNAP_VERSION)
     return -1;
+  if (snap->ai_snap.version == SWAT3_AI_SNAP_VERSION) {
+    if (snap->ai_snap.trail_count > SWAT3_PLAYER_TRAIL_MAX ||
+        (snap->ai_snap.trail_count > 0u &&
+         snap->ai_snap.trail_head >= SWAT3_PLAYER_TRAIL_MAX))
+      return -1;
+    for (size_t age = 0; age < snap->ai_snap.trail_count; age++) {
+      const size_t ti = trail_index(snap->ai_snap.trail_head, age);
+      if (!ai_pos_finite(snap->ai_snap.trail_pos[ti]))
+        return -1;
+    }
+    for (size_t i = 0; i < SWAT3_MAX_NPCS; i++) {
+      if (snap->ai_snap.npc_has_alert[i] != 0u &&
+          !ai_pos_finite(snap->ai_snap.npc_alert_pos[i]))
+        return -1;
+    }
+  }
   if (memchr(snap->map_name, 0, sizeof snap->map_name) == NULL ||
       memchr(snap->scenario_path, 0, sizeof snap->scenario_path) == NULL)
     return -1;
@@ -8426,6 +8754,7 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
     sim->mission_aborted = 0u;
     sim->scene_event_mask = 0u;
     sim->valor_earned = 0u;
+    reset_ai_runtime_state(sim);
     prev_disarmed = 0ULL;
   } else if (sm_ieq(snap->map_name, "synthetic")) {
     if (snap->mission_signature != 0ULL || snap->mission_armor_signature != 0ULL ||
@@ -8894,6 +9223,8 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
       }
     }
   }
+  /* Wire handshake enforces SWAT3_NET_PROTO v11; ai->version validates local callers. */
+  import_ai_snapshot(sim, &snap->ai_snap);
   swat3_sim_compute_score(sim);
   return 0;
 }

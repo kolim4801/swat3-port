@@ -138,6 +138,14 @@ static uint64_t sim_hash(const struct swat3_sim *sim)
   return swat3_replay_digest(&r);
 }
 
+static uint64_t coop_hash(const struct swat3_sim *sim)
+{
+  struct swat3_replay r;
+  swat3_replay_init(&r);
+  swat3_sim_mix_coop_replay(sim, &r);
+  return swat3_replay_digest(&r);
+}
+
 static void build_synth_uax(struct mem_buf *b)
 {
   const char *names[] = { "None", "Engine", "Sound", "CueTest" };
@@ -495,9 +503,98 @@ static int test_synthetic_swat4_sim(void)
   memset(slots, 0, sizeof slots);
   swat3_sim_step_coop(sim, 0x3ffu, slots, 10);
 
+  size_t active = 0;
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    if (!sim->npcs[i].active)
+      continue;
+    active++;
+    sim->npc_has_alert[i] = 1u;
+    sim->npc_reload_ticks[i] = 120u;
+    sim->npc_burst_left[i] = 7u;
+    sim->npc_shots_in_mag[i] = 95u;
+    sim->npc_patrol_pause[i] = 200u;
+    sim->npc_alert_pos[i] = active == 1u
+        ? (struct swat3_vec3){ 50000.5f, 32.25f, -40000.75f }
+        : (struct swat3_vec3){ 16.0f * active, 32.0f, -48.0f };
+  }
+  CHECK(active >= 10u);
   swat3_sim_export_snapshot(sim, snap);
   CHECK(swat3_sim_import_snapshot(sim_b, snap) == 0);
+  CHECK(sim_b->nnpcs == sim->nnpcs);
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    if (!sim->npcs[i].active)
+      continue;
+    CHECK(sim_b->npcs[i].active);
+    CHECK(sim_b->npc_has_alert[i] == sim->npc_has_alert[i]);
+    CHECK(sim_b->npc_reload_ticks[i] == 120u);
+    CHECK(sim_b->npc_burst_left[i] == 7u);
+    CHECK(sim_b->npc_shots_in_mag[i] == 95u);
+    CHECK(sim_b->npc_patrol_pause[i] == 200u);
+    CHECK(sim_b->npc_alert_pos[i].x == sim->npc_alert_pos[i].x);
+    CHECK(sim_b->npc_alert_pos[i].y == sim->npc_alert_pos[i].y);
+    CHECK(sim_b->npc_alert_pos[i].z == sim->npc_alert_pos[i].z);
+  }
   CHECK(sim_hash(sim_b) == sim_hash(sim));
+  CHECK(coop_hash(sim_b) == coop_hash(sim));
+
+  /* A combat snapshot restores AI state in both empty and same-map receivers. */
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  swat3_sim_set_difficulty(sim, 1);
+  const struct swat3_input_state walk = { .move_y = 1.0f };
+  for (int t = 0; t < 30 && sim->player_trail_count < 2u; t++)
+    swat3_sim_step(sim, &walk);
+  CHECK(sim->player_trail_count >= 2u);
+  sim->npc_reload_ticks[2] = 18u;
+  sim->npc_burst_left[2] = 2u;
+  sim->npc_shots_in_mag[2] = 11u;
+  sim->npc_patrol_pause[2] = 9u;
+  sim->npc_has_alert[2] = 1u;
+  sim->npc_alert_pos[2] = sim->player.pos;
+  sim->officer_stuck_ticks[0] = 45u;
+  swat3_sim_export_snapshot(sim, snap);
+
+  struct swat3_sim *fresh = calloc(1, sizeof *fresh);
+  CHECK(fresh && swat3_sim_init(fresh, NULL) == 0);
+  CHECK(swat3_sim_mount_swat4(fresh, root) == 0 && fresh->loaded == 0);
+  CHECK(swat3_sim_load_mission(sim_b, "synthetic") == 0);
+  sim_b->npc_reload_ticks[2] = 4u;
+  sim_b->npc_burst_left[2] = 1u;
+  sim_b->officer_stuck_ticks[0] = 77u;
+  sim_b->npc_has_alert[2] = 0u;
+  CHECK(swat3_sim_import_snapshot(fresh, snap) == 0);
+  CHECK(swat3_sim_import_snapshot(sim_b, snap) == 0);
+  CHECK(sim_hash(sim) == sim_hash(fresh));
+  CHECK(sim_hash(sim) == sim_hash(sim_b));
+  CHECK(coop_hash(sim) == coop_hash(fresh));
+  CHECK(coop_hash(sim) == coop_hash(sim_b));
+  for (int t = 0; t < 60; t++) {
+    swat3_sim_step(sim, &idle);
+    swat3_sim_step(fresh, &idle);
+    swat3_sim_step(sim_b, &idle);
+  }
+  CHECK(sim_hash(sim) == sim_hash(fresh));
+  CHECK(sim_hash(sim) == sim_hash(sim_b));
+  CHECK(coop_hash(sim) == coop_hash(fresh));
+  CHECK(coop_hash(sim) == coop_hash(sim_b));
+  swat3_sim_shutdown(fresh);
+  free(fresh);
+
+  /* Reloading the synthetic mission resets transient AI state. */
+  sim->npc_reload_ticks[2] = 18u;
+  sim->npc_burst_left[2] = 2u;
+  sim->npc_shots_in_mag[2] = 11u;
+  sim->npc_patrol_pause[2] = 9u;
+  sim->npc_has_alert[2] = 1u;
+  sim->officer_stuck_ticks[0] = 45u;
+  sim->player_trail_count = 2u;
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  CHECK(sim->npc_reload_ticks[2] == 0u);
+  CHECK(sim->npc_burst_left[2] == 0u);
+  CHECK(sim->npc_shots_in_mag[2] == 0u);
+  CHECK(sim->npc_patrol_pause[2] == 0u);
+  CHECK(sim->npc_has_alert[2] == 0u);
+  CHECK(sim->officer_stuck_ticks[0] == 0u);
+  CHECK(sim->player_trail_count == 1u);
 
   swat3_audio_destroy(audio);
   swat3_sim_shutdown(sim);
@@ -629,6 +726,10 @@ static int test_owner_swat4_sim(int argc, char **argv)
   /* Verify SWAT 4 world texture resolution, 3D UKX weapons/characters, L/R handedness,
    * FALL_IN 180-degree turn stability, and ledge-drop AI walk guard on SP-FoodWall. */
   CHECK(swat3_sim_load_mission(sim, "SP-FoodWall") == 0);
+  CHECK(sim->scn.nplanes > 65535u && sim->scn.npolys > 70000u);
+  for (uint32_t pi = 0; pi < sim->scn.npolys; pi++)
+    CHECK(sim->scn.polys[pi].plane_idx < sim->scn.nplanes);
+  CHECK(sim->scn.polys[70000].plane_idx >= 65536u);
   swat3_tex_cache_use_map(tc, sim->loaded_map);
   {
     char seen[512][80];
