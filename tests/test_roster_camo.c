@@ -1114,6 +1114,34 @@ static int test_roster_ui_flow(void)
   }
   swat3_canvas_free(&cv_small);
 
+  /* The stock Armory layout exposes both outer roster slots. */
+  static const uint8_t gear_bg[54 + 4 * 12] = {
+    'B', 'M', sizeof gear_bg, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,
+    40, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 1, 0, 24, 0
+  };
+  struct swat3_vfs *gear_vfs = swat3_vfs_create();
+  CHECK(gear_vfs && mount_zip_bytes(gear_vfs, "gear.res",
+      "SWATDATA/Shellart/Metro/Gear/Gear_background.bmp", gear_bg, sizeof gear_bg) == 0);
+  struct swat3_canvas gear_cv;
+  CHECK(swat3_canvas_init(&gear_cv, 800, 600) == 0);
+  struct swat3_tex_cache gear_tc;
+  swat3_tex_cache_init(&gear_tc, gear_vfs);
+  ui.screen = SWAT3_UI_ARMORY;
+  swat3_ui_render(&ui, sim, NULL, &gear_cv, &gear_tc);
+  CHECK(ui.armory_has_bg == 1u);
+  CHECK(swat3_ui_pointer_tap(&ui, sim, NULL, (80.f + 25.f) / 800.f,
+                             (34.f + 32.f) / 600.f) == 1);
+  CHECK(ui.screen == SWAT3_UI_ROSTER && ui.roster_slot == 0);
+  CHECK(swat3_ui_key_nav(&ui, sim, NULL, 41) == 0);
+  CHECK(ui.screen == SWAT3_UI_ARMORY);
+  swat3_ui_render(&ui, sim, NULL, &gear_cv, &gear_tc);
+  CHECK(swat3_ui_pointer_tap(&ui, sim, NULL, (596.f + 25.f) / 800.f,
+                             (34.f + 32.f) / 600.f) == 1);
+  CHECK(ui.screen == SWAT3_UI_ROSTER && ui.roster_slot == 4);
+  swat3_tex_cache_free(&gear_tc);
+  swat3_canvas_free(&gear_cv);
+  swat3_vfs_destroy(gear_vfs);
+
   swat3_tex_cache_free(&tc);
   swat3_canvas_free(&cv);
   swat3_sim_shutdown(sim);

@@ -258,6 +258,9 @@ static void apply_pending_mods(struct app *a)
       a->audio = swat3_audio_create(a->vfs);
       if (a->swat4_dir && a->swat4_dir[0])
         (void)swat3_audio_mount_swat4(a->audio, a->swat4_dir);
+      if (a->profile.frequency)
+        swat3_audio_enable_callback_stats(a->audio);
+      swat3_audio_set_volumes(a->audio, a->st.sound_volume, a->st.music_volume, a->st.dialog_volume);
       (void)swat3_audio_open(a->audio);
       a->sim.sound_sink = swat3_audio_event;
       a->sim.sound_ctx = a->audio;

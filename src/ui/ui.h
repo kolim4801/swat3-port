@@ -139,6 +139,7 @@ struct swat3_ui {
   int nbtns;
   enum swat3_ui_screen btns_screen;
   struct swat3_ui_btn btns[24];
+  uint8_t armory_has_bg;
   enum swat3_ui_screen roster_return;
   int preparing_squad;
   int roster_slot; /* 0..4: Lead, Red 1, Red 2, Blue 1, Blue 2 */
