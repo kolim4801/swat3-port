@@ -792,6 +792,9 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
 int swat3_sim_raycast_pose(const struct swat3_sim *sim,
                            struct swat3_vec3 eye, float yaw_rad, float pitch_rad,
                            float max_dist, int *out_npc_idx, float *out_dist);
+int swat3_sim_raycast_npc_pose(const struct swat3_sim *sim,
+                               struct swat3_vec3 eye, float yaw_rad, float pitch_rad,
+                               float max_dist, int *out_npc_idx, float *out_dist);
 
 void swat3_sim_shout_compliance(struct swat3_sim *sim);
 void swat3_sim_use_interact(struct swat3_sim *sim);

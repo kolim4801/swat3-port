@@ -3030,15 +3030,44 @@ static int draw_shell_bg(struct swat3_canvas *c, struct swat3_tex_cache *tc,
 static void hud_region(struct swat3_canvas *c, const struct swat3_image *im,
                         int sx, int sy, int w, int h, int dx, int dy)
 {
-  if (!im || !im->px || sx < 0 || sy < 0 || w < 0 || h < 0 ||
-      sx+w > (int)im->w || sy+h > (int)im->h) return;
-  for(int y=0;y<h;y++) for(int x=0;x<w;x++) {
-    uint32_t p=im->px[(size_t)(sy+y)*im->w+(unsigned)(sx+x)];
-    if(p&255u)swat3_canvas_fill_rect(c,dx+x,dy+y,1,1,p);
+  if (!c || !c->fb || !c->w || !c->h || !im || !im->px ||
+      sx < 0 || sy < 0 || w <= 0 || h <= 0 ||
+      (int64_t)sx + w > (int64_t)im->w || (int64_t)sy + h > (int64_t)im->h)
+    return;
+  const int64_t right = (int64_t)dx + w;
+  const int64_t bottom = (int64_t)dy + h;
+  if ((int64_t)dx >= (int64_t)c->w || (int64_t)dy >= (int64_t)c->h ||
+      right <= 0 || bottom <= 0)
+    return;
+  const int64_t x0 = dx < 0 ? -(int64_t)dx : 0;
+  const int64_t y0 = dy < 0 ? -(int64_t)dy : 0;
+  const int64_t x1 = right > (int64_t)c->w ? (int64_t)c->w - dx : w;
+  const int64_t y1 = bottom > (int64_t)c->h ? (int64_t)c->h - dy : h;
+  if (x0 >= x1 || y0 >= y1)
+    return;
+  for (int64_t y = y0; y < y1; y++) {
+    const uint32_t *src = im->px + (size_t)((int64_t)sy + y) * im->w + (size_t)((int64_t)sx + x0);
+    uint32_t *dst = c->fb + (size_t)((int64_t)dy + y) * c->w + (size_t)((int64_t)dx + x0);
+    for (int64_t x = x0; x < x1; x++, src++, dst++) {
+      const uint32_t p = *src;
+      const uint32_t a = p & 255u;
+      if (a == 0u)
+        continue;
+      if (a == 255u) {
+        *dst = p;
+        continue;
+      }
+      const uint32_t q = *dst;
+      const uint32_t inv = 255u - a;
+      uint32_t rb = ((p >> 8) & 0xff00ffu) * a + ((q >> 8) & 0xff00ffu) * inv;
+      const uint32_t green = ((p >> 16) & 255u) * a + ((q >> 16) & 255u) * inv;
+      rb = (rb + 0x10001u + ((rb >> 8) & 0xff00ffu)) & 0xff00ff00u;
+      *dst = rb | (((green + 1u + (green >> 8)) >> 8) << 16) | 255u;
+    }
   }
 }
 
-static int hud_font_marks(const struct swat3_image *font, unsigned marks[228], size_t *out_n)
+static int hud_font_marks(const struct swat3_image *font, uint32_t marks[228], size_t *out_n)
 {
   if (!font || !font->px || font->h < 2)
     return 0;
@@ -3054,7 +3083,7 @@ static int hud_font_marks(const struct swat3_image *font, unsigned marks[228], s
   return 1;
 }
 
-static unsigned hud_font_glyph_span(const unsigned marks[228], size_t nmarks,
+static unsigned hud_font_glyph_span(const uint32_t *marks, size_t nmarks,
                                     uint8_t ch, unsigned *out_start)
 {
   if (ch == 0x20u) {
@@ -3079,12 +3108,11 @@ static unsigned hud_font_glyph_span(const unsigned marks[228], size_t nmarks,
   return marks[k + 1u] - marks[k];
 }
 
-static void hud_text(struct swat3_canvas *c, const struct swat3_image *font,
-                      int x, int y, const char *text)
+static void hud_text_with_marks(struct swat3_canvas *c, const struct swat3_image *font,
+                                 const uint32_t *marks, size_t nmarks,
+                                 int x, int y, const char *text)
 {
-  unsigned marks[228];
-  size_t nmarks = 0;
-  if (!hud_font_marks(font, marks, &nmarks)) {
+  if (!nmarks) {
     swat3_canvas_draw_text(c, x, y, 1, 0xd6e8f8ffu, text);
     return;
   }
@@ -3099,6 +3127,15 @@ static void hud_text(struct swat3_canvas *c, const struct swat3_image *font,
       hud_region(c, font, (int)start, 1, (int)w, (int)font->h - 1, x, y);
     x += (int)w;
   }
+}
+
+static inline void hud_text(struct swat3_canvas *c, const struct swat3_image *font,
+                             int x, int y, const char *text)
+{
+  uint32_t marks[228];
+  size_t nmarks = 0;
+  hud_font_marks(font, marks, &nmarks);
+  hud_text_with_marks(c, font, marks, nmarks, x, y, text);
 }
 
 static int render_asset_hud(struct swat3_ui *ui, const struct swat3_sim *sim,
@@ -3127,14 +3164,17 @@ static int render_asset_hud(struct swat3_ui *ui, const struct swat3_sim *sim,
       ? swat3_hud_role_get(sim->hud_cat, swat3_ui_active_hud_role(ui, sim)) : NULL;
   if(!font||!ekg||!ret||(!rt && !mode))return 0;
 
+  uint32_t marks[228];
+  size_t nmarks = 0;
+  hud_font_marks(font, marks, &nmarks);
   int dialog_x = 8, dialog_y = (int)c->h - 120;
   if (rt) {
     int hit_npc = -1;
     float hit_dist = 0.0f;
     int target_kind = 0;
     int has_use = (kit->channel_kind != SWAT3_CHAN_NONE);
-    if (cam && swat3_sim_raycast_pose(sim, cam->pos, cam->yaw_rad, cam->pitch_rad,
-                                      420.0f, &hit_npc, &hit_dist) == 0 &&
+    if (cam && swat3_sim_raycast_npc_pose(sim, cam->pos, cam->yaw_rad, cam->pitch_rad,
+                                          420.0f, &hit_npc, &hit_dist) == 1 &&
         hit_npc >= 0 && (size_t)hit_npc < sim->nnpcs) {
       target_kind = 2;
       if (hit_dist <= 96.0f && sim->npcs[hit_npc].state == SWAT3_NPC_SURRENDERING)
@@ -3179,7 +3219,7 @@ static int render_asset_hud(struct swat3_ui *ui, const struct swat3_sim *sim,
         int fidx = (fw < (int)im->w && fcnt > 1) ? (int)(ist.frame % fcnt) : 0;
         hud_region(c, im, fidx * fw, 0, fw, eh, ist.x, ist.y);
         if (ui_ieq(ind->name, "Exit") && ist.text[0])
-          hud_text(c, font, ist.x, ist.y + eh + 2, ist.text);
+          hud_text_with_marks(c, font, marks, nmarks, ist.x, ist.y + eh + 2, ist.text);
       } else {
         swat3_canvas_fill_rect(c, ist.x, ist.y, 72, 12, 0x081322d8u);
         swat3_canvas_stroke_rect(c, ist.x, ist.y, 72, 12, 0xf2c94cffu);
@@ -3197,23 +3237,20 @@ static int render_asset_hud(struct swat3_ui *ui, const struct swat3_sim *sim,
   swat3_canvas_blit_scaled(c,ret,((int)c->w-(int)ret->w)/2,((int)c->h-(int)ret->h)/2,(int)ret->w,(int)ret->h,1);
   snprintf(text,sizeof text,"%.96s  %d / %d",gun->name,
       kit->mag_ammo[kit->ammo_slot][kit->active_wpn],kit->reserve_ammo[kit->ammo_slot][kit->active_wpn]);
-  hud_text(c,font,(int)c->w-250,(int)c->h-23,text);
+  hud_text_with_marks(c,font,marks,nmarks,(int)c->w-250,(int)c->h-23,text);
   snprintf(text,sizeof text,"FLASHBANGS: %d",kit->flashbangs);
-  hud_text(c,font,(int)c->w-250,(int)c->h-42,text);
+  hud_text_with_marks(c,font,marks,nmarks,(int)c->w-250,(int)c->h-42,text);
   if(ui->radio_caption[0]) {
     /* Measure the same atlas advances that hud_text draws. A narrow glyph
      * must not wrap at the old fixed nine-pixel character estimate. */
     const char *p=ui->radio_caption;
-    unsigned marks[228];
-    size_t nmarks = 0;
-    int metrics = hud_font_marks(font, marks, &nmarks);
     unsigned width=c->w>16?c->w-16:1;
     for(int row=0;*p&&row<4;row++) {
       while(*p==' ')p++;
       size_t n=0,space=0;unsigned used=0;
       while(p[n]&&p[n]!='\n'&&n<sizeof ui->radio_caption-1) {
         unsigned ch=(unsigned char)p[n],advance=8;
-        if(metrics) {
+        if(nmarks) {
           unsigned sp = hud_font_glyph_span(marks, nmarks, (uint8_t)ch, NULL);
           advance = sp ? sp : 4u;
         }
@@ -3222,10 +3259,11 @@ static int render_asset_hud(struct swat3_ui *ui, const struct swat3_sim *sim,
       }
       if(p[n]&&p[n]!='\n'&&space)n=space;
       char line[512];memcpy(line,p,n);line[n]=0;
-      hud_text(c,font,dialog_x,dialog_y+row*19,line);p+=n;
+      hud_text_with_marks(c,font,marks,nmarks,dialog_x,dialog_y+row*19,line);p+=n;
       if(*p=='\n')p++;
     }
-  } else for(int i=1;i<4;i++)hud_text(c,font,dialog_x,dialog_y+(i-1)*19,sim->radio_log[i]);
+  } else for(int i=1;i<4;i++)
+    hud_text_with_marks(c,font,marks,nmarks,dialog_x,dialog_y+(i-1)*19,sim->radio_log[i]);
   if (ui->weapon_tray_open && rt && rt->nbuttons > 0) {
     const int tcx = (int)c->w / 2, tcy = (int)c->h / 2;
     for (size_t i = 0; i < rt->nbuttons; i++) {
@@ -5445,6 +5483,7 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
       if(gm->bones&&gm->npos<=8192&&n->role>=SWAT3_ROLE_OFFICER&&n->role<=SWAT3_ROLE_CIVILIAN) {
         swat3_gsm_bind_pose(gm,pose);
         if (cls_idx >= 0) {
+          struct swat3_anim_selection sel;
           if (n->state != SWAT3_NPC_SURRENDERING) {
             ui->anim[i].comply_done = 0u;
           } else if (!ui->anim[i].comply_done) {
@@ -5462,7 +5501,6 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
           int hit_flinch = (ui->anim[i].hit_ev_tick > 0 &&
                             sim->tick >= ui->anim[i].hit_ev_tick &&
                             (sim->tick - ui->anim[i].hit_ev_tick) < 12u);
-          struct swat3_anim_selection sel;
           swat3_anim_select_clips(sim->anim_cat, cls_idx, n,
                                   npc_gun ? npc_gun->key : NULL,
                                   ui->anim[i].moving, ui->anim[i].fast_moving,
@@ -5486,10 +5524,9 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
           double secs = (cont_tick > (double)ui->anim[i].clip_started
                          ? (cont_tick - (double)ui->anim[i].clip_started)
                          : 0.0) / SWAT3_TICK_RATE_HZ;
-          const struct swat3_gsa *cur =
-              sel.base_clip[0]
-                  ? swat3_anim_get_gsa(sim->anim_cat, sel.base_clip, (uint16_t)gm->nbones)
-                  : NULL;
+          const struct swat3_gsa *cur = sel.base_clip[0]
+              ? swat3_anim_get_gsa(sim->anim_cat, sel.base_clip, (uint16_t)gm->nbones)
+              : NULL;
           animated = cur ? (swat3_gsa_sample(cur, gm, secs, sel.base_loop, pose) == 0) : 0;
           if (animated)
             used_crouch_clip = (int)sel.base_is_crouch;
@@ -5551,7 +5588,7 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
           double secs = (cont_tick > (double)ui->anim[i].started
                          ? (cont_tick - (double)ui->anim[i].started)
                          : 0.0) / SWAT3_TICK_RATE_HZ;
-          const struct swat3_gsa *a=&sim->character_anims[anim_role][kind];
+          const struct swat3_gsa *a = &sim->character_anims[anim_role][kind];
           animated=swat3_gsa_sample(a,gm,secs,kind==SWAT3_CHAR_IDLE||kind==SWAT3_CHAR_WALK||
                                                   kind==SWAT3_CHAR_SECURED,pose)==0;
           int previous=ui->anim[i].previous_kind;

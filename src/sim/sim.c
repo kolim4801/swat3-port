@@ -5503,24 +5503,43 @@ int swat3_sim_load_scenario(struct swat3_sim *sim, const char *sse_vpath_or_name
                                spawn_seed != 0u, spawn_seed, 0, 0ULL, 0ULL, NULL);
 }
 
-int swat3_sim_raycast_pose(const struct swat3_sim *sim,
-                           struct swat3_vec3 eye, float yaw_rad, float pitch_rad,
-                           float max_dist, int *out_npc_idx, float *out_dist)
+static int poly_aabb_hit(const struct swat3_vec3 *verts, uint32_t nverts,
+                         const uint32_t *indices, uint32_t ncorners,
+                         const struct swat3_scn_poly *p, struct swat3_vec3 hp)
 {
-  if (out_npc_idx) *out_npc_idx = -1;
-  if (out_dist) *out_dist = max_dist;
-  if (!sim)
+  if (!verts || !indices || !p || p->num_verts < 3 ||
+      p->first_corner > ncorners || p->num_verts > ncorners - p->first_corner)
     return 0;
+  float x0 = 1e30f, y0 = 1e30f, z0 = 1e30f;
+  float x1 = -1e30f, y1 = -1e30f, z1 = -1e30f;
+  for (uint16_t k = 0; k < p->num_verts; k++) {
+    uint32_t vi = indices[p->first_corner + k];
+    if (vi >= nverts)
+      continue;
+    struct swat3_vec3 v = verts[vi];
+    if (v.x < x0) x0 = v.x;
+    if (v.x > x1) x1 = v.x;
+    if (v.y < y0) y0 = v.y;
+    if (v.y > y1) y1 = v.y;
+    if (v.z < z0) z0 = v.z;
+    if (v.z > z1) z1 = v.z;
+  }
+  return hp.x >= x0 - 2.f && hp.x <= x1 + 2.f &&
+         hp.y >= y0 - 2.f && hp.y <= y1 + 2.f &&
+         hp.z >= z0 - 2.f && hp.z <= z1 + 2.f;
+}
 
-  float cp = cosf(pitch_rad), sp = sinf(pitch_rad);
-  struct swat3_vec3 dir = { cosf(yaw_rad) * cp, sp, sinf(yaw_rad) * cp };
-
+static float ray_world_and_doors(const struct swat3_sim *sim,
+                                 struct swat3_vec3 eye, struct swat3_vec3 dir,
+                                 float limit, int any_closer)
+{
   /* Find nearest wall hit first */
-  float wall_t = max_dist;
+  float wall_t = limit;
+  const float query_limit = (any_closer && isfinite(limit)) ? nextafterf(limit, INFINITY) : limit;
   if (sim->loaded == 1 && sim->scn.polys && sim->scn.planes &&
       sim->scn.verts && sim->scn.indices) {
     struct swat3_trace_query q;
-    swat3_ballistics_query_ray(sim, eye, dir, max_dist, &q);
+    swat3_ballistics_query_ray(sim, eye, dir, query_limit, &q);
     const uint32_t count = sim->scn.npolys;
     for (uint32_t i = 0; i < count;) {
       uint32_t end = count;
@@ -5528,7 +5547,7 @@ int swat3_sim_raycast_pose(const struct swat3_sim *sim,
         if (count - i > SWAT3_TRACE_BLOCK_FACES)
           end = i + SWAT3_TRACE_BLOCK_FACES;
         if (!swat3_ballistics_block_hit(sim, i / SWAT3_TRACE_BLOCK_FACES, &q,
-                                        0.01, (double)wall_t, 2.0f)) {
+                                        0.01, (double)(any_closer ? query_limit : wall_t), 2.0f)) {
           i = end;
           continue;
         }
@@ -5543,29 +5562,17 @@ int swat3_sim_raycast_pose(const struct swat3_sim *sim,
           continue;
         float num = pl->dist - (pl->nx * eye.x + pl->ny * eye.y + pl->nz * eye.z);
         float t = num / denom;
-        if (t <= 0.01f || t >= wall_t)
+        if (t <= 0.01f || (any_closer ? t > limit : t >= wall_t))
           continue;
         struct swat3_vec3 hp = {
           eye.x + dir.x * t, eye.y + dir.y * t, eye.z + dir.z * t
         };
-        float x0 = 1e30f, y0 = 1e30f, z0 = 1e30f;
-        float x1 = -1e30f, y1 = -1e30f, z1 = -1e30f;
-        for (uint16_t k = 0; k < p->num_verts; k++) {
-          uint32_t vi = sim->scn.indices[p->first_corner + k];
-          if (vi >= sim->scn.nverts)
-            continue;
-          struct swat3_vec3 v = sim->scn.verts[vi];
-          if (v.x < x0) x0 = v.x;
-          if (v.x > x1) x1 = v.x;
-          if (v.y < y0) y0 = v.y;
-          if (v.y > y1) y1 = v.y;
-          if (v.z < z0) z0 = v.z;
-          if (v.z > z1) z1 = v.z;
-        }
-        if (hp.x >= x0 - 2.f && hp.x <= x1 + 2.f &&
-            hp.y >= y0 - 2.f && hp.y <= y1 + 2.f &&
-            hp.z >= z0 - 2.f && hp.z <= z1 + 2.f)
+        if (poly_aabb_hit(sim->scn.verts, sim->scn.nverts, sim->scn.indices,
+                          sim->scn.ncorners, p, hp)) {
+          if (any_closer)
+            return t;
           wall_t = t;
+        }
       }
     }
   }
@@ -5589,14 +5596,19 @@ int swat3_sim_raycast_pose(const struct swat3_sim *sim,
         float t = (vx * dz0 - vz * dx0) / det;
         float u = (dir.x * dz0 - dir.z * dx0) / det;
         float hy = eye.y + dir.y * t;
-        if (t > 0.01f && t < wall_t && u >= -0.05f && u <= 1.05f &&
-            hy >= d->hinge.y - 4.0f && hy <= d->hinge.y + 88.0f)
+        if (t > 0.01f && (any_closer ? t <= limit : t < wall_t) &&
+            u >= -0.05f && u <= 1.05f &&
+            hy >= d->hinge.y - 4.0f && hy <= d->hinge.y + 88.0f) {
+          if (any_closer)
+            return t;
           wall_t = t;
+        }
       }
     }
     if (sim->loaded == 1 && ((d->door_flags & SWAT3_DOOR_SLIDING) || fabsf(d->open_deg) < 25.0f) &&
         d->submodel_idx >= 0 && (uint32_t)d->submodel_idx < sim->scn.nsubmodels) {
       const struct swat3_scn_submodel *sm = &sim->scn.submodels[d->submodel_idx];
+      if (!sm->polys || !sm->planes || !sm->verts || !sm->indices) continue;
       struct swat3_vec3 ofs = swat3_door_offset(d);
       struct swat3_vec3 rel_eye = { eye.x - ofs.x, eye.y - ofs.y, eye.z - ofs.z };
       for (uint32_t i = 0; i < sm->npolys; i++) {
@@ -5609,36 +5621,29 @@ int swat3_sim_raycast_pose(const struct swat3_sim *sim,
           continue;
         float num = pl->dist - (pl->nx * rel_eye.x + pl->ny * rel_eye.y + pl->nz * rel_eye.z);
         float t = num / denom;
-        if (t <= 0.01f || t >= wall_t)
+        if (t <= 0.01f || (any_closer ? t > limit : t >= wall_t))
           continue;
         struct swat3_vec3 hp = {
           rel_eye.x + dir.x * t, rel_eye.y + dir.y * t, rel_eye.z + dir.z * t
         };
-        float x0 = 1e30f, y0 = 1e30f, z0 = 1e30f;
-        float x1 = -1e30f, y1 = -1e30f, z1 = -1e30f;
-        for (uint16_t k = 0; k < p->num_verts; k++) {
-          uint32_t vi = sm->indices[p->first_corner + k];
-          if (vi >= sm->nverts)
-            continue;
-          struct swat3_vec3 v = sm->verts[vi];
-          if (v.x < x0) x0 = v.x;
-          if (v.x > x1) x1 = v.x;
-          if (v.y < y0) y0 = v.y;
-          if (v.y > y1) y1 = v.y;
-          if (v.z < z0) z0 = v.z;
-          if (v.z > z1) z1 = v.z;
-        }
-        if (hp.x >= x0 - 2.f && hp.x <= x1 + 2.f &&
-            hp.y >= y0 - 2.f && hp.y <= y1 + 2.f &&
-            hp.z >= z0 - 2.f && hp.z <= z1 + 2.f)
+        if (poly_aabb_hit(sm->verts, sm->nverts, sm->indices, sm->ncorners, p, hp)) {
+          if (any_closer)
+            return t;
           wall_t = t;
+        }
       }
     }
   }
 
-  /* Ray vs NPC cylinder (radius 18", height 68" standing / 44" kneeling) */
+  return any_closer ? -1.0f : wall_t;
+}
+
+static int ray_npcs(const struct swat3_sim *sim, struct swat3_vec3 eye,
+                    struct swat3_vec3 dir, float limit, float *out_dist)
+{
+  /* Ray vs NPC cylinder (radius 18.5", top 70" standing / 46" kneeling) */
   int best_idx = -1;
-  float best_t = wall_t;
+  float best_t = limit;
   for (size_t i = 0; i < sim->nnpcs; i++) {
     const struct swat3_npc *n = &sim->npcs[i];
     if (!n->active || n->state == SWAT3_NPC_INCAPACITATED)
@@ -5665,12 +5670,54 @@ int swat3_sim_raycast_pose(const struct swat3_sim *sim,
     }
   }
 
+  *out_dist = best_t;
+  return best_idx;
+}
+
+int swat3_sim_raycast_pose(const struct swat3_sim *sim,
+                           struct swat3_vec3 eye, float yaw_rad, float pitch_rad,
+                           float max_dist, int *out_npc_idx, float *out_dist)
+{
+  if (out_npc_idx) *out_npc_idx = -1;
+  if (out_dist) *out_dist = max_dist;
+  if (!sim)
+    return 0;
+
+  float cp = cosf(pitch_rad), sp = sinf(pitch_rad);
+  struct swat3_vec3 dir = { cosf(yaw_rad) * cp, sp, sinf(yaw_rad) * cp };
+
+  float wall_t = ray_world_and_doors(sim, eye, dir, max_dist, 0);
+  float best_t;
+  int best_idx = ray_npcs(sim, eye, dir, wall_t, &best_t);
+
   if (out_dist) *out_dist = best_t;
   if (best_idx >= 0) {
     if (out_npc_idx) *out_npc_idx = best_idx;
     return 1;
   }
   return 0;
+}
+
+int swat3_sim_raycast_npc_pose(const struct swat3_sim *sim,
+                           struct swat3_vec3 eye, float yaw_rad, float pitch_rad,
+                           float max_dist, int *out_npc_idx, float *out_dist)
+{
+  if (out_npc_idx) *out_npc_idx = -1;
+  if (out_dist) *out_dist = max_dist;
+  if (!sim)
+    return 0;
+
+  float cp = cosf(pitch_rad), sp = sinf(pitch_rad);
+  struct swat3_vec3 dir = { cosf(yaw_rad) * cp, sp, sinf(yaw_rad) * cp };
+
+  float best_t;
+  int best_idx = ray_npcs(sim, eye, dir, max_dist, &best_t);
+  if (best_idx < 0 || ray_world_and_doors(sim, eye, dir, best_t, 1) >= 0.0f)
+    return 0;
+
+  if (out_npc_idx) *out_npc_idx = best_idx;
+  if (out_dist) *out_dist = best_t;
+  return 1;
 }
 
 void swat3_sim_shout_compliance(struct swat3_sim *sim)
@@ -7163,6 +7210,37 @@ static int blocked_by_door_or_wall(const struct swat3_sim *sim,
   return 0;
 }
 
+static int segment_hits_wall_surface(const struct swat3_sim *sim,
+                                     const struct swat3_wall_surface *wall,
+                                     struct swat3_vec3 ca, struct swat3_vec3 cb,
+                                     float sx0, float sx1,
+                                     float sy0, float sy1,
+                                     float sz0, float sz1)
+{
+  if (!(sx1 >= wall->bounds.x0 + 5.f && sx0 <= wall->bounds.x1 - 5.f &&
+        sy1 >= wall->y0 && sy0 <= wall->y1 &&
+        sz1 >= wall->bounds.z0 + 5.f && sz0 <= wall->bounds.z1 - 5.f))
+    return 0;
+  if (wall->plane_idx >= sim->scn.nplanes)
+    return 0;
+  const struct swat3_plane *pl = &sim->scn.planes[wall->plane_idx];
+  float d0 = pl->nx * ca.x + pl->ny * ca.y + pl->nz * ca.z - pl->dist;
+  float d1 = pl->nx * cb.x + pl->ny * cb.y + pl->nz * cb.z - pl->dist;
+  if (!((d0 >= 0.f && d1 <= 0.f) || (d0 <= 0.f && d1 >= 0.f)))
+    return 0;
+  float denom = d0 - d1;
+  float t = (fabsf(denom) > 1e-4f) ? (d0 / denom) : 0.5f;
+  if (t < 0.f) t = 0.f; else if (t > 1.f) t = 1.f;
+  struct swat3_vec3 hit = {
+    ca.x + (cb.x - ca.x) * t,
+    ca.y + (cb.y - ca.y) * t,
+    ca.z + (cb.z - ca.z) * t
+  };
+  return hit.x >= wall->bounds.x0 + 5.f && hit.x <= wall->bounds.x1 - 5.f &&
+         hit.y >= wall->y0 && hit.y <= wall->y1 &&
+         hit.z >= wall->bounds.z0 + 5.f && hit.z <= wall->bounds.z1 - 5.f;
+}
+
 int swat3_sim_segment_blocked_by_wall(const struct swat3_sim *sim,
                                       struct swat3_vec3 a, struct swat3_vec3 b)
 {
@@ -7170,27 +7248,77 @@ int swat3_sim_segment_blocked_by_wall(const struct swat3_sim *sim,
     return 0;
   struct swat3_vec3 ca = { a.x, a.y + 38.0f, a.z };
   struct swat3_vec3 cb = { b.x, b.y + 38.0f, b.z };
+  if (!isfinite(ca.x) || !isfinite(ca.y) || !isfinite(ca.z) ||
+      !isfinite(cb.x) || !isfinite(cb.y) || !isfinite(cb.z))
+    return 0;
+  const float sx0 = ca.x < cb.x ? ca.x : cb.x;
+  const float sx1 = ca.x > cb.x ? ca.x : cb.x;
+  const float sy0 = ca.y < cb.y ? ca.y : cb.y;
+  const float sy1 = ca.y > cb.y ? ca.y : cb.y;
+  const float sz0 = ca.z < cb.z ? ca.z : cb.z;
+  const float sz1 = ca.z > cb.z ? ca.z : cb.z;
   if (sim->wall_surfaces) {
+    if (sim->wall_grid) {
+      const struct swat3_move_grid *grid = sim->wall_grid;
+      if (!(sx1 >= grid->bounds.x0 && sx0 <= grid->bounds.x1 &&
+            sz1 >= grid->bounds.z0 && sz0 <= grid->bounds.z1))
+        return 0;
+      const unsigned gx0 = move_grid_axis(sx0, grid->bounds.x0, grid->x_scale);
+      const unsigned gx1 = move_grid_axis(sx1, grid->bounds.x0, grid->x_scale);
+      const unsigned gz0 = move_grid_axis(sz0, grid->bounds.z0, grid->z_scale);
+      const unsigned gz1 = move_grid_axis(sz1, grid->bounds.z0, grid->z_scale);
+      if (gx0 == gx1 && gz0 == gz1) {
+        const unsigned cell = gz0 * MOVE_GRID_SIDE + gx0;
+        const uint32_t first = grid->offsets[cell];
+        const uint32_t end = grid->offsets[cell + 1];
+        for (uint32_t k = first; k < end; k++) {
+          const uint32_t idx = grid->surfaces[k];
+          if (idx >= sim->nwall_surfaces)
+            continue;
+          if (segment_hits_wall_surface(sim, &sim->wall_surfaces[idx],
+                                        ca, cb, sx0, sx1, sy0, sy1, sz0, sz1))
+            return 1;
+        }
+        return 0;
+      }
+      uint32_t box_refs = 0;
+      for (unsigned gz = gz0; gz <= gz1; gz++) {
+        const uint32_t first = grid->offsets[gz * MOVE_GRID_SIDE + gx0];
+        const uint32_t end = grid->offsets[gz * MOVE_GRID_SIDE + gx1 + 1];
+        if (end < first || end - first >= sim->nwall_surfaces - box_refs) {
+          box_refs = sim->nwall_surfaces;
+          break;
+        }
+        box_refs += end - first;
+      }
+      if (box_refs == 0)
+        return 0;
+      if (box_refs < sim->nwall_surfaces && sim->nwall_surfaces <= 32768u) {
+        uint64_t seen[512];
+        const uint32_t words = (sim->nwall_surfaces + 63u) >> 6;
+        memset(seen, 0, (size_t)words * sizeof seen[0]);
+        for (unsigned gz = gz0; gz <= gz1; gz++) {
+          const uint32_t row_first = grid->offsets[gz * MOVE_GRID_SIDE + gx0];
+          const uint32_t row_end = grid->offsets[gz * MOVE_GRID_SIDE + gx1 + 1];
+          for (uint32_t k = row_first; k < row_end; k++) {
+            const uint32_t idx = grid->surfaces[k];
+            if (idx >= sim->nwall_surfaces)
+              continue;
+            const uint64_t bit = UINT64_C(1) << (idx & 63u);
+            if (seen[idx >> 6] & bit)
+              continue;
+            seen[idx >> 6] |= bit;
+            if (segment_hits_wall_surface(sim, &sim->wall_surfaces[idx],
+                                          ca, cb, sx0, sx1, sy0, sy1, sz0, sz1))
+              return 1;
+          }
+        }
+        return 0;
+      }
+    }
     for (uint32_t i = 0; i < sim->nwall_surfaces; i++) {
-      const struct swat3_wall_surface *wall = &sim->wall_surfaces[i];
-      if (wall->plane_idx >= sim->scn.nplanes)
-        continue;
-      const struct swat3_plane *pl = &sim->scn.planes[wall->plane_idx];
-      float d0 = pl->nx * ca.x + pl->ny * ca.y + pl->nz * ca.z - pl->dist;
-      float d1 = pl->nx * cb.x + pl->ny * cb.y + pl->nz * cb.z - pl->dist;
-      if (!((d0 >= 0.f && d1 <= 0.f) || (d0 <= 0.f && d1 >= 0.f)))
-        continue;
-      float denom = d0 - d1;
-      float t = (fabsf(denom) > 1e-4f) ? (d0 / denom) : 0.5f;
-      if (t < 0.f) t = 0.f; else if (t > 1.f) t = 1.f;
-      struct swat3_vec3 hit = {
-        ca.x + (cb.x - ca.x) * t,
-        ca.y + (cb.y - ca.y) * t,
-        ca.z + (cb.z - ca.z) * t
-      };
-      if (hit.x >= wall->bounds.x0 + 5.f && hit.x <= wall->bounds.x1 - 5.f &&
-          hit.y >= wall->y0 && hit.y <= wall->y1 &&
-          hit.z >= wall->bounds.z0 + 5.f && hit.z <= wall->bounds.z1 - 5.f)
+      if (segment_hits_wall_surface(sim, &sim->wall_surfaces[i],
+                                    ca, cb, sx0, sx1, sy0, sy1, sz0, sz1))
         return 1;
     }
     return 0;
