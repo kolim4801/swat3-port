@@ -17,6 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 struct translucent_face {
   const struct swat3_scn_poly *poly;
@@ -1380,6 +1383,17 @@ static uint32_t mod2x_decal_px(uint32_t dst, unsigned tr, unsigned tg, unsigned 
   return (rr << 24) | (gg << 16) | (bb << 8) | 255u;
 }
 
+static inline float fast_fractf(float x)
+{
+  if (x >= -32768.0f && x <= 32768.0f) {
+    int i = (int)x;
+    if (x < (float)i)
+      i--;
+    return x - (float)i;
+  }
+  return x - floorf(x);
+}
+
 static void raster_tri_projected(struct swat3_canvas *c,
                                  const struct swat3_camera_basis *cb,
                                  const struct pvtx *v0,
@@ -1410,6 +1424,10 @@ static void raster_tri_projected(struct swat3_canvas *c,
   const unsigned min_alpha = opacity && !(overlay & BSP_BLEND_TEXELS) ? 1u : 16u;
 
   float fl_rad2 = (cb->half_h * 0.44f) * (cb->half_h * 0.44f);
+  const float inv_fl_rad2 = 1.0f / fl_rad2;
+  const float inv_650 = 1.0f / 650.0f;
+  const float inv_255 = 1.0f / 255.0f;
+  const int has_overlay = (overlay != 0u);
   int tw = tex ? (int)tex->w : 0;
   int th = tex ? (int)tex->h : 0;
   const uint32_t *tpx = tex ? tex->px : NULL;
@@ -1534,7 +1552,7 @@ static void raster_tri_projected(struct swat3_canvas *c,
               goto skip_px;
             /* Reduce before conversion: very large UVs must not overflow int. */
             const float diffuse_u = u + flow_u;
-            float wu = diffuse_u - floorf(diffuse_u), wv = v - floorf(v);
+            float wu = fast_fractf(diffuse_u), wv = fast_fractf(v);
             int tx = (int)(wu * (float)tw);
             int ty = (int)(wv * (float)th);
             if (tx >= tw) tx = 0;
@@ -1548,29 +1566,33 @@ static void raster_tri_projected(struct swat3_canvas *c,
             tr = (texel >> 24) & 0xffu;
             tg = (texel >> 16) & 0xffu;
             tb_c = (texel >> 8) & 0xffu;
-            if ((overlay & DECAL_MULTIPLY) && tr >= 250u && tg >= 250u && tb_c >= 250u)
-              goto skip_px;
-            if ((overlay & DECAL_MODULATE2X) &&
-                tr >= 120u && tr <= 134u &&
-                tg >= 120u && tg <= 134u &&
-                tb_c >= 120u && tb_c <= 134u)
-              goto skip_px;
+            if (has_overlay) {
+              if ((overlay & DECAL_MULTIPLY) && tr >= 250u && tg >= 250u && tb_c >= 250u)
+                goto skip_px;
+              if ((overlay & DECAL_MODULATE2X) &&
+                  tr >= 120u && tr <= 134u &&
+                  tg >= 120u && tg <= 134u &&
+                  tb_c >= 120u && tb_c <= 134u)
+                goto skip_px;
+            }
           }
-          if ((overlay & BSP_BLEND_TEXELS) && opacity == 255u && ta_c == 255u)
-            goto skip_px;
-          if (overlay & DECAL_MULTIPLY) {
-            unsigned eff_op = (opacity * ta_c + 127u) / 255u;
-            if (!eff_op)
+          if (has_overlay) {
+            if ((overlay & BSP_BLEND_TEXELS) && opacity == 255u && ta_c == 255u)
               goto skip_px;
-            fb_row[x] = mul_decal_px(fb_row[x], tr, tg, tb_c, eff_op);
-            goto skip_px;
-          }
-          if (overlay & DECAL_MODULATE2X) {
-            unsigned eff_op = (opacity * ta_c + 127u) / 255u;
-            if (!eff_op)
+            if (overlay & DECAL_MULTIPLY) {
+              unsigned eff_op = (opacity * ta_c + 127u) / 255u;
+              if (!eff_op)
+                goto skip_px;
+              fb_row[x] = mul_decal_px(fb_row[x], tr, tg, tb_c, eff_op);
               goto skip_px;
-            fb_row[x] = mod2x_decal_px(fb_row[x], tr, tg, tb_c, eff_op);
-            goto skip_px;
+            }
+            if (overlay & DECAL_MODULATE2X) {
+              unsigned eff_op = (opacity * ta_c + 127u) / 255u;
+              if (!eff_op)
+                goto skip_px;
+              fb_row[x] = mod2x_decal_px(fb_row[x], tr, tg, tb_c, eff_op);
+              goto skip_px;
+            }
           }
 
           if (!opacity) {
@@ -1589,26 +1611,21 @@ static void raster_tri_projected(struct swat3_canvas *c,
           if (cb->flashlight_on) {
             float dx_c = ((float)x + 0.5f) - cb->half_w;
             float r2 = dx_c * dx_c + dy2;
-            if (r2 < fl_rad2) {
+            if (r2 < fl_rad2 && cur_iz > inv_650) {
               float dist = 1.0f / cur_iz;
-              if (dist < 650.0f) {
-                float spot = (1.0f - r2 / fl_rad2) * (1.0f - dist / 650.0f);
-                lr += 190.0f * spot;
-                lg += 182.0f * spot;
-                lb += 155.0f * spot;
-              }
+              float spot = (1.0f - r2 * inv_fl_rad2) * (1.0f - dist * inv_650);
+              lr += 190.0f * spot;
+              lg += 182.0f * spot;
+              lb += 155.0f * spot;
             }
           }
 
-          float cr = (float)tr * lr * (1.0f / 255.0f);
-          float cg = (float)tg * lg * (1.0f / 255.0f);
-          float cb_c = (float)tb_c * lb * (1.0f / 255.0f);
+          float cr = (float)tr * lr * inv_255;
+          float cg = (float)tg * lg * inv_255;
+          float cb_c = (float)tb_c * lb * inv_255;
           int fr = cr > 0.f ? (cr < 255.f ? (int)cr : 255) : 0;
           int fg = cg > 0.f ? (cg < 255.f ? (int)cg : 255) : 0;
           int fb = cb_c > 0.f ? (cb_c < 255.f ? (int)cb_c : 255) : 0;
-          if (fr < 0) fr = 0; else if (fr > 255) fr = 255;
-          if (fg < 0) fg = 0; else if (fg > 255) fg = 255;
-          if (fb < 0) fb = 0; else if (fb > 255) fb = 255;
           const uint32_t rgb = ((uint32_t)fr << 24) | ((uint32_t)fg << 16) | ((uint32_t)fb << 8);
           if (!opacity) {
             fb_row[x] = rgb | 255u;
@@ -1633,9 +1650,9 @@ static void raster_tri_projected(struct swat3_canvas *c,
 enum {
   DEPTH_TILE_SIZE = 16,
   DEPTH_ORDER_MIN_FACES = 256,
-  BRUSH_DEPTH_MIN_MODELS = 96,
-  BRUSH_OVERLAP_MAX_MODELS = 8,
-  BRUSH_DEPTH_MAX_TILES = 512
+  BRUSH_DEPTH_MIN_MODELS = 4,
+  BRUSH_OVERLAP_MAX_MODELS = 32,
+  BRUSH_DEPTH_MAX_TILES = 2048
 };
 
 struct depth_tiles {
@@ -1643,25 +1660,67 @@ struct depth_tiles {
   float *min_z;
 };
 
-static void snapshot_tile_depth(const struct swat3_canvas *c, struct depth_tiles *tiles)
+static float tile_min_inv_z(const struct swat3_canvas *c, unsigned x0, unsigned x1,
+                            unsigned y0, unsigned y1)
 {
-  for (unsigned ty = 0; ty < tiles->rows; ty++) {
-    unsigned y0 = ty * DEPTH_TILE_SIZE;
-    unsigned y1 = y0 + DEPTH_TILE_SIZE < c->h ? y0 + DEPTH_TILE_SIZE : c->h;
-    for (unsigned tx = 0; tx < tiles->columns; tx++) {
-      unsigned x0 = tx * DEPTH_TILE_SIZE;
-      unsigned x1 = x0 + DEPTH_TILE_SIZE < c->w ? x0 + DEPTH_TILE_SIZE : c->w;
-      float min_z = c->zb[(size_t)y0 * c->w + x0];
-      for (unsigned y = y0; min_z > 0.f && y < y1; y++) {
-        const float *depth = c->zb + (size_t)y * c->w;
-        for (unsigned x = x0; x < x1; x++) {
-          if (depth[x] < min_z)
-            min_z = depth[x];
-        }
+  float min_z = c->zb[(size_t)y0 * c->w + x0];
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+  for (unsigned y = y0; min_z > 0.f && y < y1; y++) {
+    const float *depth = c->zb + (size_t)y * c->w;
+    unsigned x = x0;
+    for (; x1 - x >= 16u; x += 16u) {
+      float32x4_t vmin = vminq_f32(
+          vminq_f32(vld1q_f32(depth + x), vld1q_f32(depth + x + 4u)),
+          vminq_f32(vld1q_f32(depth + x + 8u), vld1q_f32(depth + x + 12u)));
+#ifdef __aarch64__
+      float rmin = vminvq_f32(vmin);
+#else
+      float32x2_t p = vpmin_f32(vget_low_f32(vmin), vget_high_f32(vmin));
+      p = vpmin_f32(p, p);
+      float rmin = vget_lane_f32(p, 0);
+#endif
+      if (isnan(rmin)) {
+        for (unsigned k = 0; k < 16u; k++)
+          if (depth[x + k] < min_z)
+            min_z = depth[x + k];
+      } else if (rmin < min_z) {
+        min_z = rmin;
       }
-      tiles->min_z[(size_t)ty * tiles->columns + tx] = min_z;
+    }
+    for (; x < x1; x++) {
+      if (depth[x] < min_z)
+        min_z = depth[x];
     }
   }
+#else
+  for (unsigned y = y0; min_z > 0.f && y < y1; y++) {
+    const float *depth = c->zb + (size_t)y * c->w;
+    for (unsigned x = x0; x < x1; x++) {
+      if (depth[x] < min_z)
+        min_z = depth[x];
+    }
+  }
+#endif
+  return min_z;
+}
+
+static void fill_depth_tiles(const struct swat3_canvas *c, unsigned cols, unsigned rows,
+                             float *min_z_out)
+{
+  for (unsigned ty = 0; ty < rows; ty++) {
+    unsigned y0 = ty * DEPTH_TILE_SIZE;
+    unsigned y1 = y0 + DEPTH_TILE_SIZE < c->h ? y0 + DEPTH_TILE_SIZE : c->h;
+    for (unsigned tx = 0; tx < cols; tx++) {
+      unsigned x0 = tx * DEPTH_TILE_SIZE;
+      unsigned x1 = x0 + DEPTH_TILE_SIZE < c->w ? x0 + DEPTH_TILE_SIZE : c->w;
+      min_z_out[(size_t)ty * cols + tx] = tile_min_inv_z(c, x0, x1, y0, y1);
+    }
+  }
+}
+
+static void snapshot_tile_depth(const struct swat3_canvas *c, struct depth_tiles *tiles)
+{
+  fill_depth_tiles(c, tiles->columns, tiles->rows, tiles->min_z);
 }
 
 static int behind_depth_tiles(const struct swat3_canvas *c, const struct depth_tiles *tiles,
@@ -2329,12 +2388,13 @@ void swat3_canvas_draw_scn_opaque(struct swat3_canvas *c,
     .c = c, .camera = &cb, .scn = scn, .sub_xfms = sub_xfms,
     .nsub_xfms = nsub_xfms, .tc = tc, .flow_u = flow_u
   };
-  /* Overlap small brush sets even at larger resolutions. Dense scenes can
-   * reject more covered samples when static depth is available first. */
+  /* Overlap small/moderate brush sets (or resolutions above the tile-depth
+   * budget) with the GPU world pass. Dense scenes within tile-depth limits
+   * reject more covered samples once static depth is available first. */
   const size_t tiles_x = (c->w + DEPTH_TILE_SIZE - 1) / DEPTH_TILE_SIZE;
   const size_t tiles_y = (c->h + DEPTH_TILE_SIZE - 1) / DEPTH_TILE_SIZE;
   void (*overlap)(void *) = scn->nsubmodels &&
-                            (tiles_x * tiles_y <= BRUSH_DEPTH_MAX_TILES ||
+                            ((uint64_t)tiles_x * tiles_y > BRUSH_DEPTH_MAX_TILES ||
                              scn->nsubmodels <= BRUSH_OVERLAP_MAX_MODELS)
                            ? draw_in_flight_brushes : NULL;
   const int static_gpu = c->gpu_world &&
@@ -3538,6 +3598,18 @@ void swat3_canvas_apply_brightness(struct swat3_canvas *c, int brightness)
 
 /* ---- 2D UI & HUD primitives + 8x8 ASCII bitmap font --------------------- */
 
+static inline uint32_t blend_pre_rgb(uint32_t dst, uint32_t src_rb, uint32_t src_g,
+                                     uint32_t inverse)
+{
+  /* Red and blue each occupy a 16-bit lane. For these products,
+   * floor(x / 255) equals (x + 1 + (x >> 8)) >> 8. */
+  const uint32_t lanes = 0x00ff00ffu;
+  uint32_t rb = src_rb + ((dst >> 8) & lanes) * inverse;
+  rb += 0x00010001u + ((rb >> 8) & lanes);
+  const uint32_t green = src_g + ((dst >> 16) & 255u) * inverse;
+  return (rb & 0xff00ff00u) | (((green + 1u + (green >> 8)) >> 8) << 16) | 255u;
+}
+
 static uint32_t blend_px(uint32_t dst, uint32_t src)
 {
   uint32_t a = src & 0xffu;
@@ -3545,29 +3617,45 @@ static uint32_t blend_px(uint32_t dst, uint32_t src)
     return src;
   if (a == 0u)
     return dst;
-  const uint32_t inverse = 255u - a;
-  /* Red and blue each occupy a 16-bit lane. For these products,
-   * floor(x / 255) equals (x + 1 + (x >> 8)) >> 8. */
   const uint32_t lanes = 0x00ff00ffu;
-  uint32_t rb = ((src >> 8) & lanes) * a + ((dst >> 8) & lanes) * inverse;
-  rb += 0x00010001u + ((rb >> 8) & lanes);
-  const uint32_t green = ((src >> 16) & 255u) * a + ((dst >> 16) & 255u) * inverse;
-  return (rb & 0xff00ff00u) | ((green / 255u) << 16) | 255u;
+  return blend_pre_rgb(dst, ((src >> 8) & lanes) * a,
+                       ((src >> 16) & 255u) * a, 255u - a);
 }
 
 void swat3_canvas_fill_rect(struct swat3_canvas *c, int x, int y, int w, int h,
                             uint32_t rgba)
 {
-  if (!c || !c->fb || w <= 0 || h <= 0)
+  const uint32_t a = rgba & 0xffu;
+  /* Matches blend_px: alpha == 0 leaves dst unchanged. */
+  if (a == 0u || !c || !c->fb || !c->w || !c->h || w <= 0 || h <= 0)
     return;
-  int x0 = x < 0 ? 0 : x;
-  int y0 = y < 0 ? 0 : y;
-  int x1 = x + w > (int)c->w ? (int)c->w : x + w;
-  int y1 = y + h > (int)c->h ? (int)c->h : y + h;
-  for (int py = y0; py < y1; py++) {
+  const int64_t right = (int64_t)x + w;
+  const int64_t bottom = (int64_t)y + h;
+  if ((int64_t)x >= (int64_t)c->w || (int64_t)y >= (int64_t)c->h ||
+      right <= 0 || bottom <= 0)
+    return;
+  const unsigned x0 = x < 0 ? 0u : (unsigned)x;
+  const unsigned y0 = y < 0 ? 0u : (unsigned)y;
+  const unsigned x1 = right > (int64_t)c->w ? c->w : (unsigned)right;
+  const unsigned y1 = bottom > (int64_t)c->h ? c->h : (unsigned)bottom;
+  if (x0 >= x1 || y0 >= y1)
+    return;
+  if (a == 255u) {
+    for (unsigned py = y0; py < y1; py++) {
+      uint32_t *row = c->fb + (size_t)py * c->w;
+      for (unsigned px = x0; px < x1; px++)
+        row[px] = rgba;
+    }
+    return;
+  }
+  const uint32_t inverse = 255u - a;
+  const uint32_t lanes = 0x00ff00ffu;
+  const uint32_t src_rb = ((rgba >> 8) & lanes) * a;
+  const uint32_t src_g = ((rgba >> 16) & 255u) * a;
+  for (unsigned py = y0; py < y1; py++) {
     uint32_t *row = c->fb + (size_t)py * c->w;
-    for (int px = x0; px < x1; px++)
-      row[px] = blend_px(row[px], rgba);
+    for (unsigned px = x0; px < x1; px++)
+      row[px] = blend_pre_rgb(row[px], src_rb, src_g, inverse);
   }
 }
 
@@ -3637,8 +3725,9 @@ void swat3_canvas_blit_region_scaled(struct swat3_canvas *c,
   const unsigned count = (unsigned)(x1 - x0);
   if (!alpha_blend && count <= MAX_BLIT_COLUMNS && blit_buffers_disjoint(c, img)) {
     const int five_for_two = count == out_w && (uint64_t)sw * 5 == (uint64_t)out_w * 2;
+    const int twenty_for_seven = count == out_w && (uint64_t)sw * 20 == (uint64_t)out_w * 7;
     unsigned columns[MAX_BLIT_COLUMNS];
-    if (!five_for_two) {
+    if (!five_for_two && !twenty_for_seven) {
       unsigned ix = first_ix, fraction = first_fraction;
       for (unsigned x = 0; x < count; x++) {
         columns[x] = ix;
@@ -3667,6 +3756,24 @@ void swat3_canvas_blit_region_scaled(struct swat3_canvas *c,
             const uint32_t second = srow[sx + x + 1] | 0xffu;
             drow[out] = drow[out + 1] = drow[out + 2] = first;
             drow[out + 3] = drow[out + 4] = second;
+          }
+        } else if (twenty_for_seven) {
+          /* An exact 20/7 expansion (~2.857x) repeats 3,3,3,3,3,3,2 pixels. */
+          for (unsigned x = 0, out = 0; x < sw; x += 7, out += 20) {
+            const uint32_t p0 = srow[sx + x] | 0xffu;
+            const uint32_t p1 = srow[sx + x + 1] | 0xffu;
+            const uint32_t p2 = srow[sx + x + 2] | 0xffu;
+            const uint32_t p3 = srow[sx + x + 3] | 0xffu;
+            const uint32_t p4 = srow[sx + x + 4] | 0xffu;
+            const uint32_t p5 = srow[sx + x + 5] | 0xffu;
+            const uint32_t p6 = srow[sx + x + 6] | 0xffu;
+            drow[out] = drow[out + 1] = drow[out + 2] = p0;
+            drow[out + 3] = drow[out + 4] = drow[out + 5] = p1;
+            drow[out + 6] = drow[out + 7] = drow[out + 8] = p2;
+            drow[out + 9] = drow[out + 10] = drow[out + 11] = p3;
+            drow[out + 12] = drow[out + 13] = drow[out + 14] = p4;
+            drow[out + 15] = drow[out + 16] = drow[out + 17] = p5;
+            drow[out + 18] = drow[out + 19] = p6;
           }
         } else {
           for (unsigned x = 0; x < count; x++)
@@ -3948,11 +4055,50 @@ static const uint8_t *resolve_glyph_rows(unsigned char uc, uint8_t scratch[8])
 static void draw_glyph(struct swat3_canvas *c, int x, int y, int s,
                        uint32_t col, char ch)
 {
+  const uint32_t a = col & 0xffu;
+  if (a == 0u)
+    return;
   unsigned char uc = (unsigned char)ch;
   if (uc < 32u || uc == 127u)
     return;
   uint8_t scratch[8];
   const uint8_t *rows = resolve_glyph_rows(uc, scratch);
+  if (s == 1) {
+    if (!c || !c->fb || !c->w || !c->h)
+      return;
+    const int64_t right = (int64_t)x + 8;
+    const int64_t bottom = (int64_t)y + 8;
+    if ((int64_t)x >= (int64_t)c->w || (int64_t)y >= (int64_t)c->h ||
+        right <= 0 || bottom <= 0)
+      return;
+    const int rx0 = x < 0 ? -x : 0;
+    const int ry0 = y < 0 ? -y : 0;
+    const int rx1 = right > (int64_t)c->w ? (int)((int64_t)c->w - x) : 8;
+    const int ry1 = bottom > (int64_t)c->h ? (int)((int64_t)c->h - y) : 8;
+    if (rx0 >= rx1 || ry0 >= ry1)
+      return;
+    const uint32_t inverse = 255u - a;
+    const uint32_t lanes = 0x00ff00ffu;
+    const uint32_t src_rb = ((col >> 8) & lanes) * a;
+    const uint32_t src_g = ((col >> 16) & 255u) * a;
+    for (int ry = ry0; ry < ry1; ry++) {
+      const uint8_t bits = rows[ry];
+      if (!bits)
+        continue;
+      uint32_t *row = c->fb + (size_t)((int64_t)y + ry) * c->w;
+      for (int rx = rx0; rx < rx1; rx++) {
+        if (!(bits & (0x80u >> rx)))
+          continue;
+        const size_t px = (size_t)((int64_t)x + rx);
+        if (a == 255u) {
+          row[px] = col;
+        } else {
+          row[px] = blend_pre_rgb(row[px], src_rb, src_g, inverse);
+        }
+      }
+    }
+    return;
+  }
   for (int ry = 0; ry < 8; ry++) {
     uint8_t bits = rows[ry];
     if (!bits)

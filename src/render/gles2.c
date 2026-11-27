@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && SDL_BYTEORDER == SDL_LIL_ENDIAN
+#include <arm_neon.h>
+#endif
+
 #include "core/log.h"
 #include "core/lsan.h"
 
@@ -35,7 +39,14 @@ static void copy_rgba_row(uint8_t *restrict dst, const uint32_t *restrict src, u
 #if SDL_BYTEORDER == SDL_BIG_ENDIAN
   memcpy(dst, src, (size_t)width * sizeof *src);
 #else
-  for (unsigned x = 0; x < width; x++) {
+  unsigned x = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+  for (; width - x >= 4u; x += 4u) {
+    uint8x16_t px = vld1q_u8((const uint8_t *)(src + x));
+    vst1q_u8(dst + (size_t)x * 4u, vrev32q_u8(px));
+  }
+#endif
+  for (; x < width; x++) {
     const uint32_t rgba = __builtin_bswap32(src[x]);
     memcpy(dst + (size_t)x * sizeof rgba, &rgba, sizeof rgba);
   }

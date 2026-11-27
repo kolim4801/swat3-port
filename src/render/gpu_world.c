@@ -7,6 +7,7 @@
 #include <SDL2/SDL_opengles2.h>
 #include <math.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -104,8 +105,17 @@ struct egl_binding {
   egl_handle display, draw, read, context;
 };
 
-enum { GPU_ATLAS_LIMIT = 8192, GPU_INDEX_LIMIT = 3600000 };
+enum { GPU_ATLAS_LIMIT = 8192, GPU_INDEX_LIMIT = 3600000, GPU_MAX_RUNS = 16 };
 _Static_assert(GPU_ATLAS_LIMIT < INT16_MAX, "signed atlas rectangles must fit");
+
+struct gpu_world_prog {
+  GLuint shader;
+  GLint eye, right, up, forward, scale, flashlight, size, diffuse, lightmap;
+  GLint use_lightmaps, ndlights, dlight_pos, dlight_col;
+};
+
+struct gpu_run { uint32_t first_index; GLsizei count; uint8_t cutout; };
+
 struct swat3_gpu_world {
   void *egl_lib, *gl_lib;
   struct gpu_egl egl;
@@ -113,9 +123,10 @@ struct swat3_gpu_world {
   egl_handle display, surface, context;
   int owns_display, unavailable;
   unsigned width, height;
-  GLuint framebuffer, results[2], depth, shader, positions, vertices, indices, atlas[2];
-  GLint eye, right, up, forward, scale, flashlight, size, diffuse, lightmap;
-  GLint use_lightmaps, ndlights, dlight_pos, dlight_col;
+  GLuint framebuffer, results[2], depth, positions, vertices, indices, atlas[2];
+  struct gpu_world_prog opaque_prog, cutout_prog;
+  struct gpu_run runs[GPU_MAX_RUNS];
+  unsigned nruns;
   uint8_t *rgba, *inverse_depth;
   GLuint pack_shader, pack_buffer;
   int pack_checked;
@@ -201,35 +212,41 @@ static const char vs_source[] =
   "uniform vec3 eye, right, up, forward, size; uniform vec2 scale;\n"
   "out vec2 v_uv; out vec3 v_shade, v_world_pos; flat out vec4 v_tex, v_lm, v_lm_transform;\n"
   "flat out float v_flow_u;\n"
+  "invariant gl_Position;\n"
   "void main(){vec3 at=position-eye; float z=dot(at,forward);\n"
   "gl_Position=vec4(dot(at,right)*scale.x,dot(at,up)*scale.y,z-5.0,z);\n"
   "v_uv=uv; v_shade=shade; v_world_pos=position; v_tex=tex_rect;\n"
   "v_flow_u=tex_rect.z<0.0?size.z:0.0; v_lm=lm_rect; v_lm_transform=lm_transform;}\n";
 
-static const char fs_source[] =
-  "#version 300 es\nprecision highp float; precision highp int; precision highp sampler2D;\n"
-  "uniform sampler2D diffuse, lightmap; uniform vec3 size; uniform bool flashlight;\n"
-  "uniform int use_lightmaps, ndlights; uniform vec4 dlight_pos[8], dlight_col[8];\n"
-  "in vec2 v_uv; in vec3 v_shade, v_world_pos; flat in vec4 v_tex, v_lm, v_lm_transform;\n"
-  "flat in float v_flow_u;\n"
-  "layout(location=0) out vec4 color; layout(location=1) out vec4 inverse_depth;\n"
-  "void main(){float width=abs(v_tex.z);\n"
-  "ivec2 t=ivec2(floor(fract(v_uv+vec2(v_flow_u,0.0))*vec2(width,v_tex.w)));\n"
-  "if(t.x>=int(width)) t.x=0; if(t.y>=int(v_tex.w)) t.y=0;\n"
-  "bool mirror=v_tex.x<0.0; vec2 tile=vec2(mirror?-v_tex.x-1.0:v_tex.x,v_tex.y);\n"
-  "vec4 albedo=texelFetch(diffuse,ivec2(tile)+t,0);\n"
-  "if(albedo.a<(mirror?15.5:254.5)/255.0) discard; vec3 illumination=v_shade;\n"
-  "if(use_lightmaps!=0 && v_lm.z>0.0){vec2 p=clamp(v_uv*v_lm_transform.xy-v_lm_transform.zw,vec2(0.5),v_lm.zw-0.5);\n"
-  "illumination=texture(lightmap,(v_lm.xy+p)/vec2(textureSize(lightmap,0))).rgb;}\n"
-  "for(int i=0;i<8;i++){if(i>=ndlights) break; float rad=dlight_pos[i].w;\n"
-  "if(rad>0.0){float d=length(v_world_pos-dlight_pos[i].xyz);\n"
-  "if(d<rad){float att=1.0-d/rad; illumination+=dlight_col[i].rgb*(att*att);}}}\n"
-  "if(flashlight){vec2 delta=gl_FragCoord.xy-size.xy*0.5; float radius=size.y*0.22;\n"
-  "float spot=max(0.0,1.0-dot(delta,delta)/(radius*radius))*max(0.0,1.0-1.0/(650.0*gl_FragCoord.w));\n"
-  "illumination+=spot*vec3(190.0,182.0,155.0)/255.0;}\n"
-  "color=vec4(albedo.rgb*illumination,v_tex.z<0.0?0.5:1.0);\n"
-  "uint d=floatBitsToUint(gl_FragCoord.w);\n"
-  "inverse_depth=vec4(uvec4(d,d>>8u,d>>16u,d>>24u)&255u)/255.0;}\n";
+#define FS_SOURCE(CUTOUT_LINE) \
+  "#version 300 es\nprecision highp float; precision highp int; precision highp sampler2D;\n" \
+  "uniform sampler2D diffuse, lightmap; uniform vec3 size; uniform bool flashlight;\n" \
+  "uniform int use_lightmaps, ndlights; uniform vec4 dlight_pos[8], dlight_col[8];\n" \
+  "in vec2 v_uv; in vec3 v_shade, v_world_pos; flat in vec4 v_tex, v_lm, v_lm_transform;\n" \
+  "flat in float v_flow_u;\n" \
+  "layout(location=0) out vec4 color; layout(location=1) out vec4 inverse_depth;\n" \
+  "void main(){float width=abs(v_tex.z);\n" \
+  "ivec2 t=ivec2(floor(fract(v_uv+vec2(v_flow_u,0.0))*vec2(width,v_tex.w)));\n" \
+  "if(t.x>=int(width)) t.x=0; if(t.y>=int(v_tex.w)) t.y=0;\n" \
+  "bool mirror=v_tex.x<0.0; vec2 tile=vec2(mirror?-v_tex.x-1.0:v_tex.x,v_tex.y);\n" \
+  "vec4 albedo=texelFetch(diffuse,ivec2(tile)+t,0);\n" \
+  CUTOUT_LINE \
+  "vec3 illumination=v_shade;\n" \
+  "if(use_lightmaps!=0 && v_lm.z>0.0){vec2 p=clamp(v_uv*v_lm_transform.xy-v_lm_transform.zw,vec2(0.5),v_lm.zw-0.5);\n" \
+  "illumination=texture(lightmap,(v_lm.xy+p)/vec2(textureSize(lightmap,0))).rgb;}\n" \
+  "if(ndlights>0){for(int i=0;i<8;i++){if(i>=ndlights) break; float rad=dlight_pos[i].w;\n" \
+  "if(rad>0.0){float d=length(v_world_pos-dlight_pos[i].xyz);\n" \
+  "if(d<rad){float att=1.0-d/rad; illumination+=dlight_col[i].rgb*(att*att);}}}}\n" \
+  "if(flashlight){vec2 delta=gl_FragCoord.xy-size.xy*0.5; float radius=size.y*0.22;\n" \
+  "float spot=max(0.0,1.0-dot(delta,delta)/(radius*radius))*max(0.0,1.0-1.0/(650.0*gl_FragCoord.w));\n" \
+  "illumination+=spot*vec3(190.0,182.0,155.0)/255.0;}\n" \
+  "color=vec4(albedo.rgb*illumination,v_tex.z<0.0?0.5:1.0);\n" \
+  "uint d=floatBitsToUint(gl_FragCoord.w);\n" \
+  "inverse_depth=vec4(uvec4(d,d>>8u,d>>16u,d>>24u)&255u)/255.0;}\n"
+
+static const char opaque_fs_source[] = FS_SOURCE("");
+static const char cutout_fs_source[] = FS_SOURCE("if(albedo.a<(mirror?15.5:254.5)/255.0) discard;\n");
+#undef FS_SOURCE
 
 static GLuint compile_shader(struct gpu_gl *gl, GLenum kind, const char *source)
 {
@@ -250,34 +267,57 @@ static GLuint compile_shader(struct gpu_gl *gl, GLenum kind, const char *source)
   return sh;
 }
 
+static int link_world_prog(struct gpu_gl *gl, struct gpu_world_prog *prog,
+                           GLuint vs, const char *source)
+{
+  GLuint fs = compile_shader(gl, GL_FRAGMENT_SHADER, source);
+  if (!fs)
+    return -1;
+  GLuint shader = gl->CreateProgram();
+  GLint success = 0;
+  if (shader) {
+    gl->AttachShader(shader, vs);
+    gl->AttachShader(shader, fs);
+    gl->LinkProgram(shader);
+    gl->GetProgramiv(shader, GL_LINK_STATUS, &success);
+    if (!success) {
+      char message[1024] = "";
+      gl->GetProgramInfoLog(shader, sizeof message, NULL, message);
+      swat3_log(SWAT3_LOG_WARN, "gpu-world", "%s", message);
+      gl->DeleteProgram(shader);
+    }
+  }
+  gl->DeleteShader(fs);
+  if (!success) return -1;
+  prog->shader = shader;
+#define UNIFORM(name) prog->name = gl->GetUniformLocation(shader, #name)
+  UNIFORM(eye); UNIFORM(right); UNIFORM(up); UNIFORM(forward); UNIFORM(scale);
+  UNIFORM(flashlight); UNIFORM(size); UNIFORM(diffuse); UNIFORM(lightmap);
+  UNIFORM(use_lightmaps); UNIFORM(ndlights);
+  prog->dlight_pos = gl->GetUniformLocation(shader, "dlight_pos[0]");
+  prog->dlight_col = gl->GetUniformLocation(shader, "dlight_col[0]");
+#undef UNIFORM
+  return 0;
+}
+
 static int build_program(struct swat3_gpu_world *g)
 {
   struct gpu_gl *gl = &g->gl;
   GLuint vs = compile_shader(gl, GL_VERTEX_SHADER, vs_source);
-  GLuint fs = compile_shader(gl, GL_FRAGMENT_SHADER, fs_source);
-  GLint success = 0;
-  if (vs && fs && (g->shader = gl->CreateProgram())) {
-    gl->AttachShader(g->shader, vs);
-    gl->AttachShader(g->shader, fs);
-    gl->LinkProgram(g->shader);
-    gl->GetProgramiv(g->shader, GL_LINK_STATUS, &success);
-    if (!success) {
-      char message[1024] = "";
-      gl->GetProgramInfoLog(g->shader, sizeof message, NULL, message);
-      swat3_log(SWAT3_LOG_WARN, "gpu-world", "%s", message);
-    }
+  if (!vs)
+    return -1;
+  const int failed = link_world_prog(gl, &g->opaque_prog, vs, opaque_fs_source) ||
+                     link_world_prog(gl, &g->cutout_prog, vs, cutout_fs_source);
+  gl->DeleteShader(vs);
+  if (failed && g->opaque_prog.shader) {
+    gl->DeleteProgram(g->opaque_prog.shader);
+    g->opaque_prog.shader = 0;
   }
-  if (vs) gl->DeleteShader(vs);
-  if (fs) gl->DeleteShader(fs);
-  if (!success) return -1;
-#define UNIFORM(name) g->name = gl->GetUniformLocation(g->shader, #name)
-  UNIFORM(eye); UNIFORM(right); UNIFORM(up); UNIFORM(forward); UNIFORM(scale);
-  UNIFORM(flashlight); UNIFORM(size); UNIFORM(diffuse); UNIFORM(lightmap);
-  UNIFORM(use_lightmaps); UNIFORM(ndlights);
-  g->dlight_pos = gl->GetUniformLocation(g->shader, "dlight_pos[0]");
-  g->dlight_col = gl->GetUniformLocation(g->shader, "dlight_col[0]");
-#undef UNIFORM
-  return 0;
+  if (failed && g->cutout_prog.shader) {
+    gl->DeleteProgram(g->cutout_prog.shader);
+    g->cutout_prog.shader = 0;
+  }
+  return failed ? -1 : 0;
 }
 
 static void texture_storage(struct gpu_gl *gl, GLuint image,
@@ -381,8 +421,10 @@ struct swat3_gpu_world *swat3_gpu_world_create(unsigned width, unsigned height)
 void swat3_gpu_world_destroy(struct swat3_gpu_world *g)
 {
   if (!g) return;
-  /* GL objects are owned by this nonshared context. Do not terminate a
-   * display that SDL or another renderer may also have initialized. */
+  /* GL objects (including opaque_prog, cutout_prog, pack_shader, textures,
+   * and buffers) are owned by this nonshared, unbound context, so DestroyContext
+   * releases them without binding or altering caller EGL state. Do not terminate
+   * a display that SDL or another renderer may also have initialized. */
   if (g->context) g->egl.DestroyContext(g->display, g->context);
   if (g->surface) g->egl.DestroySurface(g->display, g->surface);
   if (g->owns_display) {
@@ -412,7 +454,7 @@ struct gpu_vertex {
 struct gpu_face {
   size_t diffuse;
   size_t lightmap; /* zero denotes a face without a lightmap */
-  int writes_depth;
+  int writes_depth, cutout;
 };
 
 static int compare_tiles(const void *left, const void *right)
@@ -545,6 +587,7 @@ static GLsizei prepare_scene(struct swat3_gpu_world *g, const struct swat3_scn *
 {
   static const uint32_t white = 0xffffffffu;
   g->has_flowing = 0;
+  g->nruns = 0;
   g->flowing_cutouts = 0;
   if (!s->npolys || s->npolys > GPU_INDEX_LIMIT / 3 ||
       !s->polys || !s->verts || !s->uvs || !s->indices || (s->nplanes && !s->planes))
@@ -554,7 +597,7 @@ static GLsizei prepare_scene(struct swat3_gpu_world *g, const struct swat3_scn *
   struct atlas_tile *diffuse = calloc(SWAT3_TEX_CACHE_MAX + 1, sizeof *diffuse);
   struct atlas_tile *lightmaps = calloc(s->npolys, sizeof *lightmaps);
   struct gpu_face *faces = calloc(s->npolys, sizeof *faces);
-  uint8_t checked_flowing_texture[SWAT3_TEX_CACHE_MAX + 1] = {0};
+  uint8_t tile_cutout[SWAT3_TEX_CACHE_MAX + 1] = {0};
   size_t ndiffuse = 1, nlightmaps = 0, nvertices = 0, nindices = 0;
   struct swat3_vec3 *positions = NULL;
   struct gpu_vertex *vertices = NULL;
@@ -603,20 +646,22 @@ static GLsizei prepare_scene(struct swat3_gpu_world *g, const struct swat3_scn *
       while (index < ndiffuse && diffuse[index].pixels != tex->px)
         index++;
       if (index == ndiffuse) {
+        if (ndiffuse > SWAT3_TEX_CACHE_MAX)
+          goto cleanup;
         diffuse[index] = (struct atlas_tile){
           .w = tex->w, .h = tex->h, .index = index, .pixels = tex->px
         };
+        tile_cutout[index] = has_nonopaque_texels(tex);
         ndiffuse++;
       }
       faces[i].diffuse = index;
       if (p->flowing && tex->w > 1) {
         g->has_flowing = 1;
-        if (!g->flowing_cutouts && !checked_flowing_texture[index]) {
-          checked_flowing_texture[index] = 1;
-          g->flowing_cutouts = has_nonopaque_texels(tex);
-        }
+        g->flowing_cutouts |= tile_cutout[index];
       }
     }
+    faces[i].cutout = (p->flags & SWAT3_SCN_SURFACE_REFLECTIVE) ||
+                     (faces[i].diffuse && tile_cutout[faces[i].diffuse]);
     if (p->lightmap_rgb && p->lmap_w && p->lmap_h) {
       if (!isfinite(p->u_off) || !isfinite(p->v_off))
         goto cleanup;
@@ -648,9 +693,9 @@ static GLsizei prepare_scene(struct swat3_gpu_world *g, const struct swat3_scn *
   uint32_t next_vertex = 0;
   uint32_t *triangle = indices;
   for (uint32_t i = 0; i < s->npolys; i++) {
-    const struct swat3_scn_poly *p = &s->polys[i];
     if (!faces[i].writes_depth)
       continue;
+    const struct swat3_scn_poly *p = &s->polys[i];
     float shade = 1.05f;
     if (p->plane_idx < s->nplanes) {
       const struct swat3_plane *plane = &s->planes[p->plane_idx];
@@ -670,6 +715,20 @@ static GLsizei prepare_scene(struct swat3_gpu_world *g, const struct swat3_scn *
       *triangle++ = next_vertex + j + 1;
     }
     next_vertex += p->num_verts;
+    const GLsizei tri_count = (GLsizei)((p->num_verts - 2u) * 3u);
+    const uint8_t is_cutout = faces[i].cutout ? 1u : 0u;
+    if (g->nruns > 0 && g->nruns <= GPU_MAX_RUNS &&
+        g->runs[g->nruns - 1].cutout == is_cutout) {
+      g->runs[g->nruns - 1].count += tri_count;
+    } else if (g->nruns < GPU_MAX_RUNS) {
+      g->runs[g->nruns++] = (struct gpu_run){
+        .first_index = (uint32_t)(triangle - indices) - (uint32_t)tri_count,
+        .count = tri_count,
+        .cutout = is_cutout
+      };
+    } else {
+      g->nruns = GPU_MAX_RUNS + 1u;
+    }
   }
   /* Store positions together for the GPU clipping and binning passes. */
   gl->BindBuffer(GL_ARRAY_BUFFER, g->positions);
@@ -833,6 +892,42 @@ static int read_packed_world(struct swat3_gpu_world *g)
   return 0;
 }
 
+static void set_world_uniforms(struct gpu_gl *gl, const struct gpu_world_prog *prog,
+                               const struct swat3_gpu_world *g,
+                               const struct swat3_camera_basis *camera,
+                               float sx, float sy, float flow_phase)
+{
+  gl->UseProgram(prog->shader);
+  gl->Uniform3f(prog->eye, camera->pos.x, camera->pos.y, camera->pos.z);
+  gl->Uniform3f(prog->right, camera->right.x, camera->right.y, camera->right.z);
+  gl->Uniform3f(prog->up, camera->up.x, camera->up.y, camera->up.z);
+  gl->Uniform3f(prog->forward, camera->fwd.x, camera->fwd.y, camera->fwd.z);
+  gl->Uniform2f(prog->scale, sx, sy);
+  gl->Uniform3f(prog->size, (float)g->width, (float)g->height, flow_phase);
+  gl->Uniform1i(prog->flashlight, camera->flashlight_on);
+  gl->Uniform1i(prog->use_lightmaps, camera->disable_lightmaps ? 0 : 1);
+  const unsigned ndl = camera->ndlights <= SWAT3_MAX_DLIGHTS ? camera->ndlights : SWAT3_MAX_DLIGHTS;
+  gl->Uniform1i(prog->ndlights, (GLint)ndl);
+  if (ndl > 0) {
+    float dl_pos[SWAT3_MAX_DLIGHTS * 4] = {0};
+    float dl_col[SWAT3_MAX_DLIGHTS * 4] = {0};
+    for (unsigned i = 0; i < ndl; i++) {
+      dl_pos[i * 4 + 0] = camera->dlights[i].pos.x;
+      dl_pos[i * 4 + 1] = camera->dlights[i].pos.y;
+      dl_pos[i * 4 + 2] = camera->dlights[i].pos.z;
+      dl_pos[i * 4 + 3] = camera->dlights[i].radius;
+      dl_col[i * 4 + 0] = camera->dlights[i].r;
+      dl_col[i * 4 + 1] = camera->dlights[i].g;
+      dl_col[i * 4 + 2] = camera->dlights[i].b;
+      dl_col[i * 4 + 3] = 1.0f;
+    }
+    gl->Uniform4fv(prog->dlight_pos, (GLsizei)ndl, dl_pos);
+    gl->Uniform4fv(prog->dlight_col, (GLsizei)ndl, dl_col);
+  }
+  gl->Uniform1i(prog->diffuse, 0);
+  gl->Uniform1i(prog->lightmap, 1);
+}
+
 static int render_world(struct swat3_gpu_world *g, uint64_t revision,
                         const struct swat3_camera_basis *camera, const struct swat3_scn *scene,
                         struct swat3_tex_cache *textures, float flow_phase,
@@ -863,41 +958,43 @@ static int render_world(struct swat3_gpu_world *g, uint64_t revision,
     swat3_lsan_external_begin();
     if (!g->pack_checked)
       prepare_packed_readback(g);
-    gl->UseProgram(g->shader);
-    gl->Uniform3f(g->eye, camera->pos.x, camera->pos.y, camera->pos.z);
-    gl->Uniform3f(g->right, camera->right.x, camera->right.y, camera->right.z);
-    gl->Uniform3f(g->up, camera->up.x, camera->up.y, camera->up.z);
-    gl->Uniform3f(g->forward, camera->fwd.x, camera->fwd.y, camera->fwd.z);
-    gl->Uniform2f(g->scale, camera->focal_x / camera->half_w, camera->focal_y / camera->half_h);
-    gl->Uniform3f(g->size, (float)g->width, (float)g->height, flow_phase);
-    gl->Uniform1i(g->flashlight, camera->flashlight_on);
-    gl->Uniform1i(g->use_lightmaps, camera->disable_lightmaps ? 0 : 1);
-    const unsigned ndl = camera->ndlights <= SWAT3_MAX_DLIGHTS ? camera->ndlights : SWAT3_MAX_DLIGHTS;
-    gl->Uniform1i(g->ndlights, (GLint)ndl);
-    float dl_pos[SWAT3_MAX_DLIGHTS * 4] = {0};
-    float dl_col[SWAT3_MAX_DLIGHTS * 4] = {0};
-    for (unsigned i = 0; i < ndl; i++) {
-      dl_pos[i * 4 + 0] = camera->dlights[i].pos.x;
-      dl_pos[i * 4 + 1] = camera->dlights[i].pos.y;
-      dl_pos[i * 4 + 2] = camera->dlights[i].pos.z;
-      dl_pos[i * 4 + 3] = camera->dlights[i].radius;
-      dl_col[i * 4 + 0] = camera->dlights[i].r;
-      dl_col[i * 4 + 1] = camera->dlights[i].g;
-      dl_col[i * 4 + 2] = camera->dlights[i].b;
-      dl_col[i * 4 + 3] = 1.0f;
-    }
-    gl->Uniform4fv(g->dlight_pos, SWAT3_MAX_DLIGHTS, dl_pos);
-    gl->Uniform4fv(g->dlight_col, SWAT3_MAX_DLIGHTS, dl_col);
     gl->ActiveTexture(GL_TEXTURE0);
     gl->BindTexture(GL_TEXTURE_2D, g->atlas[0]);
-    gl->Uniform1i(g->diffuse, 0);
     gl->ActiveTexture(GL_TEXTURE1);
     gl->BindTexture(GL_TEXTURE_2D, g->atlas[1]);
-    gl->Uniform1i(g->lightmap, 1);
     gl->ClearColor(0, 0, 0, 0);
     gl->Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     if (profiling) submit = SDL_GetPerformanceCounter();
-    gl->DrawElements(GL_TRIANGLES, g->nindices, GL_UNSIGNED_INT, NULL);
+    const float sx = camera->focal_x / camera->half_w;
+    const float sy = camera->focal_y / camera->half_h;
+    if (g->nruns > 0 && g->nruns <= GPU_MAX_RUNS) {
+      int has_opaque = 0, has_cutout = 0;
+      for (unsigned r = 0; r < g->nruns; r++) {
+        if (g->runs[r].cutout) has_cutout = 1;
+        else has_opaque = 1;
+      }
+      GLuint active_prog = 0;
+      if (has_opaque) {
+        set_world_uniforms(gl, &g->opaque_prog, g, camera, sx, sy, flow_phase);
+        active_prog = g->opaque_prog.shader;
+      }
+      if (has_cutout) {
+        set_world_uniforms(gl, &g->cutout_prog, g, camera, sx, sy, flow_phase);
+        active_prog = g->cutout_prog.shader;
+      }
+      for (unsigned r = 0; r < g->nruns; r++) {
+        const GLuint want = g->runs[r].cutout ? g->cutout_prog.shader : g->opaque_prog.shader;
+        if (want != active_prog) {
+          gl->UseProgram(want);
+          active_prog = want;
+        }
+        gl->DrawElements(GL_TRIANGLES, g->runs[r].count, GL_UNSIGNED_INT,
+                         (const void *)((uintptr_t)g->runs[r].first_index * sizeof(uint32_t)));
+      }
+    } else {
+      set_world_uniforms(gl, &g->cutout_prog, g, camera, sx, sy, flow_phase);
+      gl->DrawElements(GL_TRIANGLES, g->nindices, GL_UNSIGNED_INT, NULL);
+    }
     const int use_pack = g->pack_shader != 0;
     const int draw_ok = !use_pack || gl->GetError() == GL_NO_ERROR;
     if (use_pack && draw_ok)
