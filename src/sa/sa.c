@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <float.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +15,23 @@
 const char *swat3_sa_component(void)
 {
   return "sa";
+}
+
+static uint64_t sa_fnv1a_u32(uint64_t hash, uint32_t value)
+{
+  for (int i = 0; i < 4; i++) {
+    hash = (hash ^ (value & UINT32_C(0xff))) * UINT64_C(1099511628211);
+    value >>= 8;
+  }
+  return hash;
+}
+
+static uint64_t sa_fnv1a_f32(uint64_t hash, float value)
+{
+  uint32_t bits = 0u;
+  if (value != 0.0f)
+    memcpy(&bits, &value, sizeof bits);
+  return sa_fnv1a_u32(hash, bits);
 }
 
 static char sa_lo(char c)
@@ -738,6 +756,7 @@ void swat3_sa_build_from_scn(struct swat3_sa_world *sa, const struct swat3_scn *
       sa->floor_scn_polys = scn->polys;
       sa->floor_scn_npolys = scn->npolys;
       sa->floor_grid_valid = 1;
+      sa->floor_grid_hash = UINT64_C(1);
     } else if (!bad_floor) {
       sa->floor_gx0 = fx0 - 2.0f;
       sa->floor_gx1 = fx1 + 2.0f;
@@ -807,6 +826,20 @@ void swat3_sa_build_from_scn(struct swat3_sa_world *sa, const struct swat3_scn *
         sa->floor_scn_polys = scn->polys;
         sa->floor_scn_npolys = scn->npolys;
         sa->floor_grid_valid = 1;
+        uint64_t h = UINT64_C(14695981039346656037);
+        for (int i = 0; i <= NCELL; i++)
+          h = sa_fnv1a_u32(h, sa->floor_grid_off[i]);
+        for (uint16_t k = 0; k < acc; k++) {
+          const struct swat3_sa_floor_ref *r = &sa->floor_grid_refs[k];
+          h = sa_fnv1a_u32(h, r->polygon);
+          h = sa_fnv1a_f32(h, r->x0);
+          h = sa_fnv1a_f32(h, r->z0);
+          h = sa_fnv1a_f32(h, r->x1);
+          h = sa_fnv1a_f32(h, r->z1);
+        }
+        if (!h)
+          h = UINT64_C(1);
+        sa->floor_grid_hash = h;
       }
     }
   }
@@ -1031,6 +1064,7 @@ void swat3_sa_propagate_adjusted(const struct swat3_sa_world *sa,
   if (!out)
     return;
   memset(out, 0, sizeof *out);
+  out->arrival_cell = -1;
 
   if (kind == SWAT3_SA_RADIO && same_squad_radio) {
     out->heard = 1;
@@ -1039,6 +1073,7 @@ void swat3_sa_propagate_adjusted(const struct swat3_sa_world *sa,
     out->reverb_mix = 0.05f;
     out->hops = 0;
     out->arrival_dir = v3_dir(listener_pos, src_pos);
+    out->arrival_pos = src_pos;
     return;
   }
 
@@ -1062,6 +1097,7 @@ void swat3_sa_propagate_adjusted(const struct swat3_sa_world *sa,
     out->reverb_mix = rev;
     out->hops = 0;
     out->arrival_dir = v3_dir(listener_pos, src_pos);
+    out->arrival_pos = src_pos;
     out->heard = (out->perceived_db > noise_floor + 3.0f) ? 1 : 0;
     return;
   }
@@ -1148,6 +1184,8 @@ void swat3_sa_propagate_adjusted(const struct swat3_sa_world *sa,
       out->lowpass_cutoff *= 0.94f * openness + 0.28f * (1.f - openness);
     }
     out->arrival_dir = v3_dir(listener_pos, last->pos);
+    out->arrival_pos = last->pos;
+    out->arrival_cell = sc;
   } else {
     /* Through solid structural walls when no portal chain connects cells */
     float d = v3_dist(src_pos, listener_pos);
@@ -1156,6 +1194,7 @@ void swat3_sa_propagate_adjusted(const struct swat3_sa_world *sa,
     out->reverb_mix = rev;
     out->hops = 0;
     out->arrival_dir = v3_dir(listener_pos, src_pos);
+    out->arrival_pos = listener_pos;
   }
   out->heard = (out->perceived_db > noise_floor + 3.0f) ? 1 : 0;
 }

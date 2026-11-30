@@ -14,6 +14,7 @@
 
 #include "ai/ai.h"
 #include "core/replay.h"
+#include "sa/sa.h"
 #include "sim/ballistics.h"
 #include "sim/items.h"
 #include "sim/sim.h"
@@ -630,6 +631,990 @@ static int test_smooth_yaw_and_suspect_los(void)
   return 0;
 }
 
+static int test_suspect_tactical_parity(void)
+{
+  enum {
+    CLOSER_OFFICER, HOSTAGE_BLOCK, SOLID_WALL, MULTI_PORTAL, UPPER_PORTAL,
+    SIDEARM_DRAW, REPEAT_LOCKED_SOUND, HOP2_OBSTRUCTED_ENTRY,
+    PORTAL_PAIR_LOCKED_DOOR, HOP2_ALT_EXIT_RECOVERY,
+    CROSS_CELL_REROUTE_MASK_ISOLATION, HOP2_DETOUR_BACK_TO_FAILED_EXIT
+  };
+  for (int scenario = CLOSER_OFFICER; scenario <= HOP2_DETOUR_BACK_TO_FAILED_EXIT; scenario++) {
+    struct swat3_sim *sim = calloc(1, sizeof *sim);
+    CHECK(sim && swat3_sim_init(sim, NULL) == 0);
+    if (scenario == CLOSER_OFFICER || scenario == HOSTAGE_BLOCK || scenario == SIDEARM_DRAW)
+      CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+    swat3_sim_set_difficulty(sim, 1);
+    sim->player.health = 100;
+    sim->npcs[0].pos = sim->npcs[1].pos =
+      (struct swat3_vec3){1200.f, 0.f, 1200.f};
+
+    struct swat3_npc *suspect = &sim->npcs[2];
+    suspect->active = 1;
+    suspect->role = SWAT3_ROLE_SUSPECT;
+    suspect->health = 100;
+    suspect->armed = 1;
+    suspect->morale = 0.90f;
+    suspect->pos = (struct swat3_vec3){0.f, 0.f, 0.f};
+    suspect->yaw_rad = 0.f;
+    suspect->state = SWAT3_NPC_IDLE;
+    suspect->ai_mode = SWAT3_AI_MODE_NORMAL;
+    suspect->ai_flags = 0u;
+    suspect->fire_cooldown = 0;
+
+    if (scenario == CLOSER_OFFICER) {
+      sim->player.pos = (struct swat3_vec3){300.f, 0.f, 0.f};
+      sim->npcs[0].active = 1;
+      sim->npcs[0].health = 100;
+      sim->npcs[0].pos = (struct swat3_vec3){0.f, 0.f, 90.f};
+      step_n(sim, 4);
+      CHECK(suspect->state == SWAT3_NPC_ENGAGING);
+      CHECK(sinf(suspect->yaw_rad) > 0.70f);
+    } else if (scenario == HOSTAGE_BLOCK) {
+      sim->player.pos = (struct swat3_vec3){160.f, 0.f, 0.f};
+      if (sim->nnpcs < 4u) sim->nnpcs = 4u;
+      sim->npcs[3] = (struct swat3_npc){
+        .active = 1, .role = SWAT3_ROLE_HOSTAGE, .state = SWAT3_NPC_IDLE,
+        .health = 100, .morale = 0.90f, .pos = {80.f, 0.f, 0.f}
+      };
+      uint16_t pa0 = suspect->primary_ammo;
+      CHECK(pa0 > 0u);
+      CHECK(swat3_npc_active_weapon(sim, suspect) == suspect->primary_wpn);
+      suspect->state = SWAT3_NPC_ENGAGING;
+      suspect->ai_flags = SWAT3_AI_FLAG_HAD_LOS;
+      suspect->fire_cooldown = 0;
+      step_n(sim, 4);
+      CHECK(suspect->primary_ammo == pa0);
+      CHECK(sim->player.health == 100);
+      CHECK(fabsf(suspect->pos.z) > 1.0f);
+    } else if (scenario == SOLID_WALL) {
+      struct swat3_plane planes[] = {
+        {1.f, 0.f, 0.f, 100.f}, {0.f, 1.f, 0.f, 0.f}
+      };
+      struct swat3_vec3 verts[] = {
+        {100.f, 0.f, -200.f}, {100.f, 120.f, -200.f},
+        {100.f, 120.f, 100.f}, {100.f, 0.f, 100.f},
+        {-1000.f, 0.f, -1000.f}, {-1000.f, 0.f, 1000.f},
+        {1000.f, 0.f, 1000.f}, {1000.f, 0.f, -1000.f}
+      };
+      uint32_t indices[] = {0, 1, 2, 3, 4, 5, 6, 7};
+      struct swat3_scn_poly polys[] = {
+        {.num_verts = 4, .first_corner = 0, .plane_idx = 0, .alpha = 255u},
+        {.num_verts = 4, .first_corner = 4, .plane_idx = 1, .alpha = 255u}
+      };
+      swat3_sa_init(&sim->sa);
+      CHECK(swat3_sa_add_cell(&sim->sa, "west",
+                              (struct swat3_vec3){-200.f, -10.f, -200.f},
+                              (struct swat3_vec3){98.f, 120.f, 200.f},
+                              1.f, 20.f, 0.2f) >= 0);
+      CHECK(swat3_sa_add_cell(&sim->sa, "east",
+                              (struct swat3_vec3){102.f, -10.f, -200.f},
+                              (struct swat3_vec3){400.f, 120.f, 200.f},
+                              1.f, 20.f, 0.2f) >= 0);
+      CHECK(swat3_sa_add_portal(&sim->sa, 0, 1, -1, 1.f,
+                                (struct swat3_vec3){100.f, 0.f, 120.f}) >= 0);
+      sim->loaded = 1;
+      sim->scn.planes = planes;
+      sim->scn.verts = verts;
+      sim->scn.indices = indices;
+      sim->scn.polys = polys;
+      sim->scn.nplanes = sim->scn.npolys = 2;
+      sim->scn.nverts = sim->scn.ncorners = 8;
+      sim->nnpcs = 4u;
+      sim->npcs[3] = (struct swat3_npc){
+        .active = 1, .role = SWAT3_ROLE_HOSTAGE, .state = SWAT3_NPC_IDLE,
+        .health = 100, .pos = {0.f, 0.f, 24.f}
+      };
+      sim->player.pos = (struct swat3_vec3){220.f, 0.f, -120.f};
+      const struct swat3_vec3 start = {-20.f, 0.f, 0.f};
+      suspect->pos = start;
+      suspect->ai_mode = SWAT3_AI_MODE_HOSTAGE_TAKER;
+      suspect->ai_timer = 40u;
+      suspect->ai_target_p1 = 4u;
+      int wall_blocks = swat3_sim_segment_blocked_by_wall(sim, start, sim->player.pos);
+      step_n(sim, 4);
+      uint8_t hostage_timer = suspect->ai_timer;
+      float hostage_yaw_sin = sinf(suspect->yaw_rad);
+
+      sim->npc_has_alert[2] = 0u;
+      swat3_sim_shout_compliance(sim);
+      uint8_t alert_kind = sim->npc_alert_kind[2];
+      uint8_t has_alert = sim->npc_has_alert[2];
+      struct swat3_vec3 alert = sim->npc_alert_pos[2];
+
+      suspect->pos = (struct swat3_vec3){103.f, 0.f, 120.f};
+      suspect->state = SWAT3_NPC_ALERTED;
+      suspect->ai_mode = SWAT3_AI_MODE_NORMAL;
+      suspect->ai_flags = 0u;
+      sim->npc_has_alert[2] = 1u;
+      sim->npc_alert_pos[2] = alert;
+      sim->npc_alert_kind[2] = alert_kind;
+      step_n(sim, 1);
+      uint8_t crossed_has = sim->npc_has_alert[2], crossed_kind = sim->npc_alert_kind[2];
+      float crossed_x = sim->npc_alert_pos[2].x;
+
+      suspect->pos = start;
+      suspect->yaw_rad = 0.f;
+      suspect->ai_mode = SWAT3_AI_MODE_NORMAL;
+      suspect->state = SWAT3_NPC_ALERTED;
+      suspect->ai_flags = SWAT3_AI_FLAG_HAD_LOS;
+      suspect->ai_timer = suspect->ai_target_p1 = 0u;
+      sim->npc_has_alert[2] = 0u;
+      step_n(sim, 4);
+
+      int doorway_position = suspect->pos.x < 100.f && suspect->pos.z >= start.z - 1.f;
+      float doorway_yaw_sin = sinf(suspect->yaw_rad);
+
+      suspect->pos = start;
+      suspect->yaw_rad = 0.f;
+      suspect->ai_mode = SWAT3_AI_MODE_NORMAL;
+      suspect->state = SWAT3_NPC_ALERTED;
+      suspect->ai_flags = SWAT3_AI_FLAG_HAD_LOS;
+      sim->npc_has_alert[2] = 1u;
+      sim->npc_alert_pos[2] = alert;
+      sim->npc_alert_kind[2] = 0u;
+      step_n(sim, 1);
+      uint8_t hold_has = sim->npc_has_alert[2];
+      float hold_dx = hypotf(suspect->pos.x - start.x, suspect->pos.z - start.z);
+      float hold_yaw_sin = sinf(suspect->yaw_rad);
+
+      memset(&sim->scn, 0, sizeof sim->scn);
+      sim->loaded = 0;
+      CHECK(alert_kind == 4u);
+      CHECK(crossed_has == 1u && crossed_kind == 2u && crossed_x > 120.f);
+      CHECK(wall_blocks);
+      CHECK(hostage_timer == 40u);
+      CHECK(hostage_yaw_sin >= -0.3f);
+      CHECK(has_alert == 1u);
+      CHECK(hypotf(alert.x - 100.f, alert.z - 120.f) < 1.0f);
+      CHECK(doorway_position);
+      CHECK(doorway_yaw_sin >= -0.3f);
+      CHECK(hold_has == 1u && hold_dx < 0.1f && hold_yaw_sin > 0.05f);
+    } else if (scenario == MULTI_PORTAL) {
+      struct swat3_plane planes[4] = {
+        {0.f, 1.f, 0.f, 0.f}, {1.f, 0.f, 0.f, 100.f},
+        {1.f, 0.f, 0.f, 300.f}, {0.f, 0.f, 1.f, 60.f}
+      };
+      struct swat3_vec3 verts[20] = {
+        {-300.f, 0.f, -300.f}, {-300.f, 0.f, 300.f},
+        {650.f, 0.f, 300.f}, {650.f, 0.f, -300.f},
+        {100.f, 0.f, -200.f}, {100.f, 120.f, -200.f},
+        {100.f, 120.f, 100.f}, {100.f, 0.f, 100.f},
+        {300.f, 0.f, -30.f}, {300.f, 120.f, -30.f},
+        {300.f, 120.f, 95.f}, {300.f, 0.f, 95.f},
+        {300.f, 0.f, 125.f}, {300.f, 120.f, 125.f},
+        {300.f, 120.f, 200.f}, {300.f, 0.f, 200.f},
+        {300.f, 0.f, 60.f}, {600.f, 0.f, 60.f},
+        {600.f, 120.f, 60.f}, {300.f, 120.f, 60.f}
+      };
+      uint32_t indices[20] = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+      };
+      struct swat3_scn_poly polys[5] = {
+        {.num_verts = 4, .first_corner = 0, .plane_idx = 0, .alpha = 255u},
+        {.num_verts = 4, .first_corner = 4, .plane_idx = 1, .alpha = 255u},
+        {.num_verts = 4, .first_corner = 8, .plane_idx = 2, .alpha = 255u},
+        {.num_verts = 4, .first_corner = 12, .plane_idx = 2, .alpha = 255u},
+        {.num_verts = 4, .first_corner = 16, .plane_idx = 3, .alpha = 255u}
+      };
+      const struct swat3_vec3 p0 = {100.f, 0.f, 120.f};
+      const struct swat3_vec3 p1 = {300.f, 0.f, -60.f};
+      swat3_sa_init(&sim->sa);
+      CHECK(swat3_sa_add_cell(&sim->sa, "west",
+                              (struct swat3_vec3){-200.f, -10.f, -200.f},
+                              (struct swat3_vec3){98.f, 120.f, 200.f},
+                              1.f, 20.f, 0.2f) >= 0);
+      CHECK(swat3_sa_add_cell(&sim->sa, "mid",
+                              (struct swat3_vec3){102.f, -10.f, -200.f},
+                              (struct swat3_vec3){298.f, 120.f, 200.f},
+                              1.f, 20.f, 0.2f) >= 0);
+      CHECK(swat3_sa_add_cell(&sim->sa, "east",
+                              (struct swat3_vec3){302.f, -10.f, -200.f},
+                              (struct swat3_vec3){600.f, 120.f, 200.f},
+                              1.f, 20.f, 0.2f) >= 0);
+      sim->ndoors = 1u;
+      sim->doors[0] = (struct swat3_door){
+        .hinge = {300.f, 0.f, 95.f}, .latch = {300.f, 0.f, 125.f},
+        .max_deg = 90.f, .locked = 1
+      };
+      CHECK(swat3_sa_add_portal(&sim->sa, 0, 1, -1, 1.f, p0) >= 0);
+      CHECK(swat3_sa_add_portal(&sim->sa, 1, 2, 0, 0.f,
+                                (struct swat3_vec3){300.f, 0.f, 110.f}) >= 0);
+      CHECK(swat3_sa_add_portal(&sim->sa, 1, 2, -1, 1.f, p1) >= 0);
+      sim->loaded = 1;
+      sim->scn.planes = planes;
+      sim->scn.verts = verts;
+      sim->scn.indices = indices;
+      sim->scn.polys = polys;
+      sim->scn.nplanes = 4;
+      sim->scn.npolys = 5;
+      sim->scn.nverts = sim->scn.ncorners = 20;
+      sim->nnpcs = 3u;
+      suspect->pos = (struct swat3_vec3){40.f, 0.f, 120.f};
+      sim->player.pos = (struct swat3_vec3){520.f, 0.f, 140.f};
+      swat3_sim_shout_compliance(sim);
+      uint8_t m_has0 = sim->npc_has_alert[2], m_kind0 = sim->npc_alert_kind[2];
+      struct swat3_vec3 m_ap0 = sim->npc_alert_pos[2];
+
+      int saw_p1 = 0, saw_east = 0;
+      for (int t = 0; t < 320 && !saw_east; t++) {
+        step_n(sim, 1);
+        if (sim->npc_has_alert[2] == 1u && sim->npc_alert_kind[2] == 5u &&
+            hypotf(sim->npc_alert_pos[2].x - 300.f, sim->npc_alert_pos[2].z + 60.f) < 1.0f &&
+            suspect->pos.x > 100.f) {
+          saw_p1 = 1;
+        }
+        if (saw_p1 && sim->npc_has_alert[2] == 1u && sim->npc_alert_kind[2] == 2u &&
+            sim->npc_alert_pos[2].x > 320.f) {
+          saw_east = 1;
+        }
+      }
+
+      memset(&sim->scn, 0, sizeof sim->scn);
+      sim->loaded = 0;
+      CHECK(m_has0 == 1u && m_kind0 == 5u &&
+            hypotf(m_ap0.x - 100.f, m_ap0.z - 120.f) < 1.0f);
+      CHECK(saw_p1 && saw_east);
+    } else if (scenario == UPPER_PORTAL) {
+      {
+        struct swat3_plane planes[3] = {
+          {0.f, 1.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 128.f},
+          {0.f, 0.f, 1.f, 40.f}
+        };
+        struct swat3_vec3 verts[12] = {
+          {-200.f, 0.f, -200.f}, {-200.f, 0.f, 200.f},
+          {102.f, 0.f, 200.f}, {102.f, 0.f, -200.f},
+          {102.f, 128.f, 60.f}, {102.f, 128.f, 180.f},
+          {400.f, 128.f, 180.f}, {400.f, 128.f, 60.f},
+          {90.f, 0.f, 40.f}, {400.f, 0.f, 40.f},
+          {400.f, 240.f, 40.f}, {90.f, 240.f, 40.f}
+        };
+        uint32_t indices[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+        struct swat3_scn_poly polys[3] = {
+          {.num_verts = 4, .first_corner = 0, .plane_idx = 0, .alpha = 255u},
+          {.num_verts = 4, .first_corner = 4, .plane_idx = 1, .alpha = 255u},
+          {.num_verts = 4, .first_corner = 8, .plane_idx = 2, .alpha = 255u}
+        };
+        swat3_sa_init(&sim->sa);
+        CHECK(swat3_sa_add_cell(&sim->sa, "lower",
+                                (struct swat3_vec3){-200.f, -10.f, -200.f},
+                                (struct swat3_vec3){98.f, 120.f, 200.f},
+                                1.f, 20.f, 0.2f) >= 0);
+        CHECK(swat3_sa_add_cell(&sim->sa, "upper",
+                                (struct swat3_vec3){102.f, 120.f, 60.f},
+                                (struct swat3_vec3){400.f, 240.f, 180.f},
+                                1.f, 20.f, 0.2f) >= 0);
+        CHECK(swat3_sa_add_portal(&sim->sa, 0, 1, -1, 1.f,
+                                  (struct swat3_vec3){100.f, 64.f, 120.f}) >= 0);
+        sim->loaded = 1;
+        sim->scn.planes = planes;
+        sim->scn.verts = verts;
+        sim->scn.indices = indices;
+        sim->scn.polys = polys;
+        sim->scn.nplanes = sim->scn.npolys = 3;
+        sim->scn.nverts = sim->scn.ncorners = 12;
+        sim->nnpcs = 3u;
+        suspect->pos = (struct swat3_vec3){90.f, 0.f, 120.f};
+        suspect->yaw_rad = 0.f;
+        suspect->state = SWAT3_NPC_ALERTED;
+        suspect->ai_mode = SWAT3_AI_MODE_NORMAL;
+        suspect->ai_flags = 0u;
+        sim->player.pos = (struct swat3_vec3){350.f, 128.f, -150.f};
+        sim->npc_has_alert[2] = 1u;
+        sim->npc_alert_pos[2] = (struct swat3_vec3){100.f, 64.f, 120.f};
+        sim->npc_alert_kind[2] = 4u;
+        step_n(sim, 1);
+        uint8_t ledge_has = sim->npc_has_alert[2];
+
+        memset(&sim->scn, 0, sizeof sim->scn);
+        sim->loaded = 0;
+        CHECK(ledge_has == 0u);
+      }
+      {
+        enum { TREADS = 9, POLYS = TREADS + 3 };
+        struct swat3_plane planes[POLYS] = {
+          {0.f, 1.f, 0.f, 0.f},
+          [TREADS + 1] = {0.f, 1.f, 0.f, 128.f},
+          [TREADS + 2] = {0.f, 0.f, 1.f, 40.f}
+        };
+        struct swat3_vec3 verts[4 * POLYS] = {
+          {-200.f, 0.f, -200.f}, {-200.f, 0.f, 200.f},
+          {97.f, 0.f, 200.f}, {97.f, 0.f, -200.f},
+          [4 * (TREADS + 1)] = {240.f, 128.f, 60.f},
+          {240.f, 128.f, 180.f}, {400.f, 128.f, 180.f}, {400.f, 128.f, 60.f},
+          {90.f, 0.f, 40.f}, {400.f, 0.f, 40.f},
+          {400.f, 240.f, 40.f}, {90.f, 240.f, 40.f}
+        };
+        uint32_t indices[4 * POLYS];
+        struct swat3_scn_poly polys[POLYS];
+        for (unsigned k = 1; k <= TREADS; k++) {
+          float y = 12.8f * k;
+          float left = 96.f + (k - 1) * 16.f;
+          float right = 97.f + k * 16.f;
+          planes[k] = (struct swat3_plane){0.f, 1.f, 0.f, y};
+          verts[4 * k] = (struct swat3_vec3){left, y, 60.f};
+          verts[4 * k + 1] = (struct swat3_vec3){left, y, 180.f};
+          verts[4 * k + 2] = (struct swat3_vec3){right, y, 180.f};
+          verts[4 * k + 3] = (struct swat3_vec3){right, y, 60.f};
+        }
+        for (unsigned p = 0; p < POLYS; p++) {
+          polys[p] = (struct swat3_scn_poly){
+            .num_verts = 4, .first_corner = 4 * p, .plane_idx = p, .alpha = 255u
+          };
+        }
+        for (unsigned i = 0; i < 4 * POLYS; i++)
+          indices[i] = i;
+        swat3_sa_init(&sim->sa);
+        CHECK(swat3_sa_add_cell(&sim->sa, "lower",
+                                (struct swat3_vec3){-200.f, -10.f, -200.f},
+                                (struct swat3_vec3){98.f, 120.f, 200.f},
+                                1.f, 20.f, 0.2f) >= 0);
+        CHECK(swat3_sa_add_cell(&sim->sa, "upper",
+                                (struct swat3_vec3){102.f, 120.f, 60.f},
+                                (struct swat3_vec3){400.f, 240.f, 180.f},
+                                1.f, 20.f, 0.2f) >= 0);
+        CHECK(swat3_sa_add_portal(&sim->sa, 0, 1, -1, 1.f,
+                                  (struct swat3_vec3){100.f, 64.f, 120.f}) >= 0);
+        sim->loaded = 1;
+        sim->scn.planes = planes;
+        sim->scn.verts = verts;
+        sim->scn.indices = indices;
+        sim->scn.polys = polys;
+        sim->scn.nplanes = sim->scn.npolys = POLYS;
+        sim->scn.nverts = sim->scn.ncorners = 4 * POLYS;
+        sim->nnpcs = 3u;
+        suspect->pos = (struct swat3_vec3){90.f, 0.f, 120.f};
+        suspect->yaw_rad = 0.f;
+        suspect->state = SWAT3_NPC_ALERTED;
+        suspect->ai_mode = SWAT3_AI_MODE_NORMAL;
+        suspect->ai_flags = 0u;
+        sim->player.pos = (struct swat3_vec3){350.f, 128.f, -150.f};
+        sim->npc_has_alert[2] = 1u;
+        sim->npc_alert_pos[2] = (struct swat3_vec3){100.f, 64.f, 120.f};
+        sim->npc_alert_kind[2] = 4u;
+        step_n(sim, 1);
+        uint8_t stair_has = sim->npc_has_alert[2];
+        uint8_t stair_kind = sim->npc_alert_kind[2];
+        float stair_y = sim->npc_alert_pos[2].y;
+
+        memset(&sim->scn, 0, sizeof sim->scn);
+        sim->loaded = 0;
+        CHECK(stair_has == 1u && stair_kind == 2u && fabsf(stair_y - 128.f) < 1.0f);
+      }
+    } else if (scenario == REPEAT_LOCKED_SOUND) {
+      struct swat3_plane planes[] = {
+        {0.f, 1.f, 0.f, 0.f}, {1.f, 0.f, 0.f, 100.f}
+      };
+      struct swat3_vec3 verts[] = {
+        {-250.f, 0.f, -250.f}, {-250.f, 0.f, 250.f},
+        {450.f, 0.f, 250.f}, {450.f, 0.f, -250.f},
+        {100.f, 0.f, -250.f}, {100.f, 120.f, -250.f},
+        {100.f, 120.f, -190.f}, {100.f, 0.f, -190.f},
+        {100.f, 0.f, -130.f}, {100.f, 120.f, -130.f},
+        {100.f, 120.f, 95.f}, {100.f, 0.f, 95.f},
+        {100.f, 0.f, 125.f}, {100.f, 120.f, 125.f},
+        {100.f, 120.f, 250.f}, {100.f, 0.f, 250.f}
+      };
+      uint32_t indices[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+      struct swat3_scn_poly polys[] = {
+        {.num_verts = 4, .first_corner = 0, .plane_idx = 0, .alpha = 255u},
+        {.num_verts = 4, .first_corner = 4, .plane_idx = 1, .alpha = 255u},
+        {.num_verts = 4, .first_corner = 8, .plane_idx = 1, .alpha = 255u},
+        {.num_verts = 4, .first_corner = 12, .plane_idx = 1, .alpha = 255u}
+      };
+      const struct swat3_vec3 locked_portal = {100.f, 0.f, 110.f};
+      swat3_sa_init(&sim->sa);
+      CHECK(swat3_sa_add_cell(&sim->sa, "west",
+                              (struct swat3_vec3){-250.f, -10.f, -250.f},
+                              (struct swat3_vec3){98.f, 120.f, 250.f},
+                              1.f, 20.f, 0.2f) >= 0);
+      CHECK(swat3_sa_add_cell(&sim->sa, "east",
+                              (struct swat3_vec3){102.f, -10.f, -250.f},
+                              (struct swat3_vec3){450.f, 120.f, 250.f},
+                              1.f, 20.f, 0.2f) >= 0);
+      sim->ndoors = 1u;
+      sim->doors[0] = (struct swat3_door){
+        .hinge = {100.f, 0.f, 95.f}, .latch = {100.f, 0.f, 125.f},
+        .max_deg = 90.f, .locked = 1
+      };
+      CHECK(swat3_sa_add_portal(&sim->sa, 0, 1, 0, 0.35f, locked_portal) >= 0);
+      CHECK(swat3_sa_add_portal(&sim->sa, 0, 1, -1, 1.f,
+                                (struct swat3_vec3){100.f, 0.f, -160.f}) >= 0);
+      sim->loaded = 1;
+      sim->scn.planes = planes;
+      sim->scn.verts = verts;
+      sim->scn.indices = indices;
+      sim->scn.polys = polys;
+      sim->scn.nplanes = 2;
+      sim->scn.npolys = 4;
+      sim->scn.nverts = sim->scn.ncorners = 16;
+      sim->nnpcs = 3u;
+      suspect->pos = (struct swat3_vec3){40.f, 0.f, 110.f};
+      sim->player.pos = (struct swat3_vec3){220.f, 0.f, 110.f};
+      swat3_ai_notify_event(sim, SWAT3_SA_GUNSHOT_UNSUPPRESSED, sim->player.pos);
+      struct swat3_vec3 ap = sim->npc_alert_pos[2];
+      CHECK(sim->npc_has_alert[2] == 1u &&
+            hypotf(ap.x - locked_portal.x, ap.z - locked_portal.z) < 1.0f);
+
+      for (int tick = 0; tick < 240 && suspect->pos.x <= 102.f; tick++) {
+        swat3_ai_notify_event(sim, SWAT3_SA_GUNSHOT_UNSUPPRESSED, sim->player.pos);
+        step_n(sim, 1);
+      }
+
+      memset(&sim->scn, 0, sizeof sim->scn);
+      sim->loaded = 0;
+      CHECK(suspect->pos.x > 102.f);
+    } else if (scenario == HOP2_OBSTRUCTED_ENTRY) {
+      struct swat3_plane planes[] = {
+        {0.f, 1.f, 0.f, 0.f}, {1.f, 0.f, 0.f, 100.f},
+        {1.f, 0.f, 0.f, 300.f}, {1.f, 0.f, 0.f, 140.f}, {0.f, 0.f, 1.f, 60.f}
+      };
+      struct swat3_vec3 verts[] = {
+        {-220.f, 0.f, -180.f}, {-220.f, 0.f, 280.f},
+        {620.f, 0.f, 280.f}, {620.f, 0.f, -180.f},
+        {100.f, 0.f, -160.f}, {100.f, 120.f, -160.f},
+        {100.f, 120.f, 90.f}, {100.f, 0.f, 90.f},
+        {100.f, 0.f, 150.f}, {100.f, 120.f, 150.f},
+        {100.f, 120.f, 260.f}, {100.f, 0.f, 260.f},
+        {300.f, 0.f, -30.f}, {300.f, 120.f, -30.f},
+        {300.f, 120.f, 260.f}, {300.f, 0.f, 260.f},
+        {140.f, 0.f, -140.f}, {140.f, 120.f, -140.f},
+        {140.f, 120.f, 132.f}, {140.f, 0.f, 132.f},
+        {300.f, 0.f, 60.f}, {600.f, 0.f, 60.f},
+        {600.f, 120.f, 60.f}, {300.f, 120.f, 60.f}
+      };
+      uint32_t indices[] = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+      };
+      struct swat3_scn_poly polys[] = {
+        {.num_verts = 4, .first_corner = 0, .plane_idx = 0, .alpha = 255u},
+        {.num_verts = 4, .first_corner = 4, .plane_idx = 1, .alpha = 255u},
+        {.num_verts = 4, .first_corner = 8, .plane_idx = 1, .alpha = 255u},
+        {.num_verts = 4, .first_corner = 12, .plane_idx = 2, .alpha = 255u},
+        {.num_verts = 4, .first_corner = 16, .plane_idx = 3, .alpha = 255u},
+        {.num_verts = 4, .first_corner = 20, .plane_idx = 4, .alpha = 255u}
+      };
+      const struct swat3_vec3 p1 = {100.f, 0.f, 120.f};
+      const struct swat3_vec3 p2 = {300.f, 0.f, -60.f};
+      swat3_sa_init(&sim->sa);
+      CHECK(swat3_sa_add_cell(&sim->sa, "west",
+                              (struct swat3_vec3){-200.f, -10.f, -160.f},
+                              (struct swat3_vec3){98.f, 120.f, 260.f},
+                              1.f, 20.f, 0.2f) >= 0);
+      CHECK(swat3_sa_add_cell(&sim->sa, "mid",
+                              (struct swat3_vec3){102.f, -10.f, -160.f},
+                              (struct swat3_vec3){298.f, 120.f, 260.f},
+                              1.f, 20.f, 0.2f) >= 0);
+      CHECK(swat3_sa_add_cell(&sim->sa, "east",
+                              (struct swat3_vec3){302.f, -10.f, -160.f},
+                              (struct swat3_vec3){600.f, 120.f, 260.f},
+                              1.f, 20.f, 0.2f) >= 0);
+      CHECK(swat3_sa_add_portal(&sim->sa, 0, 1, -1, 1.f, p1) >= 0);
+      CHECK(swat3_sa_add_portal(&sim->sa, 1, 2, -1, 1.f, p2) >= 0);
+      sim->loaded = 1;
+      sim->scn.planes = planes;
+      sim->scn.verts = verts;
+      sim->scn.indices = indices;
+      sim->scn.polys = polys;
+      sim->scn.nplanes = 5;
+      sim->scn.npolys = 6;
+      sim->scn.nverts = sim->scn.ncorners = 24;
+      sim->nnpcs = 3u;
+      suspect->pos = (struct swat3_vec3){40.f, 0.f, 120.f};
+      sim->player.pos = (struct swat3_vec3){520.f, 0.f, 140.f};
+      swat3_sim_shout_compliance(sim);
+      struct swat3_vec3 ap = sim->npc_alert_pos[2];
+      CHECK(sim->npc_has_alert[2] == 1u && sim->npc_alert_kind[2] == 5u &&
+            hypotf(ap.x - p1.x, ap.z - p1.z) < 1.0f);
+
+      int saw_p1_passed = 0, saw_entry_wp = 0, saw_p2 = 0, saw_east = 0;
+      for (int tick = 0; tick < 400 && !saw_east; tick++) {
+        step_n(sim, 1);
+        ap = sim->npc_alert_pos[2];
+        if (suspect->pos.x > 101.f)
+          saw_p1_passed = 1;
+        if (sim->npc_has_alert[2] == 1u && sim->npc_alert_kind[2] == 5u &&
+            suspect->pos.x > 101.f && ap.x > 105.f && ap.x < 290.f)
+          saw_entry_wp = 1;
+        if (sim->npc_has_alert[2] == 1u && sim->npc_alert_kind[2] == 5u &&
+            hypotf(ap.x - p2.x, ap.z - p2.z) < 1.0f && suspect->pos.x > 140.f)
+          saw_p2 = 1;
+        if (suspect->pos.x > 302.f ||
+            (saw_p2 && sim->npc_has_alert[2] == 1u &&
+             sim->npc_alert_kind[2] == 2u && ap.x > 302.f))
+          saw_east = 1;
+      }
+
+      memset(&sim->scn, 0, sizeof sim->scn);
+      sim->loaded = 0;
+      CHECK(saw_p1_passed && saw_entry_wp && saw_p2 && saw_east);
+    } else if (scenario == PORTAL_PAIR_LOCKED_DOOR) {
+      struct swat3_plane planes[] = {
+        {0.f, 1.f, 0.f, 0.f},
+        {1.f, 0.f, 0.f, 100.f},
+        {1.f, 0.f, 0.f, 300.f},
+        {1.f, 0.f, 0.f, 200.f},
+        {0.f, 0.f, 1.f, -40.f},
+        {0.f, 0.f, 1.f, -80.f},
+      };
+      struct swat3_vec3 verts[] = {
+        {-250.f, 0.f, -250.f}, {-250.f, 0.f, 250.f},
+        {600.f, 0.f, 250.f}, {600.f, 0.f, -250.f},
+        {100.f, 0.f, -220.f}, {100.f, 120.f, -220.f},
+        {100.f, 120.f, -30.f}, {100.f, 0.f, -30.f},
+        {100.f, 0.f, 30.f}, {100.f, 120.f, 30.f},
+        {100.f, 120.f, 220.f}, {100.f, 0.f, 220.f},
+        {300.f, 0.f, -220.f}, {300.f, 120.f, -220.f},
+        {300.f, 120.f, -190.f}, {300.f, 0.f, -190.f},
+        {300.f, 0.f, -130.f}, {300.f, 120.f, -130.f},
+        {300.f, 120.f, -30.f}, {300.f, 0.f, -30.f},
+        {300.f, 0.f, 30.f}, {300.f, 120.f, 30.f},
+        {300.f, 120.f, 220.f}, {300.f, 0.f, 220.f},
+        {200.f, 0.f, 25.f}, {200.f, 120.f, 25.f},
+        {200.f, 120.f, 220.f}, {200.f, 0.f, 220.f},
+        {200.f, 0.f, -40.f}, {300.f, 0.f, -40.f},
+        {300.f, 120.f, -40.f}, {200.f, 120.f, -40.f},
+        {300.f, 0.f, -80.f}, {550.f, 0.f, -80.f},
+        {550.f, 120.f, -80.f}, {300.f, 120.f, -80.f},
+        {200.f, 0.f, -40.f}, {200.f, 120.f, -40.f},
+        {200.f, 120.f, -25.f}, {200.f, 0.f, -25.f},
+      };
+      enum { POLYS = 10, CORNERS = 4 * POLYS };
+      uint32_t indices[CORNERS];
+      struct swat3_scn_poly polys[POLYS];
+      const unsigned plane_indices[POLYS] = {0, 1, 1, 2, 2, 2, 3, 4, 5, 3};
+      for (unsigned p = 0; p < POLYS; p++) {
+        polys[p] = (struct swat3_scn_poly){
+          .num_verts = 4, .first_corner = 4 * p, .plane_idx = plane_indices[p], .alpha = 255u
+        };
+      }
+      for (unsigned i = 0; i < CORNERS; i++)
+        indices[i] = i;
+      swat3_sa_init(&sim->sa);
+      CHECK(swat3_sa_add_cell(&sim->sa, "west",
+                              (struct swat3_vec3){-220.f, -10.f, -220.f},
+                              (struct swat3_vec3){98.f, 120.f, 220.f},
+                              1.f, 20.f, 0.2f) >= 0);
+      CHECK(swat3_sa_add_cell(&sim->sa, "mid",
+                              (struct swat3_vec3){102.f, -10.f, -220.f},
+                              (struct swat3_vec3){298.f, 120.f, 220.f},
+                              1.f, 20.f, 0.2f) >= 0);
+      CHECK(swat3_sa_add_cell(&sim->sa, "east",
+                              (struct swat3_vec3){302.f, -10.f, -220.f},
+                              (struct swat3_vec3){580.f, 120.f, 220.f},
+                              1.f, 20.f, 0.2f) >= 0);
+      CHECK(swat3_sa_add_portal(&sim->sa, 0, 1, -1, 1.f,
+                                (struct swat3_vec3){100.f, 0.f, 0.f}) >= 0);
+      CHECK(swat3_sa_add_portal(&sim->sa, 1, 2, -1, 1.f,
+                                (struct swat3_vec3){300.f, 0.f, 0.f}) >= 0);
+      CHECK(swat3_sa_add_portal(&sim->sa, 1, 2, -1, 1.f,
+                                (struct swat3_vec3){300.f, 0.f, -160.f}) >= 0);
+      sim->loaded = 1;
+      sim->scn.planes = planes;
+      sim->scn.verts = verts;
+      sim->scn.indices = indices;
+      sim->scn.polys = polys;
+      sim->scn.nplanes = sizeof planes / sizeof planes[0];
+      sim->scn.npolys = POLYS;
+      sim->scn.nverts = sim->scn.ncorners = CORNERS;
+      sim->nnpcs = 3u;
+      sim->ndoors = 1u;
+      sim->doors[0] = (struct swat3_door){
+        .hinge = {200.f, 0.f, -25.f}, .latch = {200.f, 0.f, 25.f},
+        .max_deg = 90.f, .locked = 0
+      };
+      suspect->pos = (struct swat3_vec3){106.f, 0.f, 0.f};
+      suspect->state = SWAT3_NPC_ALERTED;
+      sim->player.pos = (struct swat3_vec3){520.f, 0.f, 0.f};
+      sim->npc_has_alert[2] = 1u;
+      sim->npc_alert_pos[2] = (struct swat3_vec3){100.f, 0.f, 0.f};
+      sim->npc_alert_kind[2] = 5u;
+      step_n(sim, 2);
+      int saw_p1_route = sim->npc_has_alert[2] == 1u && sim->npc_alert_kind[2] == 5u &&
+                         sim->npc_alert_pos[2].x > 105.f && sim->npc_alert_pos[2].z > -30.f;
+
+      sim->doors[0].locked = 1;
+      suspect->pos = (struct swat3_vec3){40.f, 0.f, 0.f};
+      suspect->state = SWAT3_NPC_ALERTED;
+      suspect->ai_mode = SWAT3_AI_MODE_NORMAL;
+      suspect->ai_flags = 0u;
+      sim->npc_reroute_mask[2] = 0u;
+      sim->npc_reroute_cell[2] = 0u;
+      sim->npc_has_alert[2] = 1u;
+      sim->npc_alert_pos[2] = (struct swat3_vec3){100.f, 0.f, 0.f};
+      sim->npc_alert_kind[2] = 5u;
+      sim->player.pos = (struct swat3_vec3){520.f, 0.f, 0.f};
+      for (int tick = 0; tick < 280 && suspect->pos.x <= 302.f; tick++)
+        step_n(sim, 1);
+
+      memset(&sim->scn, 0, sizeof sim->scn);
+      sim->loaded = 0;
+      CHECK(saw_p1_route);
+      CHECK(suspect->pos.x > 302.f && suspect->pos.z < -80.f);
+    } else if (scenario == HOP2_ALT_EXIT_RECOVERY) {
+      struct swat3_plane planes[] = {
+        {0.f, 1.f, 0.f, 0.f},
+        {1.f, 0.f, 0.f, 100.f},
+        {1.f, 0.f, 0.f, 300.f},
+        {0.f, 0.f, 1.f, 4.f},
+        {0.f, 0.f, 1.f, 20.f},
+      };
+      struct swat3_vec3 verts[] = {
+        {-250.f, 0.f, -220.f}, {-250.f, 0.f, 220.f},
+        {620.f, 0.f, 220.f}, {620.f, 0.f, -220.f},
+        {100.f, 0.f, -200.f}, {100.f, 120.f, -200.f},
+        {100.f, 120.f, -40.f}, {100.f, 0.f, -40.f},
+        {100.f, 0.f, 40.f}, {100.f, 120.f, 40.f},
+        {100.f, 120.f, 200.f}, {100.f, 0.f, 200.f},
+        {300.f, 0.f, -200.f}, {300.f, 120.f, -200.f},
+        {300.f, 120.f, -150.f}, {300.f, 0.f, -150.f},
+        {300.f, 0.f, -90.f}, {300.f, 120.f, -90.f},
+        {300.f, 120.f, 50.f}, {300.f, 0.f, 50.f},
+        {300.f, 0.f, 110.f}, {300.f, 120.f, 110.f},
+        {300.f, 120.f, 200.f}, {300.f, 0.f, 200.f},
+        {60.f, 0.f, 4.f}, {90.f, 0.f, 4.f},
+        {90.f, 120.f, 4.f}, {60.f, 120.f, 4.f},
+        {130.f, 0.f, 4.f}, {300.f, 0.f, 4.f},
+        {300.f, 120.f, 4.f}, {130.f, 120.f, 4.f},
+        {300.f, 0.f, 20.f}, {500.f, 0.f, 20.f},
+        {500.f, 120.f, 20.f}, {300.f, 120.f, 20.f},
+      };
+      enum { POLYS = 9, CORNERS = 4 * POLYS };
+      uint32_t indices[CORNERS];
+      struct swat3_scn_poly polys[POLYS];
+      const unsigned plane_indices[POLYS] = {0, 1, 1, 2, 2, 2, 3, 3, 4};
+      for (unsigned p = 0; p < POLYS; p++) {
+        polys[p] = (struct swat3_scn_poly){
+          .num_verts = 4, .first_corner = 4 * p, .plane_idx = plane_indices[p], .alpha = 255u
+        };
+      }
+      for (unsigned i = 0; i < CORNERS; i++)
+        indices[i] = i;
+      swat3_sa_init(&sim->sa);
+      CHECK(swat3_sa_add_cell(&sim->sa, "west",
+                              (struct swat3_vec3){-220.f, -10.f, -200.f},
+                              (struct swat3_vec3){98.f, 120.f, 200.f},
+                              1.f, 20.f, 0.2f) >= 0);
+      CHECK(swat3_sa_add_cell(&sim->sa, "mid",
+                              (struct swat3_vec3){102.f, -10.f, -200.f},
+                              (struct swat3_vec3){298.f, 120.f, 200.f},
+                              1.f, 20.f, 0.2f) >= 0);
+      CHECK(swat3_sa_add_cell(&sim->sa, "east",
+                              (struct swat3_vec3){302.f, -10.f, -200.f},
+                              (struct swat3_vec3){600.f, 120.f, 200.f},
+                              1.f, 20.f, 0.2f) >= 0);
+      CHECK(swat3_sa_add_portal(&sim->sa, 0, 1, -1, 1.f,
+                                (struct swat3_vec3){100.f, 0.f, 8.f}) >= 0);
+      CHECK(swat3_sa_add_portal(&sim->sa, 1, 2, -1, 1.f,
+                                (struct swat3_vec3){300.f, 0.f, 80.f}) >= 0);
+      CHECK(swat3_sa_add_portal(&sim->sa, 1, 2, -1, 1.f,
+                                (struct swat3_vec3){300.f, 0.f, -120.f}) >= 0);
+      sim->loaded = 1;
+      sim->scn.planes = planes;
+      sim->scn.verts = verts;
+      sim->scn.indices = indices;
+      sim->scn.polys = polys;
+      sim->scn.nplanes = sizeof planes / sizeof planes[0];
+      sim->scn.npolys = POLYS;
+      sim->scn.nverts = sim->scn.ncorners = CORNERS;
+      sim->nnpcs = 3u;
+      sim->ndoors = 1u;
+      sim->doors[0] = (struct swat3_door){
+        .hinge = {90.f, 0.f, 4.f}, .latch = {130.f, 0.f, 4.f},
+        .max_deg = 90.f, .locked = 1
+      };
+      suspect->pos = (struct swat3_vec3){100.f, 0.f, -14.f};
+      suspect->state = SWAT3_NPC_ALERTED;
+      sim->player.pos = (struct swat3_vec3){520.f, 0.f, 140.f};
+      sim->npc_has_alert[2] = 1u;
+      sim->npc_alert_pos[2] = (struct swat3_vec3){100.f, 0.f, 8.f};
+      sim->npc_alert_kind[2] = 5u;
+
+      int never_lost_alert = 1;
+      int saw_alt_south = 0;
+      for (int tick = 0; tick < 240 && suspect->pos.x <= 302.f; tick++) {
+        step_n(sim, 1);
+        if (suspect->pos.x <= 302.f && !sim->npc_has_alert[2])
+          never_lost_alert = 0;
+        if (sim->npc_has_alert[2] &&
+            hypotf(sim->npc_alert_pos[2].x - 300.f, sim->npc_alert_pos[2].z + 120.f) < 1.0f)
+          saw_alt_south = 1;
+      }
+
+      memset(&sim->scn, 0, sizeof sim->scn);
+      sim->loaded = 0;
+      CHECK(never_lost_alert && saw_alt_south && suspect->pos.x > 302.f && suspect->pos.z < -40.f);
+    } else if (scenario == CROSS_CELL_REROUTE_MASK_ISOLATION) {
+      struct swat3_sim *snap_src = calloc(1, sizeof *snap_src);
+      struct swat3_sim *snap_dst = calloc(1, sizeof *snap_dst);
+      struct swat3_sim_snapshot *snap = calloc(1, sizeof *snap);
+      CHECK(snap_src && snap_dst && snap);
+      CHECK(swat3_sim_init(snap_src, NULL) == 0);
+      CHECK(swat3_sim_init(snap_dst, NULL) == 0);
+      CHECK(swat3_sim_load_mission(snap_src, "synthetic") == 0);
+      CHECK(swat3_sim_load_mission(snap_dst, "synthetic") == 0);
+      struct swat3_sa_world *worlds[] = {&snap_src->sa, &snap_dst->sa, &sim->sa};
+      for (unsigned i = 0; i < sizeof worlds / sizeof worlds[0]; i++) {
+        struct swat3_sa_world *sa = worlds[i];
+        swat3_sa_init(sa);
+        CHECK(swat3_sa_add_cell(sa, "west",
+                                (struct swat3_vec3){-220.f, -10.f, -200.f},
+                                (struct swat3_vec3){98.f, 120.f, 200.f},
+                                1.f, 20.f, 0.2f) == 0);
+        CHECK(swat3_sa_add_cell(sa, "mid",
+                                (struct swat3_vec3){102.f, -10.f, -200.f},
+                                (struct swat3_vec3){298.f, 120.f, 200.f},
+                                1.f, 20.f, 0.2f) == 1);
+        CHECK(swat3_sa_add_cell(sa, "east",
+                                (struct swat3_vec3){302.f, -10.f, -200.f},
+                                (struct swat3_vec3){520.f, 120.f, 200.f},
+                                1.f, 20.f, 0.2f) == 2);
+      }
+      CHECK(snap_src->nnpcs >= 3u);
+      snap_src->npcs[2].active = 1;
+      snap_src->npcs[2].armed = 1;
+      snap_src->npcs[2].role = SWAT3_ROLE_SUSPECT;
+      snap_src->npcs[2].state = SWAT3_NPC_ALERTED;
+      snap_src->npcs[2].friendly = 0;
+      snap_src->npc_has_alert[2] = 1u;
+      snap_src->npc_alert_pos[2] = (struct swat3_vec3){100.f, 0.f, 80.f};
+      snap_src->npc_alert_kind[2] = 5u;
+      snap_src->npc_reroute_mask[2] = 1u;
+      snap_src->npc_reroute_cell[2] = 1u;
+      swat3_sim_export_snapshot(snap_src, snap);
+      CHECK(snap->npcs[2].report.devices == 1u);
+      CHECK(snap->ai_snap.officer_stuck[2] == 1u);
+      CHECK(swat3_sim_import_snapshot(snap_dst, snap) == 0);
+      CHECK(snap_dst->npc_reroute_mask[2] == 1u);
+      CHECK(snap_dst->npc_reroute_cell[2] == 1u);
+      CHECK(snap_dst->npcs[2].report.custody == 0u &&
+            snap_dst->npcs[2].report.evidence == 0u &&
+            snap_dst->npcs[2].report.devices == 0u);
+      snap->npcs[2].report.devices = 99u;
+      CHECK(swat3_sim_import_snapshot(snap_dst, snap) == 0);
+      CHECK(snap_dst->npc_reroute_mask[2] == 0u && snap_dst->npc_reroute_cell[2] == 0u);
+      swat3_sim_shutdown(snap_src);
+      swat3_sim_shutdown(snap_dst);
+      free(snap_src);
+      free(snap_dst);
+      free(snap);
+
+      struct swat3_plane planes[] = {
+        {0.f, 1.f, 0.f, 0.f},
+        {1.f, 0.f, 0.f, 100.f},
+        {1.f, 0.f, 0.f, 300.f},
+        {0.f, 0.f, 1.f, -80.f},
+      };
+      struct swat3_vec3 verts[] = {
+        {-250.f, 0.f, -220.f}, {-250.f, 0.f, 220.f},
+        {560.f, 0.f, 220.f}, {560.f, 0.f, -220.f},
+        {100.f, 0.f, -200.f}, {100.f, 120.f, -200.f},
+        {100.f, 120.f, -110.f}, {100.f, 0.f, -110.f},
+        {100.f, 0.f, -50.f}, {100.f, 120.f, -50.f},
+        {100.f, 120.f, 50.f}, {100.f, 0.f, 50.f},
+        {100.f, 0.f, 110.f}, {100.f, 120.f, 110.f},
+        {100.f, 120.f, 200.f}, {100.f, 0.f, 200.f},
+        {300.f, 0.f, -200.f}, {300.f, 120.f, -200.f},
+        {300.f, 120.f, -30.f}, {300.f, 0.f, -30.f},
+        {300.f, 0.f, 30.f}, {300.f, 120.f, 30.f},
+        {300.f, 120.f, 200.f}, {300.f, 0.f, 200.f},
+        {300.f, 0.f, -80.f}, {550.f, 0.f, -80.f},
+        {550.f, 120.f, -80.f}, {300.f, 120.f, -80.f},
+      };
+      enum { POLYS = 7, CORNERS = 4 * POLYS };
+      uint32_t indices[CORNERS];
+      struct swat3_scn_poly polys[POLYS];
+      const unsigned plane_indices[POLYS] = {0, 1, 1, 1, 2, 2, 3};
+      for (unsigned p = 0; p < POLYS; p++) {
+        polys[p] = (struct swat3_scn_poly){
+          .num_verts = 4, .first_corner = 4 * p, .plane_idx = plane_indices[p], .alpha = 255u
+        };
+      }
+      for (unsigned i = 0; i < CORNERS; i++)
+        indices[i] = i;
+      CHECK(swat3_sa_add_portal(&sim->sa, 1, 2, -1, 1.f,
+                                (struct swat3_vec3){300.f, 0.f, 0.f}) == 0);
+      CHECK(swat3_sa_add_portal(&sim->sa, 0, 1, 0, 1.f,
+                                (struct swat3_vec3){100.f, 0.f, -80.f}) == 1);
+      CHECK(swat3_sa_add_portal(&sim->sa, 0, 1, -1, 1.f,
+                                (struct swat3_vec3){100.f, 0.f, 80.f}) == 2);
+      sim->loaded = 1;
+      sim->scn.planes = planes;
+      sim->scn.verts = verts;
+      sim->scn.indices = indices;
+      sim->scn.polys = polys;
+      sim->scn.nplanes = sizeof planes / sizeof planes[0];
+      sim->scn.npolys = POLYS;
+      sim->scn.nverts = sim->scn.ncorners = CORNERS;
+      sim->nnpcs = 3u;
+      sim->ndoors = 1u;
+      sim->doors[0] = (struct swat3_door){
+        .hinge = {100.f, 0.f, -110.f}, .latch = {100.f, 0.f, -50.f},
+        .max_deg = 90.f, .locked = 1
+      };
+      suspect->pos = (struct swat3_vec3){100.5f, 0.f, 80.f};
+      suspect->state = SWAT3_NPC_ALERTED;
+      sim->player.pos = (struct swat3_vec3){500.f, 0.f, -140.f};
+      sim->npc_has_alert[2] = 1u;
+      sim->npc_alert_pos[2] = (struct swat3_vec3){100.f, 0.f, 80.f};
+      sim->npc_alert_kind[2] = 5u;
+      sim->npc_reroute_mask[2] = 1u;
+      sim->npc_reroute_cell[2] = 1u;
+
+      int never_lost_alert = 1;
+      int cleared_stale_mask = 0;
+      for (int tick = 0; tick < 300 && suspect->pos.x <= 302.f; tick++) {
+        step_n(sim, 1);
+        if (suspect->pos.x <= 302.f && !sim->npc_has_alert[2])
+          never_lost_alert = 0;
+        if (sim->npc_reroute_mask[2] == 0u && sim->npc_reroute_cell[2] == 0u)
+          cleared_stale_mask = 1;
+      }
+
+      memset(&sim->scn, 0, sizeof sim->scn);
+      sim->loaded = 0;
+      CHECK(never_lost_alert && cleared_stale_mask && suspect->pos.x > 302.f);
+    } else if (scenario == HOP2_DETOUR_BACK_TO_FAILED_EXIT) {
+      struct swat3_plane planes[] = {
+        {0.f, 1.f, 0.f, 0.f},
+        {1.f, 0.f, 0.f, 100.f},
+        {1.f, 0.f, 0.f, 300.f},
+        {0.f, 0.f, 1.f, 4.f},
+        {0.f, 0.f, 1.f, 200.f},
+        {1.f, 0.f, 0.f, 500.f},
+        {0.f, 0.f, 1.f, 260.f},
+      };
+      struct swat3_vec3 verts[] = {
+        {-250.f, 0.f, -220.f}, {-250.f, 0.f, 420.f},
+        {540.f, 0.f, 420.f}, {540.f, 0.f, -220.f},
+        {100.f, 0.f, -200.f}, {100.f, 120.f, -200.f},
+        {100.f, 120.f, -40.f}, {100.f, 0.f, -40.f},
+        {100.f, 0.f, 40.f}, {100.f, 120.f, 40.f},
+        {100.f, 120.f, 200.f}, {100.f, 0.f, 200.f},
+        {300.f, 0.f, -200.f}, {300.f, 120.f, -200.f},
+        {300.f, 120.f, -150.f}, {300.f, 0.f, -150.f},
+        {300.f, 0.f, -90.f}, {300.f, 120.f, -90.f},
+        {300.f, 120.f, 50.f}, {300.f, 0.f, 50.f},
+        {300.f, 0.f, 110.f}, {300.f, 120.f, 110.f},
+        {300.f, 120.f, 200.f}, {300.f, 0.f, 200.f},
+        {60.f, 0.f, 4.f}, {90.f, 0.f, 4.f},
+        {90.f, 120.f, 4.f}, {60.f, 120.f, 4.f},
+        {130.f, 0.f, 4.f}, {350.f, 0.f, 4.f},
+        {350.f, 120.f, 4.f}, {130.f, 120.f, 4.f},
+        {450.f, 0.f, 4.f}, {500.f, 0.f, 4.f},
+        {500.f, 120.f, 4.f}, {450.f, 120.f, 4.f},
+        {-220.f, 0.f, 200.f}, {110.f, 0.f, 200.f},
+        {110.f, 120.f, 200.f}, {-220.f, 120.f, 200.f},
+        {170.f, 0.f, 200.f}, {500.f, 0.f, 200.f},
+        {500.f, 120.f, 200.f}, {170.f, 120.f, 200.f},
+        {500.f, 0.f, -200.f}, {500.f, 120.f, -200.f},
+        {500.f, 120.f, 200.f}, {500.f, 0.f, 200.f},
+        {100.f, 0.f, 260.f}, {260.f, 0.f, 260.f},
+        {260.f, 120.f, 260.f}, {100.f, 120.f, 260.f},
+      };
+      enum { POLYS = 13, CORNERS = 4 * POLYS };
+      uint32_t indices[CORNERS];
+      struct swat3_scn_poly polys[POLYS];
+      const unsigned plane_indices[POLYS] = {0, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 5, 6};
+      for (unsigned p = 0; p < POLYS; p++) {
+        polys[p] = (struct swat3_scn_poly){
+          .num_verts = 4, .first_corner = 4 * p, .plane_idx = plane_indices[p], .alpha = 255u
+        };
+      }
+      for (unsigned i = 0; i < CORNERS; i++)
+        indices[i] = i;
+      swat3_sa_init(&sim->sa);
+      CHECK(swat3_sa_add_cell(&sim->sa, "west",
+                              (struct swat3_vec3){-220.f, -10.f, -200.f},
+                              (struct swat3_vec3){98.f, 120.f, 198.f},
+                              1.f, 20.f, 0.2f) == 0);
+      CHECK(swat3_sa_add_cell(&sim->sa, "mid",
+                              (struct swat3_vec3){102.f, -10.f, -200.f},
+                              (struct swat3_vec3){298.f, 120.f, 198.f},
+                              1.f, 20.f, 0.2f) == 1);
+      CHECK(swat3_sa_add_cell(&sim->sa, "east_s",
+                              (struct swat3_vec3){302.f, -10.f, -200.f},
+                              (struct swat3_vec3){498.f, 120.f, 2.f},
+                              1.f, 20.f, 0.2f) == 2);
+      CHECK(swat3_sa_add_cell(&sim->sa, "north_target",
+                              (struct swat3_vec3){102.f, -10.f, 202.f},
+                              (struct swat3_vec3){298.f, 120.f, 400.f},
+                              1.f, 20.f, 0.2f) == 3);
+      CHECK(swat3_sa_add_cell(&sim->sa, "east_n",
+                              (struct swat3_vec3){302.f, -10.f, 6.f},
+                              (struct swat3_vec3){498.f, 120.f, 198.f},
+                              1.f, 20.f, 0.2f) == 4);
+      CHECK(swat3_sa_add_portal(&sim->sa, 0, 1, -1, 1.f,
+                                (struct swat3_vec3){100.f, 0.f, 8.f}) == 0);
+      CHECK(swat3_sa_add_portal(&sim->sa, 1, 3, -1, 1.f,
+                                (struct swat3_vec3){140.f, 0.f, 200.f}) == 1);
+      CHECK(swat3_sa_add_portal(&sim->sa, 1, 2, -1, 1.f,
+                                (struct swat3_vec3){300.f, 0.f, -120.f}) == 2);
+      CHECK(swat3_sa_add_portal(&sim->sa, 1, 4, -1, 1.f,
+                                (struct swat3_vec3){300.f, 0.f, 80.f}) == 3);
+      CHECK(swat3_sa_add_portal(&sim->sa, 2, 4, -1, 1.f,
+                                (struct swat3_vec3){400.f, 0.f, 4.f}) == 4);
+      sim->loaded = 1;
+      sim->scn.planes = planes;
+      sim->scn.verts = verts;
+      sim->scn.indices = indices;
+      sim->scn.polys = polys;
+      sim->scn.nplanes = sizeof planes / sizeof planes[0];
+      sim->scn.npolys = POLYS;
+      sim->scn.nverts = sim->scn.ncorners = CORNERS;
+      sim->nnpcs = 3u;
+      sim->ndoors = 1u;
+      sim->doors[0] = (struct swat3_door){
+        .hinge = {90.f, 0.f, 4.f}, .latch = {130.f, 0.f, 4.f},
+        .max_deg = 90.f, .locked = 1
+      };
+      suspect->pos = (struct swat3_vec3){100.f, 0.f, -14.f};
+      suspect->state = SWAT3_NPC_ALERTED;
+      sim->player.pos = (struct swat3_vec3){140.f, 0.f, 340.f};
+      sim->npc_has_alert[2] = 1u;
+      sim->npc_alert_pos[2] = (struct swat3_vec3){100.f, 0.f, 8.f};
+      sim->npc_alert_kind[2] = 6u;
+
+      int never_lost_alert = 1;
+      int saw_bypass_east = 0;
+      for (int tick = 0; tick < 700 && suspect->pos.z <= 202.f; tick++) {
+        step_n(sim, 1);
+        if (suspect->pos.z <= 202.f && !sim->npc_has_alert[2])
+          never_lost_alert = 0;
+        if (suspect->pos.x > 302.f)
+          saw_bypass_east = 1;
+      }
+
+      memset(&sim->scn, 0, sizeof sim->scn);
+      sim->loaded = 0;
+      CHECK(never_lost_alert && saw_bypass_east && suspect->pos.z > 202.f);
+    } else {
+      sim->player.pos = (struct swat3_vec3){120.f, 0.f, 0.f};
+      suspect->morale = 0.95f;
+      suspect->spawn_flags |= 32u; /* Hold position during the draw. */
+      suspect->primary_ammo = 1u;
+      suspect->secondary_wpn = sim->player.kit.sidearm;
+      suspect->secondary_ammo = 10u;
+      suspect->state = SWAT3_NPC_ENGAGING;
+      suspect->ai_flags = SWAT3_AI_FLAG_HAD_LOS;
+      suspect->fire_cooldown = 0;
+      for (int tick = 0; tick < 10 && suspect->primary_ammo > 0u; tick++)
+        step_n(sim, 1);
+      CHECK(suspect->primary_ammo == 0u && sim->npc_reload_ticks[2] == 18u);
+      CHECK(swat3_npc_active_weapon(sim, suspect) == suspect->secondary_wpn);
+      for (int tick = 0; tick < 60 && suspect->secondary_ammo == 10u; tick++) {
+        step_n(sim, 1);
+        CHECK(suspect->state == SWAT3_NPC_ENGAGING);
+      }
+      CHECK(suspect->secondary_ammo < 10u);
+    }
+
+    swat3_sim_shutdown(sim);
+    free(sim);
+  }
+  return 0;
+}
+
 static int test_fall_in_corner_recovery(void)
 {
   enum { OPEN_CORNER, LOCKED_DOOR, FLOOR_GAP, ALTERNATE_PORTAL };
@@ -789,6 +1774,7 @@ int main(int argc, char **argv)
   if (test_hide_flee_hostage_rearm() != 0) return 1;
   if (test_replay_and_snapshot_sanitization() != 0) return 1;
   if (test_smooth_yaw_and_suspect_los() != 0) return 1;
+  if (test_suspect_tactical_parity() != 0) return 1;
   printf("ai_behaviors synthetic: OK\n");
   return 0;
 }

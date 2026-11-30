@@ -65,6 +65,9 @@ static void clear_ai_runtime_state(struct swat3_sim *sim)
   memset(sim->officer_stuck_ticks, 0, sizeof sim->officer_stuck_ticks);
   memset(sim->npc_alert_pos, 0, sizeof sim->npc_alert_pos);
   memset(sim->npc_has_alert, 0, sizeof sim->npc_has_alert);
+  memset(sim->npc_alert_kind, 0, sizeof sim->npc_alert_kind);
+  memset(sim->npc_reroute_mask, 0, sizeof sim->npc_reroute_mask);
+  memset(sim->npc_reroute_cell, 0, sizeof sim->npc_reroute_cell);
   memset(sim->npc_burst_left, 0, sizeof sim->npc_burst_left);
   memset(sim->npc_shots_in_mag, 0, sizeof sim->npc_shots_in_mag);
   memset(sim->npc_reload_ticks, 0, sizeof sim->npc_reload_ticks);
@@ -2521,6 +2524,11 @@ static void clear_scene(struct swat3_sim *sim)
   sim->floor_grid = sim->ceil_grid = sim->wall_grid = NULL;
   free(sim->trace_blocks);
   sim->trace_blocks = NULL;
+  sim->scene_geom_hash = 0u;
+  sim->scene_geom_polys = sim->scene_geom_planes = NULL;
+  sim->scene_geom_verts = sim->scene_geom_indices = NULL;
+  sim->scene_geom_npolys = sim->scene_geom_nplanes = 0u;
+  sim->scene_geom_nverts = sim->scene_geom_ncorners = 0u;
 }
 
 void swat3_sim_shutdown(struct swat3_sim *sim)
@@ -2812,6 +2820,57 @@ static const uint32_t *move_grid_surfaces(const struct swat3_move_grid *grid, fl
   return grid->surfaces + first;
 }
 
+static uint64_t sim_mix_u32(uint64_t hash, uint32_t value)
+{
+  return (hash ^ (uint64_t)value) * UINT64_C(1099511628211);
+}
+
+static uint64_t sim_mix_f32(uint64_t hash, float value)
+{
+  uint32_t bits = 0u;
+  if (value != 0.0f)
+    memcpy(&bits, &value, sizeof bits);
+  return sim_mix_u32(hash, bits);
+}
+
+static uint64_t sim_hash_scn_geom(const struct swat3_scn *scn)
+{
+  uint64_t hash = UINT64_C(14695981039346656037);
+  if (scn && scn->planes && scn->nplanes > 0u) {
+    for (uint32_t k = 0; k < scn->nplanes; k++) {
+      const struct swat3_plane *plane = &scn->planes[k];
+      hash = sim_mix_f32(hash, plane->nx);
+      hash = sim_mix_f32(hash, plane->ny);
+      hash = sim_mix_f32(hash, plane->nz);
+      hash = sim_mix_f32(hash, plane->dist);
+    }
+  }
+  if (scn && scn->verts && scn->nverts > 0u) {
+    for (uint32_t k = 0; k < scn->nverts; k++) {
+      const struct swat3_vec3 *v = &scn->verts[k];
+      hash = sim_mix_f32(hash, v->x);
+      hash = sim_mix_f32(hash, v->y);
+      hash = sim_mix_f32(hash, v->z);
+    }
+  }
+  if (scn && scn->polys && scn->npolys > 0u) {
+    for (uint32_t k = 0; k < scn->npolys; k++) {
+      const struct swat3_scn_poly *poly = &scn->polys[k];
+      hash = sim_mix_u32(hash, poly->flags);
+      hash = sim_mix_u32(hash, poly->num_verts);
+      hash = sim_mix_u32(hash, poly->first_corner);
+      hash = sim_mix_u32(hash, poly->plane_idx);
+      hash = sim_mix_u32(hash, poly->cell_id);
+      hash = sim_mix_u32(hash, poly->alpha);
+    }
+  }
+  if (scn && scn->indices && scn->ncorners > 0u) {
+    for (uint32_t k = 0; k < scn->ncorners; k++)
+      hash = sim_mix_u32(hash, scn->indices[k]);
+  }
+  return hash ? hash : UINT64_C(1);
+}
+
 static void cache_movement_surfaces(struct swat3_sim *sim)
 {
   const struct swat3_scn *scn = &sim->scn;
@@ -2837,6 +2896,15 @@ static void cache_movement_surfaces(struct swat3_sim *sim)
                                    sim->nceil_surfaces);
   sim->wall_grid = build_move_grid(sim->wall_surfaces, sizeof *sim->wall_surfaces,
                                    sim->nwall_surfaces);
+  sim->scene_geom_hash = sim_hash_scn_geom(scn);
+  sim->scene_geom_polys = scn->polys;
+  sim->scene_geom_planes = scn->planes;
+  sim->scene_geom_verts = scn->verts;
+  sim->scene_geom_indices = scn->indices;
+  sim->scene_geom_npolys = scn->npolys;
+  sim->scene_geom_nplanes = scn->nplanes;
+  sim->scene_geom_nverts = scn->nverts;
+  sim->scene_geom_ncorners = scn->ncorners;
 }
 
 static int find_floor_probe_ex(const struct swat3_sim *sim, float x, float y_ref, float z,
@@ -2917,6 +2985,12 @@ static float find_floor_probe(const struct swat3_sim *sim, float x, float y_ref,
 static float find_floor_y(const struct swat3_sim *sim, float x, float y_ref, float z)
 {
   return find_floor_probe(sim, x, y_ref, z, NULL);
+}
+
+int swat3_sim_find_floor_y(const struct swat3_sim *sim, float x, float y_ref, float z,
+                           float *out_y)
+{
+  return (!sim || !out_y) ? 0 : find_floor_probe_opt(sim, x, y_ref, z, NULL, out_y);
 }
 
 static struct swat3_vec3 ground_s4m_pos(const struct swat3_sim *sim, struct swat3_vec3 p)
@@ -8169,6 +8243,12 @@ static uint32_t pack_officer_report(const struct swat3_officer_report *report)
          ((uint32_t)report->devices << 16);
 }
 
+static int ai_snapshot_reroute_cell_valid(const struct swat3_sim *sim, uint8_t rrc)
+{
+  return sim->sa.ncells > 0 && rrc >= 1u && rrc <= SWAT3_SA_MAX_CELLS &&
+         (int)rrc <= sim->sa.ncells;
+}
+
 void swat3_sim_mix_coop_replay(const struct swat3_sim *sim, struct swat3_replay *r)
 {
   if (!sim || !r)
@@ -8181,11 +8261,23 @@ void swat3_sim_mix_coop_replay(const struct swat3_sim *sim, struct swat3_replay 
   for (size_t i = 0; i < sim->nnpcs && i < SWAT3_MAX_NPCS; i++) {
     if (!sim->npcs[i].active)
       continue;
-    if (is_active_ai_officer(&sim->npcs[i]))
-      swat3_replay_mix_u8(r, 0xa3, sim->officer_stuck_ticks[i]);
     const uint8_t has_alert =
         (uint8_t)(sim->npc_has_alert[i] != 0u && ai_pos_finite(sim->npc_alert_pos[i]));
-    swat3_replay_mix_u8(r, 0xa4, has_alert);
+    const uint8_t max_kind = (uint8_t)(2u + 2u * SWAT3_SA_MAX_CELLS);
+    const uint8_t kind =
+        has_alert && sim->npc_alert_kind[i] <= max_kind ? sim->npc_alert_kind[i] : 0u;
+    if (is_active_ai_officer(&sim->npcs[i])) {
+      swat3_replay_mix_u8(r, 0xa3, sim->officer_stuck_ticks[i]);
+    } else if (sim->npcs[i].role != SWAT3_ROLE_OFFICER && has_alert) {
+      const int is_rerouted = kind >= (uint8_t)(3u + SWAT3_SA_MAX_CELLS);
+      const int rrc_ok = ai_snapshot_reroute_cell_valid(sim, sim->npc_reroute_cell[i]);
+      if (rrc_ok && (sim->npc_reroute_mask[i] != 0u || is_rerouted)) {
+        if (sim->npc_reroute_mask[i] != 0u)
+          swat3_replay_mix_u8(r, 0xa3, sim->npc_reroute_mask[i]);
+        swat3_replay_mix_u8(r, 0xaa, sim->npc_reroute_cell[i]);
+      }
+    }
+    swat3_replay_mix_u8(r, 0xa4, (uint8_t)(has_alert ? (1u + kind) : 0u));
     if (has_alert)
       mix_pos(r, 0xa5, sim->npc_alert_pos[i]);
     swat3_replay_mix_u8(r, 0xa6, sim->npc_burst_left[i]);
@@ -8583,6 +8675,8 @@ static uint8_t clamp_u8(uint8_t value, uint8_t max)
   return value <= max ? value : max;
 }
 
+_Static_assert(3u + 2u * SWAT3_SA_MAX_CELLS <= 255u, "alert kind fits in uint8_t");
+
 static void export_ai_snapshot(const struct swat3_sim *sim, struct swat3_ai_snap *ai)
 {
   ai->version = SWAT3_AI_SNAP_VERSION;
@@ -8596,11 +8690,19 @@ static void export_ai_snapshot(const struct swat3_sim *sim, struct swat3_ai_snap
   for (size_t i = 0; i < sim->nnpcs && i < SWAT3_MAX_NPCS; i++) {
     if (!sim->npcs[i].active)
       continue;
-    if (is_active_ai_officer(&sim->npcs[i]))
-      ai->officer_stuck[i] = sim->officer_stuck_ticks[i];
     const unsigned has_alert =
         sim->npc_has_alert[i] != 0u && ai_pos_finite(sim->npc_alert_pos[i]);
-    ai->npc_has_alert[i] = (uint8_t)has_alert;
+    const uint8_t max_kind = (uint8_t)(2u + 2u * SWAT3_SA_MAX_CELLS);
+    const uint8_t kind =
+        has_alert && sim->npc_alert_kind[i] <= max_kind ? sim->npc_alert_kind[i] : 0u;
+    const int is_rerouted = kind >= (uint8_t)(3u + SWAT3_SA_MAX_CELLS);
+    const int rrc_ok = ai_snapshot_reroute_cell_valid(sim, sim->npc_reroute_cell[i]);
+    if (is_active_ai_officer(&sim->npcs[i]))
+      ai->officer_stuck[i] = sim->officer_stuck_ticks[i];
+    else if (sim->npcs[i].role != SWAT3_ROLE_OFFICER && has_alert && rrc_ok &&
+             (sim->npc_reroute_mask[i] != 0u || is_rerouted))
+      ai->officer_stuck[i] = sim->npc_reroute_mask[i];
+    ai->npc_has_alert[i] = (uint8_t)(has_alert ? (1u + kind) : 0u);
     ai->npc_burst_left[i] = sim->npc_burst_left[i];
     ai->npc_shots_in_mag[i] = sim->npc_shots_in_mag[i];
     ai->npc_reload_ticks[i] = sim->npc_reload_ticks[i];
@@ -8610,7 +8712,8 @@ static void export_ai_snapshot(const struct swat3_sim *sim, struct swat3_ai_snap
   }
 }
 
-static void import_ai_snapshot(struct swat3_sim *sim, const struct swat3_ai_snap *ai)
+static void import_ai_snapshot(struct swat3_sim *sim, const struct swat3_ai_snap *ai,
+                               const uint8_t *reroute_cells)
 {
   clear_ai_runtime_state(sim);
   if (ai->version == 0u)
@@ -8625,12 +8728,28 @@ static void import_ai_snapshot(struct swat3_sim *sim, const struct swat3_ai_snap
   for (size_t i = 0; i < sim->nnpcs && i < SWAT3_MAX_NPCS; i++) {
     if (!sim->npcs[i].active)
       continue;
-    if (is_active_ai_officer(&sim->npcs[i]))
-      sim->officer_stuck_ticks[i] = ai->officer_stuck[i];
+    const uint8_t raw = ai->npc_has_alert[i];
     sim->npc_reload_ticks[i] = ai->npc_reload_ticks[i];
     sim->npc_burst_left[i] = ai->npc_burst_left[i];
     sim->npc_shots_in_mag[i] = ai->npc_shots_in_mag[i];
-        sim->npc_has_alert[i] = ai->npc_has_alert[i] != 0u;
+    sim->npc_has_alert[i] = raw != 0u;
+    const uint8_t max_raw = (uint8_t)(3u + 2u * SWAT3_SA_MAX_CELLS);
+    const uint8_t kind =
+        (ai->version >= 2u && raw >= 2u && raw <= max_raw) ? (uint8_t)(raw - 1u) : 0u;
+    sim->npc_alert_kind[i] = kind;
+    if (is_active_ai_officer(&sim->npcs[i])) {
+      sim->officer_stuck_ticks[i] = ai->officer_stuck[i];
+    } else if (sim->npcs[i].role != SWAT3_ROLE_OFFICER && ai->version >= 2u && raw != 0u) {
+      const int is_rerouted = kind >= (uint8_t)(3u + SWAT3_SA_MAX_CELLS);
+      const uint8_t rrc = reroute_cells ? reroute_cells[i] : 0u;
+      const int rrc_ok = ai_snapshot_reroute_cell_valid(sim, rrc);
+      if (rrc_ok && (ai->officer_stuck[i] != 0u || is_rerouted)) {
+        sim->npc_reroute_mask[i] = ai->officer_stuck[i];
+        sim->npc_reroute_cell[i] = rrc;
+      }
+      if (!rrc_ok && is_rerouted)
+        sim->npc_alert_kind[i] -= SWAT3_SA_MAX_CELLS;
+    }
     sim->npc_patrol_pause[i] = ai->npc_patrol_pause[i];
     if (sim->npc_has_alert[i])
       sim->npc_alert_pos[i] = sanitize_ai_pos(ai->npc_alert_pos[i]);
@@ -8685,6 +8804,21 @@ void swat3_sim_export_snapshot(const struct swat3_sim *sim,
   memcpy(out->doors, sim->doors, sizeof out->doors);
   out->nnpcs = (uint32_t)sim->nnpcs;
   memcpy(out->npcs, sim->npcs, sizeof out->npcs);
+  for (size_t i = 0; i < sim->nnpcs && i < SWAT3_MAX_NPCS; i++) {
+    if (sim->npcs[i].role == SWAT3_ROLE_OFFICER)
+      continue;
+    out->npcs[i].report = (struct swat3_officer_report){0};
+    const int has_alert =
+        sim->npc_has_alert[i] != 0u && ai_pos_finite(sim->npc_alert_pos[i]);
+    const uint8_t max_kind = (uint8_t)(2u + 2u * SWAT3_SA_MAX_CELLS);
+    const uint8_t kind =
+        has_alert && sim->npc_alert_kind[i] <= max_kind ? sim->npc_alert_kind[i] : 0u;
+    const int is_rerouted = kind >= (uint8_t)(3u + SWAT3_SA_MAX_CELLS);
+    const int rrc_ok = ai_snapshot_reroute_cell_valid(sim, sim->npc_reroute_cell[i]);
+    if (sim->npcs[i].active && has_alert && rrc_ok &&
+        (sim->npc_reroute_mask[i] != 0u || is_rerouted))
+      out->npcs[i].report.devices = sim->npc_reroute_cell[i];
+  }
   out->ndrops = (uint32_t)sim->ndrops;
   memcpy(out->drops, sim->drops, sizeof out->drops);
   out->nthrown = (uint32_t)sim->nthrown;
@@ -8806,7 +8940,7 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
   if (!sim || !snap || snap->weapon_signature != sim_catalog_signature(sim) ||
       snap->ai_snap.version > SWAT3_AI_SNAP_VERSION)
     return -1;
-  if (snap->ai_snap.version == SWAT3_AI_SNAP_VERSION) {
+  if (snap->ai_snap.version >= 1u) {
     if (snap->ai_snap.trail_count > SWAT3_PLAYER_TRAIL_MAX ||
         (snap->ai_snap.trail_count > 0u &&
          snap->ai_snap.trail_head >= SWAT3_PLAYER_TRAIL_MAX))
@@ -8817,6 +8951,9 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
         return -1;
     }
     for (size_t i = 0; i < SWAT3_MAX_NPCS; i++) {
+      if (snap->ai_snap.version >= 2u &&
+          snap->ai_snap.npc_has_alert[i] > (uint8_t)(3u + 2u * SWAT3_SA_MAX_CELLS))
+        return -1;
       if (snap->ai_snap.npc_has_alert[i] != 0u &&
           !ai_pos_finite(snap->ai_snap.npc_alert_pos[i]))
         return -1;
@@ -9124,8 +9261,13 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
         n->officer_id = 0;
     }
   }
+  uint8_t snap_reroute_cell[SWAT3_MAX_NPCS] = {0};
   for (size_t i = 0; i < sim->nnpcs; i++) {
     struct swat3_npc *n = &sim->npcs[i];
+    if (n->role != SWAT3_ROLE_OFFICER) {
+      snap_reroute_cell[i] = n->report.devices;
+      n->report = (struct swat3_officer_report){0};
+    }
     n->name[sizeof(n->name) - 1] = 0;
     n->char_id[sizeof(n->char_id) - 1] = 0;
     n->armed = n->armed ? 1 : 0;
@@ -9351,8 +9493,8 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
       }
     }
   }
-  /* Wire handshake enforces SWAT3_NET_PROTO v11; ai->version validates local callers. */
-  import_ai_snapshot(sim, &snap->ai_snap);
+  /* Wire handshake enforces SWAT3_NET_PROTO v12; ai->version validates local callers. */
+  import_ai_snapshot(sim, &snap->ai_snap, snap_reroute_cell);
   swat3_sim_compute_score(sim);
   return 0;
 }

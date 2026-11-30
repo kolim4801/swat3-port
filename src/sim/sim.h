@@ -385,7 +385,7 @@ struct swat3_trig_sched {
   uint16_t rem_lo;  /* rem_ticks[15:0] */
 };
 
-#define SWAT3_AI_SNAP_VERSION 1u
+#define SWAT3_AI_SNAP_VERSION 2u /* v1: boolean npc_has_alert; v2: 0=none, 1+kind (0..2+2*SWAT3_SA_MAX_CELLS) */
 
 struct swat3_ai_snap {
   struct swat3_vec3 trail_pos[SWAT3_PLAYER_TRAIL_MAX];
@@ -580,6 +580,9 @@ struct swat3_sim {
   uint8_t officer_stuck_ticks[SWAT3_MAX_NPCS];
   struct swat3_vec3 npc_alert_pos[SWAT3_MAX_NPCS];
   uint8_t npc_has_alert[SWAT3_MAX_NPCS];
+  uint8_t npc_alert_kind[SWAT3_MAX_NPCS]; /* 0=direct, 1=portal(no cell), 2=stepped, 3+c=portal toward cell c, 3+SWAT3_SA_MAX_CELLS+c=rerouted portal toward cell c */
+  uint8_t npc_reroute_mask[SWAT3_MAX_NPCS]; /* failed portal slots in current cell (serialized in ai_snap.officer_stuck for non-officers) */
+  uint8_t npc_reroute_cell[SWAT3_MAX_NPCS]; /* 0=none, 1+cell index owning npc_reroute_mask/overflow (serialized in non-officer snap->npcs[i].report.devices) */
   uint8_t npc_burst_left[SWAT3_MAX_NPCS];
   uint8_t npc_shots_in_mag[SWAT3_MAX_NPCS];
   uint8_t npc_reload_ticks[SWAT3_MAX_NPCS];
@@ -592,6 +595,9 @@ struct swat3_sim {
   struct swat3_move_grid *floor_grid, *ceil_grid, *wall_grid;
   struct swat3_trace_block *trace_blocks;
   uint64_t scene_generation;
+  uint64_t scene_geom_hash;
+  const void *scene_geom_polys, *scene_geom_planes, *scene_geom_verts, *scene_geom_indices;
+  uint32_t scene_geom_npolys, scene_geom_nplanes, scene_geom_nverts, scene_geom_ncorners;
   struct swat3_sa_world sa;
 
   size_t ndoors;
@@ -772,6 +778,7 @@ int swat3_sim_walk(const struct swat3_sim *sim, struct swat3_vec3 *pos,
                     float delta_x, float delta_z);
 int swat3_sim_walk_ai(const struct swat3_sim *sim, struct swat3_vec3 *pos,
                        float delta_x, float delta_z, float max_step_down);
+int swat3_sim_find_floor_y(const struct swat3_sim *sim, float x, float y_ref, float z, float *out_y);
 int swat3_sim_segment_has_floor(const struct swat3_sim *sim,
                                  struct swat3_vec3 a, struct swat3_vec3 b,
                                  float max_step_down);

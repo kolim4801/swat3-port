@@ -1367,6 +1367,9 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
               ally->state = SWAT3_NPC_ALERTED;
             sim->npc_alert_pos[k] = t->pos;
             sim->npc_has_alert[k] = 1u;
+            sim->npc_alert_kind[k] = 0u;
+            sim->npc_reroute_mask[k] = 0u;
+            sim->npc_reroute_cell[k] = 0u;
           }
         }
       }

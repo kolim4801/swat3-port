@@ -75,6 +75,8 @@ struct swat3_sa_hearing {
   struct swat3_sa_echo echo;
   int hops;
   struct swat3_vec3 arrival_dir; /* unit vector toward portal/source (SA-P07) */
+  struct swat3_vec3 arrival_pos; /* last portal on route, or source when direct */
+  int arrival_cell; /* sound source cell when routed via portals, or -1 when direct */
 };
 
 struct swat3_sa_voice {
@@ -135,6 +137,7 @@ struct swat3_sa_world {
   int16_t index_to_slot[256];
   uint8_t slot_lut_valid;
   uint8_t floor_grid_valid;
+  uint64_t floor_grid_hash;
   uint8_t has_inferred_portals;
   const struct swat3_scn *scene; /* Borrowed until this world is reset or rebuilt. */
   uint32_t floor_scn_npolys;
