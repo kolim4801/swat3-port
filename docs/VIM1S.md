@@ -831,3 +831,49 @@ PREEMPT aarch64`, `Buildroot 2025.02.19`, `/run/wayland-0` under
 * Hardware determinism verified bit-identical to `x86_64` on VIM1S after deployment (`MissionA --replay 300`):
   * Dynamic (`ld-linux-aarch64.so.1` + `/mnt/programs`): `run1=a0191095b132649d run2=a0191095b132649d MATCH`.
   * Static (`swat3port-static`): `run1=a0191095b132649d run2=a0191095b132649d MATCH`.
+
+### Khadas VIM1S 3P Grip Fix, CPU/GPU Pipeline Optimization & Suspect AI Parity (2026-11-27, `[hw]`)
+
+* **Source revision:** pre-commit working tree on top of `6862644` (comprising the render, sim/HUD, and suspect AI changes subsequently split into commits `da6283c`, `e9a3caa`, and `c25c5a1`, plus the pre-refactor 3P retail `.gsm` grip fix).
+* **Fixes & optimizations:**
+  * Fixed floating 3rd-person `.gsm` weapons by removing double inversion of pre-inverted `item->grips[]`; commit `a20aaf1` later refactored this into `swat3_gsm_attach_preinverted` + `src/ui/ui.c` dispatch without changing the render/sim/AI paths measured below, and its hardware deployment is tracked in the 2026-12-01 section.
+  * VIM1S CPU & Mali-G31 Panfrost optimization: indexed `swat3_sim_segment_blocked_by_wall` via `sim->wall_grid` with segment AABB culling, simplified ES3 world rendering to 2 contiguous Early-Z batches (`opaque_prog` without `discard` + `cutout_prog`, guarded by `if(ndlights>0)`), restored GPU/CPU brush overlap for `nsubmodels <= 32` (`BRUSH_OVERLAP_MAX_MODELS = 32`), added NEON `vrev32q_u8` / `tile_min_inv_z` / `twenty_for_seven` (`280×210` -> `800×600`) blitter paths, added depth-grid NPC/weapon pre-culling while preserving animation metadata and 1-shot death poses, and consolidated HUD font marking.
+  * Restored SWAT 3/4 suspect tactical parity (no wallhacks, nearest-visible-SWAT targeting, bystander/hostage fire discipline, lateral cover seeking with `36.0f` step-down, directional door opening, 18-tick sidearm draw, room/LOS/acoustic accomplice alerting).
+* **Host & QEMU verification:** Release `74/74` passed, ASan/UBSan `16/16` passed, `qemu-aarch64` `4/4` passed (`gameplay`, `spatial_awareness`, `swat4_sim`, `ai_behaviors`).
+* **Atomically deployed stripped binaries under `/mnt/games/games/SWAT3/bin/` (`storage-mount saves_open_rw` / `saves_close_rw`, `/dev/mmcblk1p1 ext4 ro,noatime`):**
+  * `bin/swat3port`: `1,511,272` bytes (`SHA-256: 4f7e1785f4e92e9d5f93591a1f8528de94c7e9b1b6053c4609ae5650f3a57413`)
+  * `bin/swat3port-static`: `3,765,680` bytes (`SHA-256: d75ad778e6332da31e7c69ff9d9de283125cc288cfe73b01e6e9a0438b557cfe`)
+* **Triple bit-identical determinism (`MissionA --replay 300`, `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy`):**
+  * `x86_64`: `run1=ad7200ed68da5eb9 run2=ad7200ed68da5eb9 MATCH`
+  * VIM1S dynamic (`ld-linux-aarch64.so.1` + `/mnt/programs`): `run1=ad7200ed68da5eb9 run2=ad7200ed68da5eb9 MATCH`
+  * VIM1S static (`swat3port-static`): `run1=ad7200ed68da5eb9 run2=ad7200ed68da5eb9 MATCH`
+* **Live Wayland + Mali-G31 Panfrost + ALSA `plughw:0,0` benchmarks (`800×600 --render gles2 --gpu-world --no-vsync`, `dropped = 0`, ALSA `0 / 0`, SoC `43.4°C -> 44.3°C`):**
+
+| Mission & options | World size | Before FPS | After FPS | Draw avg (ms) | Sim CPU (ms) | Peak RSS (KiB) | ALSA late / over-budget |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `MissionA --world-percent 35` (`240`t) | 280×210 | 27.27 | **28.81** | 30.397 | 1006.182 | 116,284 | `0 / 0` (`371` cb) |
+| `MissionA --script interior --world-percent 35` (`180`t) | 280×210 | 21.02 | **22.89** | 35.819 | 1221.122 | 116,432 | `0 / 0` (`285` cb) |
+| `MissionA --script interior --world-percent 40` (`180`t) | 320×240 | — | **19.22** | 42.598 | 1240.933 | 116,904 | `0 / 0` (`287` cb) |
+| `MissionB --script interior --world-percent 35` (`180`t) | 280×210 | 14.76 | **20.77** | 42.748 | 1253.154 | 133,512 | `0 / 0` (`303` cb) |
+| `MissionY --script interior --world-percent 35` (`180`t) | 280×210 | 14.91 | **20.08** | 45.604 | 649.152 | 127,132 | `0 / 0` (`300` cb) |
+| `AbandonedGOTY --world-percent 35` (`240`t) | 280×210 | — | **45.43** | 21.860 | 323.308 | 125,716 | `0 / 0` (`385` cb) |
+| `AbandonedGOTY --script interior --world-percent 35` (`180`t) | 280×210 | — | **27.71** | 34.171 | 697.998 | 128,012 | `0 / 0` (`301` cb) |
+
+### Final Commit Series & Release Packaging Verification (2026-12-01, [host/qemu])
+
+* **Finalized commits on `main`** — `da6283c` (render/GLES2/GPU-world/rasterizer), `e9a3caa` (sim wall grid and HUD raycast/blitting), `c25c5a1` (SWAT 3/4 suspect AI parity, directed portal sound routing, v12 AI snapshot), and `a20aaf1` (`swat3_gsm_attach_preinverted` 3P retail GSM weapon grip fix).
+* **Full test verification (`a20aaf1`)** — Host Release `74/74` passed, host ASan `74/74` passed (`198.74 s`), and `qemu-aarch64` `4/4` passed (`1.22 s` for `gameplay`, `spatial_awareness`, `swat4_sim`, and `ai_behaviors`).
+* **3-way bit-identical determinism (`a20aaf1`, `MissionA --replay 300`)** — `run1=ad7200ed68da5eb9 run2=ad7200ed68da5eb9 MATCH` across `x86_64`, dynamic `arm64` (`qemu-aarch64`), and static `arm64` (`qemu-aarch64`).
+* **Visual check (`a20aaf1`)** — `MissionA --script porch` (`800x600`, `--ticks 30`) verified that flanking SWAT officers held their M4 carbines in hand with no floating weapon geometry.
+* **Cross-built ARM64 stripped binaries (`aarch64-linux-gnu-gcc`)** — The dynamic binary lists `libm.so.6`, `libSDL2-2.0.so.0`, and `libc.so.6` in `DT_NEEDED`. All imported `SDL_*` symbols are compatible with board SDL2 2.30.0.
+* **Verified `dist/` release tarballs** — `tools/check-clean.sh` reported clean and `sha256sum -c` passed. These archives supersede the pre-refactor 2026-11-27 local `dist/` snapshots.
+
+  The stripped binaries are `swat3port` (dynamic, `1,576,888` bytes) and `swat3port-static` (static glibc, `3,765,600` bytes). The release tarballs are `dist/swat3-port-0.1.0-arm64.tar.gz` (`4,104,398` bytes) and `dist/swat3-port-0.1.0-x86_64.tar.gz` (`2,277,885` bytes). Their SHA-256 digests follow.
+
+  ```text
+  6d6e4e6c9213c2ca0fe1502e64284ce749b2867c52e28c0e7dda5af2cc7b18bb  swat3port
+  ebd6520050b718922cafc57e157b9d9d5d7846fb9a9e7066f3ed03d153d11270  swat3port-static
+  b9363dbc2704e57351e30e2cbd1f5e8522217d3cf9b7c5d22337a919d7108915  dist/swat3-port-0.1.0-arm64.tar.gz
+  5c6572c080ef0fab056782868395d04686489395727711b041abe2ef3ae926c8  dist/swat3-port-0.1.0-x86_64.tar.gz
+  ```
+* **Hardware deployment status** — The Khadas VIM1S was unreachable during the 2026-12-01 `a20aaf1` packaging pass via the Cloudflare tunnel, Mac USB VM, and Wi-Fi. Live atomic installation of the `a20aaf1` stripped binaries to `/mnt/games/games/SWAT3/bin/` (`storage-mount saves_open_rw` / `saves_close_rw`) is pending board power-on.
