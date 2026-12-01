@@ -147,6 +147,39 @@ static int test_attachments(void)
  CHECK(swat3_gsm_attach(&actor,pose,&item,"Grip1",out,1)!=0);
  target.bone=2;CHECK(swat3_gsm_attach(&actor,pose,&item,"Grip1",out,2)!=0);target.bone=1;
  source.axes[0]=0;CHECK(swat3_gsm_attach(&actor,pose,&item,"Grip1",out,2)!=0);source.axes[0]=1;
+ {
+  struct swat3_bone_pose bind[2];swat3_gsm_bind_pose(&actor,bind);
+  struct swat3_gsm_grip psource={.name="Grip1",.bone=0,.axes={1,0,0,0,1,0,0,0,1,-3,0,0}};
+  struct swat3_gsm retail=item;retail.grips=&psource;
+  CHECK(!swat3_gsm_attach_preinverted(&actor,bind,&retail,"Grip1",out,2));
+  CHECK(fabsf(out[0].x-11)<.0001f&&fabsf(out[0].y-5)<.0001f&&fabsf(out[0].z)<.0001f);
+  CHECK(fabsf(out[1].x-12)<.0001f&&fabsf(out[1].y-5)<.0001f&&fabsf(out[1].z)<.0001f);
+
+  /* The GSM left-handed conjugate gives −90° about Z and inv(rbone) gives +90°. */
+  struct swat3_bone rbone={.parent=-1,.pos={2,0,0},.quat={0,0,.70710678f,.70710678f}};
+  struct swat3_gsm_grip rsource={.name="Grip1",.bone=0,.axes={0,-1,0,1,0,0,0,0,1,0,3,0}};
+  struct swat3_vec3 rotated[]={{2,-3,0},{4,-3,0}};
+  retail.bones=&rbone;retail.grips=&rsource;retail.pos=rotated;
+  CHECK(!swat3_gsm_attach_preinverted(&actor,bind,&retail,"Grip1",out,2));
+  CHECK(fabsf(out[0].x-11)<.0001f&&fabsf(out[0].y-5)<.0001f&&fabsf(out[0].z)<.0001f);
+  CHECK(fabsf(out[1].x-13)<.0001f&&fabsf(out[1].y-5)<.0001f&&fabsf(out[1].z)<.0001f);
+
+  struct swat3_vec3 invalid[]={{3,0,0},{6,0,0}};
+  retail.bones=&ibone;retail.grips=&psource;retail.pos=invalid;
+  memcpy(out,saved,sizeof out);
+  psource.axes[0]=0;
+  CHECK(swat3_gsm_attach_preinverted(&actor,bind,&retail,"Grip1",out,2)!=0);
+  CHECK(!memcmp(out,saved,sizeof out));psource.axes[0]=1;
+  target.axes[0]=0;
+  CHECK(swat3_gsm_attach_preinverted(&actor,bind,&retail,"Grip1",out,2)!=0);
+  CHECK(!memcmp(out,saved,sizeof out));target.axes[0]=1;
+  psource.axes[0]=1e38f;
+  CHECK(swat3_gsm_attach_preinverted(&actor,bind,&retail,"Grip1",out,2)!=0);
+  CHECK(!memcmp(out,saved,sizeof out));psource.axes[0]=1;
+  invalid[1].x=NAN;
+  CHECK(swat3_gsm_attach_preinverted(&actor,bind,&retail,"Grip1",out,2)!=0);
+  CHECK(!memcmp(out,saved,sizeof out));
+ }
  bones[1].parent=1;CHECK(swat3_gsm_attach(&actor,pose,&item,"Grip1",out,2)!=0);
  CHECK(!memcmp(out,saved,sizeof out));return 0;
 }
@@ -300,13 +333,35 @@ static int test_poses(struct swat3_sim *s)
  const struct swat3_gsm *item=&s->gsm_wpns[s->weapons.primary];
  CHECK(item->ngrips==2&&item->ngrippers==0);
  struct swat3_vec3 *held=malloc(item->npos*sizeof *held);CHECK(held);
- CHECK(!swat3_gsm_attach(m,walk,item,"Grip1",held,item->npos));
+ CHECK(!swat3_gsm_attach_preinverted(m,walk,item,"Grip1",held,item->npos));
  struct swat3_gsm attached=*item;attached.pos=held;attached.bmin=m->bmin;attached.bmax=m->bmax;
  swat3_canvas_clear(&c,0x102030ff);
  swat3_canvas_draw_gsm_world(&c,&cam,&attached,foot,0,1,0xffffffff,&tc);
  unsigned visible=0;for(size_t i=0;i<300*300;i++)visible+=c.fb[i]!=0x102030ff;
  CHECK(visible>20);memcpy(pixels,c.fb,300*300*sizeof *pixels);
- CHECK(!swat3_gsm_attach(m,pose,item,"Grip1",held,item->npos));
+ CHECK(!swat3_gsm_attach_preinverted(m,pose,item,"Grip1",held,item->npos));
+ const struct swat3_gsm_grip *g1=NULL;
+ for(unsigned i=0;i<m->ngrippers;i++)
+  if(!strcmp(m->grippers[i].name,"Grip1"))g1=&m->grippers[i];
+ CHECK(g1&&item->npos);
+ struct swat3_vec3 *skin=q;
+ CHECK(!swat3_gsm_skin(m,pose,skin,m->npos));
+ struct swat3_vec3 hc={0},center={0};
+ unsigned hand_count=0;
+ for(unsigned i=0;i<m->nrigid;i++)if(m->vertex_bone[i]==g1->bone) {
+  hc.x+=skin[i].x;hc.y+=skin[i].y;hc.z+=skin[i].z;
+  hand_count++;
+ }
+ CHECK(hand_count);
+ hc.x/=hand_count;hc.y/=hand_count;hc.z/=hand_count;
+ float min_d=INFINITY;
+ for(unsigned i=0;i<item->npos;i++) {
+  float x=held[i].x-hc.x,y=held[i].y-hc.y,z=held[i].z-hc.z;
+  min_d=fminf(min_d,sqrtf(x*x+y*y+z*z));
+  center.x+=x;center.y+=y;center.z+=z;
+ }
+ float cent_d=sqrtf(center.x*center.x+center.y*center.y+center.z*center.z)/item->npos;
+ CHECK(min_d<=5.0f&&cent_d<=18.0f);
  swat3_canvas_clear(&c,0x102030ff);
  swat3_canvas_draw_gsm_world(&c,&cam,&attached,foot,0,1,0xffffffff,&tc);
  unsigned changed=0;for(size_t i=0;i<300*300;i++)changed+=c.fb[i]!=pixels[i];

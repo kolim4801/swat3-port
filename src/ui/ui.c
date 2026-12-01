@@ -5652,7 +5652,10 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
         if (!animated) swat3_gsm_bind_pose(gm,pose);
         char grip[16];
         snprintf(grip, sizeof grip, "Grip%d", sim->has_shared_equipment ? 0 : npc_gun->grip);
-        if (!swat3_gsm_attach(gm,pose,item,grip,vertices,8192)) {
+        int attached_ok = sim->has_shared_equipment
+          ? !swat3_gsm_attach(gm,pose,item,grip,vertices,8192)
+          : !swat3_gsm_attach_preinverted(gm,pose,item,grip,vertices,8192);
+        if (attached_ok) {
           struct swat3_gsm attached = *item;
           attached.pos = vertices; attached.bmin = gm->bmin; attached.bmax = gm->bmax;
           swat3_canvas_draw_gsm_world(c,&ncam,&attached,n_interp.pos,n_interp.yaw_rad,sy,tint,tc);

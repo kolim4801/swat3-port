@@ -3,6 +3,7 @@
 #include "fmt/fmt.h"
 
 #include <ctype.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2253,14 +2254,13 @@ int swat3_gsm_skin(const struct swat3_gsm *m, const struct swat3_bone_pose *pose
   return 0;
 }
 
-static int grip_world(const struct swat3_gsm *m,
-                        const struct swat3_bone_pose *pose,
-                        const struct swat3_gsm_grip *g, struct mat34 *out)
+static int bone_world(const struct swat3_gsm *m, const struct swat3_bone_pose *pose,
+                        unsigned bone, struct mat34 *out)
 {
   if (!m->bones || !m->nbones || m->nbones > SWAT3_MAX_BONES ||
-      g->bone >= m->nbones) return -1;
+      bone >= m->nbones) return -1;
   struct mat34 world[SWAT3_MAX_BONES], local;
-  for (unsigned i = 0; i <= g->bone; i++) {
+  for (unsigned i = 0; i <= bone; i++) {
     const struct swat3_bone *b = &m->bones[i];
     const float *q = pose ? pose[i].quat : b->quat;
     struct swat3_vec3 p = pose ? pose[i].pos : b->pos;
@@ -2271,13 +2271,75 @@ static int grip_world(const struct swat3_gsm *m,
     if (b->parent >= 0) mat34_mul(&world[i], &world[b->parent], &local);
     else world[i] = local;
   }
+  *out = world[bone];
+  return 0;
+}
+
+static int grip_world(const struct swat3_gsm *m,
+                        const struct swat3_bone_pose *pose,
+                        const struct swat3_gsm_grip *g, struct mat34 *out)
+{
+  struct mat34 world, local;
+  if (bone_world(m, pose, g->bone, &world)) return -1;
   for (unsigned k = 0; k < 12; k++) if (!isfinite(g->axes[k])) return -1;
   for (unsigned i = 0; i < 3; i++) {
     for (unsigned j = 0; j < 3; j++) local.m[i][j] = g->axes[j * 3 + i];
     local.m[i][3] = g->axes[9 + i];
   }
-  mat34_mul(out, &world[g->bone], &local);
+  mat34_mul(out, &world, &local);
   return 0;
+}
+
+static double two_sum(double a, double b, double *error)
+{
+  double sum = a + b;
+  double b_virtual = sum - a;
+  *error = (a - (sum - b_virtual)) + (b - b_virtual);
+  return sum;
+}
+
+/* Shewchuk grow-expansion with zero elimination, least significant term first. */
+static unsigned expand_add(double e[12], unsigned n, double value)
+{
+  unsigned used = 0;
+  for (unsigned i = 0; i < n; i++) {
+    double error;
+    value = two_sum(value, e[i], &error);
+    if (error != 0.0) e[used++] = error;
+  }
+  if (value != 0.0) e[used++] = value;
+  return used;
+}
+
+static unsigned expand_add_prod(double e[12], unsigned n, float a, float b, float c)
+{
+  /* The first product is exact in binary64. The triple product fits its
+   * exponent range, so fma recovers the rounding error exactly. */
+  double ab = (double)a * b;
+  double product = ab * c;
+  n = expand_add(e, n, fma(ab, c, -product));
+  return expand_add(e, n, product);
+}
+
+static int mat3_det_exact(const struct mat34 *m, double *out_det)
+{
+  double e[12];
+  unsigned n = 0;
+  for (unsigned i = 0; i < 3; i++)
+    for (unsigned j = 0; j < 3; j++)
+      if (!isfinite(m->m[i][j])) return 0;
+  for (unsigned i = 0; i < 3; i++) {
+    unsigned j = (i + 1) % 3, k = (i + 2) % 3;
+    n = expand_add_prod(e, n, m->m[0][i], m->m[1][j], m->m[2][k]);
+    n = expand_add_prod(e, n, -m->m[0][i], m->m[1][k], m->m[2][j]);
+  }
+  if (!n) return 0;
+  if (out_det) {
+    double sum = 0.0;
+    for (unsigned i = 0; i < n; i++) sum += e[i];
+    *out_det = sum;
+  }
+  return 1;
 }
 
 int swat3_gsm_attach(const struct swat3_gsm *character,
@@ -2314,6 +2376,206 @@ int swat3_gsm_attach(const struct swat3_gsm *character,
     if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z)) return -1;
   }
   for (unsigned i = 0; i < item->npos; i++) positions[i] = mat34_xfm(&transform,item->pos[i]);
+  return 0;
+}
+
+struct mat34_d { double m[3][4]; };
+
+static int mat34_invert_d(const struct mat34 *in, struct mat34_d *out)
+{
+  double det = 0.0;
+  if (!mat3_det_exact(in, &det) || !isfinite(det) || det == 0.0) return -1;
+  const float (*a)[4] = in->m;
+  for (unsigned i = 0; i < 3; i++) {
+    for (unsigned j = 0; j < 3; j++) {
+      unsigned r = (j+1)%3, s = (j+2)%3, u = (i+1)%3, v = (i+2)%3;
+      double clo, chi = two_sum((double)a[r][u]*a[s][v], -(double)a[r][v]*a[s][u], &clo);
+      out->m[i][j] = (chi + clo) / det;
+      if (!isfinite(out->m[i][j])) return -1;
+    }
+    out->m[i][3] = -(out->m[i][0]*(double)a[0][3] + out->m[i][1]*(double)a[1][3] +
+                     out->m[i][2]*(double)a[2][3]);
+    if (!isfinite(out->m[i][3])) return -1;
+  }
+  return 0;
+}
+
+/* Shewchuk compression uses Fast_Two_Sum in decreasing, then increasing,
+ * order of magnitude. Keep the expansion in place and eliminate zeros. */
+static size_t expand_compress(double *e, size_t n)
+{
+  if (!n) return 0;
+  size_t bottom = n - 1;
+  double q = e[bottom];
+  for (size_t i = bottom; i > 0; i--) {
+    double x = e[i - 1], sum = q + x;
+    double error = x - (sum - q);
+    if (error != 0.0) {
+      e[bottom--] = sum;
+      q = error;
+    } else {
+      q = sum;
+    }
+  }
+  size_t used = 0;
+  for (size_t i = bottom + 1; i < n; i++) {
+    double x = e[i], sum = x + q;
+    double error = q - (sum - x);
+    if (error != 0.0) e[used++] = error;
+    q = sum;
+  }
+  if (q != 0.0) e[used++] = q;
+  return used;
+}
+
+static double expand_sum(const double *e, size_t n)
+{
+  double sum = 0.0;
+  for (size_t i = 0; i < n; i++) sum += e[i];
+  return sum;
+}
+
+struct exp64 { double e[65]; size_t n; };
+struct mat34_exp { struct exp64 m[3][4]; };
+
+static int exp64_add(struct exp64 *out, double v)
+{
+  if (!isfinite(v)) return -1;
+  if (v == 0.0) return 0;
+  if (out->n == 65) {
+    out->n = expand_compress(out->e, out->n);
+    if (out->n == 65) return -1;
+  }
+  out->n = expand_add(out->e, (unsigned)out->n, v);
+  return 0;
+}
+
+static int exp64_add_prod(struct exp64 *out, double a, double b)
+{
+  double product = a * b;
+  if (!isfinite(product) ||
+      exp64_add(out, fma(a, b, -product)) ||
+      exp64_add(out, product)) return -1;
+  return 0;
+}
+
+static void mat34_exp_from_d(struct mat34_exp *out, const struct mat34_d *in)
+{
+  for (unsigned i = 0; i < 3; i++)
+    for (unsigned j = 0; j < 4; j++) {
+      out->m[i][j].e[0] = in->m[i][j];
+      out->m[i][j].n = in->m[i][j] != 0.0;
+    }
+}
+
+static int mat34_exp_mul_left_d(const struct mat34_d *a, const struct mat34_exp *b,
+                                struct mat34_exp *out)
+{
+  for (unsigned i = 0; i < 3; i++) {
+    for (unsigned j = 0; j < 4; j++) {
+      struct exp64 *entry = &out->m[i][j];
+      entry->n = 0;
+      for (unsigned k = 0; k < 3; k++) {
+        const struct exp64 *term = &b->m[k][j];
+        if (!isfinite(a->m[i][k])) return -1;
+        for (size_t l = 0; l < term->n; l++)
+          if (exp64_add_prod(entry, a->m[i][k], term->e[l])) return -1;
+      }
+      if (j == 3 && exp64_add(entry, a->m[i][3])) return -1;
+      entry->n = expand_compress(entry->e, entry->n);
+      for (size_t k = 0; k < entry->n; k++)
+        if (!isfinite(entry->e[k])) return -1;
+    }
+  }
+  return 0;
+}
+
+static int mat34_d_xfm_to_f(const struct mat34_d *m, const struct mat34_exp *m_exp,
+                            struct swat3_vec3 p,
+                            struct swat3_vec3 *out)
+{
+  if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z)) return -1;
+  const double px = (double)p.x, py = (double)p.y, pz = (double)p.z;
+  float r[3];
+  for (unsigned i = 0; i < 3; i++) {
+    double t0 = m->m[i][0] * px;
+    double t1 = m->m[i][1] * py;
+    double t2 = m->m[i][2] * pz;
+    double t3 = m->m[i][3];
+    if (!isfinite(t0) || !isfinite(t1) || !isfinite(t2) || !isfinite(t3)) return -1;
+    double v = t0 + t1 + t2 + t3;
+    double mag = fabs(t0) + fabs(t1) + fabs(t2) + fabs(t3);
+    if (!isfinite(v) || mag > 1e6 * fabs(v)) {
+      struct exp64 acc = m_exp->m[i][3];
+      const double coords[3] = {px, py, pz};
+      for (unsigned j = 0; j < 3; j++)
+        for (size_t t = 0; t < m_exp->m[i][j].n; t++)
+          if (exp64_add_prod(&acc, m_exp->m[i][j].e[t], coords[j])) return -1;
+      acc.n = expand_compress(acc.e, acc.n);
+      for (size_t t = 0; t < acc.n; t++)
+        if (!isfinite(acc.e[t])) return -1;
+      v = (acc.n == 0) ? 0.0 : expand_sum(acc.e, acc.n);
+    }
+    if (!isfinite(v) || fabs(v) > (double)FLT_MAX) return -1;
+    r[i] = (float)v;
+  }
+  if (out != NULL) *out = (struct swat3_vec3){r[0], r[1], r[2]};
+  return 0;
+}
+
+int swat3_gsm_attach_preinverted(const struct swat3_gsm *character,
+                                  const struct swat3_bone_pose *pose,
+                                  const struct swat3_gsm *item, const char *grip,
+                                  struct swat3_vec3 *positions, size_t capacity)
+{
+  if (!character || !pose || !item || !grip || !positions || !item->pos ||
+      capacity < item->npos || !character->grippers || !item->grips ||
+      character->ngrippers > 64 || item->ngrips > 64) return -1;
+  const struct swat3_gsm_grip *to = NULL, *from = NULL;
+  for (unsigned i = 0; i < character->ngrippers; i++)
+    if (!strncmp(character->grippers[i].name,grip,64)) to = &character->grippers[i];
+  for (unsigned i = 0; i < item->ngrips; i++)
+    if (!strncmp(item->grips[i].name,grip,64)) from = &item->grips[i];
+  if (!to || !from) return -1;
+  struct mat34 char_bone, item_bone, to_local, local_from;
+  if (bone_world(character, pose, to->bone, &char_bone) ||
+      bone_world(item, NULL, from->bone, &item_bone)) return -1;
+  for (unsigned k = 0; k < 12; k++)
+    if (!isfinite(to->axes[k]) || !isfinite(from->axes[k])) return -1;
+  for (unsigned i = 0; i < 3; i++) {
+    for (unsigned j = 0; j < 3; j++) {
+      to_local.m[i][j] = to->axes[j * 3 + i];
+      local_from.m[i][j] = from->axes[j * 3 + i];
+    }
+    to_local.m[i][3] = to->axes[9 + i];
+    local_from.m[i][3] = from->axes[9 + i];
+  }
+  if (!mat3_det_exact(&to_local, NULL) || !mat3_det_exact(&local_from, NULL)) return -1;
+  struct mat34_d char_bone_d, to_local_d, local_from_d, inv_bone_d;
+  for (unsigned i = 0; i < 3; i++) {
+    for (unsigned j = 0; j < 4; j++) {
+      char_bone_d.m[i][j] = char_bone.m[i][j];
+      to_local_d.m[i][j] = to_local.m[i][j];
+      local_from_d.m[i][j] = local_from.m[i][j];
+    }
+  }
+  if (mat34_invert_d(&item_bone, &inv_bone_d)) return -1;
+  struct mat34_exp m_a, m_b;
+  mat34_exp_from_d(&m_a, &inv_bone_d);
+  if (mat34_exp_mul_left_d(&local_from_d, &m_a, &m_b) ||
+      mat34_exp_mul_left_d(&to_local_d, &m_b, &m_a) ||
+      mat34_exp_mul_left_d(&char_bone_d, &m_a, &m_b)) return -1;
+  struct mat34_d transform_d;
+  for (unsigned i = 0; i < 3; i++)
+    for (unsigned j = 0; j < 4; j++) {
+      const struct exp64 *entry = &m_b.m[i][j];
+      transform_d.m[i][j] = expand_sum(entry->e, entry->n);
+      if (!isfinite(transform_d.m[i][j])) return -1;
+    }
+  for (unsigned i = 0; i < item->npos; i++)
+    if (mat34_d_xfm_to_f(&transform_d, &m_b, item->pos[i], NULL)) return -1;
+  for (unsigned i = 0; i < item->npos; i++)
+    (void)mat34_d_xfm_to_f(&transform_d, &m_b, item->pos[i], &positions[i]);
   return 0;
 }
 

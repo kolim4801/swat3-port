@@ -79,14 +79,16 @@ officer's Grip1 binds to right hand bone 28, Grip2 to left hand bone 9, and Grip
 to spine bone 1. These are metadata observations, not original code.
 
 The reader retains bounded tables and validates names, finite transforms, bone
-indices and complete suffix consumption. Attachment evaluates the character's
-gripper through its current bone hierarchy, multiplies by the inverse of the
-item's bind-space grip, and transforms item vertices into character model space.
-World rendering retains the character's placement origin and bounds, avoiding
-item recentering. Held weapons follow idle/walk/aim poses; mesh assets remain
-immutable. Synthetic tests cover translation, hand rotation, invalid hierarchy,
-missing grips and singular transforms; owner-data tests require visible held
-weapon pixels and changes between walk and aim attachment poses.
+indices and complete suffix consumption. Retail `.gsm` item `grips[]` store
+pre-inverted item-bone → grip transforms. `swat3_gsm_attach_preinverted`
+composes the evaluated character gripper, the stored item grip and the inverse
+item bind bone in that order. Character `grippers[]` use forward transforms.
+`shared/presentation/v1/gear/*.gsm` and forward callers use grip → item-bone
+transforms with `swat3_gsm_attach`, which inverts the complete bind-space grip.
+Both paths leave mesh assets immutable and output character model-space
+vertices. World rendering retains the character's placement origin and bounds.
+Owner-data tests check visible held weapon pixels, changes between walk and aim
+poses, and M4 proximity to the aimed hand.
 
 Class `*_data.dat` Transitions tables provide a default duration and exact
 clip-pair overrides. The presentation layer blends supported state transitions

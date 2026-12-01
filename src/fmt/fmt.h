@@ -267,6 +267,13 @@ int swat3_gsm_attach(const struct swat3_gsm *character,
                       const struct swat3_bone_pose *pose,
                       const struct swat3_gsm *item, const char *grip,
                       struct swat3_vec3 *positions, size_t capacity);
+/* Variant of swat3_gsm_attach for retail .gsm item meshes whose item grips[]
+ * already store pre-inverted item-bone -> grip transforms (avoiding double
+ * inversion). Character grippers[] remain forward; shared meshes remain immutable. */
+int swat3_gsm_attach_preinverted(const struct swat3_gsm *character,
+                                  const struct swat3_bone_pose *pose,
+                                  const struct swat3_gsm *item, const char *grip,
+                                  struct swat3_vec3 *positions, size_t capacity);
 
 struct swat3_gsa_frame {
   struct swat3_vec3 position, root_position;
