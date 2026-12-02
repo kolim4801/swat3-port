@@ -18,6 +18,7 @@
 #include "sim/objectives.h"
 #include "sim/roster.h"
 #include "sim/weapons.h"
+#include "ai/tactical_graph.h"
 #include "sim/world_entities.h"
 #include "vfs/vfs.h"
 
@@ -454,6 +455,7 @@ struct swat3_sim_snapshot {
   struct swat3_mp_state mp;
   struct swat3_ai_snap ai_snap;
   struct swat3_world_entities_snap world_snap;
+  struct swat3_tac_snap tac_snap;
 };
 
 struct swat3_skin_gsm_entry {
@@ -520,6 +522,7 @@ struct swat3_vfx_burst {
 
 struct swat3_world_entities;
 struct swat3_physics_fx;
+struct swat3_tactical_graph;
 
 struct swat3_sim {
   /* One-way presentation events: excluded from world snapshots and replay hashes.
@@ -667,6 +670,7 @@ struct swat3_sim {
   size_t nsim_triggers;
   struct swat3_world_entities *world_entities;
   struct swat3_physics_fx *physics_fx;
+  struct swat3_tactical_graph *tac_graph;
   struct swat3_tutorial_entry *tutorial_strings;
   size_t ntutorial_strings;
   char tutorial_text[512];

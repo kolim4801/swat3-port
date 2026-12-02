@@ -19,7 +19,7 @@ const char *swat3_net_component(void);
 #define SWAT3_NET_DEFAULT_PLAYERS 5
 #define SWAT3_NET_MAX_PLAYERS  10
 #define SWAT3_NET_MAX_INPUT_BUFFER 6u
-#define SWAT3_NET_MAX_SNAP     (232u * 1024u)
+#define SWAT3_NET_MAX_SNAP     (240u * 1024u)
 #define SWAT3_NET_VERSION_MISMATCH (-2)
 #define SWAT3_NET_TIMED_OUT (-3)
 

@@ -19,6 +19,7 @@
 #include "fmt/swat4_s4m.h"
 #include "sim/objectives.h"
 #include "sim/physics_fx.h"
+#include "ai/tactical_graph.h"
 #include "sim/swat4_equip.h"
 #include "sim/tactical_hud.h"
 #include "sim/text.h"
@@ -41,7 +42,8 @@ _Static_assert(SWAT3_MAX_DOORS <= 254,
 _Static_assert(sizeof(struct swat3_ai_snap) == 1444u,
                "swat3_ai_snap must remain 1444 bytes");
 _Static_assert(sizeof(struct swat3_sim_snapshot) <=
-               100352u + sizeof(struct swat3_world_entities_snap),
+               100352u + sizeof(struct swat3_world_entities_snap) +
+                   sizeof(struct swat3_tac_snap),
                "simulation snapshot exceeds the MP world-state budget");
 _Static_assert(SWAT3_MAX_NPCS + 1 < SWAT3_MAX_SKIN_GSMS,
                "skin_gsms cache must exceed max active actors");
@@ -1542,6 +1544,12 @@ int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs)
     return -1;
   swat3_world_entities_reset(sim->world_entities);
   sim->physics_fx = calloc(1, sizeof *sim->physics_fx);
+  sim->tac_graph = calloc(1, sizeof *sim->tac_graph);
+  if (!sim->tac_graph) {
+    swat3_sim_shutdown(sim);
+    return -1;
+  }
+  swat3_tactical_graph_reset(sim->tac_graph);
   if (sim->physics_fx)
     swat3_physics_fx_reset(sim->physics_fx);
   sim->cmd_state.team_door_idx[0] = -1;
@@ -2526,6 +2534,8 @@ static void clear_scene(struct swat3_sim *sim)
     swat3_world_entities_reset(sim->world_entities);
   if (sim->physics_fx)
     swat3_physics_fx_reset(sim->physics_fx);
+  if (sim->tac_graph)
+    swat3_tactical_graph_reset(sim->tac_graph);
   free(sim->sub_xfms);
   sim->sub_xfms = NULL;
   free(sim->sim_triggers);
@@ -2569,6 +2579,8 @@ void swat3_sim_shutdown(struct swat3_sim *sim)
   free(sim->world_entities);
   sim->world_entities = NULL;
   free(sim->physics_fx);
+  free(sim->tac_graph);
+  sim->tac_graph = NULL;
   sim->physics_fx = NULL;
   clear_mission_skin_gsms(sim);
   free(sim->skin_gsms);
@@ -4989,6 +5001,11 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
     }
   }
 
+  if (sim->tac_graph) {
+    swat3_tactical_graph_collect(sim->tac_graph, &sim->scn, &sim->sa);
+    swat3_tactical_graph_assign_npcs(sim->tac_graph, sim);
+  }
+
   struct swat3_vec3 lo = sim->player.pos, hi = sim->player.pos;
   for (uint32_t i = 0; i < sim->scn.nverts; i++) {
     const struct swat3_vec3 v = sim->scn.verts[i];
@@ -5574,6 +5591,10 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
   }
   if (sim->physics_fx)
     swat3_physics_fx_collect_glass(sim->physics_fx, &sim->scn);
+  if (sim->tac_graph) {
+    swat3_tactical_graph_collect(sim->tac_graph, &sim->scn, &sim->sa);
+    swat3_tactical_graph_assign_npcs(sim->tac_graph, sim);
+  }
   if (sim->text)
     swat3_text_load_mission(sim->text, sim->vfs, raw_map[0] ? raw_map : next_map, allow_loose);
   cache_tutorial_strings(sim);
@@ -8332,6 +8353,28 @@ void swat3_sim_mix_replay(const struct swat3_sim *sim, struct swat3_replay *r)
     swat3_replay_mix_i32(r, 0x72, (int32_t)sim->npcs[i].secondary_wpn);
     swat3_replay_mix_u32(r, 0x73, (uint32_t)sim->npcs[i].primary_ammo);
     swat3_replay_mix_u32(r, 0x74, (uint32_t)sim->npcs[i].secondary_ammo);
+    if (sim->tac_graph && i < SWAT3_TAC_MAX_NPCS &&
+        sim->npcs[i].role == SWAT3_ROLE_SUSPECT && sim->npcs[i].active &&
+        (sim->tac_graph->nnodes > 0 || sim->tac_graph->ngroups > 0 ||
+         sim->tac_graph->npc[i].alt_route != 0u ||
+         sim->tac_graph->npc[i].alt_route_ticks != 0u ||
+         sim->tac_graph->npc[i].patrol_node >= 0 ||
+         sim->tac_graph->npc[i].group_idx >= 0 ||
+         sim->tac_graph->npc[i].alt_door_idx != -1 ||
+         sim->tac_graph->npc[i].archetype != SWAT4_ARCH_STANDARD ||
+         sim->tac_graph->npc[i].is_boss != 0)) {
+      const struct swat3_npc_tac_state *ts = &sim->tac_graph->npc[i];
+      swat3_replay_mix_i32(r, 0x8e, ts->group_idx);
+      swat3_replay_mix_i32(r, 0x8f, ts->patrol_node);
+      swat3_replay_mix_u8(r, 0x90, ts->alt_route);
+      swat3_replay_mix_u8(r, 0x91, ts->alt_route_ticks);
+      swat3_replay_mix_i32(r, 0x92, ts->alt_door_idx);
+      swat3_replay_mix_f32(r, 0x93, ts->alt_goal.x);
+      swat3_replay_mix_f32(r, 0x94, ts->alt_goal.y);
+      swat3_replay_mix_f32(r, 0x95, ts->alt_goal.z);
+      swat3_replay_mix_u8(r, 0x96, (uint8_t)ts->archetype);
+      swat3_replay_mix_u8(r, 0x97, ts->is_boss);
+    }
     if (sim->npcs[i].ai_mode || (sim->npcs[i].ai_flags & 0x0Fu) ||
         sim->npcs[i].ai_target_p1 || sim->npcs[i].ai_timer) {
       uint32_t packed_ai = ((uint32_t)sim->npcs[i].ai_mode << 24) |
@@ -9042,6 +9085,7 @@ void swat3_sim_export_snapshot(const struct swat3_sim *sim,
   out->mp = sim->mp;
   export_ai_snapshot(sim, &out->ai_snap);
   swat3_world_entities_save_snap(sim->world_entities, &out->world_snap);
+  swat3_tactical_graph_export_snap(sim->tac_graph, &out->tac_snap);
 }
 
 static void sanitize_kit(struct swat3_kit *kit, const struct swat3_weapon_catalog *catalog)
@@ -9673,6 +9717,8 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
   import_ai_snapshot(sim, &snap->ai_snap, snap_reroute_cell);
   swat3_world_entities_fill_submodel_xfms(sim->world_entities, sim->sub_xfms,
                                          sim->scn.nsubmodels, 1.0f);
+  if (sim->tac_graph)
+    swat3_tactical_graph_import_snap(sim->tac_graph, sim, &snap->tac_snap);
   swat3_sim_compute_score(sim);
   return 0;
 }
