@@ -866,14 +866,31 @@ PREEMPT aarch64`, `Buildroot 2025.02.19`, `/run/wayland-0` under
 * **3-way bit-identical determinism (`a20aaf1`, `MissionA --replay 300`)** — `run1=ad7200ed68da5eb9 run2=ad7200ed68da5eb9 MATCH` across `x86_64`, dynamic `arm64` (`qemu-aarch64`), and static `arm64` (`qemu-aarch64`).
 * **Visual check (`a20aaf1`)** — `MissionA --script porch` (`800x600`, `--ticks 30`) verified that flanking SWAT officers held their M4 carbines in hand with no floating weapon geometry.
 * **Cross-built ARM64 stripped binaries (`aarch64-linux-gnu-gcc`)** — The dynamic binary lists `libm.so.6`, `libSDL2-2.0.so.0`, and `libc.so.6` in `DT_NEEDED`. All imported `SDL_*` symbols are compatible with board SDL2 2.30.0.
-* **Verified `dist/` release tarballs** — `tools/check-clean.sh` reported clean and `sha256sum -c` passed. These archives supersede the pre-refactor 2026-11-27 local `dist/` snapshots.
+* The 2026-12-02 `363a090` release below supersedes these local `dist/` snapshots.
 
-  The stripped binaries are `swat3port` (dynamic, `1,576,888` bytes) and `swat3port-static` (static glibc, `3,765,600` bytes). The release tarballs are `dist/swat3-port-0.1.0-arm64.tar.gz` (`4,104,398` bytes) and `dist/swat3-port-0.1.0-x86_64.tar.gz` (`2,277,885` bytes). Their SHA-256 digests follow.
+  The stripped binaries are `swat3port` (dynamic, `1,576,888` bytes) and `swat3port-static` (static glibc, `3,765,600` bytes). Their SHA-256 digests follow.
 
   ```text
   6d6e4e6c9213c2ca0fe1502e64284ce749b2867c52e28c0e7dda5af2cc7b18bb  swat3port
   ebd6520050b718922cafc57e157b9d9d5d7846fb9a9e7066f3ed03d153d11270  swat3port-static
-  b9363dbc2704e57351e30e2cbd1f5e8522217d3cf9b7c5d22337a919d7108915  dist/swat3-port-0.1.0-arm64.tar.gz
-  5c6572c080ef0fab056782868395d04686489395727711b041abe2ef3ae926c8  dist/swat3-port-0.1.0-x86_64.tar.gz
   ```
 * **Hardware deployment status** — The Khadas VIM1S was unreachable during the 2026-12-01 `a20aaf1` packaging pass via the Cloudflare tunnel, Mac USB VM, and Wi-Fi. Live atomic installation of the `a20aaf1` stripped binaries to `/mnt/games/games/SWAT3/bin/` (`storage-mount saves_open_rw` / `saves_close_rw`) is pending board power-on.
+
+### Full Parity Upgrade & Release Packaging Verification (2026-12-02, [host/qemu])
+
+* **Commit `363a090` on `main`** added 12 SWAT 3 `.scn` world entity classes (`Mover`, `fan`, `DiscoBall`, `SwingDoor`, `SecurityCam`, `Zapper`, `Info_Explosion`, `Info_Effect`, `Launcher`, `Rain`, `Rat`, `LitActor`) with v13 lockstep snapshots, single-bounce planar mirror reflections, and a batched ES3 GPU dynamic actor/viewmodel/decal pass (`--gpu-actors`). Native widescreen flags `--hd` (`1280x720`) and `--fhd` (`1920x1080`) use a centered 4:3 shell layout. The commit also added articulated 5-point ragdoll collapse physics, breakable glass panels with shard particles, volumetric CS gas/smoke/spark/muzzle emitters, distance fog with Blinn-Phong/Fresnel specular shading, a live 4-officer Helmetcam PiP strip, a controllable Sierra 1/2 Sniper viewport (`PgUp`/`PgDn`), and SWAT 4 suspect tactics (fake surrender and re-arm, flee and hide, and hostage shield).
+* **Full test verification (`363a090`)** — Host Release passed `77/77` (`71.12 s`). Host ASan passed `7/7` new or changed tests (`2.52 s` for `render`, `gpu_world`, `world_entities`, `physics_fx`, `swat4_tactics`, `ai_behaviors`, and `mp_parity`). `qemu-aarch64` passed `7/7` (`1.85 s` for `gameplay`, `spatial_awareness`, `swat4_sim`, `ai_behaviors`, `world_entities`, `physics_fx`, and `swat4_tactics`).
+* **3-way bit-identical determinism (`363a090`, `MissionA --replay 300`)** — `run1=3227774a38e97eb6 run2=3227774a38e97eb6 MATCH` across `x86_64`, dynamic `arm64` (`qemu-aarch64`), and static `arm64` (`qemu-aarch64`).
+* **Visual check (`363a090`)** — `MissionA --script porch --hd` (`1280x720`, ES3 GPU world and GPU dynamic actors/viewmodel on `llvmpipe`, `--ticks 30`) verified sharp 16:9 Hor+ framing, crisp HUD anchoring, and clean in-hand 3P weapon grips.
+* **Authoritative `dist/` release tarballs and stripped ARM64 binaries (`363a090`)** — `tools/check-clean.sh` reported clean and `sha256sum -c` passed.
+  * Stripped ARM64 binaries were `swat3port` (`1,708,336` bytes) and `swat3port-static` (`3,831,472` bytes).
+  * Release tarballs were `dist/swat3-port-0.1.0-arm64.tar.gz` (`4,249,433` bytes) and `dist/swat3-port-0.1.0-x86_64.tar.gz` (`2,382,788` bytes).
+
+  ```text
+  5a8c554121e1fd1a47804e4a27ee51a085085879346b25ef9963f51035e9b8f6  swat3port
+  f52d19abcddb2d18fb36f1a3447e086b2a2e475625b1e576d43ba8f08666f27f  swat3port-static
+  6148e202be42571d9ec9ba3e320eddc15a23ea39697f14e199cc1356bb1a2c45  dist/swat3-port-0.1.0-arm64.tar.gz
+  165b1073a83d80b519b468a885ec531a85f52aeafab7ed8430d839ca461ce30e  dist/swat3-port-0.1.0-x86_64.tar.gz
+  ```
+
+* **Hardware deployment status** — The Khadas VIM1S remained offline and unreachable during the 2026-12-02 `363a090` build and packaging pass. Atomic deployment of the `363a090` stripped binaries to `/mnt/games/games/SWAT3/bin/` (`storage-mount saves_open_rw` / `saves_close_rw`) is pending board power-on.
