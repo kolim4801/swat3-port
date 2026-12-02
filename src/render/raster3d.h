@@ -23,6 +23,7 @@ struct swat3_canvas {
   unsigned skybox_cell; /* One plus the compiled cell index, or zero if unknown. */
   uint32_t *face_priority; /* Optional original face order for depth ties. */
   float scene_flow_frac; /* Sub-tick interpolation [0, 1) added to scene_tick for water flow. */
+  int gpu_dynamic_active; /* Opt in during a GPU dynamic pass. */
 };
 
 int swat3_canvas_init(struct swat3_canvas *c, unsigned w, unsigned h);
@@ -58,19 +59,29 @@ struct swat3_camera {
   unsigned ndlights;
   struct swat3_dlight dlights[SWAT3_MAX_DLIGHTS];
   struct swat3_actor_light actor_light;
+  int fog_enabled;
+  float fog_start, fog_end;
+  float fog_r, fog_g, fog_b; /* 0..1 atmospheric fog color */
 };
 
 struct swat3_camera_basis {
   struct swat3_vec3 pos;
+  int has_clip_plane;
+  struct swat3_vec3 clip_normal;
+  float clip_dist;
   struct swat3_vec3 right, up, fwd;
   float focal_x, focal_y;
   float half_w, half_h;
+  float viewport_half_h;
   int flashlight_on;
   int disable_lightmaps;
   int brightness;
   unsigned ndlights;
   struct swat3_dlight dlights[SWAT3_MAX_DLIGHTS];
   struct swat3_actor_light actor_light;
+  int fog_enabled;
+  float fog_start, fog_end;
+  float fog_r, fog_g, fog_b; /* 0..1 atmospheric fog color */
 };
 void swat3_camera_basis_init(const struct swat3_canvas *c, const struct swat3_camera *camera,
                               struct swat3_camera_basis *basis);
@@ -140,6 +151,7 @@ const struct swat3_image *swat3_tex_cache_get(struct swat3_tex_cache *tc,
 
 /* BSP materials use the active map's mount scope. */
 const struct swat3_image *swat3_tex_cache_get_world(struct swat3_tex_cache *tc, const char *name);
+const struct swat3_gsm *swat3_tex_cache_get_world_gsm(struct swat3_tex_cache *tc, const char *name);
 const struct swat3_tex_entry *swat3_tex_cache_world_entry(struct swat3_tex_cache *tc, const char *name);
 /* Called for a drawable face with its resolved material, if available. */
 int swat3_bsp_face_writes_depth(const struct swat3_scn_poly *poly, const struct swat3_tex_entry *entry);
@@ -174,7 +186,12 @@ void swat3_canvas_draw_poly3d(struct swat3_canvas *c,
                               const struct swat3_vtx3d *verts, int nverts,
                               const struct swat3_image *tex, int double_sided);
 
+void swat3_canvas_draw_poly3d_basis(struct swat3_canvas *c,
+                                    const struct swat3_camera_basis *cb,
+                                    const struct swat3_vtx3d *verts, int nverts);
+
 enum swat3_decal_blend {
+
   SWAT3_DECAL_BLEND_ALPHA = 0,
   SWAT3_DECAL_BLEND_ADDITIVE = 1,
   SWAT3_DECAL_BLEND_MULTIPLY = 2,
@@ -204,6 +221,23 @@ void swat3_canvas_draw_scn_opaque(struct swat3_canvas *c,
                            const struct swat3_submodel_xfm *sub_xfms,
                            size_t nsub_xfms,
                            struct swat3_tex_cache *tc);
+void swat3_canvas_draw_scn_mirrors(struct swat3_canvas *c,
+                                 const struct swat3_camera *cam,
+                                 const struct swat3_scn *scn,
+                                 const struct swat3_submodel_xfm *sub_xfms,
+                                 size_t nsub_xfms,
+                                 struct swat3_tex_cache *tc);
+typedef void (*swat3_mirror_extra_fn)(struct swat3_canvas *sub,
+                                     const struct swat3_camera_basis *rcb,
+                                     void *user);
+void swat3_canvas_draw_scn_mirrors_ex(struct swat3_canvas *c,
+                                     const struct swat3_camera *cam,
+                                     const struct swat3_scn *scn,
+                                     const struct swat3_submodel_xfm *sub_xfms,
+                                     size_t nsub_xfms,
+                                     struct swat3_tex_cache *tc,
+                                     swat3_mirror_extra_fn extra_pass,
+                                     void *extra_user);
 void swat3_canvas_draw_scn_translucent(struct swat3_canvas *c,
                            const struct swat3_camera *cam,
                            const struct swat3_scn *scn,
@@ -225,6 +259,16 @@ void swat3_canvas_draw_gsm_world_skinned(struct swat3_canvas *c,
                                          swat3_gsm_tex_resolve_fn resolve_tex,
                                          void *resolve_user);
 
+void swat3_canvas_draw_gsm_world_basis(struct swat3_canvas *c,
+                                       const struct swat3_camera_basis *cb,
+                                       const struct swat3_gsm *gsm,
+                                       struct swat3_vec3 foot_pos,
+                                       float yaw_rad, float scale_y,
+                                       uint32_t tint_rgba,
+                                       struct swat3_tex_cache *tc,
+                                       swat3_gsm_tex_resolve_fn resolve_tex,
+                                       void *resolve_user);
+
 void swat3_canvas_draw_gsm_world(struct swat3_canvas *c,
                                  const struct swat3_camera *cam,
                                  const struct swat3_gsm *gsm,
@@ -232,6 +276,17 @@ void swat3_canvas_draw_gsm_world(struct swat3_canvas *c,
                                  float yaw_rad, float scale_y,
                                  uint32_t tint_rgba,
                                  struct swat3_tex_cache *tc);
+
+/* Tilt around the simulation pelvis, 34 units above the mesh's standing base. */
+void swat3_canvas_draw_gsm_world_ragdoll(struct swat3_canvas *c,
+                                        const struct swat3_camera *cam,
+                                        const struct swat3_gsm *gsm,
+                                        struct swat3_vec3 pelvis_pos,
+                                        float yaw_rad, float pitch_rad, float roll_rad,
+                                        uint32_t tint_rgba,
+                                        struct swat3_tex_cache *tc,
+                                        swat3_gsm_tex_resolve_fn resolve_tex,
+                                        void *resolve_user);
 
 void swat3_canvas_draw_gsm_viewmodel(struct swat3_canvas *c,
                                      const struct swat3_gsm *gsm,

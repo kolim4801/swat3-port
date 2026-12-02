@@ -61,6 +61,8 @@ struct swat3_ui {
   enum swat3_ui_screen screen;
   int selected_idx;
   int local_slot; /* 0 = Element Lead / Host; 1..9 = Co-op Officer slot */
+  int helmetcam_mode; /* 0 off, 1 single, 2 grid, 3/4 overwatch */
+  int helmetcam_officer; /* 0..3 */
   struct swat3_settings options_draft;
   int options_editing;
   enum swat3_ui_screen options_return;
@@ -173,6 +175,9 @@ struct swat3_ui {
     uint64_t reload_started, fire_started;
     float stride_dist, last_step_d;
     struct swat4_ukx_pose_blend s4_blend;
+    struct swat3_gsm skinned;
+    struct swat3_vec3 *mirror_vertices;
+    float mirror_scale;
     unsigned death_bones;
     struct swat3_bone_pose death_pose[SWAT3_MAX_BONES];
   } anim[SWAT3_MAX_NPCS];
@@ -238,6 +243,9 @@ int swat3_ui_poll_lan(struct swat3_ui *ui, uint16_t udp_port, uint32_t now_ms);
 int swat3_ui_pad_nav(struct swat3_ui *ui, struct swat3_sim *sim,
                     struct swat3_settings *settings, int button, uint32_t *actions);
 int swat3_ui_in_shell(const struct swat3_ui *ui);
+void swat3_ui_cycle_helmetcam_mode(struct swat3_ui *ui, const struct swat3_sim *sim);
+void swat3_ui_helmetcam_secondary(struct swat3_ui *ui, struct swat3_sim *sim);
+int swat3_ui_sniper_viewport_active(const struct swat3_ui *ui, const struct swat3_sim *sim);
 /* True for the mission menu and settings opened from it. */
 int swat3_ui_in_mission_menu(const struct swat3_ui *ui);
 
@@ -271,7 +279,9 @@ void swat3_ui_game_camera(const struct swat3_ui *ui, const struct swat3_sim *sim
 struct swat3_scene_sprite_state;
 /* Capture render-only previous-tick pose/door snapshot immediately before sim step. */
 void swat3_ui_capture_interp_prev(struct swat3_ui *ui, const struct swat3_sim *sim);
-/* Optional native-resolution HUD over a lower-resolution 3D canvas. */
+/* Composite the 3D canvas, including any enabled GPU dynamic pass, before
+ * drawing the HUD at output resolution. A failed flush disables the 3D
+ * canvas's GPU dynamic pass for subsequent frames. */
 void swat3_ui_render_world(struct swat3_ui *ui, const struct swat3_sim *sim,
                           const struct swat3_settings *settings,
                           struct swat3_canvas *output, struct swat3_canvas *world,

@@ -162,6 +162,18 @@ static int lightmap_frame(struct swat3_canvas *c, struct swat3_tex_cache *cache)
   xform.yaw_deg = 180.0f;
   swat3_canvas_draw_scn(c, &cam, &scn, &xform, 1, cache);
   CHECK(fabsf(c->zb[mid] - textured_depth) < 1e-7f && cache->count == before + 1);
+
+  xform.axis = (struct swat3_vec3){0.f, 2.f, 2.f};
+  swat3_canvas_draw_scn(c, &cam, &scn, &xform, 1, cache);
+  CHECK(fabsf(c->zb[mid] - textured_depth) < 1e-7f);
+
+  xform = (struct swat3_submodel_xfm){.pitch_deg = 180.f};
+  swat3_canvas_draw_scn(c, &cam, &scn, &xform, 1, cache);
+  CHECK(fabsf(c->zb[mid] - textured_depth) < 1e-7f);
+
+  xform.yaw_deg = 180.f;
+  swat3_canvas_draw_scn(c, &cam, &scn, &xform, 1, cache);
+  CHECK(c->zb[mid] == 0.f);
   c->gpu_revision = 0;
   return 0;
 }
@@ -499,8 +511,48 @@ static int exercise(SDL_Window **windows, struct swat3_renderer_present *present
   return 0;
 }
 
+static int test_planar_mirror_reflection(void)
+{
+  struct swat3_vec3 vertices[] = {
+    {64, -32, -32}, {64, -32, 32}, {64, 32, 32}, {64, 32, -32},
+    {-64, -48, -48}, {-64, 48, -48}, {-64, 48, 48}, {-64, -48, 48}
+  };
+  uint32_t indices[] = {0, 1, 2, 3, 4, 5, 6, 7};
+  struct swat3_vec2 uvs[8] = {0};
+  uint32_t colors[] = {
+    0x405060FFu, 0x405060FFu, 0x405060FFu, 0x405060FFu,
+    0xFF2020FFu, 0xFF2020FFu, 0xFF2020FFu, 0xFF2020FFu
+  };
+  struct swat3_scn_poly faces[] = {
+    {.first_corner = 0, .num_verts = 4, .alpha = 255,
+     .flags = SWAT3_SCN_SURFACE_REFLECTIVE, .tex_name = "mirror_glass"},
+    {.first_corner = 4, .num_verts = 4, .alpha = 255, .flags = 0, .tex_name = "red_wall"}
+  };
+  const struct swat3_scn scene = {
+    .npolys = 2, .nverts = 8, .ncorners = 8,
+    .polys = faces, .verts = vertices, .uvs = uvs,
+    .indices = indices, .corner_rgba = colors
+  };
+  const struct swat3_camera camera = {
+    .pos = {0, 0, 0}, .yaw_rad = 0, .pitch_rad = 0, .fov_y_deg = 65.f
+  };
+  struct swat3_canvas canvas;
+  CHECK(swat3_canvas_init(&canvas, 96, 96) == 0);
+  swat3_canvas_draw_scn_opaque(&canvas, &camera, &scene, NULL, 0, NULL);
+  swat3_canvas_draw_scn_mirrors(&canvas, &camera, &scene, NULL, 0, NULL);
+
+  const uint32_t pixel = canvas.fb[48 * canvas.w + 48];
+  const unsigned r = pixel >> 24;
+  const unsigned g = (pixel >> 16) & 255u;
+  const unsigned b = (pixel >> 8) & 255u;
+  swat3_canvas_free(&canvas);
+  CHECK(r > 140 && r > g + 60 && r > b + 60);
+  return 0;
+}
+
 int main(void)
 {
+  CHECK(test_planar_mirror_reflection() == 0);
   SDL_Window *windows[PRESENT_CASES] = { NULL };
   struct swat3_renderer_present present[PRESENT_CASES] = { { NULL } };
   int rc = exercise(windows, present);

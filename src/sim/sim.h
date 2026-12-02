@@ -18,6 +18,7 @@
 #include "sim/objectives.h"
 #include "sim/roster.h"
 #include "sim/weapons.h"
+#include "sim/world_entities.h"
 #include "vfs/vfs.h"
 
 const char *swat3_sim_component(void);
@@ -452,6 +453,7 @@ struct swat3_sim_snapshot {
   struct swat3_command_snap cmd_snap;
   struct swat3_mp_state mp;
   struct swat3_ai_snap ai_snap;
+  struct swat3_world_entities_snap world_snap;
 };
 
 struct swat3_skin_gsm_entry {
@@ -515,6 +517,9 @@ struct swat3_vfx_burst {
   struct swat3_vec3 pos, normal;
   char sprite[32];
 };
+
+struct swat3_world_entities;
+struct swat3_physics_fx;
 
 struct swat3_sim {
   /* One-way presentation events: excluded from world snapshots and replay hashes.
@@ -660,6 +665,8 @@ struct swat3_sim {
   int32_t door_ent_idx[SWAT3_MAX_DOORS];
   struct swat3_sim_trigger_def *sim_triggers;
   size_t nsim_triggers;
+  struct swat3_world_entities *world_entities;
+  struct swat3_physics_fx *physics_fx;
   struct swat3_tutorial_entry *tutorial_strings;
   size_t ntutorial_strings;
   char tutorial_text[512];
@@ -686,6 +693,13 @@ struct swat3_sim {
   struct swat4_catalog *swat4_cat;
   struct swat4_equip_catalog *swat4_equip;
   struct swat3_vec3 sniper_pos;
+  struct swat4_sniper_slot {
+    struct swat3_vec3 pos;
+    float yaw_rad, pitch_rad, zoom;
+    int32_t sighted_idx;
+    uint8_t active;
+  } snipers[2];
+  int active_sniper_slot;
   int32_t sniper_sighted_idx;
   uint8_t swat4_owned_cats;
   /* Mod-aware EntityTemplates & InventoryItems animation tables (PAR-D21). */
@@ -830,6 +844,11 @@ void swat4_sim_issue_team_command(struct swat3_sim *sim,
                                   int queued_zulu);
 int swat4_sim_execute_go_code(struct swat3_sim *sim);
 int swat4_sim_configure_sniper(struct swat3_sim *sim, struct swat3_vec3 pos);
+int swat4_sim_configure_sniper_slot(struct swat3_sim *sim, int slot,
+                                    struct swat3_vec3 pos, float yaw_rad, float pitch_rad);
+void swat4_sim_sniper_aim(struct swat3_sim *sim, int slot, float dyaw, float dpitch);
+void swat4_sim_sniper_cycle_zoom(struct swat3_sim *sim, int slot);
+int swat4_sim_sniper_fire_manual(struct swat3_sim *sim, int slot);
 int swat4_sim_sniper_engage(struct swat3_sim *sim);
 void swat3_sim_toggle_flashlight(struct swat3_sim *sim);
 void swat3_sim_select_weapon(struct swat3_sim *sim, swat3_weapon_id wpn);

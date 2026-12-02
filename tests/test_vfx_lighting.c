@@ -21,7 +21,7 @@
 #include "ui/ui.h"
 #include "vfs/vfs.h"
 
-_Static_assert(sizeof(struct swat3_sim_snapshot) == 99920u, "snapshot size with Wave 10 MP + AI lockstep state");
+_Static_assert(sizeof(struct swat3_sim_snapshot) == 99920u + sizeof(struct swat3_world_entities_snap), "snapshot size with Wave 10 MP + AI + world entities lockstep state");
 _Static_assert(sizeof(struct swat3_npc) == 1252u, "npc size unchanged");
 
 #define CHECK(x) do { \

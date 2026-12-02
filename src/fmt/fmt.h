@@ -125,6 +125,10 @@ struct swat3_submodel_xfm {
   struct swat3_vec3 offset;
   float yaw_deg;
   uint8_t hidden;
+  uint8_t has_pitch;
+  float pitch_deg;
+  /* Pitch axis when has_pitch is set, otherwise the single axis for yaw_deg. */
+  struct swat3_vec3 axis;
 };
 
 struct swat3_scn_submodel {

@@ -5,6 +5,31 @@
 #include "render/raster3d.h"
 
 struct swat3_gpu_world;
+
+struct swat3_gpu_mesh_vtx {
+  float x, y, z;
+  float u, v;
+  float r, g, b, a;
+};
+
+enum swat3_gpu_blend {
+  SWAT3_GPU_BLEND_OPAQUE = -1,
+  SWAT3_GPU_BLEND_ALPHA = 0,
+  SWAT3_GPU_BLEND_ADDITIVE = 1,
+  SWAT3_GPU_BLEND_MULTIPLY = 2,
+  SWAT3_GPU_BLEND_MODULATE2X = 3
+};
+
+void swat3_gpu_world_begin_dynamic(struct swat3_gpu_world *world);
+/* Vertex data is copied. Any texture must remain valid through flush. */
+int swat3_gpu_world_queue_tris(struct swat3_gpu_world *world,
+                              const struct swat3_gpu_mesh_vtx *verts, size_t nverts,
+                              const struct swat3_image *tex, int blend_mode,
+                              int depth_write, int is_viewmodel);
+int swat3_gpu_world_flush_dynamic(struct swat3_gpu_world *world, struct swat3_canvas *canvas,
+                                  const struct swat3_camera_basis *camera);
+/* Triangles in successful flushes since the last begin. */
+uint64_t swat3_gpu_world_dynamic_tri_count(const struct swat3_gpu_world *world);
 /* One renderer per process, owned and used on the presentation thread. */
 struct swat3_gpu_world *swat3_gpu_world_create(unsigned width, unsigned height);
 void swat3_gpu_world_destroy(struct swat3_gpu_world *world);

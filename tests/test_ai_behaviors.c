@@ -1755,7 +1755,7 @@ static int test_fall_in_corner_recovery(void)
 
 int main(int argc, char **argv)
 {
-  if (sizeof(struct swat3_npc) != 1252 || sizeof(struct swat3_sim_snapshot) > 100352u) {
+  if (sizeof(struct swat3_npc) != 1252 || sizeof(struct swat3_sim_snapshot) > 100352u + sizeof(struct swat3_world_entities_snap)) {
     fprintf(stderr, "FAIL: struct sizes npc=%zu snap=%zu\n",
             sizeof(struct swat3_npc), sizeof(struct swat3_sim_snapshot));
     return 1;

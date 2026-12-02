@@ -427,17 +427,19 @@ static void ai_enter_surrender(struct swat3_sim *sim, struct swat3_npc *n,
 {
   const int diff_on = swat3_sim_difficulty_active(sim);
   const int diff = swat3_sim_get_difficulty(sim);
+  const int swat4_active = (sim->swat4.flags & SWAT4_SIM_ACTIVE) != 0u;
   const enum swat3_npc_state prev_st = n->state;
   n->ai_target_p1 = 0u;
   n->ai_timer = 0u;
   n->crouched = 0u;
 
-  int can_fake = allow_fake && diff_on && !swat3_role_is_noncombatant(n->role) &&
+  int can_fake = allow_fake && !swat3_role_is_noncombatant(n->role) &&
                  !n->friendly && n->armed && n->stun_sec <= 0.0f &&
                  n->inj.gas_ticks == 0 && !(n->ai_flags & SWAT3_AI_FLAG_FAKE_USED) &&
                  n->morale >= 0.04f &&
-                 (diff >= 2 || (cd && cd->aggression >= 7) ||
-                  (n->secondary_wpn != SWAT3_NO_WEAPON && n->secondary_ammo > 0u));
+                 (swat4_active ? (n->role == SWAT3_ROLE_SUSPECT && n->morale <= 0.35f)
+                               : (diff_on && (diff >= 2 || (cd && cd->aggression >= 7) ||
+                                  (n->secondary_wpn != SWAT3_NO_WEAPON && n->secondary_ammo > 0u))));
   if (can_fake) {
     if (n->secondary_wpn != SWAT3_NO_WEAPON && n->secondary_ammo > 0u) {
       if (n->primary_wpn != SWAT3_NO_WEAPON) {
@@ -707,12 +709,15 @@ static void notify_event(struct swat3_sim *sim, enum swat3_sa_event_kind kind,
   const float diff_drop_mul = !diff_on ? 1.0f
                             : (diff == 0) ? 1.45f : (diff == 1) ? 1.0f : (diff == 2) ? 0.72f : 0.58f;
   const float thresh = ai_surrender_threshold(sim, 0);
+  const int swat4_active = (sim->swat4.flags & SWAT4_SIM_ACTIVE) != 0u;
 
   for (size_t i = 0; i < sim->nnpcs && i < SWAT3_MAX_NPCS; i++) {
     struct swat3_npc *n = &sim->npcs[i];
     if (!n->active || n->role == SWAT3_ROLE_OFFICER ||
         n->state == SWAT3_NPC_CUFFED || n->state == SWAT3_NPC_INCAPACITATED)
       continue;
+    const int swat4_suspect = swat4_active && n->role == SWAT3_ROLE_SUSPECT && !n->friendly;
+    const float surrender_thresh = swat4_suspect ? 0.35f : thresh;
 
     struct swat3_sa_hearing h;
     swat3_sa_propagate_adjusted(&sim->sa, kind, pos, n->pos, 0, db_offset, &h);
@@ -797,7 +802,7 @@ static void notify_event(struct swat3_sim *sim, enum swat3_sa_event_kind kind,
       n->morale -= drop;
       if (n->morale < 0.0f)
         n->morale = 0.0f;
-      if (n->morale <= thresh && n->state != SWAT3_NPC_SURRENDERING) {
+      if (n->morale <= surrender_thresh && n->state != SWAT3_NPC_SURRENDERING) {
         ai_enter_surrender(sim, n, 1, cd);
         swat3_sim_push_radio(sim, "Element: Suspect dropping weapon - hands up!");
       } else {
@@ -825,8 +830,8 @@ static void notify_event(struct swat3_sim *sim, enum swat3_sa_event_kind kind,
 
     if (n->morale < 0.0f)
       n->morale = 0.0f;
-    if (n->morale <= thresh && n->state != SWAT3_NPC_SURRENDERING) {
-      ai_enter_surrender(sim, n, 0, NULL);
+    if (n->morale <= surrender_thresh && n->state != SWAT3_NPC_SURRENDERING) {
+      ai_enter_surrender(sim, n, swat4_suspect, NULL);
       swat3_sim_push_radio(sim, "Element: Suspect dropping weapon - hands up!");
     }
   }
@@ -5625,6 +5630,7 @@ void swat3_ai_step(struct swat3_sim *sim)
     swat_officers[k].eye = swat3_sim_officer_eye(swat_officers[k].officer);
 
   const int decitick = ((sim->tick % 3u) == 0u);
+  const int swat4_active = (sim->swat4.flags & SWAT4_SIM_ACTIVE) != 0u;
   const float los_thresh = ai_surrender_threshold(sim, 1);
 
   struct swat3_vec3 p_eye = {
@@ -5653,9 +5659,10 @@ void swat3_ai_step(struct swat3_sim *sim)
     if (n->state == SWAT3_NPC_SURRENDERING) {
       if (n->ai_mode == SWAT3_AI_MODE_FAKE_SURRENDER &&
           n->role == SWAT3_ROLE_SUSPECT && !n->friendly) {
-        if (!ai_watched_by_swat(sim, n)) {
-          if (decitick && n->ai_timer > 0u)
-            n->ai_timer--;
+        const int watched = ai_watched_by_swat(sim, n);
+        if ((swat4_active || !watched) && decitick && n->ai_timer > 0u)
+          n->ai_timer--;
+        if (!watched) {
           if (n->ai_timer == 0u) {
             if (n->secondary_wpn != SWAT3_NO_WEAPON && n->secondary_ammo > 0u) {
               n->armed = 1;
@@ -5953,6 +5960,7 @@ void swat3_ai_step(struct swat3_sim *sim)
       }
     }
 
+    const int swat4_suspect = swat4_active && n->role == SWAT3_ROLE_SUSPECT && !n->friendly;
     int just_unhid = 0;
     if (n->ai_mode == SWAT3_AI_MODE_HIDING) {
       struct swat3_vec3 swat_pos = n->pos;
@@ -6005,6 +6013,19 @@ void swat3_ai_step(struct swat3_sim *sim)
         continue;
       }
       float swat_d = dist_xz(n->pos, threat_pos);
+      if (swat4_suspect && n->armed && n->morale < 0.45f &&
+          !sees_player && !visible_officer &&
+          (swat_d > 520.0f ||
+           !ai_door_los(sim, n_eye, (struct swat3_vec3){
+               threat_pos.x, threat_pos.y + 56.0f, threat_pos.z }, -1))) {
+        n->ai_mode = (uint8_t)SWAT3_AI_MODE_HIDING;
+        n->state = SWAT3_NPC_ALERTED;
+        n->ai_timer = 0u;
+        n->crouched = 1u;
+        n->yaw_rad = direction_angle(threat_pos.z - n->pos.z, threat_pos.x - n->pos.x);
+        swat3_sim_emit_npc_voice(sim, n, SWAT3_VO_HIDE);
+        continue;
+      }
       if (ai_walk_away(sim, n, threat_pos, 4.2f)) {
         n->ai_timer = 0u;
         if (swat_d > 520.0f && !sees_player && !visible_officer) {
@@ -6039,8 +6060,8 @@ void swat3_ai_step(struct swat3_sim *sim)
       float target_d = dist_xz(n->pos, target);
       float tgt_yaw = direction_angle(target.z - n->pos.z, target.x - n->pos.x);
       ai_turn_toward_yaw(n, tgt_yaw, 0.72f);
-      if (n->morale <= los_thresh) {
-        ai_enter_surrender(sim, n, 0, NULL);
+      if (n->morale <= (swat4_suspect ? 0.35f : los_thresh)) {
+        ai_enter_surrender(sim, n, swat4_suspect, NULL);
       } else if (swat3_sim_difficulty_active(sim) && !n->armed) {
         int di = ai_find_unsecured_drop(sim, n->pos, 160.0f);
         if (di >= 0) {
@@ -6052,11 +6073,12 @@ void swat3_ai_step(struct swat3_sim *sim)
         } else {
           ai_enter_surrender(sim, n, 0, NULL);
         }
-      } else if (swat3_sim_difficulty_active(sim) && !just_unhid &&
-                 n->armed && n->state != SWAT3_NPC_ENGAGING &&
-                 n->starting_mode == 0u &&
-                 !(n->ai_flags & SWAT3_AI_FLAG_WARNED) &&
-                 target_d <= 480.0f && n->morale <= 0.85f) {
+      } else if (!just_unhid && n->armed && !(n->ai_flags & SWAT3_AI_FLAG_WARNED) &&
+                 target_d <= 480.0f &&
+                 (swat4_suspect ? n->morale >= 0.45f
+                                : (swat3_sim_difficulty_active(sim) &&
+                                   n->state != SWAT3_NPC_ENGAGING &&
+                                   n->starting_mode == 0u && n->morale <= 0.85f))) {
         int hi = ai_find_grab_hostage(sim, i, n->pos);
         if (hi >= 0) {
           n->ai_mode = (uint8_t)SWAT3_AI_MODE_HOSTAGE_TAKER;
@@ -6150,8 +6172,9 @@ void swat3_ai_step(struct swat3_sim *sim)
                      ? (1.0f - 0.5f * ((float)n->inj.leg_injury * 0.01f)) : 1.0f;
         int covering = ai_count_covering_swat(sim, n->pos, 320.0f);
         if (n->health < 65 || covering >= 2) {
-          if (n->morale < 0.45f && !(n->spawn_flags & 32u) &&
-              target_d > 140.0f && !n->crouched) {
+          if (n->morale < 0.45f &&
+              (swat4_suspect ? target_d > 160.0f
+                             : (!(n->spawn_flags & 32u) && target_d > 140.0f && !n->crouched))) {
             n->ai_mode = (uint8_t)SWAT3_AI_MODE_FLEEING;
             swat3_sim_emit_npc_voice(sim, n, SWAT3_VO_FLEE);
             continue;

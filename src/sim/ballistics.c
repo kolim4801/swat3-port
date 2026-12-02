@@ -14,8 +14,10 @@
 #include "fmt/mission.h"
 #include "sim/items.h"
 #include "sim/mp.h"
+#include "sim/physics_fx.h"
 #include "sim/sim.h"
 #include "sim/weapons.h"
+#include "sim/world_entities.h"
 #include "vfs/vfs.h"
 
 static char b_lo(char c)
@@ -1113,7 +1115,7 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
                                int target_npc_idx, int ammo_idx,
                                enum swat3_body_zone zone, float dist,
                                float energy_scale, struct swat3_vec3 hit_pos,
-                               struct swat3_vec3 normal,
+                               struct swat3_vec3 normal, struct swat3_vec3 dir,
                                struct roe_mask *roe_charged)
 {
   if (!sim || ammo_idx < 0 || (size_t)ammo_idx >= sim->ballistics.nammo)
@@ -1333,6 +1335,9 @@ static void apply_hit_internal(struct swat3_sim *sim, int shooter_npc_idx,
       sim->score.officers_injured--;
     t->health = 0;
     t->state = SWAT3_NPC_INCAPACITATED;
+    if (sim->physics_fx)
+      swat3_physics_fx_spawn_ragdoll(sim->physics_fx, target_npc_idx, t->pos,
+                                    t->yaw_rad, dir, 140.f, t->pos.y);
     t->inj.incap_lethal = (uint8_t)lethal;
     if (is_adv)
       swat3_mp_on_incap(sim, shooter_slot, target_slot, target_npc_idx);
@@ -1407,7 +1412,8 @@ void swat3_ballistics_apply_hit(struct swat3_sim *sim, int shooter_npc_idx,
                                 struct swat3_vec3 normal)
 {
   apply_hit_internal(sim, shooter_npc_idx, target_npc_idx, ammo_idx, zone,
-                     dist, energy_scale, hit_pos, normal, NULL);
+                     dist, energy_scale, hit_pos, normal,
+                     (struct swat3_vec3){-normal.x, -normal.y, -normal.z}, NULL);
 }
 
 static int is_launcher_ammo_key(const struct swat3_ammo_def *a)
@@ -2007,6 +2013,8 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
   if (is_launcher_cs || is_launcher_fb || is_launcher_stinger) {
     float cp = cosf(pitch_rad), sp = sinf(pitch_rad);
     struct swat3_vec3 dir = { cosf(yaw_rad) * cp, sp, sinf(yaw_rad) * cp };
+    if (sim->physics_fx)
+      swat3_physics_fx_emit_muzzle_smoke(sim->physics_fx, eye, dir);
     if (tpl && tpl->flysound[0])
       swat3_sim_emit_sound(sim, SWAT3_SA_GUNSHOT_UNSUPPRESSED, eye, -1, tpl->flysound);
     struct seg_hit hit = trace_segment(sim, shooter_npc_idx, eye, dir,
@@ -2043,6 +2051,12 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
     (ammo_idx >= 0 && (size_t)ammo_idx < sim->ballistics.nammo)
     ? &sim->ballistics.ammo[ammo_idx] : NULL;
   if (!ammo) return;
+
+  if (sim->physics_fx) {
+    float cp = cosf(pitch_rad);
+    struct swat3_vec3 dir = { cosf(yaw_rad) * cp, sinf(pitch_rad), sinf(yaw_rad) * cp };
+    swat3_physics_fx_emit_muzzle_smoke(sim->physics_fx, eye, dir);
+  }
 
   int npellets = ammo->buckshot ? 8 : 1;
   float pellet_scale = ammo->buckshot ? (1.0f / 8.0f) : 1.0f;
@@ -2086,6 +2100,13 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
         if (out_first_block_dist) *out_first_block_dist = hit.dist;
         recorded_first = 1;
       }
+      const struct swat3_vec3 hit_pos = hit.kind != SEG_NONE ? hit.pos : (struct swat3_vec3){
+        cur_eye.x + dir.x * hit.dist,
+        cur_eye.y + dir.y * hit.dist,
+        cur_eye.z + dir.z * hit.dist
+      };
+      if (sim->world_entities)
+        swat3_world_entities_bullet_ray_los(sim->world_entities, sim, cur_eye, hit_pos, 6.0f);
       if (hit.kind == SEG_NONE) break;
       float total_d = traveled + hit.dist;
 
@@ -2109,7 +2130,7 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
         float lat = (hit.pos.x - tpos.x) * rx + (hit.pos.z - tpos.z) * rz;
         enum swat3_body_zone zone = swat3_ballistics_hit_zone(hit.pos.y, foot_y, top_h, lat);
         apply_hit_internal(sim, shooter_npc_idx, hit.idx, ammo_idx, zone,
-                           total_d, energy * pellet_scale, hit.pos, hit.normal,
+                           total_d, energy * pellet_scale, hit.pos, hit.normal, dir,
                            &roe_charged);
         break;
       }
@@ -2143,10 +2164,15 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
           break;
         }
       } else if (hit.kind == SEG_WALL) {
+        if (sim->physics_fx) {
+          swat3_physics_fx_bullet_glass(sim->physics_fx, cur_eye, hit.pos, 25.f);
+          swat3_physics_fx_emit_sparks(sim->physics_fx, hit.pos, hit.normal, 4);
+        }
         swat3_ballistics_push_decal(sim, ammo->mat[hit.mat].entry_decal,
                                     hit.mat, 0, hit.pos, hit.normal);
         swat3_sim_push_vfx(sim, SWAT3_VFX_BULLET_SPARK,
-                           (hit.mat == SWAT3_MAT_STEEL || hit.mat == SWAT3_MAT_SHEET_METAL)
+                           (hit.mat == SWAT3_MAT_STEEL ||
+                            hit.mat == SWAT3_MAT_SHEET_METAL)
                                ? "bullet_spark" : "smokepuff",
                            hit.pos, hit.normal, 18.f, 6u);
         const char *imp_key = hit.mat == SWAT3_MAT_GLASS ? "bullet_glass*"

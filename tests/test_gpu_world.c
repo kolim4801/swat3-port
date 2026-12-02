@@ -210,6 +210,62 @@ static void draw_overlay_fixture(void *data)
   fixture->calls++;
 }
 
+static int test_gpu_dynamic_meshes(void)
+{
+  enum { WIDTH = 128, HEIGHT = 96 };
+  struct swat3_gpu_world *gpu = swat3_gpu_world_create(WIDTH, HEIGHT);
+  if (!gpu)
+    return 0;
+
+  int failed = 0;
+  struct swat3_canvas canvas = {0};
+  const struct swat3_scn scene = {0};
+  const struct swat3_camera camera = {.fov_y_deg = 90};
+  struct swat3_camera_basis basis;
+  const struct swat3_gpu_mesh_vtx world[] = {
+    {8, -2, 6, 0, 0, 1, 0, 0, 1},
+    {8, -2, 2, 1, 0, 1, 0, 0, 1},
+    {8,  2, 4, 0, 1, 1, 0, 0, 1}
+  };
+  const struct swat3_gpu_mesh_vtx decal[] = {
+    {8, -2,  1, 0, 0, 0, 1, 0, 0.5f},
+    {8, -2, -1, 1, 0, 0, 1, 0, 0.5f},
+    {8,  2, -1, 1, 1, 0, 1, 0, 0.5f},
+    {8, -2,  1, 0, 0, 0, 1, 0, 0.5f},
+    {8,  2, -1, 1, 1, 0, 1, 0, 0.5f},
+    {8,  2,  1, 0, 1, 0, 1, 0, 0.5f}
+  };
+  const struct swat3_gpu_mesh_vtx viewmodel[] = {
+    {2, -2, 8, 0, 0, 0, 0, 1, 1},
+    {6, -2, 8, 1, 0, 0, 0, 1, 1},
+    {4,  2, 8, 0, 1, 0, 0, 1, 1}
+  };
+
+  CHECK(swat3_canvas_init(&canvas, WIDTH, HEIGHT) == 0);
+  canvas.gpu_world = gpu;
+  swat3_canvas_draw_scn(&canvas, &camera, &scene, NULL, 0, NULL);
+  swat3_canvas_clear(&canvas, 0x000000ffu);
+  swat3_camera_basis_init(&canvas, &camera, &basis);
+  swat3_gpu_world_begin_dynamic(gpu);
+  CHECK(swat3_gpu_world_queue_tris(gpu, world, 3, NULL, SWAT3_GPU_BLEND_OPAQUE, 1, 0) == 0);
+  CHECK(swat3_gpu_world_queue_tris(gpu, decal, 6, NULL, SWAT3_GPU_BLEND_ALPHA, 0, 0) == 0);
+  CHECK(swat3_gpu_world_queue_tris(gpu, viewmodel, 3, NULL, SWAT3_GPU_BLEND_OPAQUE, 1, 1) == 0);
+  const int rc = swat3_gpu_world_flush_dynamic(gpu, &canvas, &basis);
+  CHECK(rc == 0);
+  CHECK(swat3_gpu_world_dynamic_tri_count(gpu) >= 4);
+
+  /* Each submission contributes a different color to the black framebuffer. */
+  uint32_t colors = 0;
+  for (size_t i = 0; i < WIDTH * HEIGHT; i++)
+    colors |= canvas.fb[i];
+  CHECK((colors & 0xff000000u) && (colors & 0x00ff0000u) && (colors & 0x0000ff00u));
+
+cleanup:
+  swat3_canvas_free(&canvas);
+  swat3_gpu_world_destroy(gpu);
+  return failed;
+}
+
 int main(void)
 {
   enum { WIDTH = 65, HEIGHT = 64, CENTER = WIDTH * (HEIGHT / 2) + WIDTH / 2 };
@@ -443,5 +499,5 @@ cleanup:
   }
   swat3_canvas_free(&canvas);
   swat3_gpu_world_destroy(gpu);
-  return failed;
+  return failed || test_gpu_dynamic_meshes();
 }

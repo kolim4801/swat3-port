@@ -72,6 +72,7 @@ struct app {
   uint64_t drawn_tick, drawn_scene;
 
   uint32_t pending_key_actions, pending_pad_actions;
+  int prev_sniper_fire;
   const char *start_mission;
   const char *start_scenario;
   int start_entry;
@@ -329,6 +330,12 @@ static void on_sdl_event(void *ctx, const void *sdl_ev)
 
   if (e->type == SDL_KEYDOWN) {
     const int was_console = a->ui.console.open;
+    if (a->ui.screen == SWAT3_UI_IN_GAME && !was_console && !e->key.repeat) {
+      if (e->key.keysym.scancode == SDL_SCANCODE_PAGEUP)
+        swat3_ui_cycle_helmetcam_mode(&a->ui, &a->sim);
+      else if (e->key.keysym.scancode == SDL_SCANCODE_PAGEDOWN)
+        swat3_ui_helmetcam_secondary(&a->ui, &a->sim);
+    }
     if (was_console || e->key.keysym.scancode == SDL_SCANCODE_GRAVE)
       consumed = 1;
     if (!e->key.repeat ||
@@ -807,6 +814,20 @@ static void on_tick(void *ctx, uint64_t tickno)
         (void)swat3_ui_consume_menu_cmd(&a->ui, &a->sim);
         if (!a->replay && a->sim.loaded == 1)
           swat3_ui_capture_interp_prev(&a->ui, &a->sim);
+        const uint32_t fire_mask = SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE);
+        const int sniper_fire = (in.actions & fire_mask) != 0u;
+        const int sslot = swat3_ui_sniper_viewport_active(&a->ui, &a->sim);
+        if (sslot >= 0) {
+          const float zoom = fmaxf(1.0f, a->sim.snipers[sslot].zoom);
+          /* Convert mapped look counts to radians using the player look scale. */
+          swat4_sim_sniper_aim(&a->sim, sslot, -in.look_dx * 0.0045f / zoom,
+                               -in.look_dy * 0.0040f / zoom);
+          in.look_dx = in.look_dy = 0.0f;
+          if (sniper_fire && !a->prev_sniper_fire)
+            swat4_sim_sniper_fire_manual(&a->sim, sslot);
+          in.actions &= ~fire_mask;
+        }
+        a->prev_sniper_fire = sniper_fire;
         swat3_sim_step(&a->sim, &in);
       }
       if (start_cpu) {
@@ -999,6 +1020,8 @@ static void report_profile(struct app *a)
   if (a->gpu_world) {
     swat3_log(SWAT3_LOG_INFO, "profile", "gpu_world_renders=%llu",
               (unsigned long long)swat3_gpu_world_render_count(a->gpu_world));
+    swat3_log(SWAT3_LOG_INFO, "profile", "gpu_dynamic_tris=%llu",
+              (unsigned long long)swat3_gpu_world_dynamic_tri_count(a->gpu_world));
     const struct swat3_gpu_world_timings gpu = swat3_gpu_world_get_timings(a->gpu_world);
     if (gpu.frames)
       swat3_log(SWAT3_LOG_INFO, "profile",
@@ -1162,6 +1185,8 @@ int main(int argc, char **argv)
   int profile = 0;
   int no_saved_mods = 0;
   int gpu_world = 0;
+  int gpu_actors = 1;
+  int width = 0, height = 0;
   unsigned world_percent = 100;
   const char *weapon_key = NULL, *mod_paths[SWAT3_MOD_ORDER_MAX];
   const char *pack_paths[32];
@@ -1193,6 +1218,20 @@ int main(int argc, char **argv)
       gpu_world = 1;
     } else if (!strcmp(argv[i], "--cpu-world")) {
       gpu_world = 0;
+    } else if (!strcmp(argv[i], "--hd")) {
+      width = 1280;
+      height = 720;
+      gpu_world = 1;
+      world_percent = 100;
+    } else if (!strcmp(argv[i], "--fhd")) {
+      width = 1920;
+      height = 1080;
+      gpu_world = 1;
+      world_percent = 100;
+    } else if (!strcmp(argv[i], "--gpu-actors")) {
+      gpu_actors = 1;
+    } else if (!strcmp(argv[i], "--no-gpu-actors")) {
+      gpu_actors = 0;
     } else if (!strcmp(argv[i], "--world-half")) {
       world_percent = 50;
     } else if (!strcmp(argv[i], "--world-full")) {
@@ -1402,6 +1441,13 @@ int main(int argc, char **argv)
       swat3_settings_preferences_path(a.preferences_path) == 0 &&
       swat3_settings_load_preferences(&a.st, a.preferences_path) != 0)
     swat3_log(SWAT3_LOG_WARN, "settings", "using base settings after preferences read failure");
+
+  if (width && height) {
+    a.st.window_w = width;
+    a.st.window_h = height;
+  }
+  if (!gpu_world)
+    gpu_actors = 0;
 
   a.net = swat3_net_create();
 
@@ -1699,6 +1745,7 @@ int main(int argc, char **argv)
       struct swat3_canvas *world = a.world_canvas.fb ? &a.world_canvas : &a.canvas;
       a.gpu_world = swat3_gpu_world_create(world->w, world->h);
       world->gpu_world = a.gpu_world;
+      world->gpu_dynamic_active = (a.gpu_world != NULL && gpu_actors) ? 1 : 0;
       if (profile)
         swat3_gpu_world_enable_profiling(a.gpu_world);
       if (!a.gpu_world)

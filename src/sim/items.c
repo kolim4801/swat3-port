@@ -12,6 +12,7 @@
 #include "core/replay.h"
 #include "fmt/mission.h"
 #include "sim/ballistics.h"
+#include "sim/physics_fx.h"
 #include "sim/sim.h"
 #include "sim/text.h"
 #include "vfs/vfs.h"
@@ -552,9 +553,20 @@ struct swat3_vec3 swat3_items_clamp_los(const struct swat3_sim *sim,
   return from;
 }
 
+static void emit_detonation_fx(struct swat3_sim *sim, struct swat3_vec3 pos)
+{
+  if (sim->physics_fx) {
+    const struct swat3_vec3 up = {0.f, 1.f, 0.f};
+    swat3_physics_fx_blast_glass(sim->physics_fx, pos, 180.f);
+    swat3_physics_fx_emit_sparks(sim->physics_fx, pos, up, 12);
+    swat3_physics_fx_emit_smoke(sim->physics_fx, pos, 64.f, 8);
+  }
+}
+
 void swat3_items_detonate_flashbang(struct swat3_sim *sim, struct swat3_vec3 pos)
 {
   if (!sim) return;
+  emit_detonation_fx(sim, pos);
   float fb_r = sim->ballistics.cfg.flashbang_affect_range;
   float range = (isfinite(fb_r) && fb_r > 10.f && fb_r <= 4096.f) ? fb_r : 512.f;
   float r2 = range * range;
@@ -613,6 +625,8 @@ void swat3_items_detonate_flashbang(struct swat3_sim *sim, struct swat3_vec3 pos
 void swat3_items_spawn_gas(struct swat3_sim *sim, struct swat3_vec3 pos)
 {
   if (!sim) return;
+  if (sim->physics_fx)
+    swat3_physics_fx_emit_cs_gas(sim->physics_fx, pos, 10);
   size_t slot = SWAT3_MAX_GAS_CLOUDS;
   uint16_t min_ticks = 0xffffu;
   for (size_t i = 0; i < SWAT3_MAX_GAS_CLOUDS; i++) {
@@ -670,6 +684,7 @@ void swat3_items_spawn_pepper_cloud(struct swat3_sim *sim, struct swat3_vec3 pos
 void swat3_items_detonate_stinger(struct swat3_sim *sim, struct swat3_vec3 pos)
 {
   if (!sim) return;
+  emit_detonation_fx(sim, pos);
   const float range = 437.5f; /* 800 UU * (70/128) in./UU */
   const float r2 = range * range;
   struct swat3_vec3 s_src = { pos.x, pos.y + 12.f, pos.z };
@@ -884,6 +899,7 @@ static void detonate_c2_door(struct swat3_sim *sim, int door_idx)
     return;
   struct swat3_vec3 m = swat3_door_midpoint(sim, d);
   struct swat3_vec3 b_src = { m.x, m.y + 36.f, m.z };
+  emit_detonation_fx(sim, m);
   d->c2_planted = 0;
   d->locked = 0;
   d->door_flags &= (uint8_t)~SWAT3_DOOR_WEDGED;
