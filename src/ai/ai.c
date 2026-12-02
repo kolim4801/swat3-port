@@ -6327,6 +6327,23 @@ void swat3_ai_step(struct swat3_sim *sim)
         }
       } else if (n->state == SWAT3_NPC_ALERTED) {
         if (n->ai_mode == SWAT3_AI_MODE_BARRICADED || n->starting_mode == 1u) {
+          struct swat3_vec3 tpos;
+          if (n->ai_mode != SWAT3_AI_MODE_BARRICADED && sim->tac_graph &&
+              /* Barricade-on-alert suspects (starting_mode == 1) move to the
+               * nearest authored threatnode (find_threat_post already checks
+               * same-floor elevation and wall/floor-clear patrol_step_clear). */
+              swat3_tactical_graph_find_threat_post(sim->tac_graph, sim, n->pos, 220.0f, &tpos)) {
+            const float d = dist_xz(n->pos, tpos);
+            if (d > 16.0f) {
+              float spd = 2.2f;
+              if (n->inj.leg_injury > 0)
+                spd *= 1.0f - 0.5f * ((float)n->inj.leg_injury * 0.01f);
+              const float step = fminf(spd, d);
+              const float ux = (tpos.x - n->pos.x) / d;
+              const float uz = (tpos.z - n->pos.z) / d;
+              (void)swat3_sim_walk_ai(sim, &n->pos, ux * step, uz * step, 36.0f);
+            }
+          }
           n->crouched = 1u;
           struct swat3_vec3 aim_pt = n->pos;
           if (i < SWAT3_MAX_NPCS && sim->npc_has_alert[i])
