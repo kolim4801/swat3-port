@@ -6305,6 +6305,16 @@ void swat3_ai_step(struct swat3_sim *sim)
             n->state = SWAT3_NPC_ALERTED;
         }
       }
+      if (n->state == SWAT3_NPC_IDLE && n->ai_mode == SWAT3_AI_MODE_NORMAL &&
+          sim->tac_graph && i < SWAT3_TAC_MAX_NPCS &&
+          sim->tac_graph->npc[i].archetype == SWAT4_ARCH_PATROLLER &&
+          sim->tac_graph->npc[i].patrol_pause_ticks == 0u) {
+        struct swat3_vec3 pat_init;
+        if (swat3_tactical_graph_next_patrol(sim->tac_graph, sim, i, n->pos, &pat_init)) {
+          n->state = SWAT3_NPC_PATROL;
+          n->ai_timer = 0u;
+        }
+      }
       if (n->state == SWAT3_NPC_PATROL && n->ai_mode == SWAT3_AI_MODE_NORMAL) {
         if (i < SWAT3_MAX_NPCS && sim->npc_patrol_pause[i] > 0u) {
           sim->npc_patrol_pause[i]--;
@@ -6315,6 +6325,70 @@ void swat3_ai_step(struct swat3_sim *sim)
           float leg_sc = (n->inj.leg_injury > 0)
                        ? (1.0f - 0.5f * ((float)n->inj.leg_injury * 0.01f)) : 1.0f;
           float step = 1.6f * leg_sc;
+          struct swat3_vec3 pat_pos;
+          /* Graph-patrol retry backoff: intentionally fall through to free-patrol steering while cooling down from a dead-end or blocked waypoint. */
+          if (sim->tac_graph && i < SWAT3_TAC_MAX_NPCS &&
+              sim->tac_graph->npc[i].patrol_pause_ticks > 0u) {
+            sim->tac_graph->npc[i].patrol_pause_ticks--;
+          } else if (sim->tac_graph && i < SWAT3_TAC_MAX_NPCS && sim->tac_graph->nnodes > 0 &&
+              /* next_patrol and advance_patrol in tactical_graph.c enforce same-floor elevation, wall/floor-clear legs (patrol_leg_clear), and strictly disjoint arrival radii (distance > r_cur + r_next) so consecutive patrol nodes never overlap. */
+              swat3_tactical_graph_next_patrol(sim->tac_graph, sim, i, n->pos, &pat_pos)) {
+            const int cur = sim->tac_graph->npc[i].patrol_node;
+            if (cur >= 0 && (size_t)cur < sim->tac_graph->nnodes) {
+              const struct swat3_tac_node *node = &sim->tac_graph->nodes[cur];
+              const int stop_node = (node->flags & SWAT3_TAC_NODE_STOP) != 0;
+              const float arrive_r = (stop_node && node->stop_radius > 0.0f)
+                                   ? fminf(128.0f, fmaxf(16.0f, node->stop_radius)) : 16.0f;
+              const float d = dist_xz(n->pos, pat_pos);
+              int moved = 0;
+              if (d > arrive_r || (d > 1e-4f && fabsf(n->pos.y - pat_pos.y) > 48.0f)) {
+                const float ux = (pat_pos.x - n->pos.x) / d;
+                const float uz = (pat_pos.z - n->pos.z) / d;
+                const float yaw = direction_angle(uz, ux);
+                const float move_step = fminf(step, d);
+                moved = swat3_sim_walk_ai(sim, &n->pos, ux * move_step, uz * move_step, 36.0f);
+                if (moved) {
+                  ai_turn_toward_yaw(n, yaw, 0.45f);
+                } else {
+                  (void)ai_open_doors_ahead(sim, n->pos, yaw, 52.0f);
+                }
+              }
+              const float post_d = dist_xz(n->pos, pat_pos);
+              const int arrived = post_d <= arrive_r && fabsf(n->pos.y - pat_pos.y) <= 48.0f;
+              if (arrived) {
+                n->ai_timer = 0u;
+                struct swat3_vec3 next_pos;
+                const int advanced = swat3_tactical_graph_advance_patrol(
+                    sim->tac_graph, sim, i, n->pos, &next_pos);
+                if (!advanced) {
+                  sim->tac_graph->npc[i].patrol_node = -1;
+                  sim->tac_graph->npc[i].patrol_pause_ticks = 60u;
+                }
+                if (i < SWAT3_MAX_NPCS)
+                  sim->npc_patrol_pause[i] = stop_node ? 24u : (advanced ? 12u : 0u);
+                continue;
+              }
+              if (moved && post_d < d - fminf(0.1f, step * 0.25f)) {
+                n->ai_timer = 0u;
+                continue;
+              }
+              if (n->ai_timer < 30u) {
+                n->ai_timer++;
+                continue;
+              }
+              n->ai_timer = 0u;
+              struct swat3_vec3 skip_pos;
+              if (swat3_tactical_graph_advance_patrol(
+                      sim->tac_graph, sim, i, n->pos, &skip_pos)) {
+                if (i < SWAT3_MAX_NPCS)
+                  sim->npc_patrol_pause[i] = 10u;
+                continue;
+              }
+              sim->tac_graph->npc[i].patrol_node = -1;
+              sim->tac_graph->npc[i].patrol_pause_ticks = 60u;
+              n->yaw_rad = ai_suspect_pick_patrol_yaw(sim, n, i, step);
+            }
+          }
           int door_busy = ai_open_doors_ahead(sim, n->pos, n->yaw_rad, 52.0f);
           int moved = ai_walk_steered(sim, &n->pos, cosf(n->yaw_rad), sinf(n->yaw_rad), step, 36.0f);
           if (!door_busy && (!moved || ((sim->tick + i * 19u) % 95u) == 0u)) {
