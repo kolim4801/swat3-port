@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* ai: 4-officer LAPD SWAT Element command AI & suspect/hostage morale FSM. */
 #include "ai/ai.h"
+#include "ai/tactical_graph.h"
 #include "sim/ballistics.h"
 #include "sim/items.h"
 #include "sim/mp.h"
@@ -5962,6 +5963,7 @@ void swat3_ai_step(struct swat3_sim *sim)
 
     const int swat4_suspect = swat4_active && n->role == SWAT3_ROLE_SUSPECT && !n->friendly;
     int just_unhid = 0;
+    const int is_boss = (swat4_suspect && sim->tac_graph && i < SWAT3_TAC_MAX_NPCS && sim->tac_graph->npc[i].is_boss);
     if (n->ai_mode == SWAT3_AI_MODE_HIDING) {
       struct swat3_vec3 swat_pos = n->pos;
       float swat_d = 1e9f;
@@ -6075,7 +6077,7 @@ void swat3_ai_step(struct swat3_sim *sim)
         }
       } else if (!just_unhid && n->armed && !(n->ai_flags & SWAT3_AI_FLAG_WARNED) &&
                  target_d <= 480.0f &&
-                 (swat4_suspect ? n->morale >= 0.45f
+                 (swat4_suspect ? n->morale >= (is_boss ? 0.40f : 0.45f)
                                 : (swat3_sim_difficulty_active(sim) &&
                                    n->state != SWAT3_NPC_ENGAGING &&
                                    n->starting_mode == 0u && n->morale <= 0.85f))) {
@@ -6114,7 +6116,11 @@ void swat3_ai_step(struct swat3_sim *sim)
                        !swat3_sim_segment_blocked_by_wall(sim, n->pos, ally->pos);
           struct swat3_sa_hearing ah = {0};
           if (!direct) {
-            swat3_sa_propagate_adjusted(&sim->sa, SWAT3_SA_SHOUT, n->pos, ally->pos, 0, 0.f, &ah);
+            /* SWAT 3 info_commandgroup squadmates hear shouts +8 dB across rooms. */
+            const int same_grp = sim->tac_graph &&
+                                 swat3_tactical_graph_same_group(sim->tac_graph, i, k);
+            swat3_sa_propagate_adjusted(&sim->sa, SWAT3_SA_SHOUT, n->pos, ally->pos,
+                                       0, same_grp ? 8.0f : 0.0f, &ah);
             if (!ah.heard)
               continue;
           }
@@ -6172,9 +6178,11 @@ void swat3_ai_step(struct swat3_sim *sim)
                      ? (1.0f - 0.5f * ((float)n->inj.leg_injury * 0.01f)) : 1.0f;
         int covering = ai_count_covering_swat(sim, n->pos, 320.0f);
         if (n->health < 65 || covering >= 2) {
-          if (n->morale < 0.45f &&
-              (swat4_suspect ? target_d > 160.0f
-                             : (!(n->spawn_flags & 32u) && target_d > 140.0f && !n->crouched))) {
+          if (swat4_suspect
+              ? (n->morale < (is_boss ? 0.65f : 0.45f) &&
+                 target_d > (is_boss ? 100.0f : 160.0f))
+              : (n->morale < 0.45f && !(n->spawn_flags & 32u) &&
+                 target_d > 140.0f && !n->crouched)) {
             n->ai_mode = (uint8_t)SWAT3_AI_MODE_FLEEING;
             swat3_sim_emit_npc_voice(sim, n, SWAT3_VO_FLEE);
             continue;
