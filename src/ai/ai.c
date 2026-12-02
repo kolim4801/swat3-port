@@ -6,9 +6,11 @@
 #include "sim/items.h"
 #include "sim/mp.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Round the angle once at float precision. The ARM64 libm builds round
@@ -1854,6 +1856,148 @@ static int ai_find_nearest_door(const struct swat3_sim *sim, struct swat3_vec3 r
     }
   }
   return best;
+}
+
+static int ai_parse_objective_origin(const struct swat3_scn_entity *ent,
+                                     struct swat3_vec3 *pos)
+{
+  const char *text = swat3_scn_ent_get(ent, "origin");
+  if (!text)
+    text = swat3_scn_ent_get(ent, "Origin");
+  if (!text)
+    return 0;
+  float *const axes[] = { &pos->x, &pos->y, &pos->z };
+  for (size_t j = 0; j < sizeof axes / sizeof axes[0]; j++) {
+    char *end;
+    *axes[j] = strtof(text, &end);
+    if (end == text || !isfinite(*axes[j]))
+      return 0;
+    if (j < 2u && !isspace((unsigned char)*end))
+      return 0;
+    text = end;
+  }
+  while (isspace((unsigned char)*text))
+    text++;
+  return *text == '\0';
+}
+
+static int ai_objective_reachable_hint(const struct swat3_sim *sim,
+                                       struct swat3_vec3 from,
+                                       struct swat3_vec3 to)
+{
+  const struct swat3_vec3 from_eye = {from.x, from.y + 44.0f, from.z};
+  const struct swat3_vec3 to_eye = {to.x, to.y + 44.0f, to.z};
+  return fabsf(to.y - from.y) <= 48.0f &&
+         !swat3_sim_segment_blocked_by_wall(sim, from, to) &&
+         (sim->loaded == 1 || swat3_sa_segment_clear(&sim->sa, &sim->scn, from_eye, to_eye));
+}
+
+static int ai_find_active_objective_pos(const struct swat3_sim *sim, struct swat3_vec3 from,
+                                        float max_dist,
+                                        struct swat3_vec3 *out_pos)
+{
+  float best = max_dist;
+  int found = 0;
+  if (sim->device_objective_required > 0u &&
+      swat3_objectives_device_progress(sim) < sim->device_objective_required) {
+    uint32_t devs[64];
+    const unsigned ndev = swat3_items_list_toolkit_devices(&sim->scn, devs, 64u);
+    for (unsigned ord = 0; ord < ndev; ord++) {
+      const uint64_t bit = UINT64_C(1) << ord;
+      if ((sim->disarmed_devices & bit) ||
+          (sim->device_objective_mask && !(sim->device_objective_mask & bit)))
+        continue;
+      struct swat3_vec3 pos;
+      if (!ai_parse_objective_origin(&sim->scn.entities[devs[ord]], &pos))
+        continue;
+      const float d = dist_xz(from, pos);
+      if ((d < best || (!found && d == best)) &&
+          ai_objective_reachable_hint(sim, from, pos)) {
+        best = d;
+        found = 1;
+        *out_pos = pos;
+      }
+    }
+    if (found)
+      return 1;
+  }
+
+  if (sim->evidence_required && sim->score.evidence_secured < sim->score.evidence_total) {
+    for (size_t j = 0; j < sim->ndrops; j++) {
+      const struct swat3_dropped_evidence *drop = &sim->drops[j];
+      const struct swat3_vec3 pos = drop->pos;
+      if (!drop->active || drop->secured)
+        continue;
+      const float d = dist_xz(from, pos);
+      if ((d < best || (!found && d == best)) &&
+          ai_objective_reachable_hint(sim, from, pos)) {
+        best = d;
+        found = 1;
+        *out_pos = pos;
+      }
+    }
+  }
+  return found;
+}
+
+static int ai_hold_objective_watch(struct swat3_sim *sim, struct swat3_npc *n, size_t i)
+{
+  struct swat3_vec3 aim_pos;
+  n->crouched = 1u;
+  if (sim->npc_has_alert[i] &&
+      dist_xz(n->pos, sim->npc_alert_pos[i]) <= 640.0f &&
+      ai_objective_reachable_hint(sim, n->pos, sim->npc_alert_pos[i])) {
+    aim_pos = sim->npc_alert_pos[i];
+  } else if (!ai_nearest_doorway_pos(sim, n->pos, INFINITY, &aim_pos)) {
+    return 1;
+  }
+  ai_turn_toward_yaw(n, direction_angle(aim_pos.z - n->pos.z, aim_pos.x - n->pos.x), 0.16f);
+  return 1;
+}
+
+static int ai_guard_objective(struct swat3_sim *sim, struct swat3_npc *n, size_t i,
+                              const struct swat3_vec3 *known_obj)
+{
+  struct swat3_tactical_graph *tg = sim->tac_graph;
+  if (!tg || i >= SWAT3_TAC_MAX_NPCS || n->role != SWAT3_ROLE_SUSPECT || n->friendly)
+    return 0;
+  if (tg->npc[i].archetype != SWAT4_ARCH_OBJECTIVE_GUARD ||
+      (n->ai_flags & SWAT3_AI_FLAG_HAD_LOS))
+    return 0;
+  struct swat3_vec3 obj_pos = {0};
+  if (known_obj)
+    obj_pos = *known_obj;
+  else if (!ai_find_active_objective_pos(sim, n->pos, 640.0f, &obj_pos))
+    return 0;
+
+  /* Resume normal pursuit on nearby same-floor wall-clear alerts (<=260u). */
+  if (sim->npc_has_alert[i] &&
+      dist_xz(n->pos, sim->npc_alert_pos[i]) <= 260.0f &&
+      ai_objective_reachable_hint(sim, n->pos, sim->npc_alert_pos[i])) {
+    if (n->state == SWAT3_NPC_IDLE)
+      n->state = SWAT3_NPC_ALERTED;
+    return 0;
+  }
+
+  const float d = dist_xz(n->pos, obj_pos);
+  if (d > 84.0f) {
+    float spd = 2.6f;
+    if (n->inj.leg_injury > 0)
+      spd *= 1.0f - 0.5f * ((float)n->inj.leg_injury * 0.01f);
+    const float step = fminf(spd, d);
+    const float ux = (obj_pos.x - n->pos.x) / d;
+    const float uz = (obj_pos.z - n->pos.z) / d;
+    const float yaw = direction_angle(uz, ux);
+    if (swat3_sim_walk_ai(sim, &n->pos, ux * step, uz * step, 36.0f)) {
+      n->crouched = 0u;
+      ai_turn_toward_yaw(n, yaw, 0.45f);
+      return 1;
+    }
+    if (ai_open_doors_ahead(sim, n->pos, yaw, 52.0f))
+      return 1;
+    return 0;
+  }
+  return ai_hold_objective_watch(sim, n, i);
 }
 
 static int ai_find_nearest_device(const struct swat3_sim *sim, struct swat3_vec3 ref,
@@ -6306,13 +6450,16 @@ void swat3_ai_step(struct swat3_sim *sim)
         }
       }
       if (n->state == SWAT3_NPC_IDLE && n->ai_mode == SWAT3_AI_MODE_NORMAL &&
-          sim->tac_graph && i < SWAT3_TAC_MAX_NPCS &&
-          sim->tac_graph->npc[i].archetype == SWAT4_ARCH_PATROLLER &&
-          sim->tac_graph->npc[i].patrol_pause_ticks == 0u) {
+          sim->tac_graph && i < SWAT3_TAC_MAX_NPCS) {
         struct swat3_vec3 pat_init;
-        if (swat3_tactical_graph_next_patrol(sim->tac_graph, sim, i, n->pos, &pat_init)) {
+        if (sim->tac_graph->npc[i].archetype == SWAT4_ARCH_PATROLLER &&
+            sim->tac_graph->npc[i].patrol_pause_ticks == 0u &&
+            swat3_tactical_graph_next_patrol(sim->tac_graph, sim, i, n->pos, &pat_init)) {
           n->state = SWAT3_NPC_PATROL;
           n->ai_timer = 0u;
+        } else if (sim->tac_graph->npc[i].archetype == SWAT4_ARCH_OBJECTIVE_GUARD &&
+                   ai_guard_objective(sim, n, i, NULL)) {
+          continue;
         }
       }
       if (n->state == SWAT3_NPC_PATROL && n->ai_mode == SWAT3_AI_MODE_NORMAL) {
@@ -6400,9 +6547,23 @@ void swat3_ai_step(struct swat3_sim *sim)
           }
         }
       } else if (n->state == SWAT3_NPC_ALERTED) {
-        if (n->ai_mode == SWAT3_AI_MODE_BARRICADED || n->starting_mode == 1u) {
+        const int is_obj_guard = n->role == SWAT3_ROLE_SUSPECT && !n->friendly &&
+                                 sim->tac_graph && i < SWAT3_TAC_MAX_NPCS &&
+                                 sim->tac_graph->npc[i].archetype == SWAT4_ARCH_OBJECTIVE_GUARD;
+        struct swat3_vec3 active_obj_pos;
+        const int has_active_obj = is_obj_guard && n->ai_mode == SWAT3_AI_MODE_NORMAL &&
+                                   ai_find_active_objective_pos(sim, n->pos, 640.0f, &active_obj_pos);
+        if (has_active_obj && ai_guard_objective(sim, n, i, &active_obj_pos))
+          continue;
+        const int obj_pursuit = has_active_obj &&
+                               ((n->ai_flags & SWAT3_AI_FLAG_HAD_LOS) ||
+                                (i < SWAT3_MAX_NPCS && sim->npc_has_alert[i] &&
+                                 dist_xz(n->pos, sim->npc_alert_pos[i]) <= 260.0f &&
+                                 ai_objective_reachable_hint(sim, n->pos, sim->npc_alert_pos[i])));
+        if (n->ai_mode == SWAT3_AI_MODE_BARRICADED || (n->starting_mode == 1u && !obj_pursuit)) {
           struct swat3_vec3 tpos;
           if (n->ai_mode != SWAT3_AI_MODE_BARRICADED && sim->tac_graph &&
+              !has_active_obj &&
               /* Barricade-on-alert suspects (starting_mode == 1) move to the
                * nearest authored threatnode (find_threat_post already checks
                * same-floor elevation and wall/floor-clear patrol_step_clear). */
