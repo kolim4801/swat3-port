@@ -2562,6 +2562,27 @@ static int ai_seek_lateral_cover(struct swat3_sim *sim, struct swat3_npc *n,
       }
     }
   }
+  /* swat3_tactical_graph_find_cover already verifies same-floor elevation,
+     static occlusion at crouch height, and a wall/floor-clear direct corridor
+     (patrol_step_clear), matching the single-step contract of k_probe above. */
+  struct swat3_vec3 cpos;
+  if (sim->tac_graph && sim->tac_graph->nnodes > 0 &&
+      swat3_tactical_graph_find_cover(sim->tac_graph, sim, n->pos, tgt_eye, 240.0f, &cpos)) {
+    const float cd = dist_xz(n->pos, cpos);
+    const float step = fminf(step_spd, cd);
+    if (cd > 1e-4f &&
+        swat3_sim_walk_ai(sim, &n->pos, ((cpos.x - n->pos.x) / cd) * step,
+                          ((cpos.z - n->pos.z) / cd) * step, 36.0f)) {
+      if (!n->crouched) {
+        const struct swat3_vec3 stand_eye = {n->pos.x, n->pos.y + 60.0f, n->pos.z};
+        const struct swat3_vec3 crouch_eye = {n->pos.x, n->pos.y + 36.0f, n->pos.z};
+        if (swat3_sa_segment_clear(&sim->sa, &sim->scn, stand_eye, tgt_eye) &&
+            !swat3_sa_segment_clear(&sim->sa, &sim->scn, crouch_eye, tgt_eye))
+          n->crouched = 1u;
+      }
+      return 1;
+    }
+  }
   return 0;
 }
 
