@@ -3074,7 +3074,12 @@ int swat4_s4m_load_mission(const char *install_root,
                    !icontains(cn, "DoorwayWithoutDoor") && !icontains(cn, "DoorBar") &&
                    !icontains(cn, "Frame"));
     int is_sm = ieq(cn, "StaticMeshActor");
-    if (!is_ps && !is_os && !is_sp && !is_door && !is_sm)
+    int is_patrol = ieq(cn, "PatrolPoint");
+    int is_cover = ieq(cn, "CoverNode") || ieq(cn, "CoverPoint") ||
+                   ieq(cn, "AwarenessPoint");
+    int is_flee = ieq(cn, "FleePoint") || ieq(cn, "EscapePoint");
+    if (!is_ps && !is_os && !is_sp && !is_door && !is_sm &&
+        !(is_patrol || is_cover || is_flee))
       continue;
 
     size_t pos = 0, end = 0;
@@ -3230,6 +3235,25 @@ int swat4_s4m_load_mission(const char *install_root,
           deferred_sm[ndef_sm++] = i;
         }
       }
+    } else if ((is_patrol || is_cover || is_flee) && !is_ps && !is_os && !is_sp && !is_door && !is_sm) {
+      /* Approximate UE2 NavigationPoint floor offset; swat3_tactical_graph snaps nodes onto walkable floor geometry. */
+      struct swat3_vec3 npos = ue2_to_s3_pos(ap.loc[0], ap.loc[1], ap.loc[2] - 48.0f);
+      if (!isfinite(npos.x) || !isfinite(npos.y) || !isfinite(npos.z)) continue;
+      if (has_bsp_bounds &&
+          (npos.x < bsp_min.x - 256.0f || npos.x > bsp_max.x + 256.0f ||
+           npos.y < bsp_min.y - 256.0f || npos.y > bsp_max.y + 256.0f ||
+           npos.z < bsp_min.z - 256.0f || npos.z > bsp_max.z + 256.0f))
+        continue;
+      size_t ne = 0;
+      char org[64];
+      int org_len = snprintf(org, sizeof org, "%.2f %.2f %.2f",
+                             (double)npos.x, (double)npos.y, (double)npos.z);
+      if (org_len <= 0 || (size_t)org_len >= sizeof org) continue;
+      if (ent_begin(&eb, 0, &ne) != 0 ||
+          ent_kv(&eb, ne, "classname",
+                 is_patrol ? "PatrolPoint" : is_cover ? "CoverNode" : "EscapeNode") != 0 ||
+          ent_kv(&eb, ne, "origin", org) != 0)
+        goto fail_alloc;
     }
   }
 
