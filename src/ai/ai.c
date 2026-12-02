@@ -6049,7 +6049,28 @@ void swat3_ai_step(struct swat3_sim *sim)
         swat3_sim_emit_npc_voice(sim, n, SWAT3_VO_HIDE);
         continue;
       }
-      if (ai_walk_away(sim, n, threat_pos, 4.2f)) {
+      /* Guide fleeing suspects along EscapeNode/EscapePoint waypoints further from threat_pos (find_escape enforces same-floor, away-dot > 0.25, and wall/floor-clear patrol_step_clear); once near a waypoint it intentionally chains to the next farther escape node or hands off to ai_walk_away so the suspect keeps retreating. */
+      int moved = 0;
+      struct swat3_vec3 esc_pos;
+      if ((swat_d <= 520.0f || sees_player || visible_officer) &&
+          sim->tac_graph &&
+          swat3_tactical_graph_find_escape(sim->tac_graph, sim, n->pos, threat_pos,
+                                          480.0f, &esc_pos)) {
+        const float d = dist_xz(n->pos, esc_pos);
+        if (d > 1e-4f) {
+          float esc_spd = 4.2f;
+          if (n->inj.leg_injury > 0)
+            esc_spd *= 1.0f - 0.5f * ((float)n->inj.leg_injury * 0.01f);
+          const float step = fminf(esc_spd, d);
+          const float ux = (esc_pos.x - n->pos.x) / d;
+          const float uz = (esc_pos.z - n->pos.z) / d;
+          if (swat3_sim_walk_ai(sim, &n->pos, ux * step, uz * step, 36.0f)) {
+            ai_turn_toward_yaw(n, direction_angle(uz, ux), 0.45f);
+            moved = 1;
+          }
+        }
+      }
+      if (moved || ai_walk_away(sim, n, threat_pos, 4.2f)) {
         n->ai_timer = 0u;
         if (swat_d > 520.0f && !sees_player && !visible_officer) {
           n->ai_mode = (uint8_t)SWAT3_AI_MODE_BARRICADED;
