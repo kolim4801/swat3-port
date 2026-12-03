@@ -376,6 +376,399 @@ static int test_shader_self_illum_and_color_modifier(void)
   return 0;
 }
 
+static int test_combiner_materials(void)
+{
+  enum {
+    N_NONE, N_COMBINER, N_CONSTANT, N_TEXTURE, N_COLOR, N_FORMAT,
+    N_MATERIAL1, N_MATERIAL2, N_MASK, N_COMBINE_OP, N_ALPHA_OP,
+    N_INVERT, N_MODULATE2X, N_MODULATE4X, N_FALLBACK, N_COUNT
+  };
+  char *names[] = {
+    "None", "Combiner", "ConstantColor", "Texture", "Color", "Format",
+    "Material1", "Material2", "Mask", "CombineOperation", "AlphaOperation",
+    "InvertMask", "Modulate2X", "Modulate4X", "FallbackMaterial"
+  };
+  struct swat4_ue2_import imports[] = {
+    {.object_name = N_COMBINER}, {.object_name = N_CONSTANT},
+    {.object_name = N_TEXTURE}
+  };
+  const uint32_t colors[] = {0xa0c85028u, 0x78b47846u, 0x401e3c5au};
+  const uint32_t texels[] = {0x20102030u, 0x40405060u, 0x80708090u, 0xc0a0b0c0u};
+  const uint32_t mixed_rgba[] = {0x39363640u, 0x5d5a5940u, 0x817e7d40u, 0xa5a2a140u};
+  const uint32_t alias_rgba[] = {0x252b3320u, 0x5d5a5940u, 0x927c6b80u, 0xaf8664c0u};
+  enum {
+    CONSTANTS, MIXED_SIZES, ALIASED_MASK, MATERIAL2_ONLY,
+    BROKEN_MATERIAL2, BROKEN_MATERIAL2_WITH_FALLBACK, UNUSED_BROKEN_MATERIAL2,
+    ALL_BROKEN_NO_FALLBACK, NO_MASK, DIAMOND_DAG, DIAMOND_DAG_DISTINCT_REFS
+  };
+  const struct {
+    uint8_t combine_op, alpha_op;
+    uint32_t rgba;
+    uint8_t invert, modulate, graph, check_world;
+  } cases[] = {
+    {0, 0, .rgba = 0xc8502840u, .check_world = 1},
+    {1, 0, .rgba = 0xb4784640u},
+    {2, 0, .rgba = 0x8d260b40u},
+    {3, 0, .rgba = 0xffc86e40u},
+    {4, 0, .rgba = 0x14000040u},
+    {5, 0, .rgba = 0xc35a3040u},
+    {6, 0, .rgba = 0xf56e3a40u},
+    {7, 0, .rgba = 0x1e3c5a40u},
+    {2, 0, .rgba = 0xff4b1640u, .modulate = 2},
+    {2, 0, .rgba = 0xff972c40u, .modulate = 4},
+    {5, 0, .rgba = 0xb96e3ebfu, .invert = 1},
+    {0, 1, .rgba = 0xc850284bu},
+    {0, 2, .rgba = 0xc85028ffu, .check_world = 1},
+    {0, 3, .rgba = 0xc85028a0u},
+    {0, 4, .rgba = 0xc8502878u},
+    {5, 0, .graph = MIXED_SIZES},
+    {5, 0, .graph = ALIASED_MASK},
+    {0, 255, .rgba = 0xb4784678u, .graph = MATERIAL2_ONLY},
+    {2, 0, .rgba = 0xc85028a0u, .graph = BROKEN_MATERIAL2},
+    {2, 0, .rgba = 0x1e3c5a40u, .graph = BROKEN_MATERIAL2_WITH_FALLBACK},
+    {0, 3, .rgba = 0xc85028a0u, .graph = UNUSED_BROKEN_MATERIAL2},
+    {2, 0, .graph = ALL_BROKEN_NO_FALLBACK},
+    {5, 0, .rgba = 0xbb693ba0u, .graph = NO_MASK},
+    {5, 0, .rgba = 0xc15f335fu, .invert = 1, .graph = NO_MASK},
+    {5, 0, .rgba = 0xc85028a0u, .graph = DIAMOND_DAG},
+    {5, 0, .rgba = 0xc850285fu, .invert = 1, .graph = DIAMOND_DAG_DISTINCT_REFS},
+  };
+
+  for (size_t t = 0; t < sizeof cases / sizeof cases[0]; t++) {
+    struct mem_buf body = {0};
+    struct swat4_ue2_export exports[25] = {{0}};
+    const unsigned graph = cases[t].graph;
+    /* Two exports per level bypass same-reference reuse and exercise the memo. */
+    const int dag_width = graph == DIAMOND_DAG ? 1 : graph == DIAMOND_DAG_DISTINCT_REFS ? 2 : 0;
+    const int combiner_count = dag_width ? 12 * dag_width : 1;
+    const int export_count = dag_width ? combiner_count + 1 : 4;
+    const int use_textures = graph == MIXED_SIZES || graph == ALIASED_MASK;
+    const int broken_material2 = graph == BROKEN_MATERIAL2 ||
+                                 graph == BROKEN_MATERIAL2_WITH_FALLBACK ||
+                                 graph == UNUSED_BROKEN_MATERIAL2 ||
+                                 graph == ALL_BROKEN_NO_FALLBACK;
+    const int use_fallback = graph == BROKEN_MATERIAL2_WITH_FALLBACK;
+    for (int i = 0; i < export_count; i++) {
+      exports[i].serial_offset = (int32_t)body.len;
+      if (i < combiner_count) {
+        exports[i].class_idx = -1;
+        exports[i].object_name = N_COMBINER;
+        if (dag_width) {
+          const int next = (i / dag_width + 1) * dag_width;
+          prop_obj(&body, N_MATERIAL1, next + 1);
+          prop_obj(&body, N_MATERIAL2, next < combiner_count ? next + dag_width : next + 1);
+          prop_obj(&body, N_MASK, next + 1);
+        } else {
+          if (graph != MATERIAL2_ONLY)
+            prop_obj(&body, N_MATERIAL1, graph == ALL_BROKEN_NO_FALLBACK ? 5 : 2);
+          prop_obj(&body, N_MATERIAL2,
+                   graph == ALL_BROKEN_NO_FALLBACK ? 6 : broken_material2 ? 5 : 3);
+          if (use_fallback)
+            prop_obj(&body, N_FALLBACK, 4);
+          if (graph != MATERIAL2_ONLY && graph != NO_MASK && !broken_material2)
+            prop_obj(&body, N_MASK, graph == ALIASED_MASK ? 2 : 4);
+        }
+        if (graph == MATERIAL2_ONLY) {
+          mb_ci(&body, N_COMBINE_OP);
+          mb_u8(&body, 0x06u); /* one-byte Name with an invalid index */
+          mb_ci(&body, N_COUNT);
+        } else {
+          prop_u8(&body, N_COMBINE_OP, cases[t].combine_op);
+        }
+        prop_u8(&body, N_ALPHA_OP, cases[t].alpha_op);
+        prop_bool(&body, N_INVERT, i == 0 && cases[t].invert);
+        prop_bool(&body, N_MODULATE2X, cases[t].modulate == 2);
+        prop_bool(&body, N_MODULATE4X, cases[t].modulate == 4);
+        prop_none(&body, N_NONE);
+      } else if ((use_textures && i != 2) || (use_fallback && i == 3)) {
+        exports[i].class_idx = -3;
+        exports[i].object_name = N_TEXTURE;
+        const unsigned side = i == 1 ? 2u : 1u;
+        prop_u8(&body, N_FORMAT, SWAT4_TEXF_RGBA8);
+        prop_none(&body, N_NONE);
+        mb_ci(&body, 1); /* mip count */
+        const size_t mip_end = body.len;
+        mb_u32(&body, 0u);
+        mb_ci(&body, (int32_t)(side * side * 4u));
+        for (unsigned p = 0; p < side * side; p++)
+          mb_u32(&body, i == 1 ? texels[p] : colors[2]);
+        mb_patch32(&body, mip_end, (uint32_t)body.len);
+        mb_u32(&body, side);
+        mb_u32(&body, side);
+      } else {
+        exports[i].class_idx = -2;
+        exports[i].object_name = N_CONSTANT;
+        mb_ci(&body, N_COLOR);
+        mb_u8(&body, 0x2au); /* four-byte struct, BGRA */
+        mb_ci(&body, N_COLOR);
+        mb_u32(&body, colors[dag_width ? 0 : i - 1]);
+        prop_none(&body, N_NONE);
+      }
+      exports[i].serial_size = (int32_t)(body.len - (size_t)exports[i].serial_offset);
+    }
+
+    struct swat4_ue2_pkg pkg = {
+      .buf = body.d, .len = body.len, .names = names, .nnames = N_COUNT,
+      .imports = imports, .nimports = sizeof imports / sizeof imports[0],
+      .exports = exports, .nexports = (size_t)export_count
+    };
+    for (unsigned world = 0; world <= cases[t].check_world; world++) {
+      struct swat3_image img = {0};
+      const int rc = world ? swat4_ue2_load_texture_world(NULL, &pkg, 0, &img, 0)
+                           : swat4_ue2_load_texture_resolved(NULL, &pkg, 0, &img, 0);
+      const unsigned side = use_fallback ? 1u : 4u;
+      const int expect_failure = graph == ALL_BROKEN_NO_FALLBACK;
+      int valid = expect_failure ? rc != 0
+                                 : rc == 0 && img.px && img.w == side && img.h == side;
+      for (unsigned p = 0; !expect_failure && valid && p < side * side; p++) {
+        const unsigned quadrant = (p / 8u) * 2u + (p % 4u) / 2u;
+        uint32_t expected = cases[t].rgba;
+        if (graph == MIXED_SIZES)
+          expected = mixed_rgba[quadrant];
+        else if (graph == ALIASED_MASK)
+          expected = alias_rgba[quadrant];
+        valid = img.px[p] == expected;
+      }
+      swat3_fmt_free_image(&img);
+      if (!valid) {
+        fprintf(stderr, "Combiner case %zu (world=%u) failed\n", t, world);
+        free(body.d);
+        CHECK(valid);
+      }
+    }
+    free(body.d);
+  }
+  return 0;
+}
+
+static int test_combiner_edge_cases(void)
+{
+  enum {
+    N_NONE, N_COMBINER, N_CONSTANT, N_SHADER, N_TEXTURE, N_COLOR, N_MATERIAL,
+    N_MATERIAL1, N_MATERIAL2, N_COMBINE_OP, N_FALLBACK, N_DIFFUSE, N_SELF_ILLUM,
+    N_FORMAT, N_USIZE, N_VSIZE, N_ALPHA_TEXTURE, N_FINAL_BLEND, N_FB_BLENDING
+  };
+  char *names[] = {
+    "None", "Combiner", "ConstantColor", "Shader", "Texture", "Color", "Material",
+    "Material1", "Material2", "CombineOperation", "FallbackMaterial", "Diffuse",
+    "SelfIllumination", "Format", "USize", "VSize", "bAlphaTexture",
+    "FinalBlend", "FrameBufferBlending"
+  };
+  struct swat4_ue2_import imports[] = {
+    {.object_name = N_COMBINER}, {.object_name = N_CONSTANT},
+    {.object_name = N_SHADER}, {.object_name = N_TEXTURE},
+    {.object_name = N_FINAL_BLEND}
+  };
+  enum {
+    GENERIC, DEPTH, FULL_BUDGET, GREEN_FALLBACK, BROKEN_FALLBACK,
+    DOWNSAMPLE, STREAM_DOWNSAMPLE, MEMO_PEAK, UNLIMITED_8192x4096,
+    WORLD_FALLBACK_ALPHA, COMBINE_8192x4096, COMPLEMENTARY_BW,
+    OPAQUE_WRAPPER_FALLBACK_ALPHA, OPAQUE_WRAPPER_FALLBACK_NO_ALPHA, GENERIC_MAT2_FIRST
+  };
+  for (int test = GENERIC; test <= GENERIC_MAT2_FIRST; test++) {
+    struct mem_buf body = {0};
+    struct swat4_ue2_export exports[70] = {{0}};
+    const int downsample = test == DOWNSAMPLE || test == STREAM_DOWNSAMPLE;
+    const int full_size = (test >= FULL_BUDGET && test <= BROKEN_FALLBACK) ||
+                          test == MEMO_PEAK;
+    const int world_alpha = test == WORLD_FALLBACK_ALPHA;
+    const int wrapper_fallback = test == OPAQUE_WRAPPER_FALLBACK_ALPHA ||
+                                 test == OPAQUE_WRAPPER_FALLBACK_NO_ALPHA;
+    const int complementary = test == COMPLEMENTARY_BW;
+    const int small_mip = world_alpha || wrapper_fallback || complementary;
+    const unsigned mip_side = complementary ? 4u : 2u;
+    const int wide_combine = test == COMBINE_8192x4096;
+    const int count = test == GENERIC || test == UNLIMITED_8192x4096 || world_alpha ? 2 :
+                      wide_combine || test >= COMPLEMENTARY_BW ? 3 :
+                      test == DEPTH ? 67 : test == MEMO_PEAK ? 6 : 4;
+    const unsigned width = small_mip ? mip_side : test == DOWNSAMPLE ? 4096u : 8192u;
+    const unsigned height = small_mip ? mip_side : full_size ? 8192u : 4096u;
+    for (int i = 0; i < count; i++) {
+      exports[i].serial_offset = (int32_t)body.len;
+      mb_vengeance_prefix(&body);
+      if (i == 0 && (wrapper_fallback || test == GENERIC_MAT2_FIRST)) {
+        exports[i].class_idx = -5;
+        prop_u8(&body, N_FB_BLENDING, 0);
+        if (wrapper_fallback) {
+          prop_obj(&body, N_MATERIAL, 2);
+        } else {
+          prop_obj(&body, N_MATERIAL2, 3);
+          prop_obj(&body, N_MATERIAL1, 2);
+        }
+        prop_none(&body, N_NONE);
+      } else if (i == 0 || (wrapper_fallback && i == 1) || (test == DEPTH && i <= 2) ||
+          (test == MEMO_PEAK && (i == 2 || i == 3))) {
+        exports[i].class_idx = -1;
+        if (test == GENERIC || test == UNLIMITED_8192x4096) {
+          prop_obj(&body, N_MATERIAL, 2);
+        } else if (world_alpha || wrapper_fallback) {
+          prop_obj(&body, N_MATERIAL1, count + 1);
+          prop_obj(&body, N_FALLBACK, count);
+        } else if (complementary) {
+          prop_u8(&body, N_COMBINE_OP, 2); /* Multiply */
+          prop_obj(&body, N_MATERIAL1, 2);
+          prop_obj(&body, N_MATERIAL2, 3);
+        } else if (wide_combine) {
+          prop_u8(&body, N_COMBINE_OP, 3); /* Add */
+          /* Share one 32M-pixel input so input and output fit the 64M cap. */
+          prop_obj(&body, N_MATERIAL1, 2);
+          prop_obj(&body, N_MATERIAL2, 2);
+          prop_obj(&body, N_FALLBACK, 3);
+        } else if (test == MEMO_PEAK) {
+          if (i == 0) {
+            prop_u8(&body, N_COMBINE_OP, 3); /* Add */
+            prop_obj(&body, N_MATERIAL1, 3);
+            prop_obj(&body, N_MATERIAL2, 4);
+          } else if (i == 2) {
+            /* The invalid second reference falls back to black without a budget cutoff.
+             * Its cached 4x4 output records the full decode peak. */
+            prop_u8(&body, N_COMBINE_OP, 2);
+            prop_obj(&body, N_MATERIAL1, 2);
+            prop_obj(&body, N_MATERIAL2, count + 1);
+            prop_obj(&body, N_FALLBACK, 5);
+          } else {
+            /* The retained black image leaves too little room for the cached peak. */
+            prop_obj(&body, N_MATERIAL1, 3);
+            prop_obj(&body, N_FALLBACK, 6);
+          }
+        } else if (i != 0) {
+          prop_obj(&body, N_MATERIAL1, i + 2);
+        } else {
+          prop_u8(&body, N_COMBINE_OP, 2); /* Multiply */
+          prop_obj(&body, N_MATERIAL1, downsample ? 3 : 2);
+          prop_obj(&body, N_MATERIAL2, test == DEPTH ? 5 : downsample ? 2 : 3);
+          if (test == DEPTH || test == GREEN_FALLBACK)
+            prop_obj(&body, N_FALLBACK, count);
+          else if (test == BROKEN_FALLBACK)
+            prop_obj(&body, N_FALLBACK, count + 1);
+        }
+        prop_none(&body, N_NONE);
+      } else if (test == DEPTH && i >= 4 && i <= 65) {
+        exports[i].class_idx = -3;
+        prop_obj(&body, N_DIFFUSE, i == 65 ? 2 : i + 2);
+        /* Make the final Diffuse edge enter the recursive memo lookup. */
+        if (i == 65)
+          prop_obj(&body, N_SELF_ILLUM, 4);
+        prop_none(&body, N_NONE);
+      } else if (small_mip) {
+        exports[i].class_idx = -4;
+        prop_u8(&body, N_FORMAT, SWAT4_TEXF_RGBA8);
+        prop_i32(&body, N_USIZE, (int32_t)mip_side);
+        prop_i32(&body, N_VSIZE, (int32_t)mip_side);
+        if (world_alpha || test == OPAQUE_WRAPPER_FALLBACK_ALPHA)
+          prop_bool(&body, N_ALPHA_TEXTURE, 1);
+        prop_none(&body, N_NONE);
+        mb_ci(&body, 1);
+        mb_vengeance_prefix(&body);
+        mb_u32(&body, (uint32_t)(body.len + 5u));
+        mb_u8(&body, 0);
+        const size_t mip_end = body.len;
+        mb_u32(&body, 0);
+        mb_ci(&body, (int32_t)(mip_side * mip_side * 4u));
+        for (unsigned p = 0; p < mip_side * mip_side; p++) {
+          const unsigned red = (p / mip_side + p % mip_side + (unsigned)i) % 2u;
+          mb_u32(&body, complementary ? (red ? 0xffff0000u : 0xff000000u) : 0x80ff0000u);
+        }
+        mb_patch32(&body, mip_end, (uint32_t)body.len);
+        mb_u32(&body, mip_side);
+        mb_u32(&body, mip_side);
+        mb_u8(&body, complementary ? 2 : 1);
+        mb_u8(&body, complementary ? 2 : 1);
+      } else if (test >= FULL_BUDGET && test <= COMBINE_8192x4096 && i == 1) {
+        exports[i].class_idx = -4;
+        prop_u8(&body, N_FORMAT, SWAT4_TEXF_DXT1);
+        prop_i32(&body, N_USIZE, (int32_t)width);
+        prop_i32(&body, N_VSIZE, (int32_t)height);
+        prop_none(&body, N_NONE);
+        mb_ci(&body, 1); /* mip count */
+        mb_vengeance_prefix(&body);
+        mb_u32(&body, (uint32_t)(body.len + 5u)); /* lazy header offset */
+        mb_u8(&body, 0);
+        const size_t mip_end = body.len;
+        mb_u32(&body, 0);
+        const size_t mip_bytes = (width / 4u) * (height / 4u) * 8u;
+        mb_ci(&body, (int32_t)mip_bytes);
+        if (mb_grow(&body, mip_bytes) != 0) {
+          free(body.d);
+          return 1;
+        }
+        memset(body.d + body.len, 0, mip_bytes); /* opaque black DXT1 blocks */
+        if (downsample) {
+          /* Over solid red, one texel per block pair adds eight blue.
+           * Full-box rounding yields zero blue and repeated 2x rounding yields one. */
+          const uint8_t blocks[] = {
+            0x01, 0xf8, 0x00, 0xf8, 0x54, 0x55, 0x55, 0x55,
+            0x00, 0xf8, 0x00, 0xf8, 0x00, 0x00, 0x00, 0x00
+          };
+          for (size_t p = 0; p < mip_bytes; p += sizeof blocks)
+            memcpy(body.d + body.len + p, blocks, sizeof blocks);
+        }
+        body.len += mip_bytes;
+        mb_patch32(&body, mip_end, (uint32_t)body.len);
+        mb_u32(&body, width);
+        mb_u32(&body, height);
+        mb_u8(&body, width == 8192u ? 13u : 12u);
+        mb_u8(&body, height == 8192u ? 13u : 12u);
+      } else {
+        exports[i].class_idx = -2;
+        mb_ci(&body, N_COLOR);
+        mb_u8(&body, 0x2au); /* four-byte struct, BGRA */
+        mb_ci(&body, N_COLOR);
+        mb_u32(&body, downsample ? 0xffffffffu :
+                      test == GENERIC_MAT2_FIRST && i == 1 ? 0xffff0000u :
+                      test == MEMO_PEAK && i == 4 ? 0xff000000u :
+                      test >= FULL_BUDGET ? 0xff00ff00u :
+                      i == 66 ? 0xff0000ffu : 0xffff0000u);
+        prop_none(&body, N_NONE);
+      }
+      exports[i].serial_size = (int32_t)(body.len - (size_t)exports[i].serial_offset);
+    }
+
+    struct swat4_ue2_pkg pkg = {
+      .buf = body.d, .len = body.len, .licensee = 27,
+      .names = names, .nnames = sizeof names / sizeof names[0],
+      .imports = imports, .nimports = sizeof imports / sizeof imports[0],
+      .exports = exports, .nexports = (size_t)count
+    };
+    const uint32_t expected[] = {
+      0xff0000ffu, 0x0000ffffu, 0x000000ffu, 0x00ff00ffu, 0x000000ffu,
+      0xff0000ffu, 0xff0000ffu, 0x000000ffu, 0x000000ffu,
+      0xff000080u, 0x000000ffu, 0x000000ffu, 0xff000080u, 0xff0000ffu, 0x00ff00ffu
+    };
+    const unsigned max_dim = downsample ? 512u : complementary ? 2u : 0u;
+    const int full_output = test == FULL_BUDGET || test == BROKEN_FALLBACK ||
+                            test == UNLIMITED_8192x4096 || world_alpha || wide_combine ||
+                            wrapper_fallback;
+    const unsigned out_w = max_dim ? max_dim : full_output ? width : 4u;
+    const unsigned out_h = test == STREAM_DOWNSAMPLE ? 256u : full_output ? height : out_w;
+    struct swat3_image img = {0};
+    const int rc = test == UNLIMITED_8192x4096 ?
+                   swat4_ue2_load_texture(&pkg, 1, &img) :
+                   world_alpha ? swat4_ue2_load_texture_world(NULL, &pkg, 0, &img, max_dim) :
+                   swat4_ue2_load_texture_resolved(NULL, &pkg, 0, &img, max_dim);
+    int valid = rc == 0 && img.px && img.w == out_w && img.h == out_h;
+    for (size_t p = 0; valid && p < (size_t)out_w * out_h; p++)
+      valid = img.px[p] == expected[test];
+    if (valid && downsample) {
+      struct swat3_image direct = {0};
+      valid = swat4_ue2_load_texture_resolved(NULL, &pkg, 1, &direct, max_dim) == 0 &&
+              direct.px && direct.w == img.w && direct.h == img.h &&
+              memcmp(direct.px, img.px, (size_t)img.w * img.h * sizeof *img.px) == 0;
+      swat3_fmt_free_image(&direct);
+    }
+    swat3_fmt_free_image(&img);
+    if (valid && test == DEPTH) {
+      valid = swat4_ue2_load_texture_resolved(NULL, &pkg, 4, &img, 0) != 0;
+      swat3_fmt_free_image(&img);
+    }
+    free(body.d);
+    if (!valid)
+      fprintf(stderr, "Combiner edge case %d failed\n", test);
+    CHECK(valid);
+  }
+  return 0;
+}
+
 static int test_synthetic_ue2_pkg(void)
 {
   struct mem_buf b = {0};
@@ -726,5 +1119,7 @@ int main(int argc, char **argv)
          test_compact_index_vectors() ||
          test_synthetic_ue2_pkg() ||
          test_shader_graph_depth_and_cycles() ||
-         test_shader_self_illum_and_color_modifier();
+         test_shader_self_illum_and_color_modifier() ||
+         test_combiner_materials() ||
+         test_combiner_edge_cases();
 }

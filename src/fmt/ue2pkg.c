@@ -310,6 +310,8 @@ const char *swat4_ue2_obj_package(const struct swat4_ue2_pkg *pkg, int32_t obj_r
   for (int depth = 0; depth < 16 && cur != 0; depth++) {
     int32_t outer = 0;
     if (cur < 0) {
+      if (cur == INT32_MIN)
+        return NULL;
       size_t ii = (size_t)(-cur - 1);
       if (ii >= pkg->nimports)
         return NULL;
@@ -637,6 +639,11 @@ struct tex_props {
   uint8_t alpha_blend;
   uint8_t fb_blending;
   uint8_t has_fb_blending;
+  uint8_t combine_op;
+  uint8_t alpha_op;
+  uint8_t invert_mask;
+  uint8_t modulate_2x;
+  uint8_t modulate_4x;
   uint32_t const_col_rgba;
   int32_t usize;
   int32_t vsize;
@@ -646,6 +653,9 @@ struct tex_props {
   int32_t self_illum_mask_ref;
   int32_t opacity_ref;
   int32_t material_ref;
+  int32_t material1_ref;
+  int32_t material2_ref;
+  int32_t mask_ref;
   int32_t faces_ref;
   int32_t fallback_ref;
 };
@@ -658,6 +668,32 @@ static int tex_seq_item_cb(const struct swat4_ue2_pkg *pkg,
   if (!*out_ref && ascii_ieq(p->name, "Material") && p->type == SWAT4_PROP_OBJECT)
     (void)swat4_ue2_prop_compact_ref(p, out_ref);
   return 0;
+}
+
+static void tex_prop_operation(const struct swat4_ue2_pkg *pkg,
+                               const struct swat4_ue2_prop *p, uint8_t *op,
+                               const char *const *names, size_t count)
+{
+  if (p->type == SWAT4_PROP_BYTE) {
+    uint8_t val;
+    if (swat4_ue2_prop_u8(p, &val) == 0 && val < count)
+      *op = val;
+    return;
+  }
+  if (p->type != SWAT4_PROP_NAME)
+    return;
+  int32_t ref;
+  if (swat4_ue2_prop_compact_ref(p, &ref) != 0)
+    return;
+  const char *name = swat4_ue2_name(pkg, ref);
+  if (!name)
+    return;
+  for (size_t i = 0; i < count; i++) {
+    if (ascii_ieq(name, names[i])) {
+      *op = (uint8_t)i;
+      return;
+    }
+  }
 }
 
 static int tex_prop_cb(const struct swat4_ue2_pkg *pkg,
@@ -685,6 +721,25 @@ static int tex_prop_cb(const struct swat4_ue2_pkg *pkg,
   } else if (ascii_ieq(p->name, "FrameBufferBlending")) {
     if (swat4_ue2_prop_u8(p, &tp->fb_blending) == 0)
       tp->has_fb_blending = 1;
+  } else if (ascii_ieq(p->name, "CombineOperation")) {
+    static const char *const names[] = {
+      "CO_Use_Color_From_Material1", "CO_Use_Color_From_Material2",
+      "CO_Multiply", "CO_Add", "CO_Subtract", "CO_AlphaBlend_With_Mask",
+      "CO_Add_With_Mask_Modulation", "CO_Use_Color_From_Mask"
+    };
+    tex_prop_operation(pkg, p, &tp->combine_op, names, sizeof names / sizeof names[0]);
+  } else if (ascii_ieq(p->name, "AlphaOperation")) {
+    static const char *const names[] = {
+      "AO_Use_Mask", "AO_Multiply", "AO_Add",
+      "AO_Use_Alpha_From_Material1", "AO_Use_Alpha_From_Material2"
+    };
+    tex_prop_operation(pkg, p, &tp->alpha_op, names, sizeof names / sizeof names[0]);
+  } else if (ascii_ieq(p->name, "InvertMask") && p->type == SWAT4_PROP_BOOL) {
+    tp->invert_mask = p->bool_val;
+  } else if (ascii_ieq(p->name, "Modulate2X") && p->type == SWAT4_PROP_BOOL) {
+    tp->modulate_2x = p->bool_val;
+  } else if (ascii_ieq(p->name, "Modulate4X") && p->type == SWAT4_PROP_BOOL) {
+    tp->modulate_4x = p->bool_val;
   } else if (ascii_ieq(p->name, "Color") && p->type == SWAT4_PROP_STRUCT && p->size == 4u) {
     tp->has_const_col = 1u;
     tp->const_col_rgba = pack_rgba(p->data[2], p->data[1], p->data[0], p->data[3]);
@@ -696,9 +751,19 @@ static int tex_prop_cb(const struct swat4_ue2_pkg *pkg,
     swat4_ue2_prop_compact_ref(p, &tp->self_illum_mask_ref);
   } else if (ascii_ieq(p->name, "Opacity") && !tp->opacity_ref) {
     swat4_ue2_prop_compact_ref(p, &tp->opacity_ref);
+  } else if (ascii_ieq(p->name, "Material1") && p->type == SWAT4_PROP_OBJECT) {
+    if (!tp->material1_ref)
+      swat4_ue2_prop_compact_ref(p, &tp->material1_ref);
+    if (!tp->material_ref)
+      swat4_ue2_prop_compact_ref(p, &tp->material_ref);
+  } else if (ascii_ieq(p->name, "Material2") && p->type == SWAT4_PROP_OBJECT) {
+    if (!tp->material2_ref)
+      swat4_ue2_prop_compact_ref(p, &tp->material2_ref);
+    if (!tp->material_ref)
+      swat4_ue2_prop_compact_ref(p, &tp->material_ref);
+  } else if (ascii_ieq(p->name, "Mask") && p->type == SWAT4_PROP_OBJECT && !tp->mask_ref) {
+    swat4_ue2_prop_compact_ref(p, &tp->mask_ref);
   } else if ((ascii_ieq(p->name, "Material") ||
-              ascii_ieq(p->name, "Material1") ||
-              ascii_ieq(p->name, "Material2") ||
               ascii_ieq(p->name, "BaseMaterial")) && !tp->material_ref) {
     swat4_ue2_prop_compact_ref(p, &tp->material_ref);
   } else if (ascii_ieq(p->name, "Faces") && p->type == SWAT4_PROP_OBJECT && !tp->faces_ref) {
@@ -725,6 +790,8 @@ static int32_t tex_props_next_ref(const struct tex_props *tp)
   if (tp->self_illum_ref) return tp->self_illum_ref;
   if (tp->opacity_ref) return tp->opacity_ref;
   if (tp->material_ref) return tp->material_ref;
+  if (tp->material1_ref) return tp->material1_ref;
+  if (tp->material2_ref) return tp->material2_ref;
   if (tp->faces_ref) return tp->faces_ref;
   return tp->fallback_ref;
 }
@@ -810,11 +877,147 @@ static int load_palette(const struct swat4_ue2_pkg *pkg, int32_t pal_ref,
   return 0;
 }
 
-static int decode_tex_export(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
-                             struct swat3_image *out, uint8_t *out_uses_alpha)
+enum tex_alpha_mode {
+  TEX_ALPHA_KEEP,
+  TEX_ALPHA_OPAQUE,
+  TEX_ALPHA_MASKED
+};
+
+struct tex_output {
+  uint32_t dw, dh;
+  unsigned sx, sy;
+  uint32_t *px, *sums32;
+  uint64_t *sums64;
+};
+
+static int tex_output_prepare(struct tex_output *dst, uint32_t w, uint32_t h,
+                              unsigned max_dim, size_t max_pixels,
+                              size_t *out_peak_pixels, int *out_budget_hit)
 {
-  if (out_uses_alpha)
-    *out_uses_alpha = 0u;
+  uint32_t dw = w, dh = h;
+  unsigned sx = 0u, sy = 0u;
+  uint32_t *px = NULL;
+  uint32_t *sums32 = NULL;
+  uint64_t *sums64 = NULL;
+  size_t peak_pixels = (size_t)w * h;
+  if (max_dim > 0u) {
+    while (dw > max_dim || dh > max_dim) {
+      if (dw > 1u) {
+        dw /= 2u;
+        sx++;
+      }
+      if (dh > 1u) {
+        dh /= 2u;
+        sy++;
+      }
+    }
+  }
+  if (sx || sy) {
+    const size_t dst_pixels = (size_t)dw * dh;
+    const size_t pixels_per_sum = sx + sy <= 24u ? 4u : 8u;
+    if (dst_pixels > max_pixels / pixels_per_sum) {
+      if (out_budget_hit)
+        *out_budget_hit = 1;
+      return -1;
+    }
+    if (pixels_per_sum == 4u)
+      sums32 = calloc(dst_pixels * 4u, sizeof *sums32);
+    else
+      sums64 = calloc(dst_pixels * 4u, sizeof *sums64);
+    if (!sums32 && !sums64)
+      return -1;
+    peak_pixels = dst_pixels * pixels_per_sum;
+  } else {
+    if (peak_pixels > max_pixels) {
+      if (out_budget_hit)
+        *out_budget_hit = 1;
+      return -1;
+    }
+    px = calloc(peak_pixels, sizeof *px);
+    if (!px)
+      return -1;
+  }
+  if (out_peak_pixels)
+    *out_peak_pixels = peak_pixels;
+  *dst = (struct tex_output){dw, dh, sx, sy, px, sums32, sums64};
+  return 0;
+}
+
+static int tex_output_finish(const struct tex_output *dst, struct swat3_image *out)
+{
+  const uint32_t dw = dst->dw, dh = dst->dh;
+  const size_t dst_pixels = (size_t)dw * dh;
+  const uint32_t area = 1u << (dst->sx + dst->sy), half = area / 2u;
+  uint32_t *px = dst->px, *sums32 = dst->sums32;
+  uint64_t *sums64 = dst->sums64;
+  void *sums = NULL;
+  if (sums32) {
+    for (size_t i = 0; i < dst_pixels; i++) {
+      const uint32_t *ch = sums32 + i * 4u;
+      sums32[i] = pack_rgba((ch[0] + half) / area, (ch[1] + half) / area,
+                           (ch[2] + half) / area, (ch[3] + half) / area);
+    }
+    sums = sums32;
+  } else if (sums64) {
+    for (size_t i = 0; i < dst_pixels; i++) {
+      const uint64_t *channels = sums64 + i * 4u;
+      const uint32_t rgba = pack_rgba((channels[0] + half) / area,
+                                      (channels[1] + half) / area,
+                                      (channels[2] + half) / area,
+                                      (channels[3] + half) / area);
+      /* Compact the buffer without aliasing the remaining uint64_t sums. */
+      memcpy((unsigned char *)sums64 + i * sizeof rgba, &rgba, sizeof rgba);
+    }
+    sums = sums64;
+  }
+  if (sums) {
+    px = realloc(sums, dst_pixels * sizeof *px);
+    if (!px) {
+      free(sums);
+      return -1;
+    }
+  }
+  out->w = dw;
+  out->h = dh;
+  out->px = px;
+  return 0;
+}
+
+static inline void tex_emit_pixel(const struct tex_output *dst, uint32_t w,
+                                  uint32_t ox, uint32_t oy, uint32_t rgba,
+                                  enum tex_alpha_mode alpha_mode)
+{
+  if (alpha_mode == TEX_ALPHA_OPAQUE)
+    rgba |= 0xffu;
+  else if (alpha_mode == TEX_ALPHA_MASKED)
+    rgba = (rgba & 0xffffff00u) | ((rgba & 0xffu) >= 128u ? 255u : 0u);
+
+  const uint32_t dw = dst->dw, dh = dst->dh;
+  const unsigned sx = dst->sx, sy = dst->sy;
+  if (dst->px) {
+    dst->px[(size_t)oy * w + ox] = rgba;
+  } else if (ox < (dw << sx) && oy < (dh << sy)) {
+    const size_t base = ((size_t)(oy >> sy) * dw + (ox >> sx)) * 4u;
+    for (unsigned c = 0; c < 4u; c++) {
+      const uint32_t channel = (rgba >> (24u - 8u * c)) & 0xffu;
+      if (dst->sums32)
+        dst->sums32[base + c] += channel;
+      else
+        dst->sums64[base + c] += channel;
+    }
+  }
+}
+
+static int decode_tex_export(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
+                             struct swat3_image *out, int force_opaque, int force_masked,
+                             int world_mode, int has_opacity,
+                             unsigned max_dim, size_t max_pixels,
+                             size_t *out_peak_pixels, int *out_budget_hit)
+{
+  if (out_peak_pixels)
+    *out_peak_pixels = 0;
+  if (out_budget_hit)
+    *out_budget_hit = 0;
   size_t pos = 0, end = 0;
   if (swat4_ue2_export_body(pkg, exp_idx, &pos, &end) != 0)
     return -1;
@@ -823,8 +1026,11 @@ static int decode_tex_export(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
   memset(&tp, 0, sizeof tp);
   if (swat4_ue2_walk_props(pkg, &pos, end, tex_prop_cb, &tp) != 0)
     return -1;
-  if (out_uses_alpha)
-    *out_uses_alpha = (uint8_t)(tp.masked || tp.alpha_tex);
+  const int uses_alpha = tp.masked || tp.alpha_tex;
+  const int opaque = !uses_alpha && (force_opaque || (world_mode && !force_masked && !has_opacity));
+  /* Resolve wrapper alpha per source pixel before either downsampling path. */
+  const enum tex_alpha_mode alpha_mode = opaque ? TEX_ALPHA_OPAQUE :
+                                        force_masked ? TEX_ALPHA_MASKED : TEX_ALPHA_KEEP;
 
   int32_t mip_count = 0;
   if (swat4_ue2_read_compact_index(pkg->buf, end, &pos, &mip_count) != 0 || mip_count <= 0)
@@ -867,8 +1073,9 @@ static int decode_tex_export(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
   if (w == 0u || h == 0u || w > 8192u || h > 8192u)
     return -1;
 
-  uint32_t *px = calloc((size_t)w * h, sizeof *px);
-  if (!px)
+  struct tex_output dst;
+  if (tex_output_prepare(&dst, w, h, max_dim, max_pixels,
+                         out_peak_pixels, out_budget_hit) != 0)
     return -1;
 
   uint8_t fmt = tp.has_format ? tp.format : (uint8_t)SWAT4_TEXF_P8;
@@ -881,29 +1088,33 @@ static int decode_tex_export(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
       rc = -1;
     else {
       for (size_t i = 0; i < (size_t)w * h; i++)
-        px[i] = pal[data[i]];
+        tex_emit_pixel(&dst, w, (uint32_t)(i % w), (uint32_t)(i / w),
+                       pal[data[i]], alpha_mode);
     }
   } else if (fmt == SWAT4_TEXF_L8) {
     if (msz < (size_t)w * h)
       rc = -1;
     else {
       for (size_t i = 0; i < (size_t)w * h; i++)
-        px[i] = pack_rgba(data[i], data[i], data[i], 255u);
+        tex_emit_pixel(&dst, w, (uint32_t)(i % w), (uint32_t)(i / w),
+                       pack_rgba(data[i], data[i], data[i], 255u), alpha_mode);
     }
   } else if (fmt == SWAT4_TEXF_RGB8) {
     if (msz < (size_t)w * h * 3u)
       rc = -1;
     else {
       for (size_t i = 0; i < (size_t)w * h; i++)
-        px[i] = pack_rgba(data[i * 3u + 2u], data[i * 3u + 1u], data[i * 3u], 255u);
+        tex_emit_pixel(&dst, w, (uint32_t)(i % w), (uint32_t)(i / w),
+                       pack_rgba(data[i * 3u + 2u], data[i * 3u + 1u], data[i * 3u], 255u), alpha_mode);
     }
   } else if (fmt == SWAT4_TEXF_RGBA8) {
     if (msz < (size_t)w * h * 4u)
       rc = -1;
     else {
       for (size_t i = 0; i < (size_t)w * h; i++)
-        px[i] = pack_rgba(data[i * 4u + 2u], data[i * 4u + 1u],
-                          data[i * 4u], data[i * 4u + 3u]);
+        tex_emit_pixel(&dst, w, (uint32_t)(i % w), (uint32_t)(i / w),
+                       pack_rgba(data[i * 4u + 2u], data[i * 4u + 1u],
+                                 data[i * 4u], data[i * 4u + 3u]), alpha_mode);
     }
   } else if (fmt == SWAT4_TEXF_V8U8) {
     if (msz < (size_t)w * h * 2u)
@@ -912,7 +1123,8 @@ static int decode_tex_export(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
       for (size_t i = 0; i < (size_t)w * h; i++) {
         uint8_t u = (uint8_t)((int)128 + (int8_t)data[i * 2u]);
         uint8_t v = (uint8_t)((int)128 + (int8_t)data[i * 2u + 1u]);
-        px[i] = pack_rgba(u, v, 255u, 255u);
+        tex_emit_pixel(&dst, w, (uint32_t)(i % w), (uint32_t)(i / w),
+                       pack_rgba(u, v, 255u, 255u), alpha_mode);
       }
     }
   } else if (fmt == SWAT4_TEXF_DXT1 || fmt == SWAT4_TEXF_DXT3 ||
@@ -953,7 +1165,8 @@ static int decode_tex_export(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
                 double nz2 = 1.0 - nx * nx - ny * ny;
                 double nz = (nz2 > 0.0) ? sqrt(nz2) : 0.0;
                 uint8_t z = (uint8_t)(128.0 + nz * 127.0 + 0.5);
-                px[(size_t)oy * w + ox] = pack_rgba(a16[pi], y16[pi], z, 255u);
+                tex_emit_pixel(&dst, w, ox, oy,
+                               pack_rgba(a16[pi], y16[pi], z, 255u), alpha_mode);
               } else {
                 uint32_t ci = (lut >> (2u * pi)) & 3u;
                 uint8_t a = calpha[ci];
@@ -961,7 +1174,8 @@ static int decode_tex_export(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
                   a = (uint8_t)(((arow3 >> (4u * px_i)) & 0x0fu) * 17u);
                 else if (fmt == SWAT4_TEXF_DXT5)
                   a = a16[pi];
-                px[(size_t)oy * w + ox] = pack_rgba(rgb[ci][0], rgb[ci][1], rgb[ci][2], a);
+                tex_emit_pixel(&dst, w, ox, oy,
+                               pack_rgba(rgb[ci][0], rgb[ci][1], rgb[ci][2], a), alpha_mode);
               }
             }
           }
@@ -973,13 +1187,12 @@ static int decode_tex_export(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
   }
 
   if (rc != 0) {
-    free(px);
+    free(dst.px);
+    free(dst.sums32);
+    free(dst.sums64);
     return -1;
   }
-  out->w = w;
-  out->h = h;
-  out->px = px;
-  return 0;
+  return tex_output_finish(&dst, out);
 }
 
 static int downsample_box_2x(struct swat3_image *img)
@@ -988,9 +1201,7 @@ static int downsample_box_2x(struct swat3_image *img)
     return -1;
   unsigned nw = (img->w > 1u) ? (img->w / 2u) : 1u;
   unsigned nh = (img->h > 1u) ? (img->h / 2u) : 1u;
-  uint32_t *np = malloc((size_t)nw * nh * sizeof *np);
-  if (!np)
-    return -1;
+  /* Each output index is at or before the first source index it reads. */
   for (unsigned y = 0; y < nh; y++) {
     unsigned sy0 = (img->h > 1u) ? (y * 2u) : 0u;
     unsigned sy1 = (sy0 + 1u < img->h) ? (sy0 + 1u) : sy0;
@@ -1007,11 +1218,13 @@ static int downsample_box_2x(struct swat3_image *img)
       uint32_t b = (((c0 >> 8)  & 0xffu) + ((c1 >> 8)  & 0xffu) +
                     ((c2 >> 8)  & 0xffu) + ((c3 >> 8)  & 0xffu) + 2u) >> 2;
       uint32_t a = ((c0 & 0xffu) + (c1 & 0xffu) + (c2 & 0xffu) + (c3 & 0xffu) + 2u) >> 2;
-      np[(size_t)y * nw + x] = (r << 24) | (g << 16) | (b << 8) | a;
+      img->px[(size_t)y * nw + x] = (r << 24) | (g << 16) | (b << 8) | a;
     }
   }
-  free(img->px);
-  img->px = np;
+  uint32_t *shrunk = realloc(img->px, (size_t)nw * nh * sizeof *shrunk);
+  if (!shrunk)
+    return -1;
+  img->px = shrunk;
   img->w = nw;
   img->h = nh;
   return 0;
@@ -1019,6 +1232,9 @@ static int downsample_box_2x(struct swat3_image *img)
 
 #define UE2_MAT_MAX_DEPTH 64u
 #define UE2_MAT_MAX_VISITS 1024u
+#define UE2_MAT_MEMO_MAX 64u
+#define UE2_MAT_MEMO_PIXEL_CAP (16u * 1024u * 1024u)
+#define UE2_MAT_LIVE_PIXEL_CAP (64u * 1024u * 1024u)
 
 struct ue2_mat_visit {
   const uint8_t *root_buf;
@@ -1026,11 +1242,77 @@ struct ue2_mat_visit {
   size_t exp_idx;
 };
 
+struct ue2_mat_memo_entry {
+  struct ue2_mat_visit key;
+  unsigned max_dim;
+  int world_mode;
+  int rc;
+  uint8_t subdepth;
+  size_t fresh_visits;
+  size_t peak_pixels;
+  struct swat3_image img;
+};
+
+struct ue2_mat_memo_table {
+  struct ue2_mat_memo_entry entries[UE2_MAT_MEMO_MAX];
+  size_t count;
+  size_t total_pixels;
+};
+
 struct ue2_mat_stack {
   struct ue2_mat_visit entries[UE2_MAT_MAX_DEPTH];
   size_t count;
   size_t visits;
+  size_t cutoffs;
+  size_t live_pixels;
+  size_t peak_live_pixels;
+  size_t max_depth;
+  struct ue2_mat_memo_table *memo;
 };
+
+static void ue2_mat_note_peak(struct ue2_mat_stack *stack, size_t extra_px)
+{
+  const size_t peak = stack->live_pixels + extra_px;
+  if (peak > stack->peak_live_pixels)
+    stack->peak_live_pixels = peak;
+}
+
+static int ue2_mat_budget_reserve(struct ue2_mat_stack *stack, size_t pixels)
+{
+  if (!stack || pixels > UE2_MAT_LIVE_PIXEL_CAP - stack->live_pixels) {
+    if (stack)
+      stack->cutoffs++;
+    return -1;
+  }
+  stack->live_pixels += pixels;
+  ue2_mat_note_peak(stack, 0);
+  return 0;
+}
+
+static void ue2_mat_budget_release(struct ue2_mat_stack *stack, size_t pixels)
+{
+  stack->live_pixels -= pixels <= stack->live_pixels ? pixels : stack->live_pixels;
+}
+
+static int ue2_mat_visit_eq(const struct ue2_mat_visit *e,
+                            const uint8_t *root_buf, const char *pkg_name,
+                            size_t exp_idx)
+{
+  return e->exp_idx == exp_idx &&
+         ((pkg_name && *pkg_name) ? (e->pkg_name[0] && ascii_ieq(pkg_name, e->pkg_name))
+                                  : (!e->pkg_name[0] && e->root_buf == root_buf));
+}
+
+static int ue2_mat_stack_contains(const struct ue2_mat_stack *stack,
+                                  const uint8_t *root_buf, const char *pkg_name,
+                                  size_t exp_idx)
+{
+  for (size_t i = 0; i < stack->count; i++) {
+    if (ue2_mat_visit_eq(&stack->entries[i], root_buf, pkg_name, exp_idx))
+      return 1;
+  }
+  return 0;
+}
 
 static int ue2_mat_stack_push(struct ue2_mat_stack *stack,
                               const uint8_t *root_buf,
@@ -1040,16 +1322,11 @@ static int ue2_mat_stack_push(struct ue2_mat_stack *stack,
   if (!stack || stack->count >= UE2_MAT_MAX_DEPTH ||
       stack->visits >= UE2_MAT_MAX_VISITS)
     return -1;
-  for (size_t i = 0; i < stack->count; i++) {
-    const struct ue2_mat_visit *e = &stack->entries[i];
-    if (e->exp_idx != exp_idx)
-      continue;
-    if ((pkg_name && *pkg_name && e->pkg_name[0])
-            ? ascii_ieq(pkg_name, e->pkg_name)
-            : (e->root_buf == root_buf))
-      return -1;
-  }
+  if (ue2_mat_stack_contains(stack, root_buf, pkg_name, exp_idx))
+    return -1;
   struct ue2_mat_visit *dst = &stack->entries[stack->count++];
+  if (stack->count > stack->max_depth)
+    stack->max_depth = stack->count;
   dst->root_buf = root_buf;
   snprintf(dst->pkg_name, sizeof dst->pkg_name, "%s", pkg_name ? pkg_name : "");
   dst->exp_idx = exp_idx;
@@ -1182,6 +1459,69 @@ static size_t image_pixel_count(const struct swat3_image *img)
   return (size_t)img->w * img->h;
 }
 
+static int clone_swat3_image(const struct swat3_image *src, struct swat3_image *dst)
+{
+  const size_t pixels = image_pixel_count(src);
+  if (!pixels)
+    return -1;
+  uint32_t *px = malloc(pixels * sizeof *px);
+  if (!px)
+    return -1;
+  memcpy(px, src->px, pixels * sizeof *px);
+  *dst = *src;
+  dst->px = px;
+  return 0;
+}
+
+static const struct ue2_mat_memo_entry *ue2_mat_memo_find(
+    const struct ue2_mat_memo_table *memo, const uint8_t *root_buf,
+    const char *pkg_name, size_t exp_idx, unsigned max_dim, int world_mode)
+{
+  for (size_t i = 0; i < memo->count; i++) {
+    const struct ue2_mat_memo_entry *entry = &memo->entries[i];
+    if (entry->max_dim == max_dim && entry->world_mode == world_mode &&
+        ue2_mat_visit_eq(&entry->key, root_buf, pkg_name, exp_idx))
+      return entry;
+  }
+  return NULL;
+}
+
+static void ue2_mat_memo_store(struct ue2_mat_memo_table *memo,
+                               const uint8_t *root_buf, const char *pkg_name,
+                               size_t exp_idx, unsigned max_dim, int world_mode,
+                               uint8_t subdepth, size_t fresh_visits, size_t peak_pixels,
+                               int rc, const struct swat3_image *img)
+{
+  if (memo->count >= UE2_MAT_MEMO_MAX)
+    return;
+  struct ue2_mat_memo_entry *entry = &memo->entries[memo->count];
+  if (rc == 0) {
+    const size_t pixels = image_pixel_count(img);
+    if (pixels > UE2_MAT_MEMO_PIXEL_CAP - memo->total_pixels ||
+        clone_swat3_image(img, &entry->img) != 0)
+      return;
+    memo->total_pixels += pixels;
+  }
+  entry->key.root_buf = root_buf;
+  snprintf(entry->key.pkg_name, sizeof entry->key.pkg_name, "%s", pkg_name ? pkg_name : "");
+  entry->key.exp_idx = exp_idx;
+  entry->max_dim = max_dim;
+  entry->world_mode = world_mode;
+  entry->subdepth = subdepth;
+  entry->fresh_visits = fresh_visits;
+  entry->peak_pixels = peak_pixels;
+  entry->rc = rc;
+  memo->count++;
+}
+
+static void ue2_mat_memo_free(struct ue2_mat_memo_table *memo)
+{
+  if (memo) {
+    for (size_t i = 0; i < memo->count; i++)
+      free(memo->entries[i].img.px);
+  }
+}
+
 /* Callers validate image dimensions before sampling. */
 static uint32_t sample_material_pixel(const struct swat3_image *img,
                                       unsigned x, unsigned y,
@@ -1210,6 +1550,142 @@ static uint32_t sample_mask_weight(const struct swat3_image *mask,
   if (has_alpha_var)
     return px & 0xffu;
   return ((px >> 24) + ((px >> 16) & 0xffu) + ((px >> 8) & 0xffu)) / 3u;
+}
+
+static void combiner_needs(const struct tex_props *tp,
+                           int *need_m1, int *need_m2, int *need_mask)
+{
+  int want_mask = (tp->combine_op == 5u || tp->combine_op == 6u ||
+                   tp->combine_op == 7u || tp->alpha_op == 0u);
+  int want_m1 = (tp->combine_op == 0u || tp->combine_op == 2u ||
+                 tp->combine_op == 3u || tp->combine_op == 4u ||
+                 tp->combine_op == 5u || tp->combine_op == 6u ||
+                 (tp->combine_op == 1u && tp->material2_ref == 0) ||
+                 (tp->combine_op == 7u && tp->mask_ref == 0) ||
+                 tp->alpha_op == 1u || tp->alpha_op == 2u || tp->alpha_op == 3u ||
+                 (tp->alpha_op == 4u && tp->material2_ref == 0) ||
+                 (want_mask && tp->mask_ref == 0));
+  int want_m2 = (tp->combine_op == 1u || tp->combine_op == 2u ||
+                 tp->combine_op == 3u || tp->combine_op == 4u ||
+                 tp->combine_op == 5u || tp->combine_op == 6u ||
+                 tp->alpha_op == 1u || tp->alpha_op == 2u || tp->alpha_op == 4u ||
+                 (want_m1 && tp->material1_ref == 0));
+  *need_m1 = want_m1;
+  *need_m2 = want_m2;
+  *need_mask = want_mask;
+}
+
+static int apply_combiner(const struct tex_props *tp,
+                          const struct swat3_image *m1,
+                          const struct swat3_image *m2,
+                          const struct swat3_image *mask,
+                          struct swat3_image *out, size_t max_out_pixels,
+                          unsigned max_dim, enum tex_alpha_mode alpha_mode,
+                          size_t *out_peak_pixels, int *out_budget_hit)
+{
+  if (out_budget_hit)
+    *out_budget_hit = 0;
+  const int have_m1 = image_pixel_count(m1) != 0;
+  const int have_m2 = image_pixel_count(m2) != 0;
+  const int have_mask = image_pixel_count(mask) != 0;
+  if (tp->combine_op > 7u || tp->alpha_op > 4u)
+    return -1;
+  if (!(have_m1 || have_m2 || have_mask))
+    return -1;
+
+  unsigned out_w = have_m1 ? m1->w : 0u;
+  unsigned out_h = have_m1 ? m1->h : 0u;
+  if (have_m2) {
+    if (m2->w > out_w) out_w = m2->w;
+    if (m2->h > out_h) out_h = m2->h;
+  }
+  if (have_mask) {
+    if (mask->w > out_w) out_w = mask->w;
+    if (mask->h > out_h) out_h = mask->h;
+  }
+  if (out_w == 0u || out_h == 0u || out_w > 8192u || out_h > 8192u ||
+      out_w > SIZE_MAX / sizeof(uint32_t) / out_h)
+    return -1;
+  struct tex_output dst;
+  if (tex_output_prepare(&dst, out_w, out_h, max_dim, max_out_pixels,
+                         out_peak_pixels, out_budget_hit) != 0)
+    return -1;
+
+  const int mask_alpha = have_mask && layer_mask_has_alpha(mask);
+  const uint32_t scale = tp->modulate_4x ? 4u : (tp->modulate_2x ? 2u : 1u);
+  for (unsigned y = 0; y < out_h; y++) {
+    for (unsigned x = 0; x < out_w; x++) {
+      uint32_t px1 = have_m1 ? sample_material_pixel(m1, x, y, out_w, out_h) : 0u;
+      uint32_t px2 = have_m2 ? sample_material_pixel(m2, x, y, out_w, out_h) : 0u;
+      uint32_t pm = have_mask ? sample_material_pixel(mask, x, y, out_w, out_h) : 0xffffffffu;
+      uint32_t mw = have_mask
+                  ? sample_mask_weight(mask, x, y, out_w, out_h, mask_alpha)
+                  : (have_m1 ? (px1 & 0xffu) : (have_m2 ? (px2 & 0xffu) : 255u));
+      if (tp->invert_mask)
+        mw = 255u - mw;
+
+      uint32_t rgb = 0;
+      for (unsigned shift = 8u; shift < 32u; shift += 8u) {
+        uint32_t c1 = (px1 >> shift) & 0xffu;
+        uint32_t c2 = (px2 >> shift) & 0xffu;
+        uint32_t cm = (pm >> shift) & 0xffu;
+        uint32_t c;
+        switch (tp->combine_op) {
+        case 1: /* CO_Use_Color_From_Material2 */
+          c = have_m2 ? c2 : c1;
+          break;
+        case 2: /* CO_Multiply */
+          c = have_m1 && have_m2 ? (c1 * c2 * scale + 127u) / 255u
+                                : (have_m1 ? c1 : c2) * scale;
+          break;
+        case 3: /* CO_Add */
+          c = c1 + c2;
+          break;
+        case 4: /* CO_Subtract */
+          c = c1 > c2 ? c1 - c2 : 0u;
+          break;
+        case 5: /* CO_AlphaBlend_With_Mask */
+          c = (c1 * (255u - mw) + c2 * mw + 127u) / 255u;
+          break;
+        case 6: /* CO_Add_With_Mask_Modulation */
+          c = c1 + (c2 * mw + 127u) / 255u;
+          break;
+        case 7: /* CO_Use_Color_From_Mask */
+          c = have_mask ? cm : (have_m1 ? c1 : c2);
+          break;
+        case 0: /* CO_Use_Color_From_Material1 */
+        default:
+          c = have_m1 ? c1 : c2;
+          break;
+        }
+        rgb |= (c > 255u ? 255u : c) << shift;
+      }
+
+      uint32_t a1 = px1 & 0xffu, a2 = px2 & 0xffu;
+      uint32_t a;
+      switch (tp->alpha_op) {
+      case 1: /* AO_Multiply */
+        a = ((have_m1 ? a1 : 255u) * (have_m2 ? a2 : 255u) + 127u) / 255u;
+        break;
+      case 2: /* AO_Add */
+        a = a1 + a2;
+        if (a > 255u) a = 255u;
+        break;
+      case 3: /* AO_Use_Alpha_From_Material1 */
+        a = have_m1 ? a1 : a2;
+        break;
+      case 4: /* AO_Use_Alpha_From_Material2 */
+        a = have_m2 ? a2 : a1;
+        break;
+      case 0: /* AO_Use_Mask */
+      default:
+        a = mw;
+        break;
+      }
+      tex_emit_pixel(&dst, out_w, x, y, rgb | a, alpha_mode);
+    }
+  }
+  return tex_output_finish(&dst, out);
 }
 
 static void apply_self_illumination(struct swat3_image *dst,
@@ -1271,7 +1747,33 @@ static int load_texture_resolved_dfs(const char *s4_root,
     return -1;
   memset(out, 0, sizeof *out);
 
+  if (visited->count >= UE2_MAT_MAX_DEPTH || visited->visits >= UE2_MAT_MAX_VISITS ||
+      ue2_mat_stack_contains(visited, pkg->buf, pkg_name, exp_idx)) {
+    visited->cutoffs++;
+    return -1;
+  }
+  if (visited->memo) {
+    const struct ue2_mat_memo_entry *entry =
+        ue2_mat_memo_find(visited->memo, pkg->buf, pkg_name, exp_idx, max_dim, world_mode);
+    if (entry) {
+      const size_t depth = visited->count + entry->subdepth;
+      const size_t img_px = image_pixel_count(&entry->img);
+      const size_t need_peak = entry->rc == 0 && img_px > entry->peak_pixels
+                               ? img_px : entry->peak_pixels;
+      if (depth <= UE2_MAT_MAX_DEPTH &&
+          entry->fresh_visits <= UE2_MAT_MAX_VISITS - visited->visits &&
+          need_peak <= UE2_MAT_LIVE_PIXEL_CAP - visited->live_pixels) {
+        visited->visits++;
+        if (depth > visited->max_depth)
+          visited->max_depth = depth;
+        ue2_mat_note_peak(visited, need_peak);
+        return entry->rc == 0 ? clone_swat3_image(&entry->img, out) : -1;
+      }
+    }
+  }
+
   const size_t saved_count = visited->count;
+  const size_t saved_cutoffs = visited->cutoffs;
   const struct swat4_ue2_pkg *cur_pkg = pkg;
   struct swat4_ue2_pkg owned_pkg = {0};
   int owns_pkg = 0;
@@ -1282,16 +1784,36 @@ static int load_texture_resolved_dfs(const char *s4_root,
   int force_opaque = 0;
   int force_masked = 0;
   int has_opacity = 0;
-  uint8_t tex_uses_alpha = 0u;
+  int alpha_applied = 0;
 
+  const size_t saved_max_depth = visited->max_depth;
+  const size_t saved_visits = visited->visits;
+  const size_t saved_peak_live = visited->peak_live_pixels;
+  visited->max_depth = visited->count;
+  visited->peak_live_pixels = visited->live_pixels;
   for (;;) {
-    if (ue2_mat_stack_push(visited, cur_pkg->buf, cur_pkg_name, cur) != 0)
+    if (ue2_mat_stack_push(visited, cur_pkg->buf, cur_pkg_name, cur) != 0) {
+      visited->cutoffs++;
       break;
+    }
     const char *cname = swat4_ue2_export_class(cur_pkg, cur);
     if (!cname)
       break;
     if (ascii_ieq(cname, "Texture")) {
-      rc = decode_tex_export(cur_pkg, cur, out, &tex_uses_alpha);
+      if (visited->live_pixels >= UE2_MAT_LIVE_PIXEL_CAP) {
+        visited->cutoffs++;
+        break;
+      }
+      int budget_hit = 0;
+      size_t peak_px = 0;
+      rc = decode_tex_export(cur_pkg, cur, out, force_opaque, force_masked,
+                             world_mode, has_opacity, max_dim,
+                             UE2_MAT_LIVE_PIXEL_CAP - visited->live_pixels,
+                             &peak_px, &budget_hit);
+      alpha_applied = rc == 0;
+      ue2_mat_note_peak(visited, peak_px);
+      if (budget_hit)
+        visited->cutoffs++;
       break;
     }
     size_t pos = 0, end = 0;
@@ -1302,16 +1824,22 @@ static int load_texture_resolved_dfs(const char *s4_root,
     if (swat4_ue2_walk_props(cur_pkg, &pos, end, tex_prop_cb, &tp) != 0)
       break;
     if (ascii_ieq(cname, "ConstantColor")) {
+      if (16u > UE2_MAT_LIVE_PIXEL_CAP - visited->live_pixels) {
+        visited->cutoffs++;
+        break;
+      }
       uint32_t col = tp.has_const_col ? tp.const_col_rgba : 0xffffffffu;
       if (force_opaque || (world_mode && !has_opacity && !force_masked)) col |= 0xffu;
       uint32_t *px = malloc(16u * sizeof *px);
       if (px) {
+        ue2_mat_note_peak(visited, 16u);
         for (int k = 0; k < 16; k++) px[k] = col;
         out->w = 4u; out->h = 4u; out->px = px;
         rc = 0;
       }
       break;
     }
+    int32_t next = tex_props_next_ref(&tp);
     if (ascii_ieq(cname, "Shader")) {
       if (tp.output_blending == 1u) {
         force_masked = 1;
@@ -1331,7 +1859,13 @@ static int load_texture_resolved_dfs(const char *s4_root,
         struct swat3_image diff = {0};
         if (resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name, tp.diffuse_ref,
                                      &diff, max_dim, 0, visited) == 0) {
+          const size_t diff_px = image_pixel_count(&diff);
+          if (ue2_mat_budget_reserve(visited, diff_px) != 0) {
+            free(diff.px);
+            break;
+          }
           struct swat3_image op = {0}, illum = {0}, illum_mask = {0};
+          size_t illum_px = 0;
           if (separate_opacity &&
               resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name, tp.opacity_ref,
                                        &op, max_dim, 0, visited) == 0)
@@ -1340,17 +1874,24 @@ static int load_texture_resolved_dfs(const char *s4_root,
           if (tp.self_illum_ref &&
               resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name, tp.self_illum_ref,
                                        &illum, max_dim, 0, visited) == 0 &&
-              tp.self_illum_mask_ref)
+              tp.self_illum_mask_ref) {
+            illum_px = image_pixel_count(&illum);
+            if (ue2_mat_budget_reserve(visited, illum_px) != 0) {
+              free(illum.px);
+              free(diff.px);
+              ue2_mat_budget_release(visited, diff_px);
+              break;
+            }
             (void)resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name,
                                            tp.self_illum_mask_ref, &illum_mask, max_dim, 0, visited);
-          if (tp.self_illum_mask_ref != 0 && !image_pixel_count(&illum_mask)) {
-            free(illum.px);
-            illum = (struct swat3_image){0};
           }
-          apply_self_illumination(&diff, &illum, &illum_mask);
+          if (!tp.self_illum_mask_ref || image_pixel_count(&illum_mask))
+            apply_self_illumination(&diff, &illum, &illum_mask);
           free(illum.px);
           free(illum_mask.px);
+          ue2_mat_budget_release(visited, illum_px);
           *out = diff;
+          ue2_mat_budget_release(visited, diff_px);
           rc = 0;
           /* Post-loop applies force_opaque/force_masked and max_dim downsampling. */
           break;
@@ -1360,8 +1901,13 @@ static int load_texture_resolved_dfs(const char *s4_root,
           break;
       }
       if (tex_props_next_ref(&tp) == 0) {
+        if (256u > UE2_MAT_LIVE_PIXEL_CAP - visited->live_pixels) {
+          visited->cutoffs++;
+          break;
+        }
         uint32_t *px = malloc(256u * sizeof *px);
         if (px) {
+          ue2_mat_note_peak(visited, 256u);
           for (int k = 0; k < 256; k++) px[k] = 0x6c6c6cffu;
           out->w = 16u; out->h = 16u; out->px = px;
           rc = 0;
@@ -1385,6 +1931,141 @@ static int load_texture_resolved_dfs(const char *s4_root,
         free(child.px);
         break;
       }
+    } else if (ascii_ieq(cname, "Combiner")) {
+      struct swat3_image m1 = {0}, m2 = {0}, mask_img = {0};
+      const struct swat3_image *m2_ptr = &m2, *mask_ptr = NULL;
+      size_t m1_px = 0, m2_px = 0, mask_px = 0;
+      int child_fail = 0;
+      int m1_ok = 0, m2_ok = 0;
+      int need_m1, need_m2, need_mask;
+      combiner_needs(&tp, &need_m1, &need_m2, &need_mask);
+      if (need_m1 && tp.material1_ref) {
+        if (resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name, tp.material1_ref,
+                                     &m1, 0u, 0, visited) == 0) {
+          m1_px = image_pixel_count(&m1);
+          m1_ok = m1_px != 0 && ue2_mat_budget_reserve(visited, m1_px) == 0;
+          if (!m1_ok) {
+            free(m1.px);
+            m1.px = NULL;
+            m1_px = 0;
+          }
+        }
+        child_fail = !m1_ok;
+      }
+      if (need_m2 && tp.material2_ref) {
+        if (tp.material2_ref == tp.material1_ref && m1_ok) {
+          m2_ptr = &m1;
+          m2_ok = 1;
+        } else if (resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name, tp.material2_ref,
+                                            &m2, 0u, 0, visited) == 0) {
+          m2_px = image_pixel_count(&m2);
+          m2_ok = m2_px != 0 && ue2_mat_budget_reserve(visited, m2_px) == 0;
+          if (!m2_ok) {
+            free(m2.px);
+            m2.px = NULL;
+            m2_px = 0;
+          }
+        }
+        child_fail |= !m2_ok;
+      }
+      if (!child_fail && need_mask && tp.mask_ref) {
+        if (tp.mask_ref == tp.material1_ref && image_pixel_count(&m1)) {
+          mask_ptr = &m1;
+        } else if (tp.mask_ref == tp.material2_ref && image_pixel_count(m2_ptr)) {
+          mask_ptr = m2_ptr;
+        } else {
+          child_fail = 1;
+          if (resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name, tp.mask_ref,
+                                       &mask_img, 0u, 0, visited) == 0) {
+            mask_px = image_pixel_count(&mask_img);
+            if (mask_px != 0 && ue2_mat_budget_reserve(visited, mask_px) == 0) {
+              mask_ptr = &mask_img;
+              child_fail = 0;
+            } else {
+              free(mask_img.px);
+              mask_img.px = NULL;
+              mask_px = 0;
+            }
+          }
+        }
+      }
+      int budget_hit = 0;
+      size_t combine_peak = 0;
+      const enum tex_alpha_mode comb_alpha_mode = force_opaque ? TEX_ALPHA_OPAQUE :
+          force_masked ? TEX_ALPHA_MASKED : TEX_ALPHA_KEEP;
+      const int combined = child_fail ? -1 :
+          apply_combiner(&tp, &m1, m2_ptr, mask_ptr, out,
+                         UE2_MAT_LIVE_PIXEL_CAP - visited->live_pixels,
+                         max_dim, comb_alpha_mode, &combine_peak, &budget_hit);
+      if (budget_hit)
+        visited->cutoffs++;
+      if (child_fail || combined != 0) {
+        const int fb_world = (force_opaque || world_mode) && !force_masked && !has_opacity;
+        const int m1_failed = need_m1 && tp.material1_ref && !m1_ok;
+        const int m2_failed = need_m2 && tp.material2_ref && !m2_ok;
+        free(mask_img.px);
+        mask_img.px = NULL;
+        ue2_mat_budget_release(visited, mask_px);
+        mask_px = 0;
+        if (tp.fallback_ref || fb_world || max_dim != 0u ||
+            (tp.material1_ref && !need_m1 && m2_ok)) {
+          free(m1.px);
+          m1.px = NULL;
+          free(m2.px);
+          m2.px = NULL;
+          ue2_mat_budget_release(visited, m1_px + m2_px);
+          m1_px = m2_px = 0;
+          m1_ok = m2_ok = 0;
+        }
+        rc = -1;
+        if (tp.fallback_ref &&
+            resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name, tp.fallback_ref,
+                                     out, max_dim, fb_world, visited) == 0) {
+          rc = 0;
+          force_opaque = 0;
+          has_opacity = 1;
+        } else if (m1_ok && image_pixel_count(&m1)) {
+          *out = m1;
+          m1.px = NULL;
+          rc = 0;
+        } else if (tp.material1_ref && !m1_failed &&
+                   resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name, tp.material1_ref,
+                                            out, max_dim, fb_world, visited) == 0) {
+          rc = 0;
+          force_opaque = 0;
+          has_opacity = 1;
+        } else if (m2_ok && image_pixel_count(&m2)) {
+          *out = m2;
+          m2.px = NULL;
+          rc = 0;
+        } else if (tp.material2_ref && !m2_failed &&
+                   resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name, tp.material2_ref,
+                                            out, max_dim, fb_world, visited) == 0) {
+          rc = 0;
+          force_opaque = 0;
+          has_opacity = 1;
+        } else if (tp.material_ref && tp.material_ref != tp.fallback_ref &&
+                   tp.material_ref != tp.material1_ref && tp.material_ref != tp.material2_ref &&
+                   resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name, tp.material_ref,
+                                            out, max_dim, fb_world, visited) == 0) {
+          rc = 0;
+          force_opaque = 0;
+          has_opacity = 1;
+        }
+      } else {
+        ue2_mat_note_peak(visited, combine_peak);
+        if (!force_opaque && !force_masked && layer_mask_has_alpha(out))
+          has_opacity = 1;
+        force_opaque = 0;
+        force_masked = 0;
+        alpha_applied = 1;
+        rc = 0;
+      }
+      free(m1.px);
+      free(m2.px);
+      free(mask_img.px);
+      ue2_mat_budget_release(visited, m1_px + m2_px + mask_px);
+      break;
     } else if (ascii_ieq(cname, "FinalBlend")) {
       if (!tp.has_fb_blending || tp.fb_blending == 0u) {
         if (!force_masked && !has_opacity)
@@ -1397,7 +2078,6 @@ static int load_texture_resolved_dfs(const char *s4_root,
       if (!force_masked && !has_opacity)
         force_opaque = 1;
     }
-    int32_t next = tex_props_next_ref(&tp);
     if (next > 0 && (size_t)(next - 1) < cur_pkg->nexports) {
       cur = (size_t)(next - 1);
       continue;
@@ -1429,12 +2109,12 @@ static int load_texture_resolved_dfs(const char *s4_root,
   if (owns_pkg)
     swat4_ue2_close(&owned_pkg);
 
-  if (world_mode && !tex_uses_alpha && !force_masked && !has_opacity)
+  if (world_mode && !force_masked && !has_opacity)
     force_opaque = 1;
 
-  if (rc == 0 && out->px && out->w && out->h) {
+  if (rc == 0 && !alpha_applied && out->px && out->w && out->h) {
     const size_t n = (size_t)out->w * out->h;
-    if (force_opaque && !tex_uses_alpha) {
+    if (force_opaque) {
       for (size_t i = 0; i < n; i++)
         out->px[i] |= 0xffu;
     } else if (force_masked) {
@@ -1446,11 +2126,29 @@ static int load_texture_resolved_dfs(const char *s4_root,
   }
 
   if (rc == 0 && max_dim > 0u) {
-    while ((out->w > max_dim || out->h > max_dim) &&
-           downsample_box_2x(out) == 0)
-      ;
+    while (out->w > max_dim || out->h > max_dim) {
+      if (downsample_box_2x(out) != 0) {
+        free(out->px);
+        memset(out, 0, sizeof *out);
+        rc = -1;
+        break;
+      }
+    }
   }
   visited->count = saved_count;
+  const size_t subdepth = visited->max_depth > saved_count ? visited->max_depth - saved_count : 1u;
+  if (saved_max_depth > visited->max_depth)
+    visited->max_depth = saved_max_depth;
+  const size_t fresh_visits = visited->visits > saved_visits ? visited->visits - saved_visits : 1u;
+  const size_t subpeak = visited->peak_live_pixels > visited->live_pixels
+                         ? visited->peak_live_pixels - visited->live_pixels : 0u;
+  if (saved_peak_live > visited->peak_live_pixels)
+    visited->peak_live_pixels = saved_peak_live;
+  /* The finalized image belongs to the entry export, including any wrapper effects. */
+  if (visited->memo && visited->cutoffs == saved_cutoffs)
+    ue2_mat_memo_store(visited->memo, pkg->buf, pkg_name, exp_idx, max_dim, world_mode,
+                       (uint8_t)(subdepth > UINT8_MAX ? UINT8_MAX : subdepth),
+                       fresh_visits, subpeak, rc, out);
   return rc;
 }
 
@@ -1460,8 +2158,12 @@ int swat4_ue2_load_texture_resolved(const char *s4_root,
                                     struct swat3_image *out,
                                     unsigned max_dim)
 {
-  struct ue2_mat_stack visited = {0};
-  return load_texture_resolved_dfs(s4_root, pkg, exp_idx, out, max_dim, 0, "", &visited);
+  struct ue2_mat_memo_table *memo = calloc(1, sizeof *memo);
+  struct ue2_mat_stack visited = {.memo = memo};
+  const int rc = load_texture_resolved_dfs(s4_root, pkg, exp_idx, out, max_dim, 0, "", &visited);
+  ue2_mat_memo_free(memo);
+  free(memo);
+  return rc;
 }
 
 int swat4_ue2_load_texture_world(const char *s4_root,
@@ -1470,8 +2172,12 @@ int swat4_ue2_load_texture_world(const char *s4_root,
                                  struct swat3_image *out,
                                  unsigned max_dim)
 {
-  struct ue2_mat_stack visited = {0};
-  return load_texture_resolved_dfs(s4_root, pkg, exp_idx, out, max_dim, 1, "", &visited);
+  struct ue2_mat_memo_table *memo = calloc(1, sizeof *memo);
+  struct ue2_mat_stack visited = {.memo = memo};
+  const int rc = load_texture_resolved_dfs(s4_root, pkg, exp_idx, out, max_dim, 1, "", &visited);
+  ue2_mat_memo_free(memo);
+  free(memo);
+  return rc;
 }
 
 int swat4_ue2_get_material_size(const char *s4_root,
