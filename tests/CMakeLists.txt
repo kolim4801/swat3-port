@@ -448,3 +448,9 @@ target_link_libraries(test_swat4_tactics PRIVATE
 add_test(NAME swat4_tactics COMMAND test_swat4_tactics)
 set_tests_properties(swat4_tactics PROPERTIES
   ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
+
+add_executable(test_ai_tactics test_ai_tactics.c)
+target_include_directories(test_ai_tactics PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test_ai_tactics PRIVATE
+  swat3_sim swat3_ai swat3_sa swat3_render swat3_fmt swat3_vfs swat3_core m)
+add_test(NAME ai_tactics COMMAND test_ai_tactics)
