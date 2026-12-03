@@ -3291,8 +3291,13 @@ int swat4_s4m_load_mission(const char *install_root,
     int is_cam = ieq(cn, "SecurityCam") || ieq(cn, "WallCam");
     int is_expl = ieq(cn, "Tenement_PipeBomb") || ieq(cn, "SwatBomb") ||
                   ieq(cn, "BombBase");
+    int is_karma_glass = icontains(cn, "BeerBottle") || icontains(cn, "Liquor") ||
+                         icontains(cn, "Champagne");
+    int is_karma_elec = icontains(cn, "ComputerMonitor") || icontains(cn, "ComputerCase");
+    int is_karma_box = icontains(cn, "repo_box") || icontains(cn, "CardboardBox");
+    int is_karma = (is_karma_glass || is_karma_elec || is_karma_box) && !is_sm && !is_door && !is_expl;
     if (!is_ps && !is_os && !is_sp && !is_door && !is_sm &&
-        !(is_patrol || is_cover || is_flee || is_cam || is_expl))
+        !(is_patrol || is_cover || is_flee || is_cam || is_expl || is_karma))
       continue;
 
     size_t pos = 0, end = 0;
@@ -3527,6 +3532,63 @@ int swat4_s4m_load_mission(const char *install_root,
                    (ap.has_collide_actors && !ap.b_collide_actors) ? "0" : "4") != 0)
           goto actor_fail_alloc;
       }
+    } else if (is_karma && !ap.b_hidden) {
+      struct swat3_vec3 world_pos = ue2_to_s3_pos(ap.loc[0], ap.loc[1], ap.loc[2]);
+      if (!isfinite(world_pos.x) || !isfinite(world_pos.y) || !isfinite(world_pos.z))
+        goto actor_done;
+      if (has_bsp_bounds &&
+          (world_pos.x < bsp_min.x - 256.0f || world_pos.x > bsp_max.x + 256.0f ||
+           world_pos.y < bsp_min.y - 256.0f || world_pos.y > bsp_max.y + 256.0f ||
+           world_pos.z < bsp_min.z - 256.0f || world_pos.z > bsp_max.z + 256.0f))
+        goto actor_done;
+
+      char org[64], ang[32];
+      int org_len = snprintf(org, sizeof org, "%.2f %.2f %.2f",
+                             (double)world_pos.x, (double)world_pos.y, (double)world_pos.z);
+      if (org_len <= 0 || (size_t)org_len >= sizeof org)
+        goto actor_done;
+      const float zero_loc[3] = { 0.0f, 0.0f, 0.0f };
+      const float unit_scl[3] = { 1.0f, 1.0f, 1.0f };
+      struct swat3_vec3 rx = apply_ue2_xfm((struct swat3_vec3){ 1.0f, 0.0f, 0.0f }, ap.rot, 1.0f, unit_scl, zero_loc);
+      struct swat3_vec3 ry = apply_ue2_xfm((struct swat3_vec3){ 0.0f, 0.0f, 1.0f }, ap.rot, 1.0f, unit_scl, zero_loc);
+      struct swat3_vec3 rz = apply_ue2_xfm((struct swat3_vec3){ 0.0f, -1.0f, 0.0f }, ap.rot, 1.0f, unit_scl, zero_loc);
+      float inv_s = 1.0f / SWAT4_UU_TO_INCHES;
+      rx.x *= inv_s; rx.y *= inv_s; rx.z *= inv_s;
+      ry.x *= inv_s; ry.y *= inv_s; ry.z *= inv_s;
+      rz.x *= inv_s; rz.y *= inv_s; rz.z *= inv_s;
+      float s3_pitch = asinf(fmaxf(-1.0f, fminf(1.0f, -rz.y)));
+      float s3_yaw = 0.0f, s3_roll = 0.0f;
+      if (fabsf(cosf(s3_pitch)) > 1e-4f) {
+        s3_yaw = atan2f(rz.x, rz.z);
+        s3_roll = atan2f(rx.y, ry.y);
+      } else {
+        s3_yaw = atan2f(-rx.z, rx.x);
+        s3_roll = 0.0f;
+      }
+      snprintf(ang, sizeof ang, "%.2f %.2f %.2f",
+               (double)(s3_pitch * (180.0f / SWAT4_PI)),
+               (double)(s3_yaw * (180.0f / SWAT4_PI)),
+               (double)(s3_roll * (180.0f / SWAT4_PI)));
+      float sx = fabsf(ap.draw_scale * ap.scale3d[0]);
+      float sy = fabsf(ap.draw_scale * ap.scale3d[2]);
+      float sz = fabsf(ap.draw_scale * ap.scale3d[1]);
+      if (!isfinite(sx) || sx <= 1e-4f) sx = 1.0f;
+      if (!isfinite(sy) || sy <= 1e-4f) sy = 1.0f;
+      if (!isfinite(sz) || sz <= 1e-4f) sz = 1.0f;
+      sx = fmaxf(0.25f, fminf(4.0f, sx));
+      sy = fmaxf(0.25f, fminf(4.0f, sy));
+      sz = fmaxf(0.25f, fminf(4.0f, sz));
+      char scl[144];
+      snprintf(scl, sizeof scl, "%.4f %.4f %.4f", (double)sx, (double)sy, (double)sz);
+      const char *kind = is_karma_glass ? "glass" : is_karma_elec ? "electronics" : "box";
+      size_t entity = 0;
+      if (ent_begin(&eb, 0, &entity) != 0 ||
+          ent_kv(&eb, entity, "classname", "karma_prop") != 0 ||
+          ent_kv(&eb, entity, "origin", org) != 0 ||
+          ent_kv(&eb, entity, "angles", ang) != 0 ||
+          ent_kv(&eb, entity, "scale", scl) != 0 ||
+          ent_kv(&eb, entity, "kind", kind) != 0)
+        goto actor_fail_alloc;
     }
 actor_done:
     actor_props_free(&ap);

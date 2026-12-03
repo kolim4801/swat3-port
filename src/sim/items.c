@@ -558,6 +558,7 @@ static void emit_detonation_fx(struct swat3_sim *sim, struct swat3_vec3 pos)
   if (sim->physics_fx) {
     const struct swat3_vec3 up = {0.f, 1.f, 0.f};
     swat3_physics_fx_blast_glass(sim->physics_fx, pos, 180.f);
+    swat3_physics_fx_blast_props(sim->physics_fx, sim, pos, 180.f);
     swat3_physics_fx_emit_sparks(sim->physics_fx, pos, up, 12);
     swat3_physics_fx_emit_smoke(sim->physics_fx, pos, 64.f, 8);
   }

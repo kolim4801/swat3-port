@@ -50,18 +50,55 @@ struct swat3_particle {
   uint8_t active;
 };
 
+enum swat3_karma_kind {
+  SWAT3_KARMA_GLASS = 0,
+  SWAT3_KARMA_ELECTRONICS = 1,
+  SWAT3_KARMA_BOX = 2
+};
+
+struct swat3_karma_prop {
+  struct swat3_vec3 pos, vel, half_extents;
+  float qx, qy, qz, qw; /* Unit quaternion. */
+  struct swat3_vec3 ang_vel; /* World-space radians per second. */
+  float mass, hp, floor_y;
+  enum swat3_karma_kind kind;
+  uint32_t last_hit_pellet;
+  uint32_t last_hit_auto;
+  uint8_t active, asleep, broken, quiet_ticks;
+};
+
+void swat3_karma_prop_basis(const struct swat3_karma_prop *p, struct swat3_vec3 *rx,
+                           struct swat3_vec3 *ry, struct swat3_vec3 *rz);
+
 struct swat3_physics_fx {
   struct swat3_ragdoll ragdolls[SWAT3_MAX_RAGDOLLS];
   struct swat3_breakable breakables[SWAT3_MAX_BREAKABLES];
   struct swat3_particle particles[SWAT3_MAX_PARTICLES];
+  struct swat3_karma_prop *props;
+  size_t nprops, cap_props;
+  uint32_t next_pellet_id;
+  uint32_t next_auto_pellet_id;
   size_t nbreakables, next_particle;
   uint32_t rng;
   uint8_t gas_ticks;
 };
 
-void swat3_physics_fx_reset(struct swat3_physics_fx *pfx);
+void swat3_physics_fx_init(struct swat3_physics_fx *pfx);
+void swat3_physics_fx_destroy(struct swat3_physics_fx *pfx);
 void swat3_physics_fx_collect_glass(struct swat3_physics_fx *pfx,
                                    const struct swat3_scn *scn);
+void swat3_physics_fx_collect_props(struct swat3_physics_fx *pfx, const struct swat3_scn *scn);
+uint32_t swat3_physics_fx_next_pellet_id(struct swat3_physics_fx *pfx);
+/* Returns the number of props hit. Caller-supplied IDs use 1u..0x7fffffffu.
+ * swat3_physics_fx_next_pellet_id reserves 0x80000001u..0xffffffffu.
+ * 0u deduplicates only within the call using an internal auto ID. */
+int swat3_physics_fx_bullet_prop(struct swat3_physics_fx *pfx, struct swat3_vec3 start,
+                                struct swat3_vec3 end, float damage,
+                                uint32_t pellet_id);
+void swat3_physics_fx_blast_props(struct swat3_physics_fx *pfx, const struct swat3_sim *sim,
+                                 struct swat3_vec3 center, float radius);
+void swat3_physics_fx_bump_props(struct swat3_physics_fx *pfx, const struct swat3_sim *sim,
+                                struct swat3_vec3 actor_pos, struct swat3_vec3 actor_vel);
 void swat3_physics_fx_step(struct swat3_physics_fx *pfx, const struct swat3_sim *sim);
 void swat3_physics_fx_spawn_ragdoll(struct swat3_physics_fx *pfx, int npc_idx,
                                    struct swat3_vec3 foot_pos, float yaw_rad,

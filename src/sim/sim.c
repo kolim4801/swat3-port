@@ -1551,7 +1551,7 @@ int swat3_sim_init(struct swat3_sim *sim, struct swat3_vfs *vfs)
   }
   swat3_tactical_graph_reset(sim->tac_graph);
   if (sim->physics_fx)
-    swat3_physics_fx_reset(sim->physics_fx);
+    swat3_physics_fx_init(sim->physics_fx);
   sim->cmd_state.team_door_idx[0] = -1;
   sim->cmd_state.team_door_idx[1] = -1;
   sim->cmd_state.ai_lead_door_idx = -1;
@@ -1695,6 +1695,7 @@ struct swat3_wall_surface {
   struct move_bounds bounds;
   float y0, y1;
   uint32_t plane_idx;
+  uint32_t poly_idx;
 };
 
 enum {
@@ -2528,12 +2529,38 @@ static void step_sim_triggers(struct swat3_sim *sim)
   }
 }
 
+static void clear_poly_triangulations(struct swat3_sim *sim)
+{
+  free(sim->poly_tri_spans);
+  free(sim->poly_tri_indices);
+  sim->poly_tri_spans = NULL;
+  sim->poly_tri_indices = NULL;
+  sim->npoly_tri_spans = sim->npoly_tri_indices = 0;
+}
+
+static void clear_movement_surfaces(struct swat3_sim *sim)
+{
+  free(sim->floor_surfaces);
+  sim->floor_surfaces = NULL;
+  sim->nfloor_surfaces = 0;
+  free(sim->ceil_surfaces);
+  sim->ceil_surfaces = NULL;
+  sim->nceil_surfaces = 0;
+  free(sim->wall_surfaces);
+  sim->wall_surfaces = NULL;
+  sim->nwall_surfaces = 0;
+  free(sim->floor_grid);
+  free(sim->ceil_grid);
+  free(sim->wall_grid);
+  sim->floor_grid = sim->ceil_grid = sim->wall_grid = NULL;
+  clear_poly_triangulations(sim);
+}
+
 static void clear_scene(struct swat3_sim *sim)
 {
   if (sim->world_entities)
     swat3_world_entities_reset(sim->world_entities);
-  if (sim->physics_fx)
-    swat3_physics_fx_reset(sim->physics_fx);
+  swat3_physics_fx_destroy(sim->physics_fx);
   if (sim->tac_graph)
     swat3_tactical_graph_reset(sim->tac_graph);
   free(sim->sub_xfms);
@@ -2549,19 +2576,7 @@ static void clear_scene(struct swat3_sim *sim)
     swat3_text_clear_mission(sim->text);
   if (sim->loaded == 1)
     swat3_fmt_free_scn(&sim->scn);
-  free(sim->floor_surfaces);
-  sim->floor_surfaces = NULL;
-  sim->nfloor_surfaces = 0;
-  free(sim->ceil_surfaces);
-  sim->ceil_surfaces = NULL;
-  sim->nceil_surfaces = 0;
-  free(sim->wall_surfaces);
-  sim->wall_surfaces = NULL;
-  sim->nwall_surfaces = 0;
-  free(sim->floor_grid);
-  free(sim->ceil_grid);
-  free(sim->wall_grid);
-  sim->floor_grid = sim->ceil_grid = sim->wall_grid = NULL;
+  clear_movement_surfaces(sim);
   free(sim->trace_blocks);
   sim->trace_blocks = NULL;
   sim->scene_geom_hash = 0u;
@@ -2739,7 +2754,7 @@ static int wall_surface(const struct swat3_scn *scn, const struct swat3_scn_poly
   }
   const float pad = (p->flags & SWAT3_SCN_SURFACE_PROP) ? 6.f : 10.f;
   *wall = (struct swat3_wall_surface){{x0 - pad, x1 + pad, z0 - pad, z1 + pad},
-                                      y0, y1, p->plane_idx};
+                                      y0, y1, p->plane_idx, (uint32_t)(p - scn->polys)};
   return 1;
 }
 
@@ -2917,8 +2932,9 @@ static uint64_t sim_hash_scn_geom(const struct swat3_scn *scn)
   return hash ? hash : UINT64_C(1);
 }
 
-static void cache_movement_surfaces(struct swat3_sim *sim)
+void swat3_sim_cache_movement_surfaces(struct swat3_sim *sim)
 {
+  clear_movement_surfaces(sim);
   const struct swat3_scn *scn = &sim->scn;
   if (!scn->npolys || !scn->polys || !scn->planes || !scn->verts || !scn->indices)
     return;
@@ -4713,7 +4729,7 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
       swat3_world_entities_fill_submodel_xfms(sim->world_entities, sim->sub_xfms,
                                              sim->scn.nsubmodels, 1.0f);
   }
-  cache_movement_surfaces(sim);
+  swat3_sim_cache_movement_surfaces(sim);
   swat3_ballistics_prepare_scene(sim);
   sim->loaded = 1;
   collect_sim_triggers(sim);
@@ -4759,8 +4775,12 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
     sync_door_visual_and_sa(sim, di);
   }
 
-  if (sim->physics_fx)
+  if (sim->physics_fx) {
     swat3_physics_fx_collect_glass(sim->physics_fx, &sim->scn);
+    swat3_physics_fx_collect_props(sim->physics_fx, &sim->scn);
+    if (sim->physics_fx->nprops > 0)
+      swat3_sim_cache_poly_triangulations(sim);
+  }
 
   /* Resolve entrypoints: player start + 4 officers. */
   size_t pstarts[16], ostarts[16];
@@ -5442,7 +5462,7 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
   snprintf(sim->loaded_map, sizeof sim->loaded_map, "%s", next_map);
   sim->scn = next_scn;
   sim->sub_xfms = staged_xfms;
-  cache_movement_surfaces(sim);
+  swat3_sim_cache_movement_surfaces(sim);
   swat3_ballistics_prepare_scene(sim);
   swat3_roster_commit_staged_mission(&sim->roster, &staged_roster);
   swat3_ballistics_commit_mission_armors(&sim->ballistics, staged_armors,
@@ -5590,8 +5610,12 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
       swat3_world_entities_fill_submodel_xfms(sim->world_entities, sim->sub_xfms,
                                              sim->scn.nsubmodels, 1.0f);
   }
-  if (sim->physics_fx)
+  if (sim->physics_fx) {
     swat3_physics_fx_collect_glass(sim->physics_fx, &sim->scn);
+    swat3_physics_fx_collect_props(sim->physics_fx, &sim->scn);
+    if (sim->physics_fx->nprops > 0)
+      swat3_sim_cache_poly_triangulations(sim);
+  }
   if (sim->tac_graph) {
     swat3_tactical_graph_collect(sim->tac_graph, &sim->scn, &sim->sa);
     swat3_tactical_graph_assign_npcs(sim->tac_graph, sim);
@@ -7491,6 +7515,545 @@ static int segment_hits_wall_surface(const struct swat3_sim *sim,
          hit.z >= wall->bounds.z0 + 5.f && hit.z <= wall->bounds.z1 - 5.f;
 }
 
+static int clip_slab_1d(float p0, float dp, float lo, float hi,
+                        float *t0, float *t1);
+
+static struct swat3_vec3 obb_sub(struct swat3_vec3 a, struct swat3_vec3 b)
+{
+  return (struct swat3_vec3){a.x - b.x, a.y - b.y, a.z - b.z};
+}
+
+static float obb_dot(struct swat3_vec3 a, struct swat3_vec3 b)
+{
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+static struct swat3_vec3 obb_cross(struct swat3_vec3 a, struct swat3_vec3 b)
+{
+  return (struct swat3_vec3){
+    a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x
+  };
+}
+
+static float obb_proj_radius(struct swat3_obb obb, struct swat3_vec3 axis)
+{
+  return fabsf(obb_dot(axis, obb.rx)) * obb.he.x +
+         fabsf(obb_dot(axis, obb.ry)) * obb.he.y +
+         fabsf(obb_dot(axis, obb.rz)) * obb.he.z;
+}
+
+static struct swat3_vec3 obb_aabb_ext(struct swat3_obb obb)
+{
+  return (struct swat3_vec3){
+    obb_proj_radius(obb, (struct swat3_vec3){1, 0, 0}),
+    obb_proj_radius(obb, (struct swat3_vec3){0, 1, 0}),
+    obb_proj_radius(obb, (struct swat3_vec3){0, 0, 1})
+  };
+}
+
+static int clip_obb_vs_obb(struct swat3_vec3 a, struct swat3_vec3 dp,
+                           struct swat3_obb obb, struct swat3_vec3 bc,
+                           struct swat3_vec3 bx, struct swat3_vec3 by,
+                           struct swat3_vec3 bz, struct swat3_vec3 bhe,
+                           float *t0, float *t1)
+{
+  const struct swat3_obb other = {bx, by, bz, bhe};
+  const struct swat3_vec3 offset = obb_sub(a, bc);
+  const struct swat3_vec3 aa[] = {obb.rx, obb.ry, obb.rz};
+  const struct swat3_vec3 ba[] = {bx, by, bz};
+  struct swat3_vec3 axes[15] = {obb.rx, obb.ry, obb.rz, bx, by, bz};
+  for (unsigned i = 0; i < 3; ++i)
+    for (unsigned j = 0; j < 3; ++j)
+      axes[6 + 3 * i + j] = obb_cross(aa[i], ba[j]);
+
+  for (unsigned i = 0; i < 15; ++i) {
+    const struct swat3_vec3 s = axes[i];
+    if (obb_dot(s, s) <= 1e-8f)
+      continue;
+    const float r = obb_proj_radius(obb, s) + obb_proj_radius(other, s);
+    if (!clip_slab_1d(obb_dot(s, offset), obb_dot(s, dp), -r, r, t0, t1))
+      return 0;
+  }
+  return 1;
+}
+
+static int obb_moving_out_of_box(struct swat3_vec3 a, struct swat3_vec3 dp,
+                                 struct swat3_obb obb, struct swat3_vec3 bc,
+                                 struct swat3_vec3 bx, struct swat3_vec3 by,
+                                 struct swat3_vec3 bz, struct swat3_vec3 bhe)
+{
+  const struct swat3_vec3 offset = obb_sub(a, bc);
+  const float rx = bhe.x + obb_proj_radius(obb, bx);
+  const float ry = bhe.y + obb_proj_radius(obb, by);
+  const float rz = bhe.z + obb_proj_radius(obb, bz);
+  const float x = obb_dot(bx, offset), y = obb_dot(by, offset), z = obb_dot(bz, offset);
+  const float dx = obb_dot(bx, dp), dy = obb_dot(by, dp), dz = obb_dot(bz, dp);
+  const float clearance[] = {rx + x, rx - x, ry + y, ry - y, rz + z, rz - z};
+  const float outward[] = {-dx, dx, -dy, dy, -dz, dz};
+  size_t face = 0;
+  for (size_t j = 1; j < sizeof clearance / sizeof clearance[0]; ++j)
+    if (clearance[j] < clearance[face])
+      face = j;
+  return outward[face] >= -1e-4f;
+}
+
+static int clip_obb_vs_tri(struct swat3_vec3 v0, struct swat3_vec3 v1,
+                           struct swat3_vec3 v2, struct swat3_vec3 n,
+                           struct swat3_vec3 a, struct swat3_vec3 dp,
+                           struct swat3_obb obb, float *t0, float *t1, float eps)
+{
+  const struct swat3_vec3 offset = obb_sub(a, v0);
+  const float rn = obb_proj_radius(obb, n) + eps;
+  if (!clip_slab_1d(obb_dot(n, offset), obb_dot(n, dp), -rn, rn, t0, t1))
+    return 0;
+
+  const struct swat3_vec3 v10 = obb_sub(v1, v0), v20 = obb_sub(v2, v0);
+  const struct swat3_vec3 edges[] = {v10, obb_sub(v2, v1), obb_sub(v0, v2)};
+  const struct swat3_vec3 axes[] = {obb.rx, obb.ry, obb.rz};
+  const float half[] = {obb.he.x, obb.he.y, obb.he.z};
+  for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned j = 0; j < 4; ++j) {
+      const struct swat3_vec3 s = j == 0 ? axes[i] : obb_cross(edges[j - 1], axes[i]);
+      if (j != 0 && obb_dot(s, s) <= 1e-8f)
+        continue;
+      const float p1 = obb_dot(s, v10), p2 = obb_dot(s, v20);
+      const float r = (j == 0 ? half[i] : obb_proj_radius(obb, s)) + eps;
+      if (!clip_slab_1d(obb_dot(s, offset), obb_dot(s, dp),
+                        fminf(0.f, fminf(p1, p2)) - r,
+                        fmaxf(0.f, fmaxf(p1, p2)) + r, t0, t1))
+        return 0;
+    }
+  }
+  return 1;
+}
+
+struct obb_poly_point {
+  float x, y;
+};
+
+static double obb_poly_turn(struct obb_poly_point a, struct obb_poly_point b,
+                            struct obb_poly_point c)
+{
+  return ((double)b.x - a.x) * ((double)c.y - a.y) -
+         ((double)b.y - a.y) * ((double)c.x - a.x);
+}
+
+struct obb_poly_corner {
+  unsigned prev, next, blockers;
+  uint8_t active, is_reflex, listed;
+};
+
+static int obb_poly_blocks_ear(const struct obb_poly_point *points,
+                              const struct obb_poly_corner *corners,
+                              unsigned v, unsigned j, int winding)
+{
+  const unsigned prev = corners[v].prev, next = corners[v].next;
+  if (j == prev || j == v || j == next)
+    return 0;
+  const struct obb_poly_point a = points[prev], b = points[v], c = points[next];
+  const struct obb_poly_point p = points[j];
+  return winding * obb_poly_turn(a, b, p) >= 0.0 &&
+         winding * obb_poly_turn(b, c, p) >= 0.0 &&
+         winding * obb_poly_turn(c, a, p) >= 0.0;
+}
+
+static unsigned obb_poly_ear_clip(const struct obb_poly_point *points,
+                                  const uint32_t *indices, unsigned nv,
+                                  int winding, uint32_t *tris)
+{
+  struct obb_poly_corner corner_stack[64], *corners = corner_stack;
+  unsigned reflex_stack[64], *reflex = reflex_stack;
+  unsigned ntris = 0, nreflex = 0;
+  if (nv > 64) {
+    corners = malloc((size_t)nv * sizeof *corners);
+    reflex = malloc((size_t)nv * sizeof *reflex);
+    if (!corners || !reflex)
+      goto done;
+  }
+
+  for (unsigned v = 0; v < nv; ++v) {
+    const unsigned prev = (v + nv - 1) % nv, next = (v + 1) % nv;
+    const int is_reflex = winding * obb_poly_turn(points[prev], points[v], points[next]) <= 0.0;
+    corners[v] = (struct obb_poly_corner){prev, next, 0, 1, is_reflex, is_reflex};
+    if (is_reflex)
+      reflex[nreflex++] = v;
+  }
+  /* Cache blocker counts so each ear search takes a single pass. */
+  for (unsigned v = 0; v < nv; ++v)
+    if (!corners[v].is_reflex)
+      for (unsigned r = 0; r < nreflex; ++r)
+        corners[v].blockers += obb_poly_blocks_ear(points, corners, v, reflex[r], winding);
+
+  unsigned head = 0;
+  for (unsigned count = nv; count > 3; --count) {
+    unsigned v = head, i;
+    for (i = 0; i < count; ++i, v = corners[v].next)
+      if (!corners[v].is_reflex && !corners[v].blockers)
+        break;
+    if (i < count) {
+      *tris++ = indices[corners[v].prev];
+      *tris++ = indices[v];
+      *tris++ = indices[corners[v].next];
+      ++ntris;
+    } else {
+      /* A redundant corner on an edge can prevent all remaining ear tests. */
+      for (i = 0; i < count; ++i, v = corners[v].next) {
+        const struct obb_poly_point a = points[corners[v].prev];
+        const struct obb_poly_point b = points[v], c = points[corners[v].next];
+        if (obb_poly_turn(a, b, c) == 0.0 &&
+            ((double)b.x - a.x) * ((double)b.x - c.x) +
+            ((double)b.y - a.y) * ((double)b.y - c.y) <= 0.0)
+          break;
+      }
+      if (i == count) {
+        ntris = 0;
+        goto done;
+      }
+    }
+
+    const unsigned prev = corners[v].prev, next = corners[v].next;
+    corners[v].active = 0;
+    corners[prev].next = next;
+    corners[next].prev = prev;
+    if (v == head)
+      head = next;
+
+    /* Only these two ear triangles changed shape. Update the others for
+       vertices whose membership in the active reflex set changed. */
+    const unsigned changed[] = {v, prev, next};
+    for (unsigned k = 0; k < 3; ++k) {
+      const unsigned j = changed[k];
+      const int was_reflex = corners[j].is_reflex;
+      const int is_reflex = k != 0 &&
+          winding * obb_poly_turn(points[corners[j].prev], points[j],
+                                  points[corners[j].next]) <= 0.0;
+      if (k != 0)
+        corners[j].is_reflex = is_reflex;
+      if (is_reflex && !corners[j].listed) {
+        reflex[nreflex++] = j;
+        corners[j].listed = 1;
+      }
+      if (is_reflex == was_reflex)
+        continue;
+      i = head;
+      do {
+        if (i != prev && i != next && !corners[i].is_reflex &&
+            obb_poly_blocks_ear(points, corners, i, j, winding)) {
+          if (is_reflex)
+            ++corners[i].blockers;
+          else
+            --corners[i].blockers;
+        }
+        i = corners[i].next;
+      } while (i != head);
+    }
+    for (unsigned k = 1; k < 3; ++k) {
+      i = changed[k];
+      corners[i].blockers = 0;
+      if (!corners[i].is_reflex)
+        for (unsigned r = 0; r < nreflex; ++r) {
+          const unsigned j = reflex[r];
+          if (corners[j].active && corners[j].is_reflex)
+            corners[i].blockers += obb_poly_blocks_ear(points, corners, i, j, winding);
+        }
+    }
+  }
+
+  const unsigned next = corners[head].next, last = corners[next].next;
+  if (obb_poly_turn(points[head], points[next], points[last]) != 0.0) {
+    *tris++ = indices[head];
+    *tris++ = indices[next];
+    *tris = indices[last];
+    ++ntris;
+  }
+
+done:
+  if (nv > 64) {
+    free(reflex);
+    free(corners);
+  }
+  return ntris;
+}
+
+typedef void (*obb_tri_cb)(struct swat3_vec3 v0, struct swat3_vec3 v1,
+                           struct swat3_vec3 v2, void *ctx);
+
+static const uint32_t *obb_poly_indices(const struct swat3_scn *scn, uint32_t poly_idx,
+                                        unsigned *nv)
+{
+  if (!scn->polys || !scn->indices || !scn->verts || poly_idx >= scn->npolys)
+    return NULL;
+  const struct swat3_scn_poly *p = &scn->polys[poly_idx];
+  if (p->num_verts < 3 || p->first_corner > scn->ncorners ||
+      p->num_verts > scn->ncorners - p->first_corner)
+    return NULL;
+  const uint32_t *indices = &scn->indices[p->first_corner];
+  for (unsigned i = 0; i < p->num_verts; ++i)
+    if (indices[i] >= scn->nverts)
+      return NULL;
+  *nv = p->num_verts;
+  return indices;
+}
+
+static unsigned obb_poly_triangulate(const struct swat3_vec3 *verts,
+                                     const uint32_t *indices, unsigned nv,
+                                     struct swat3_vec3 n,
+                                     struct obb_poly_point *points, uint32_t *tris)
+{
+  if (obb_dot(n, n) <= 1e-12f) {
+    n = (struct swat3_vec3){0};
+    for (unsigned i = 0; i < nv; ++i) {
+      const struct swat3_vec3 a = verts[indices[i]];
+      const struct swat3_vec3 b = verts[indices[(i + 1) % nv]];
+      n.x += (a.y - b.y) * (a.z + b.z);
+      n.y += (a.z - b.z) * (a.x + b.x);
+      n.z += (a.x - b.x) * (a.y + b.y);
+    }
+  }
+
+  const float nx = fabsf(n.x), ny = fabsf(n.y), nz = fabsf(n.z);
+  const int drop_x = nx >= ny && nx >= nz;
+  const int drop_y = !drop_x && ny >= nz;
+  for (unsigned i = 0; i < nv; ++i) {
+    const struct swat3_vec3 v = verts[indices[i]];
+    points[i] = (struct obb_poly_point){drop_x ? v.y : v.x, drop_x || drop_y ? v.z : v.y};
+  }
+  double area = 0.0;
+  for (unsigned i = 1; i + 1 < nv; ++i)
+    area += obb_poly_turn(points[0], points[i], points[i + 1]);
+  const int winding = (area > 0.0) - (area < 0.0);
+  if (!winding)
+    return 0;
+
+  if (nv > 3)
+    for (unsigned i = 0; i < nv; ++i)
+      if (winding * obb_poly_turn(points[(i + nv - 1) % nv], points[i],
+                                 points[(i + 1) % nv]) < 0.0)
+        return obb_poly_ear_clip(points, indices, nv, winding, tris);
+
+  unsigned ntris = 0;
+  for (unsigned i = 1; i + 1 < nv; ++i) {
+    if (obb_poly_turn(points[0], points[i], points[i + 1]) == 0.0)
+      continue;
+    *tris++ = indices[0];
+    *tris++ = indices[i];
+    *tris++ = indices[i + 1];
+    ++ntris;
+  }
+  return ntris;
+}
+
+static void *obb_grow_buffer(void *buf, size_t *capacity, size_t need, size_t stride)
+{
+  if (need <= *capacity)
+    return buf;
+  const size_t limit = SIZE_MAX / stride;
+  if (need > limit)
+    return NULL;
+  const size_t grown = *capacity <= limit / 2 ? *capacity * 2 : limit;
+  const size_t next = grown > need ? grown : need;
+  void *new_buf = realloc(buf, next * stride);
+  if (new_buf)
+    *capacity = next;
+  return new_buf;
+}
+
+static struct swat3_vec3 poly_fallback_normal(const struct swat3_vec3 *verts,
+                                             const uint32_t *indices, unsigned nv,
+                                             struct swat3_vec3 n)
+{
+  if (n.x * n.x + n.y * n.y + n.z * n.z > 1e-12f)
+    return n;
+  n = (struct swat3_vec3){0};
+  for (unsigned i = 0; i < nv; ++i) {
+    const struct swat3_vec3 curr = verts[indices[i]];
+    const struct swat3_vec3 next = verts[indices[(i + 1) % nv]];
+    n.x += (curr.y - next.y) * (curr.z + next.z);
+    n.y += (curr.z - next.z) * (curr.x + next.x);
+    n.z += (curr.x - next.x) * (curr.y + next.y);
+  }
+  return n;
+}
+
+void swat3_sim_cache_poly_triangulations(struct swat3_sim *sim)
+{
+  clear_poly_triangulations(sim);
+  const struct swat3_scn *scn = &sim->scn;
+  if (!scn->npolys || !scn->polys || !scn->verts || !scn->indices)
+    return;
+  struct swat3_poly_tri_span *spans = calloc(scn->npolys, sizeof *spans);
+  uint8_t *seen = calloc(scn->npolys, 1);
+  struct obb_poly_point *points = NULL;
+  uint32_t *tris = NULL;
+  size_t points_cap = 0, tri_cap = 0, used = 0;
+  if (!spans || !seen)
+    goto fail;
+
+  for (uint32_t i = 0; i < sim->nfloor_surfaces; ++i)
+    seen[sim->floor_surfaces[i].poly_idx] = 1;
+  for (uint32_t i = 0; i < sim->nceil_surfaces; ++i)
+    seen[sim->ceil_surfaces[i].poly_idx] = 1;
+  for (uint32_t i = 0; i < sim->nwall_surfaces; ++i)
+    seen[sim->wall_surfaces[i].poly_idx] = 1;
+
+  for (uint32_t poly_idx = 0; poly_idx < scn->npolys; ++poly_idx) {
+    if (!seen[poly_idx])
+      continue;
+    unsigned nv;
+    const uint32_t *indices = obb_poly_indices(scn, poly_idx, &nv);
+    if (!indices)
+      continue;
+    const size_t max_tris = (size_t)nv - 2u;
+    if (max_tris > (UINT32_MAX - used) / 3u)
+      goto fail;
+
+    void *grown = obb_grow_buffer(points, &points_cap, nv, sizeof *points);
+    if (!grown)
+      goto fail;
+    points = grown;
+    grown = obb_grow_buffer(tris, &tri_cap, used + 3u * max_tris, sizeof *tris);
+    if (!grown)
+      goto fail;
+    tris = grown;
+
+    struct swat3_vec3 n = {0};
+    const uint32_t plane_idx = scn->polys[poly_idx].plane_idx;
+    if (scn->planes && plane_idx < scn->nplanes) {
+      const struct swat3_plane *plane = &scn->planes[plane_idx];
+      n = (struct swat3_vec3){plane->nx, plane->ny, plane->nz};
+    }
+    n = poly_fallback_normal(scn->verts, indices, nv, n);
+    const unsigned ntris = obb_poly_triangulate(scn->verts, indices, nv, n,
+                                                 points, tris + used);
+    spans[poly_idx] = (struct swat3_poly_tri_span){(uint32_t)used, ntris};
+    used += 3u * ntris;
+  }
+
+  sim->poly_tri_spans = spans;
+  sim->npoly_tri_spans = scn->npolys;
+  sim->poly_tri_indices = tris;
+  sim->npoly_tri_indices = (uint32_t)used;
+  free(points);
+  free(seen);
+  return;
+
+fail:
+  free(tris);
+  free(spans);
+  free(points);
+  free(seen);
+}
+
+static void obb_test_tris(const struct swat3_vec3 *verts, const uint32_t *tris,
+                          uint32_t ntris, obb_tri_cb test, void *ctx)
+{
+  for (uint32_t i = 0; i < ntris; ++i, tris += 3)
+    test(verts[tris[0]], verts[tris[1]], verts[tris[2]], ctx);
+}
+
+static void obb_poly_triangulate_test(const struct swat3_vec3 *verts,
+                                      const uint32_t *indices, unsigned nv,
+                                      struct swat3_vec3 n, obb_tri_cb test, void *ctx)
+{
+  struct obb_poly_point points_stack[64], *points = points_stack;
+  uint32_t tris_stack[3 * (64 - 2)], *tris = tris_stack;
+  if (nv > 64) {
+    points = malloc((size_t)nv * sizeof *points);
+    tris = malloc(3u * ((size_t)nv - 2u) * sizeof *tris);
+  }
+  if (points && tris) {
+    const unsigned ntris = obb_poly_triangulate(verts, indices, nv, n, points, tris);
+    obb_test_tris(verts, tris, ntris, test, ctx);
+  }
+  if (nv > 64) {
+    free(tris);
+    free(points);
+  }
+}
+
+static void obb_visit_poly_tris(const struct swat3_sim *sim, uint32_t poly_idx,
+                                obb_tri_cb test, void *ctx)
+{
+  const struct swat3_scn *scn = &sim->scn;
+  if (sim->poly_tri_spans && poly_idx < sim->npoly_tri_spans) {
+    const struct swat3_poly_tri_span span = sim->poly_tri_spans[poly_idx];
+    if (span.ntris) {
+      obb_test_tris(scn->verts, sim->poly_tri_indices + span.first_idx, span.ntris, test, ctx);
+      return;
+    }
+  }
+  unsigned nv;
+  const uint32_t *indices = obb_poly_indices(scn, poly_idx, &nv);
+  if (!indices)
+    return;
+  struct swat3_vec3 n = {0};
+  const uint32_t plane_idx = scn->polys[poly_idx].plane_idx;
+  if (scn->planes && plane_idx < scn->nplanes) {
+    const struct swat3_plane *plane = &scn->planes[plane_idx];
+    n = (struct swat3_vec3){plane->nx, plane->ny, plane->nz};
+  }
+  n = poly_fallback_normal(scn->verts, indices, nv, n);
+  obb_poly_triangulate_test(scn->verts, indices, nv, n, test, ctx);
+}
+
+struct obb_poly_sweep {
+  struct swat3_vec3 n, a, dp;
+  struct swat3_obb obb;
+  float t0, t1, best_t;
+  int hit;
+};
+
+static void obb_poly_test_tri(struct swat3_vec3 v0, struct swat3_vec3 v1,
+                              struct swat3_vec3 v2, void *ctx)
+{
+  struct obb_poly_sweep *s = ctx;
+  float ct0 = s->t0, ct1 = s->t1;
+  if (clip_obb_vs_tri(v0, v1, v2, s->n, s->a, s->dp, s->obb, &ct0, &ct1, 1e-3f)) {
+    s->best_t = fminf(s->best_t, ct0);
+    s->hit = 1;
+  }
+}
+
+static int clip_obb_vs_poly(const struct swat3_sim *sim, uint32_t poly_idx,
+                            struct swat3_vec3 n, struct swat3_vec3 a,
+                            struct swat3_vec3 dp, struct swat3_obb obb,
+                            float *t0, float t1)
+{
+  struct obb_poly_sweep sweep = {n, a, dp, obb, *t0, t1, t1, 0};
+  obb_visit_poly_tris(sim, poly_idx, obb_poly_test_tri, &sweep);
+  if (!sweep.hit)
+    return 0;
+  *t0 = sweep.best_t;
+  return 1;
+}
+
+static int obb_hits_wall_surface(const struct swat3_sim *sim,
+                                 const struct swat3_wall_surface *wall,
+                                 struct swat3_vec3 a, struct swat3_vec3 b,
+                                 struct swat3_obb obb, struct swat3_vec3 ext)
+{
+  const struct swat3_scn *scn = &sim->scn;
+  if (wall->plane_idx >= scn->nplanes)
+    return 0;
+  const struct swat3_vec3 dp = { b.x - a.x, b.y - a.y, b.z - a.z };
+  const struct swat3_plane *pl = &scn->planes[wall->plane_idx];
+  const float d0 = pl->nx * a.x + pl->ny * a.y + pl->nz * a.z - pl->dist;
+  const float d1 = pl->nx * b.x + pl->ny * b.y + pl->nz * b.z - pl->dist;
+  const float move2 = dp.x * dp.x + dp.y * dp.y + dp.z * dp.z;
+  float t0 = 0.f, t1 = 1.f;
+  if (!clip_slab_1d(a.x, dp.x, wall->bounds.x0 - ext.x, wall->bounds.x1 + ext.x, &t0, &t1) ||
+      !clip_slab_1d(a.y, dp.y, wall->y0 - ext.y, wall->y1 + ext.y, &t0, &t1) ||
+      !clip_slab_1d(a.z, dp.z, wall->bounds.z0 - ext.z, wall->bounds.z1 + ext.z, &t0, &t1) ||
+      !clip_obb_vs_poly(sim, wall->poly_idx,
+                           (struct swat3_vec3){pl->nx, pl->ny, pl->nz},
+                           a, dp, obb, &t0, t1))
+    return 0;
+  if (move2 > 1e-8f && t0 == 0.f &&
+      ((d0 > 1e-4f && d1 >= d0 - 1e-4f) || (d0 < -1e-4f && d1 <= d0 + 1e-4f)))
+    return 0;
+  return 1;
+}
+
 int swat3_sim_segment_blocked_by_wall(const struct swat3_sim *sim,
                                       struct swat3_vec3 a, struct swat3_vec3 b)
 {
@@ -7598,6 +8161,541 @@ int swat3_sim_segment_blocked_by_wall(const struct swat3_sim *sim,
       return 1;
   }
   return 0;
+}
+
+static int obb_hits_ceil_surface(const struct swat3_sim *sim,
+                                 const struct swat3_floor_surface *ceil,
+                                 struct swat3_vec3 a, struct swat3_vec3 b,
+                                 struct swat3_vec3 dp, float move2,
+                                 struct swat3_obb obb, struct swat3_vec3 ext)
+{
+  const float d0 = a.y - ceil->height, d1 = b.y - ceil->height;
+  float t0 = 0.f, t1 = 1.f;
+  if (!clip_slab_1d(a.x, dp.x, ceil->bounds.x0 - ext.x, ceil->bounds.x1 + ext.x, &t0, &t1) ||
+      !clip_slab_1d(a.y, dp.y, ceil->height - ext.y, ceil->height + ext.y, &t0, &t1) ||
+      !clip_slab_1d(a.z, dp.z, ceil->bounds.z0 - ext.z, ceil->bounds.z1 + ext.z, &t0, &t1) ||
+      !clip_obb_vs_poly(sim, ceil->poly_idx, (struct swat3_vec3){0.f, 1.f, 0.f},
+                        a, dp, obb, &t0, t1))
+    return 0;
+  if (move2 > 1e-8f && t0 == 0.f &&
+      ((d0 < -1e-4f && d1 <= d0 + 1e-4f) || (d0 > 1e-4f && d1 >= d0 - 1e-4f)))
+    return 0;
+  return 1;
+}
+
+int swat3_sim_obb_blocked_by_world(const struct swat3_sim *sim,
+                                   struct swat3_vec3 a, struct swat3_vec3 b,
+                                   struct swat3_obb obb)
+{
+  const struct swat3_vec3 ext = obb_aabb_ext(obb);
+  if (!sim || sim->loaded != 1 ||
+      !isfinite(a.x) || !isfinite(a.y) || !isfinite(a.z) ||
+      !isfinite(b.x) || !isfinite(b.y) || !isfinite(b.z) ||
+      !isfinite(ext.x) || !isfinite(ext.y) || !isfinite(ext.z) ||
+      ext.x < 0.f || ext.y < 0.f || ext.z < 0.f)
+    return 0;
+  const struct swat3_vec3 lo = {
+    fminf(a.x, b.x) - ext.x, fminf(a.y, b.y) - ext.y, fminf(a.z, b.z) - ext.z
+  };
+  const struct swat3_vec3 hi = {
+    fmaxf(a.x, b.x) + ext.x, fmaxf(a.y, b.y) + ext.y, fmaxf(a.z, b.z) + ext.z
+  };
+  const struct swat3_vec3 dp = { b.x - a.x, b.y - a.y, b.z - a.z };
+  const float move2 = dp.x * dp.x + dp.y * dp.y + dp.z * dp.z;
+  const struct swat3_scn *scn = &sim->scn;
+  if (sim->ceil_surfaces) {
+    for (uint32_t i = 0; i < sim->nceil_surfaces; i++) {
+      if (obb_hits_ceil_surface(sim, &sim->ceil_surfaces[i], a, b, dp, move2, obb, ext))
+        return 1;
+    }
+  } else if (scn->polys && scn->planes && scn->verts && scn->indices) {
+    for (uint32_t i = 0; i < scn->npolys; i++) {
+      struct swat3_floor_surface ceil;
+      if (ceil_surface(scn, i, &scn->polys[i], &ceil) &&
+          obb_hits_ceil_surface(sim, &ceil, a, b, dp, move2, obb, ext))
+        return 1;
+    }
+  }
+
+  for (size_t i = 0; i < sim->ndoors; i++) {
+    const struct swat3_door *d = &sim->doors[i];
+    if (swat3_door_is_deleted(d))
+      continue;
+    const struct swat3_scn_submodel *sm =
+      scn->submodels && d->submodel_idx >= 0 && (uint32_t)d->submodel_idx < scn->nsubmodels
+        ? &scn->submodels[d->submodel_idx] : NULL;
+    float t0 = 0.f, t1 = 1.f;
+    if (d->door_flags & SWAT3_DOOR_SLIDING) {
+      if (!sm)
+        continue;
+      const struct swat3_vec3 ofs = swat3_door_offset(d);
+      const struct swat3_vec3 bc = {
+        0.5f * (sm->bmin.x + sm->bmax.x) + ofs.x,
+        0.5f * (sm->bmin.y + sm->bmax.y) + ofs.y,
+        0.5f * (sm->bmin.z + sm->bmax.z) + ofs.z
+      };
+      const struct swat3_vec3 bhe = {
+        0.5f * (sm->bmax.x - sm->bmin.x),
+        0.5f * (sm->bmax.y - sm->bmin.y),
+        0.5f * (sm->bmax.z - sm->bmin.z)
+      };
+      const struct swat3_vec3 bx = {1, 0, 0}, by = {0, 1, 0}, bz = {0, 0, 1};
+      if (!clip_obb_vs_obb(a, dp, obb, bc, bx, by, bz, bhe, &t0, &t1))
+        continue;
+      if (move2 > 1e-8f && t0 == 0.f &&
+          obb_moving_out_of_box(a, dp, obb, bc, bx, by, bz, bhe))
+        continue;
+      return 1;
+    }
+
+    const struct swat3_vec3 p0 = d->hinge;
+    const float rad = d->open_deg * (3.14159265f / 180.f);
+    const float co = cosf(rad), sn = sinf(rad);
+    const float dx = d->latch.x - p0.x, dz = d->latch.z - p0.z;
+    const float vx = dx * co - dz * sn, vz = dx * sn + dz * co;
+    const float len = hypotf(vx, vz);
+    if (len < 1.f)
+      continue;
+    const float y0 = sm ? sm->bmin.y : p0.y;
+    const float y1 = sm ? sm->bmax.y : p0.y + 84.f;
+    const struct swat3_vec3 bc = {p0.x + 0.5f * vx, 0.5f * (y0 + y1), p0.z + 0.5f * vz};
+    const struct swat3_vec3 bx = {vx / len, 0, vz / len};
+    const struct swat3_vec3 by = {0, 1, 0}, bz = {-bx.z, 0, bx.x};
+    const struct swat3_vec3 bhe = {0.5f * len, 0.5f * (y1 - y0), 2.f};
+    if (!clip_obb_vs_obb(a, dp, obb, bc, bx, by, bz, bhe, &t0, &t1))
+      continue;
+    if (move2 > 1e-8f && t0 == 0.f &&
+        obb_moving_out_of_box(a, dp, obb, bc, bx, by, bz, bhe))
+      continue;
+    return 1;
+  }
+  if (!scn->planes)
+    return 0;
+  if (!sim->wall_surfaces) {
+    for (uint32_t i = 0; i < scn->npolys; i++) {
+      struct swat3_wall_surface wall;
+      if (wall_surface(scn, &scn->polys[i], &wall) &&
+          obb_hits_wall_surface(sim, &wall, a, b, obb, ext))
+        return 1;
+    }
+  } else if (sim->wall_grid) {
+    const struct swat3_move_grid *grid = sim->wall_grid;
+    if (!(hi.x >= grid->bounds.x0 && lo.x <= grid->bounds.x1 &&
+          hi.z >= grid->bounds.z0 && lo.z <= grid->bounds.z1))
+      return 0;
+    const unsigned gx0 = move_grid_axis(lo.x, grid->bounds.x0, grid->x_scale);
+    const unsigned gx1 = move_grid_axis(hi.x, grid->bounds.x0, grid->x_scale);
+    const unsigned gz0 = move_grid_axis(lo.z, grid->bounds.z0, grid->z_scale);
+    const unsigned gz1 = move_grid_axis(hi.z, grid->bounds.z0, grid->z_scale);
+    for (unsigned gz = gz0; gz <= gz1; gz++) {
+      const uint32_t first = grid->offsets[gz * MOVE_GRID_SIDE + gx0];
+      const uint32_t end = grid->offsets[gz * MOVE_GRID_SIDE + gx1 + 1];
+      for (uint32_t k = first; k < end; k++) {
+        const uint32_t idx = grid->surfaces[k];
+        if (idx < sim->nwall_surfaces &&
+            obb_hits_wall_surface(sim, &sim->wall_surfaces[idx], a, b, obb, ext))
+          return 1;
+      }
+    }
+  } else {
+    for (uint32_t i = 0; i < sim->nwall_surfaces; i++) {
+      if (obb_hits_wall_surface(sim, &sim->wall_surfaces[i], a, b, obb, ext))
+        return 1;
+    }
+  }
+  return 0;
+}
+
+static void obb_quat_normalize(float q[4])
+{
+  double len2 = 0.0;
+  for (unsigned i = 0; i < 4; ++i)
+    len2 += (double)q[i] * q[i];
+  if (!isfinite(len2) || len2 <= 1e-12f) {
+    q[0] = q[1] = q[2] = 0.f;
+    q[3] = 1.f;
+    return;
+  }
+  const float inv_len = (float)(1.0 / sqrt(len2));
+  for (unsigned i = 0; i < 4; ++i)
+    q[i] *= inv_len;
+}
+
+static void obb_quat_nlerp(const float q0[4], const float q1[4], float t, float out[4])
+{
+  const float qdot = q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3];
+  const float sign = qdot < 0.f ? -1.f : 1.f;
+  for (unsigned i = 0; i < 4; ++i)
+    out[i] = q0[i] + (sign * q1[i] - q0[i]) * t;
+  obb_quat_normalize(out);
+}
+
+static struct swat3_obb obb_from_quat(const float q[4], struct swat3_vec3 he)
+{
+  const float x = q[0], y = q[1], z = q[2], w = q[3];
+  return (struct swat3_obb){
+    .rx = {1.f - 2.f * (y * y + z * z), 2.f * (x * y + w * z), 2.f * (x * z - w * y)},
+    .ry = {2.f * (x * y - w * z), 1.f - 2.f * (x * x + z * z), 2.f * (y * z + w * x)},
+    .rz = {2.f * (x * z + w * y), 2.f * (y * z - w * x), 1.f - 2.f * (x * x + y * y)},
+    .he = he
+  };
+}
+
+static struct swat3_obb obb_sweep_pose(struct swat3_obb_sweep sw, float t, float *out_ey)
+{
+  float q[4];
+  obb_quat_nlerp(sw.q0, sw.q1, t, q);
+  const struct swat3_obb obb = obb_from_quat(q, sw.he);
+  if (out_ey)
+    *out_ey = obb_proj_radius(obb, (struct swat3_vec3){0.f, 1.f, 0.f});
+  return obb;
+}
+
+struct obb_floor_sweep {
+  struct swat3_obb_sweep sweep;
+  struct swat3_vec3 a, b, dp;
+  struct swat3_obb padded_obb, obb1;
+  float t0, t1, height, ey1, yb0, yb1, lip_y;
+  float best_contact_t, best_move_t;
+  int landing, hit;
+};
+
+static float obb_floor_gap(const struct obb_floor_sweep *s, float t)
+{
+  float ey;
+  obb_sweep_pose(s->sweep, t, &ey);
+  return (s->a.y + s->dp.y * t) - ey - s->height;
+}
+
+static int obb_floor_find_crossing(const struct obb_floor_sweep *s,
+                                   float t_lo, float t_hi, float *out_t)
+{
+  if (s->lip_y <= fabsf(s->dp.y) + 1e-6f) {
+    const float g0 = obb_floor_gap(s, t_lo), g1 = obb_floor_gap(s, t_hi);
+    if (g0 <= 0.f) {
+      *out_t = t_lo;
+      return 1;
+    }
+    if (g1 > 0.f)
+      return 0;
+    *out_t = t_lo + (t_hi - t_lo) * (g0 / (g0 - g1));
+    return 1;
+  }
+
+  /* At most 14 bisections reach the width limit, so 32 slots suffice. */
+  float stk_lo[32] = {t_lo}, stk_hi[32] = {t_hi};
+  int sp = 1;
+  for (unsigned i = 0; sp > 0 && i < 256; ++i) {
+    --sp;
+    const float lo = stk_lo[sp], hi = stk_hi[sp];
+    const float mid = 0.5f * (lo + hi), half = 0.5f * (hi - lo);
+    const float gm = obb_floor_gap(s, mid);
+    if (hi - lo <= 1e-4f) {
+      if (gm <= 0.f) {
+        *out_t = mid;
+        return 1;
+      }
+      if (obb_floor_gap(s, hi) <= 0.f) {
+        *out_t = hi;
+        return 1;
+      }
+      continue;
+    }
+    if (gm > 0.f) {
+      if (gm - s->lip_y * half > 0.f)
+        continue;
+      stk_lo[sp] = mid;
+      stk_hi[sp++] = hi;
+    }
+    stk_lo[sp] = lo;
+    stk_hi[sp++] = mid;
+  }
+  return 0;
+}
+
+static int obb_floor_find_rise(const struct obb_floor_sweep *s, float *out_t)
+{
+  if (s->lip_y <= fabsf(s->dp.y) + 1e-6f)
+    return 0;
+
+  float stk_lo[32] = {0.f}, stk_hi[32] = {1.f};
+  int sp = 1;
+  for (unsigned i = 0; sp > 0 && i < 256; ++i) {
+    --sp;
+    const float lo = stk_lo[sp], hi = stk_hi[sp];
+    const float mid = 0.5f * (lo + hi), half = 0.5f * (hi - lo);
+    const float gm = obb_floor_gap(s, mid);
+    if (gm + s->lip_y * half <= 1e-3f)
+      continue;
+    if (hi - lo <= 1e-4f) {
+      if (gm > 1e-3f) {
+        *out_t = mid;
+        return 1;
+      }
+      if (hi < 1.f && obb_floor_gap(s, hi) > 1e-3f) {
+        *out_t = hi;
+        return 1;
+      }
+      continue;
+    }
+    if (gm <= 1e-3f) {
+      stk_lo[sp] = mid;
+      stk_hi[sp++] = hi;
+    }
+    stk_lo[sp] = lo;
+    stk_hi[sp++] = mid;
+  }
+  return 0;
+}
+
+static void obb_floor_test_tri(struct swat3_vec3 v0, struct swat3_vec3 v1,
+                               struct swat3_vec3 v2, void *ctx)
+{
+  struct obb_floor_sweep *s = ctx;
+  const struct swat3_vec3 n = {0.f, 1.f, 0.f};
+  float ct0 = s->t0, ct1 = s->t1;
+  if (!clip_obb_vs_tri(v0, v1, v2, n, s->a, s->dp, s->padded_obb, &ct0, &ct1, 1e-2f))
+    return;
+  if (!s->landing) {
+    s->best_contact_t = fminf(s->best_contact_t, ct0);
+    s->best_move_t = s->best_contact_t;
+    s->hit = 1;
+    return;
+  }
+
+  const float h = s->height;
+  const struct swat3_vec3 stationary = {0};
+  float cand_ct, cand_mt;
+  const int starts_near_or_below = s->yb0 <= h + 1e-3f;
+  const int ends_near_or_below = s->yb1 <= h + 0.5f;
+  const float step_tol = (s->yb1 > s->yb0 + 1e-4f || s->dp.y > 1e-3f) ? 1e-2f : 2.f;
+  if (starts_near_or_below && ends_near_or_below && s->yb0 >= h - step_tol &&
+      !(s->yb0 < h - 1e-2f && s->dp.y < -1e-2f)) {
+    const struct swat3_vec3 p_hit = {s->b.x, h + s->ey1, s->b.z};
+    float z0 = 0.f, z1 = 1.f;
+    if (!clip_obb_vs_tri(v0, v1, v2, n, p_hit, stationary, s->obb1, &z0, &z1, 1e-2f))
+      return;
+    cand_ct = 0.f;
+    cand_mt = 1.f;
+  } else {
+    float t_lo = 0.f;
+    if (starts_near_or_below) {
+      if (ends_near_or_below || s->yb0 < h - 1e-2f) {
+        if (!obb_floor_find_rise(s, &t_lo))
+          return;
+      } else {
+        if (s->lip_y <= fabsf(s->dp.y) + 1e-6f)
+          return;
+        t_lo = 1e-3f;
+      }
+    }
+    float t_cross;
+    if (!obb_floor_find_crossing(s, t_lo, 1.f, &t_cross))
+      return;
+    cand_ct = INFINITY;
+    if (t_cross >= ct0 - 1e-4f && t_cross <= ct1 + 1e-4f) {
+      float ey_cross;
+      const struct swat3_obb obb_cross = obb_sweep_pose(s->sweep, t_cross, &ey_cross);
+      const struct swat3_vec3 p_cross = {
+        s->a.x + s->dp.x * t_cross, h + ey_cross, s->a.z + s->dp.z * t_cross
+      };
+      float z0 = 0.f, z1 = 1.f;
+      if (clip_obb_vs_tri(v0, v1, v2, n, p_cross, stationary, obb_cross, &z0, &z1, 1e-2f))
+        cand_ct = t_cross;
+    }
+    if (!isfinite(cand_ct)) {
+      /* The box can enter the triangle laterally while still spanning its plane. */
+      const float lat_lo = fmaxf(t_cross, ct0), lat_hi = fminf(ct1, 1.f);
+      if (lat_lo > lat_hi)
+        return;
+      const float rot_rate = fmaxf(0.f, s->lip_y - fabsf(s->dp.y));
+      if (rot_rate <= 1e-6f) {
+        const float span = lat_hi - lat_lo;
+        const struct swat3_vec3 p_lo = {
+          s->a.x + s->dp.x * lat_lo, s->a.y + s->dp.y * lat_lo, s->a.z + s->dp.z * lat_lo
+        };
+        const struct swat3_vec3 dp_sub = {s->dp.x * span, s->dp.y * span, s->dp.z * span};
+        float st0 = 0.f, st1 = 1.f;
+        if (clip_obb_vs_tri(v0, v1, v2, n, p_lo, dp_sub, s->obb1, &st0, &st1, 1e-2f))
+          cand_ct = lat_lo + span * st0;
+      } else {
+        float stk_lo[32] = {lat_lo}, stk_hi[32] = {lat_hi};
+        int sp = 1;
+        for (unsigned i = 0; sp > 0 && i < 256; ++i) {
+          --sp;
+          const float lo = stk_lo[sp], hi = stk_hi[sp];
+          const float mid = 0.5f * (lo + hi), span = hi - lo;
+          const float sub_pad = rot_rate * (0.5f * span);
+          struct swat3_obb sub_obb = obb_sweep_pose(s->sweep, mid, NULL);
+          sub_obb.he.x += sub_pad;
+          sub_obb.he.y += sub_pad;
+          sub_obb.he.z += sub_pad;
+          const struct swat3_vec3 p_lo = {
+            s->a.x + s->dp.x * lo, s->a.y + s->dp.y * lo, s->a.z + s->dp.z * lo
+          };
+          const struct swat3_vec3 dp_sub = {s->dp.x * span, s->dp.y * span, s->dp.z * span};
+          float st0 = 0.f, st1 = 1.f;
+          if (!clip_obb_vs_tri(v0, v1, v2, n, p_lo, dp_sub, sub_obb, &st0, &st1, 1e-2f))
+            continue;
+          if (span <= 1e-3f) {
+            const struct swat3_vec3 p_mid = {
+              s->a.x + s->dp.x * mid, s->a.y + s->dp.y * mid, s->a.z + s->dp.z * mid
+            };
+            const struct swat3_obb obb_mid = obb_sweep_pose(s->sweep, mid, NULL);
+            float z0 = 0.f, z1 = 1.f;
+            if (clip_obb_vs_tri(v0, v1, v2, n, p_mid, stationary, obb_mid, &z0, &z1, 1e-2f)) {
+              cand_ct = mid;
+              break;
+            }
+            const struct swat3_vec3 p_hi = {
+              s->a.x + s->dp.x * hi, s->a.y + s->dp.y * hi, s->a.z + s->dp.z * hi
+            };
+            const struct swat3_obb obb_hi = obb_sweep_pose(s->sweep, hi, NULL);
+            z0 = 0.f;
+            z1 = 1.f;
+            if (clip_obb_vs_tri(v0, v1, v2, n, p_hi, stationary, obb_hi, &z0, &z1, 1e-2f)) {
+              cand_ct = hi;
+              break;
+            }
+          } else if (sp + 2 <= 32) {
+            stk_lo[sp] = mid;
+            stk_hi[sp++] = hi;
+            stk_lo[sp] = lo;
+            stk_hi[sp++] = mid;
+          }
+        }
+      }
+      if (!isfinite(cand_ct))
+        return;
+    }
+    cand_mt = cand_ct;
+  }
+
+  if (!s->hit || cand_ct < s->best_contact_t) {
+    s->best_contact_t = cand_ct;
+    s->best_move_t = cand_mt;
+    s->hit = 1;
+  }
+}
+
+int swat3_sim_obb_find_floor_y(const struct swat3_sim *sim,
+                               struct swat3_vec3 a, struct swat3_vec3 b,
+                               struct swat3_obb_sweep sweep, float prev_half_h,
+                               float arc_pad, float y_min, float y_max, float *out_y, float *out_t)
+{
+  obb_quat_normalize(sweep.q0);
+  obb_quat_normalize(sweep.q1);
+  const struct swat3_obb obb0 = obb_from_quat(sweep.q0, sweep.he);
+  const struct swat3_obb obb1 = obb_from_quat(sweep.q1, sweep.he);
+  const float pad = isfinite(arc_pad) && arc_pad > 0.f ? arc_pad : 0.f;
+  struct swat3_obb padded_obb = obb_sweep_pose(sweep, 0.5f, NULL);
+  padded_obb.he.x += pad;
+  padded_obb.he.y += pad;
+  padded_obb.he.z += pad;
+  const struct swat3_vec3 e_mid = obb_aabb_ext(padded_obb);
+  const struct swat3_vec3 e0 = obb_aabb_ext(obb0), e1 = obb_aabb_ext(obb1);
+  const struct swat3_vec3 ext = {
+    fmaxf(fmaxf(e0.x, e1.x) + pad, e_mid.x),
+    fmaxf(fmaxf(e0.y, e1.y) + pad, e_mid.y),
+    fmaxf(fmaxf(e0.z, e1.z) + pad, e_mid.z)
+  };
+  if (!sim || !(y_min <= y_max) ||
+      !isfinite(a.x) || !isfinite(a.y) || !isfinite(a.z) ||
+      !isfinite(b.x) || !isfinite(b.y) || !isfinite(b.z) ||
+      !isfinite(ext.x) || !isfinite(ext.y) || !isfinite(ext.z) ||
+      !(sweep.he.x >= 0.f && sweep.he.y >= 0.f && sweep.he.z >= 0.f))
+    return 0;
+  const int landing = y_min <= -1e8f;
+  const float ey1 = e1.y;
+  const float yb0 = a.y - prev_half_h;
+  const float yb1 = b.y - ey1;
+  const float max_ey_pad = fmaxf(fmaxf(prev_half_h, ey1) + pad, e_mid.y);
+  const struct swat3_vec3 dp = obb_sub(b, a);
+  const float qdot = fminf(1.f, fabsf(sweep.q0[0] * sweep.q1[0] + sweep.q0[1] * sweep.q1[1] +
+                                     sweep.q0[2] * sweep.q1[2] + sweep.q0[3] * sweep.q1[3]));
+  const float half_theta = acosf(qdot);
+  const float omega_max = 4.f * tanf(0.5f * half_theta);
+  const float box_r = sqrtf(sweep.he.x * sweep.he.x + sweep.he.y * sweep.he.y +
+                            sweep.he.z * sweep.he.z);
+  const float lip_y = fabsf(dp.y) + box_r * omega_max;
+
+  const struct swat3_scn *scn = &sim->scn;
+  const struct swat3_floor_surface *cached = sim->floor_surfaces;
+  if (!cached && (!scn->polys || !scn->planes || !scn->verts || !scn->indices))
+    return 0;
+  const uint32_t count = cached ? sim->nfloor_surfaces : scn->npolys;
+  const struct swat3_move_grid *grid = cached ? sim->floor_grid : NULL;
+  unsigned gx0 = 0, gx1 = 0, gz0 = 0, gz1 = 0;
+  if (grid) {
+    const float bx0 = fminf(a.x, b.x) - ext.x, bx1 = fmaxf(a.x, b.x) + ext.x;
+    const float bz0 = fminf(a.z, b.z) - ext.z, bz1 = fmaxf(a.z, b.z) + ext.z;
+    if (bx1 < grid->bounds.x0 || bx0 > grid->bounds.x1 ||
+        bz1 < grid->bounds.z0 || bz0 > grid->bounds.z1)
+      return 0;
+    gx0 = move_grid_axis(bx0, grid->bounds.x0, grid->x_scale);
+    gx1 = move_grid_axis(bx1, grid->bounds.x0, grid->x_scale);
+    gz0 = move_grid_axis(bz0, grid->bounds.z0, grid->z_scale);
+    gz1 = move_grid_axis(bz1, grid->bounds.z0, grid->z_scale);
+  }
+
+  int found = 0;
+  float best_y = y_min;
+  float best_contact_t = 1.f, best_move_t = 1.f;
+  for (unsigned gz = gz0; gz <= gz1; ++gz) {
+    const uint32_t first = grid ? grid->offsets[gz * MOVE_GRID_SIDE + gx0] : 0;
+    const uint32_t end = grid ? grid->offsets[gz * MOVE_GRID_SIDE + gx1 + 1] : count;
+    for (uint32_t k = first; k < end; ++k) {
+      const uint32_t idx = grid ? grid->surfaces[k] : k;
+      struct swat3_floor_surface fallback;
+      if (idx >= count || (!cached && !floor_surface(scn, idx, &scn->polys[idx], &fallback)))
+        continue;
+      const struct swat3_floor_surface *fl = cached ? &cached[idx] : &fallback;
+      if (!(fl->height >= y_min && fl->height <= y_max))
+        continue;
+      float t0 = 0.f, t1 = 1.f;
+      if (!clip_slab_1d(a.x, dp.x, fl->bounds.x0 - ext.x, fl->bounds.x1 + ext.x, &t0, &t1) ||
+          !clip_slab_1d(a.z, dp.z, fl->bounds.z0 - ext.z, fl->bounds.z1 + ext.z, &t0, &t1))
+        continue;
+      unsigned nv;
+      const uint32_t *indices = obb_poly_indices(scn, fl->poly_idx, &nv);
+      if (!indices)
+        continue;
+      float x0 = INFINITY, x1 = -INFINITY, z0 = INFINITY, z1 = -INFINITY;
+      for (unsigned i = 0; i < nv; ++i) {
+        const struct swat3_vec3 v = scn->verts[indices[i]];
+        x0 = fminf(x0, v.x);
+        x1 = fmaxf(x1, v.x);
+        z0 = fminf(z0, v.z);
+        z1 = fmaxf(z1, v.z);
+      }
+      if (!clip_slab_1d(a.x, dp.x, x0 - ext.x, x1 + ext.x, &t0, &t1) ||
+          !clip_slab_1d(a.z, dp.z, z0 - ext.z, z1 + ext.z, &t0, &t1))
+        continue;
+      if (landing && ((found && t0 > best_contact_t + 1e-4f) ||
+                      (yb0 > fl->height + 1e-3f && fminf(a.y, b.y) - max_ey_pad > fl->height)))
+        continue;
+      struct obb_floor_sweep floor = {
+        .sweep = sweep, .a = a, .b = b, .dp = dp, .padded_obb = padded_obb, .obb1 = obb1,
+        .t0 = t0, .t1 = t1, .height = fl->height, .ey1 = ey1,
+        .yb0 = yb0, .yb1 = yb1, .lip_y = lip_y,
+        .best_contact_t = 1.f, .best_move_t = 1.f, .landing = landing
+      };
+      obb_visit_poly_tris(sim, fl->poly_idx, obb_floor_test_tri, &floor);
+      if (floor.hit && (!found || floor.best_contact_t < best_contact_t - 1e-4f ||
+                        (fabsf(floor.best_contact_t - best_contact_t) <= 1e-4f &&
+                         fl->height > best_y))) {
+        best_y = fl->height;
+        best_contact_t = floor.best_contact_t;
+        best_move_t = floor.best_move_t;
+        found = 1;
+      }
+    }
+  }
+  if (found && out_y)
+    *out_y = best_y;
+  if (found && out_t)
+    *out_t = best_move_t;
+  return found;
 }
 
 int swat3_sim_walk(const struct swat3_sim *sim, struct swat3_vec3 *pos,
@@ -7716,7 +8814,7 @@ static int poly_strict_inside_xz(const struct swat3_scn *scn,
 static int clip_slab_1d(float p0, float dp, float lo, float hi,
                         float *t0, float *t1)
 {
-  if (fabsf(dp) < 1e-8f)
+  if (dp == 0.f)
     return p0 >= lo && p0 <= hi;
   float a = (lo - p0) / dp, b = (hi - p0) / dp;
   if (a > b) { float sw = a; a = b; b = sw; }
@@ -7919,7 +9017,16 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
   float mlen = sqrtf(mx * mx + mz * mz);
   if (mlen > 0.01f) {
     if (mlen > 1.0f) { mx /= mlen; mz /= mlen; }
+    struct swat3_vec3 prev_pos = sim->player.pos;
     swat3_sim_walk(sim, &sim->player.pos, mx * spd, mz * spd);
+    if (sim->physics_fx && sim->physics_fx->nprops > 0) {
+      struct swat3_vec3 pvel = {
+        (sim->player.pos.x - prev_pos.x) * 30.0f,
+        (sim->player.pos.y - prev_pos.y) * 30.0f,
+        (sim->player.pos.z - prev_pos.z) * 30.0f
+      };
+      swat3_physics_fx_bump_props(sim->physics_fx, sim, sim->player.pos, pvel);
+    }
     sim->player.walk_phase += running ? 0.34f : 0.20f;
     if (sim->tick % FOOTSTEP_TICKS == 0u) {
       swat3_ai_notify_event(sim, running ? SWAT3_SA_FOOTSTEP_RUN

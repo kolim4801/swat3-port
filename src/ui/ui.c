@@ -4089,6 +4089,56 @@ static void draw_physics_fx_particles(const struct swat3_sim *sim,
   }
 }
 
+static void draw_karma_props(const struct swat3_sim *sim, const struct swat3_camera *cam,
+                             struct swat3_canvas *c)
+{
+  if (!sim->physics_fx || !sim->physics_fx->props)
+    return;
+
+  for (size_t i = 0; i < sim->physics_fx->nprops; ++i) {
+    const struct swat3_karma_prop *p = &sim->physics_fx->props[i];
+    if (!p->active)
+      continue;
+
+    struct swat3_vec3 rx, ry, rz;
+    swat3_karma_prop_basis(p, &rx, &ry, &rz);
+    const struct swat3_vec3 axes[3] = {rx, ry, rz};
+    const float half[3] = {p->half_extents.x, p->half_extents.y, p->half_extents.z};
+    struct swat3_vec3 rgb;
+    switch (p->kind) {
+    case SWAT3_KARMA_GLASS:
+      rgb = (struct swat3_vec3){0.26f, 0.48f, 0.24f};
+      break;
+    case SWAT3_KARMA_ELECTRONICS:
+      rgb = p->broken ? (struct swat3_vec3){0.20f, 0.21f, 0.23f}
+                      : (struct swat3_vec3){0.52f, 0.54f, 0.56f};
+      break;
+    case SWAT3_KARMA_BOX:
+    default:
+      rgb = (struct swat3_vec3){0.62f, 0.48f, 0.32f};
+      break;
+    }
+
+    for (size_t axis = 0; axis < 3; ++axis) {
+      size_t right_axis = (axis + 1) % 3, up_axis = (axis + 2) % 3;
+      for (int sign = -1; sign <= 1; sign += 2) {
+        float offset = sign * half[axis];
+        const struct swat3_vec3 center = {
+          p->pos.x + axes[axis].x * offset,
+          p->pos.y + axes[axis].y * offset,
+          p->pos.z + axes[axis].z * offset
+        };
+        const struct swat3_vec3 right = {
+          sign * axes[right_axis].x, sign * axes[right_axis].y, sign * axes[right_axis].z
+        };
+        float shade = axis == 1 ? (sign > 0 ? 1.0f : 0.65f) : 0.85f;
+        draw_quad3d(c, cam, center, right, axes[up_axis], half[right_axis], half[up_axis],
+                    world_fx_color(rgb.x * shade, rgb.y * shade, rgb.z * shade), NULL);
+      }
+    }
+  }
+}
+
 static void draw_world_utility_fx(const struct swat3_sim *sim,
                                   const struct swat3_settings *settings,
                                   const struct swat3_camera *cam,
@@ -4104,6 +4154,7 @@ static void draw_world_utility_fx(const struct swat3_sim *sim,
 
   if (sim->world_entities && (sim->world_entities->count || sim->world_entities->nbursts))
     draw_world_entities_fx(sim, cam, c, tc, map, cam_r, cam_u);
+  draw_karma_props(sim, cam, c);
   draw_physics_fx_particles(sim, cam, c);
 
   for (size_t i = 0; i < SWAT3_MAX_DECALS; i++) {

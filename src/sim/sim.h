@@ -524,6 +524,9 @@ struct swat3_world_entities;
 struct swat3_physics_fx;
 struct swat3_tactical_graph;
 
+struct swat3_poly_tri_span { uint32_t first_idx, ntris; };
+struct swat3_obb_sweep { float q0[4], q1[4]; struct swat3_vec3 he; };
+
 struct swat3_sim {
   /* One-way presentation events: excluded from world snapshots and replay hashes.
    * The sink must never modify simulation state. */
@@ -598,6 +601,10 @@ struct swat3_sim {
   struct swat3_scn scn;
   struct swat3_floor_surface *floor_surfaces, *ceil_surfaces;
   uint32_t nfloor_surfaces, nceil_surfaces;
+  struct swat3_poly_tri_span *poly_tri_spans;
+  uint32_t npoly_tri_spans;
+  uint32_t *poly_tri_indices;
+  uint32_t npoly_tri_indices;
   struct swat3_wall_surface *wall_surfaces;
   uint32_t nwall_surfaces;
   struct swat3_move_grid *floor_grid, *ceil_grid, *wall_grid;
@@ -746,6 +753,17 @@ void swat3_sim_emit_npc_voice(struct swat3_sim *sim, const struct swat3_npc *n,
                               enum swat3_npc_voice_event ev);
 int swat3_sim_segment_blocked_by_wall(const struct swat3_sim *sim,
                                       struct swat3_vec3 a, struct swat3_vec3 b);
+struct swat3_obb { struct swat3_vec3 rx, ry, rz; struct swat3_vec3 he; };
+
+int swat3_sim_obb_blocked_by_world(const struct swat3_sim *sim,
+                                   struct swat3_vec3 a, struct swat3_vec3 b,
+                                   struct swat3_obb obb);
+void swat3_sim_cache_movement_surfaces(struct swat3_sim *sim);
+void swat3_sim_cache_poly_triangulations(struct swat3_sim *sim);
+int swat3_sim_obb_find_floor_y(const struct swat3_sim *sim,
+                               struct swat3_vec3 a, struct swat3_vec3 b,
+                               struct swat3_obb_sweep sweep, float prev_half_h,
+                               float arc_pad, float y_min, float y_max, float *out_y, float *out_t);
 
 const struct swat3_inv_anim *swat3_sim_find_inv_anim(const struct swat3_sim *sim,
                                                      const char *item_key);

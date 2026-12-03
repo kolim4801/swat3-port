@@ -2090,6 +2090,7 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
 
     int ignore_kind[2] = { SEG_NONE, SEG_NONE }, ignore_idx[2] = { -1, -1 };
     float pending_exit = 0.0f;
+    uint32_t pellet_id = swat3_physics_fx_next_pellet_id(sim->physics_fx);
     for (int seg = 0; seg < 3 && rem > 0.01f && energy > 0.01f; seg++) {
       struct seg_hit hit = trace_segment(sim, shooter_npc_idx, cur_eye, dir,
                                          seg == 0 ? 0.01f : -1e-4f,
@@ -2105,8 +2106,19 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
         cur_eye.y + dir.y * hit.dist,
         cur_eye.z + dir.z * hit.dist
       };
-      if (sim->world_entities)
-        swat3_world_entities_bullet_ray_los(sim->world_entities, sim, cur_eye, hit_pos, 6.0f);
+      if (sim->physics_fx && sim->physics_fx->nprops > 0) {
+        int phits = swat3_physics_fx_bullet_prop(sim->physics_fx, cur_eye, hit_pos,
+                                                22.f * energy * pellet_scale, pellet_id);
+        for (int k = 0; k < phits; ++k)
+          energy *= 0.72f;
+      }
+      if (sim->world_entities) {
+        /* World entities use a spatial hit radius for one-hit destruction.
+           Small props are shoot-through. */
+        const float world_entity_hit_radius = 6.0f;
+        swat3_world_entities_bullet_ray_los(sim->world_entities, sim, cur_eye, hit_pos,
+                                          world_entity_hit_radius);
+      }
       if (hit.kind == SEG_NONE) break;
       float total_d = traveled + hit.dist;
 

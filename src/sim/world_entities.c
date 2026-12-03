@@ -2,6 +2,7 @@
 #include "sim/world_entities.h"
 #include "core/log.h"
 #include "render/raster3d.h"
+#include "sim/physics_fx.h"
 #include "sim/sim.h"
 
 #include <ctype.h>
@@ -952,6 +953,8 @@ static void trigger_explosion(struct swat3_world_entities *we,
   }
   push_burst(we, SWAT3_WORLD_FX_EXPLOSION, e->pos, (vec3){0},
              e->data.explosion.radius, (vec3){1, 0.6f, 0.2f}, 18);
+  if (sim->physics_fx && sim->physics_fx->nprops > 0)
+    swat3_physics_fx_blast_props(sim->physics_fx, sim, e->pos, e->data.explosion.radius);
 }
 
 int swat3_world_entities_trigger(struct swat3_world_entities *we, struct swat3_sim *sim,
