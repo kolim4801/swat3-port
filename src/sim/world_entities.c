@@ -16,6 +16,8 @@
 #define POSITION_LIMIT 1e6f
 #define PARAMETER_LIMIT 1e5f
 
+enum { SWAT3_WORLD_EXPL_SHOOTABLE = 4u };
+
 typedef struct swat3_vec3 vec3;
 
 static int finite_vec(vec3 v)
@@ -76,6 +78,11 @@ int swat3_world_entities_load_snap(struct swat3_world_entities *we,
         it->direction < -1 || it->direction > 1 || it->locked_actor < -2 ||
         it->active > 1 || it->destroyed > 1 || it->camera_phase > 1u ||
         (kind == SWAT3_WORLD_MOVER && (it->state > 2 || it->direction == 0)) ||
+        (kind == SWAT3_WORLD_EXPLOSION &&
+         (it->state > 2 ||
+          (it->state > 0 && (!(we->entities[i].flags & SWAT3_WORLD_EXPL_SHOOTABLE) ||
+                             !it->destroyed || it->active)) ||
+          (it->state == 2 && !we->entities[i].target[0]))) ||
         (kind == SWAT3_WORLD_ZAPPER && (it->state > 2 || it->locked_actor >= SWAT3_MAX_NPCS)))
       return -1;
   }
@@ -869,6 +876,9 @@ static void step_rat(struct swat3_world_entities *we, struct swat3_world_entity 
     e->timer = 0;
 }
 
+static void trigger_explosion(struct swat3_world_entities *we,
+                              const struct swat3_world_entity *e, struct swat3_sim *sim);
+
 void swat3_world_entities_step(struct swat3_world_entities *we, struct swat3_sim *sim,
                               char fired_targets[][SWAT3_WORLD_TARGET_CAP], size_t *nfired, size_t max_fired)
 {
@@ -899,6 +909,16 @@ void swat3_world_entities_step(struct swat3_world_entities *we, struct swat3_sim
       step_zapper(we, e, sim, fired_targets, nfired, max_fired);
       break;
     case SWAT3_WORLD_RAT: step_rat(we, e, sim); break;
+    case SWAT3_WORLD_EXPLOSION:
+      if (e->state > 0 && (e->flags & SWAT3_WORLD_EXPL_SHOOTABLE) && e->destroyed) {
+        int pending = e->state;
+        if (pending == 1)
+          trigger_explosion(we, e, sim);
+        e->state = (e->target[0] && !emit_target(e, fired_targets, nfired, max_fired)) ? 2 : 0;
+      } else {
+        e->state = 0;
+      }
+      break;
     default: break;
     }
   }
@@ -983,8 +1003,13 @@ int swat3_world_entities_trigger(struct swat3_world_entities *we, struct swat3_s
       e->active = mode == SWAT3_WORLD_TOGGLE ? !e->active : mode == SWAT3_WORLD_ON;
       break;
     case SWAT3_WORLD_EXPLOSION:
-      if (mode == SWAT3_WORLD_OFF)
+      if (mode == SWAT3_WORLD_OFF || e->destroyed)
         continue;
+      if (e->flags & SWAT3_WORLD_EXPL_SHOOTABLE) {
+        e->destroyed = 1;
+        e->active = 0;
+        e->state = e->target[0] ? 2 : 0;
+      }
       trigger_explosion(we, e, sim);
       break;
     case SWAT3_WORLD_LAUNCHER:
@@ -1060,7 +1085,10 @@ int swat3_world_entities_bullet_ray_los(struct swat3_world_entities *we,
   double nearest_t = INFINITY;
   for (size_t i = 0; i < we->count && i < SWAT3_WORLD_MAX_ENTITIES; ++i) {
     struct swat3_world_entity *e = &we->entities[i];
-    if (e->kind != SWAT3_WORLD_CAMERA || e->destroyed)
+    if (e->destroyed ||
+        (e->kind != SWAT3_WORLD_CAMERA &&
+         !(e->kind == SWAT3_WORLD_EXPLOSION &&
+           (e->flags & SWAT3_WORLD_EXPL_SHOOTABLE))))
       continue;
     double t = INFINITY;
     if (!finite_vec(e->pos))
@@ -1106,8 +1134,14 @@ int swat3_world_entities_bullet_ray_los(struct swat3_world_entities *we,
   }
   if (!nearest)
     return 0;
-  nearest->destroyed = 1;
-  nearest->active = 0;
+  if (nearest->kind == SWAT3_WORLD_EXPLOSION) {
+    nearest->destroyed = 1;
+    nearest->active = 0;
+    nearest->state = 1;
+  } else {
+    nearest->destroyed = 1;
+    nearest->active = 0;
+  }
   push_spark(we, nearest->pos);
   return 1;
 }

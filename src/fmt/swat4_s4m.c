@@ -3524,7 +3524,7 @@ int swat4_s4m_load_mission(const char *install_root,
             ent_kv(&eb, entity, "Damage", damage) != 0 ||
             ent_kv(&eb, entity, "Radius", radius) != 0 ||
             ent_kv(&eb, entity, "spawnflags",
-                   (ap.has_collide_actors && !ap.b_collide_actors) ? "0" : "1") != 0)
+                   (ap.has_collide_actors && !ap.b_collide_actors) ? "0" : "4") != 0)
           goto actor_fail_alloc;
       }
     }

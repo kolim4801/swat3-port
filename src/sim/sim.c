@@ -4716,6 +4716,7 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
   cache_movement_surfaces(sim);
   swat3_ballistics_prepare_scene(sim);
   sim->loaded = 1;
+  collect_sim_triggers(sim);
   sim->sa = *staged_sa;
   sim->sa.scene = &sim->scn;
   free(staged_sa);

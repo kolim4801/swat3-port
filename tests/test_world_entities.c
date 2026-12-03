@@ -12,6 +12,65 @@
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 #define ENTITY(model, pairs) { (model), COUNT(pairs), (pairs) }
 
+static void test_shootable_explosion(void)
+{
+  struct swat3_scn_kv pipe_a[] = {
+    KV("classname", "Info_Explosion"), KV("TargetName", "pipe_a"),
+    KV("Target", "alarm_a"), KV("origin", "0 16 0"),
+    KV("Damage", "25"), KV("Radius", "128"), KV("spawnflags", "4")
+  };
+  struct swat3_scn_kv pipe_b[] = {
+    KV("classname", "Info_Explosion"), KV("TargetName", "pipe_b"),
+    KV("Target", "alarm_b"), KV("origin", "64 16 0"),
+    KV("Damage", "20"), KV("Radius", "128"), KV("spawnflags", "4")
+  };
+  struct swat3_scn_entity entities[] = { ENTITY(0, pipe_a), ENTITY(0, pipe_b) };
+  struct swat3_scn scn = { .nentities = COUNT(entities), .entities = entities };
+  static struct swat3_world_entities we;
+  struct swat3_sim sim = {0};
+  swat3_world_entities_collect(&we, &scn);
+  sim.loaded = 1;
+  sim.player.pos = (struct swat3_vec3){0, 16, 0};
+  sim.player.health = 100;
+
+  const struct swat3_vec3 hit = {0, 16, 0};
+  assert(swat3_world_entities_bullet_hit(&we, hit, 1.0f) == 1);
+  assert(we.entities[0].destroyed == 1);
+  assert(we.entities[0].active == 0);
+  assert(we.entities[0].state == 1);
+  assert(swat3_world_entities_bullet_hit(&we, hit, 1.0f) == 0);
+
+  char fired[4][SWAT3_WORLD_TARGET_CAP] = {0};
+  size_t nfired = 0;
+  swat3_world_entities_step(&we, &sim, fired, &nfired, 0);
+  assert(sim.player.health < 100);
+  assert(we.entities[0].state == 2);
+  assert(nfired == 0);
+
+  int hp_after = sim.player.health;
+  swat3_world_entities_step(&we, &sim, fired, &nfired, COUNT(fired));
+  assert(sim.player.health == hp_after);
+  assert(we.entities[0].state == 0);
+  assert(nfired == 1);
+  assert(strcmp(fired[0], "alarm_a") == 0);
+
+  assert(swat3_world_entities_trigger(&we, &sim, "pipe_b", SWAT3_WORLD_ON) == 1);
+  assert(we.entities[1].destroyed == 1);
+  assert(we.entities[1].state == 2);
+  assert(swat3_world_entities_trigger(&we, &sim, "pipe_b", SWAT3_WORLD_ON) == 0);
+  nfired = 0;
+  swat3_world_entities_step(&we, &sim, fired, &nfired, COUNT(fired));
+  assert(we.entities[1].state == 0);
+  assert(nfired == 1);
+  assert(strcmp(fired[0], "alarm_b") == 0);
+
+  struct swat3_world_entities_snap snap;
+  swat3_world_entities_save_snap(&we, &snap);
+  snap.items[0].destroyed = 0;
+  snap.items[0].state = 1;
+  assert(swat3_world_entities_load_snap(&we, &snap) == -1);
+}
+
 int main(void)
 {
   struct swat3_scn_kv mover[] = {
@@ -146,5 +205,6 @@ int main(void)
   swat3_world_entities_collect_dlights(&we, sim.player.pos, lights, &nlights,
                                       COUNT(lights));
   assert(nlights >= 1);
+  test_shootable_explosion();
   return 0;
 }
