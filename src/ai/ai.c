@@ -2000,6 +2000,198 @@ static int ai_guard_objective(struct swat3_sim *sim, struct swat3_npc *n, size_t
   return ai_hold_objective_watch(sim, n, i);
 }
 
+static void ai_clear_alt_route(struct swat3_sim *sim, size_t idx)
+{
+  if (!sim->tac_graph || idx >= SWAT3_TAC_MAX_NPCS)
+    return;
+  struct swat3_npc_tac_state *ts = &sim->tac_graph->npc[idx];
+  ts->alt_route = 0u;
+  ts->alt_route_ticks = 0u;
+  ts->alt_door_idx = -1;
+  ts->alt_goal = (struct swat3_vec3){0};
+}
+
+static int ai_follow_alt_portal(struct swat3_sim *sim, struct swat3_npc *n, size_t i)
+{
+  struct swat3_tactical_graph *tg = sim->tac_graph;
+  if (!tg || i >= SWAT3_TAC_MAX_NPCS || n->role != SWAT3_ROLE_SUSPECT || n->friendly)
+    return 0;
+  struct swat3_npc_tac_state *ts = &tg->npc[i];
+  if (!sim->npc_has_alert[i]) {
+    if (ts->alt_route != 0u)
+      ai_clear_alt_route(sim, i);
+    else if (ts->alt_route_ticks > 0u)
+      ts->alt_route_ticks--;
+    return 0;
+  }
+  if (fabsf(sim->npc_alert_pos[i].y - n->pos.y) > 48.0f) {
+    if (ts->alt_route != 0u)
+      ai_clear_alt_route(sim, i);
+    return 0;
+  }
+  if (n->ai_flags & SWAT3_AI_FLAG_HAD_LOS) {
+    if (ts->alt_route != 0u)
+      ai_clear_alt_route(sim, i);
+    return 0;
+  }
+
+  if (!ts->alt_route) {
+    if (ts->alt_route_ticks > 0u) {
+      ts->alt_route_ticks--;
+      return 0;
+    }
+    int tried_peer = 0;
+    for (size_t p = 0; p < sim->nnpcs; p++) {
+      const struct swat3_npc *peer = &sim->npcs[p];
+      if (p == i || !peer->active || peer->role != SWAT3_ROLE_SUSPECT ||
+          peer->friendly || peer->state != SWAT3_NPC_ENGAGING ||
+          !(swat3_tactical_graph_same_group(tg, i, p) || ts->archetype == SWAT4_ARCH_FLANKER))
+        continue;
+      struct swat3_vec3 alt_goal;
+      int alt_door;
+      tried_peer = 1;
+      if (swat3_tactical_graph_select_alt_portal(tg, sim, i, p, sim->npc_alert_pos[i],
+                                                &alt_goal, &alt_door))
+        break;
+    }
+    if (!ts->alt_route) {
+      ts->alt_door_idx = -1;
+      ts->alt_goal = (struct swat3_vec3){0};
+      ts->alt_route_ticks = tried_peer ? 30u : 15u;
+    }
+  }
+  if (!ts->alt_route)
+    return 0;
+  if (fabsf(sim->npc_alert_pos[i].y - ts->alt_goal.y) > 48.0f ||
+      dist_xz(sim->npc_alert_pos[i], ts->alt_goal) > 480.0f) {
+    ai_clear_alt_route(sim, i);
+    return 0;
+  }
+
+  if (ts->alt_door_idx == -1 ||
+      (ts->alt_door_idx >= 0 &&
+      ((size_t)ts->alt_door_idx >= sim->ndoors ||
+       (sim->doors[ts->alt_door_idx].door_flags & SWAT3_DOOR_DELETED) ||
+       (fabsf(sim->doors[ts->alt_door_idx].open_deg) < 10.0f &&
+        (sim->doors[ts->alt_door_idx].locked ||
+         (sim->doors[ts->alt_door_idx].door_flags & SWAT3_DOOR_WEDGED) ||
+         swat3_door_is_trigger_only(&sim->doors[ts->alt_door_idx])) &&
+        (ts->alt_route == 1u ||
+         !ai_door_los(sim,
+                      (struct swat3_vec3){n->pos.x, n->pos.y + 44.0f, n->pos.z},
+                      (struct swat3_vec3){ts->alt_goal.x, ts->alt_goal.y + 44.0f,
+                                          ts->alt_goal.z}, -1)))))) {
+    ai_clear_alt_route(sim, i);
+    ts->alt_route_ticks = 180u;
+    return 0;
+  } else if (ts->alt_door_idx <= -2) {
+    const int pidx = -(int)ts->alt_door_idx - 2;
+    const int npc_cell = sim->sa.ncells > 0 ? swat3_sa_cell_at(&sim->sa, n->pos) : -1;
+    const int goal_cell = sim->sa.ncells > 0 ? swat3_sa_cell_at(&sim->sa, ts->alt_goal) : -1;
+    if (pidx < 0 || pidx >= sim->sa.nportals || sim->sa.portals[pidx].door_idx >= 0 ||
+        (sim->sa.portals[pidx].open_fraction <= 0.0f &&
+         (ts->alt_route == 1u ||
+          (ts->alt_route == 2u && !(npc_cell >= 0 && goal_cell >= 0 && npc_cell == goal_cell))))) {
+      ai_clear_alt_route(sim, i);
+      ts->alt_route_ticks = 180u;
+      return 0;
+    }
+  }
+
+  if (ts->alt_route_ticks > 0u) {
+    ts->alt_route_ticks--;
+    const int approach = ts->alt_route == 1u;
+    struct swat3_vec3 goal = ts->alt_goal;
+    if (approach && ts->alt_door_idx >= 0) {
+      const struct swat3_vec3 hinge = sim->doors[ts->alt_door_idx].hinge;
+      const struct swat3_vec3 latch = sim->doors[ts->alt_door_idx].latch;
+      goal = (struct swat3_vec3){
+        0.5f * (hinge.x + latch.x),
+        0.5f * (hinge.y + latch.y),
+        0.5f * (hinge.z + latch.z),
+      };
+    } else if (approach && ts->alt_door_idx <= -2) {
+      const int pidx = -(int)ts->alt_door_idx - 2;
+      goal = sim->sa.portals[pidx].pos;
+      goal.y = ts->alt_goal.y;
+    }
+
+    if (!(fabsf(n->pos.y - goal.y) <= 48.0f)) {
+      ai_clear_alt_route(sim, i);
+      return 0;
+    }
+    /* Stage-2 alt_goal is placed ~42u past the portal plane by tactical_graph.c,
+     * so an 8u completion radius ensures full crossing onto the exit side. */
+    const float arrive_r = approach ? 6.0f : 8.0f;
+    const float d = dist_xz(n->pos, goal);
+    const int start_goal_blocked = swat3_sim_segment_blocked_by_wall(sim, n->pos, goal) ||
+        !ai_door_los(sim, (struct swat3_vec3){ n->pos.x, n->pos.y + 44.0f, n->pos.z },
+                    (struct swat3_vec3){ goal.x, goal.y + 44.0f, goal.z }, -1);
+    int door_busy = 0;
+    int stepped = 0;
+    const struct swat3_door *door =
+        ts->alt_door_idx >= 0 ? &sim->doors[ts->alt_door_idx] : NULL;
+    if (d > arrive_r || (start_goal_blocked && d > 1e-4f)) {
+      const float spd = 3.0f * (1.0f - 0.5f * ((float)n->inj.leg_injury * 0.01f));
+      const float dx = goal.x - n->pos.x;
+      const float dz = goal.z - n->pos.z;
+      const float yaw = direction_angle(dz, dx);
+      struct swat3_vec3 next_pos = n->pos;
+      const int moved = ai_walk_steered(sim, &next_pos, dx / d, dz / d, fminf(spd, d), 36.0f);
+      if (start_goal_blocked || !moved)
+        door_busy = ai_open_doors_ahead(sim, n->pos, yaw, 60.0f);
+      if (moved) {
+        const float step_yaw = direction_angle(next_pos.z - n->pos.z, next_pos.x - n->pos.x);
+        n->pos = next_pos;
+        stepped = 1;
+        n->crouched = 0u;
+        ai_turn_toward_yaw(n, step_yaw, 0.45f);
+      } else {
+        if (!door_busy && !(door && fabsf(door->target_deg) > fabsf(door->open_deg))) {
+          ai_clear_alt_route(sim, i);
+          ts->alt_route_ticks = 180u;
+          return 0;
+        }
+      }
+    } else if (start_goal_blocked) {
+      door_busy = ai_open_doors_ahead(sim, n->pos,
+          d > 1e-3f ? direction_angle(goal.z - n->pos.z, goal.x - n->pos.x) : n->yaw_rad,
+          60.0f);
+    }
+    const float remaining = dist_xz(n->pos, goal);
+    const int post_goal_blocked = swat3_sim_segment_blocked_by_wall(sim, n->pos, goal) ||
+        !ai_door_los(sim, (struct swat3_vec3){ n->pos.x, n->pos.y + 44.0f, n->pos.z },
+                    (struct swat3_vec3){ goal.x, goal.y + 44.0f, goal.z }, -1);
+    int door_opening = door_busy ||
+        (door && fabsf(door->target_deg) > fabsf(door->open_deg));
+    if (post_goal_blocked && remaining <= 1.0f && !door_opening) {
+      door_busy = ai_open_doors_ahead(sim, n->pos,
+          remaining > 1e-3f ? direction_angle(goal.z - n->pos.z, goal.x - n->pos.x) : n->yaw_rad,
+          60.0f);
+      door_opening = door_busy || (door && fabsf(door->target_deg) > fabsf(door->open_deg));
+    }
+    if (post_goal_blocked && remaining <= 1.0f && !door_opening) {
+      ai_clear_alt_route(sim, i);
+      ts->alt_route_ticks = 180u;
+      return stepped;
+    }
+    if (approach && remaining <= arrive_r && !post_goal_blocked) {
+      ts->alt_route = 2u;
+      if (ts->alt_route_ticks < 30u) ts->alt_route_ticks = 30u;
+    } else if (!approach && remaining <= arrive_r && !post_goal_blocked) {
+      ts->alt_route = 0u;
+      ts->alt_route_ticks = 90u;
+      ts->alt_door_idx = -1;
+      ts->alt_goal = (struct swat3_vec3){0};
+    }
+  }
+  if (ts->alt_route_ticks == 0u) {
+    ai_clear_alt_route(sim, i);
+    ts->alt_route_ticks = 180u;
+  }
+  return 1;
+}
+
 static int ai_find_nearest_device(const struct swat3_sim *sim, struct swat3_vec3 ref,
                                   float max_dist, struct swat3_vec3 *out_pos,
                                   unsigned *out_ord)
@@ -4764,6 +4956,16 @@ static int ai_set_sound_alert(struct swat3_sim *sim, size_t npc_idx,
                               struct swat3_vec3 npc_pos, struct swat3_vec3 alert_pos,
                               uint8_t new_kind)
 {
+  const int had_alt = sim->tac_graph && npc_idx < SWAT3_TAC_MAX_NPCS &&
+                      sim->tac_graph->npc[npc_idx].alt_route != 0u;
+  const int kind_changed = new_kind != sim->npc_alert_kind[npc_idx];
+  const int new_target = !sim->npc_has_alert[npc_idx] ||
+                         fabsf(sim->npc_alert_pos[npc_idx].y - alert_pos.y) > 48.0f ||
+                         dist_xz(sim->npc_alert_pos[npc_idx], alert_pos) > 256.0f ||
+                         (sim->sa.ncells > 0 &&
+                          swat3_sa_cell_at(&sim->sa, sim->npc_alert_pos[npc_idx]) !=
+                          swat3_sa_cell_at(&sim->sa, alert_pos));
+
   int new_tc = ai_alert_target_cell(new_kind);
   int npc_c = -1, mask_for_npc_c = 0;
   if (sim->npc_has_alert[npc_idx] && new_tc >= 0) {
@@ -4900,6 +5102,12 @@ static int ai_set_sound_alert(struct swat3_sim *sim, size_t npc_idx,
   }
   if (npc_c >= 0 && !mask_for_npc_c)
     ai_clear_reroute(sim, npc_idx);
+  if (new_target ||
+      (had_alt &&
+       (kind_changed ||
+        fabsf(sim->tac_graph->npc[npc_idx].alt_goal.y - alert_pos.y) > 48.0f ||
+        dist_xz(sim->tac_graph->npc[npc_idx].alt_goal, alert_pos) > 480.0f)))
+    ai_clear_alt_route(sim, npc_idx);
   sim->npc_alert_pos[npc_idx] = alert_pos;
   sim->npc_has_alert[npc_idx] = 1u;
   sim->npc_alert_kind[npc_idx] = new_kind;
@@ -6148,6 +6356,8 @@ void swat3_ai_step(struct swat3_sim *sim)
     }
 
     if (n->ai_mode == SWAT3_AI_MODE_FLEEING) {
+      if (sim->tac_graph && i < SWAT3_TAC_MAX_NPCS && sim->tac_graph->npc[i].alt_route != 0u)
+        ai_clear_alt_route(sim, i);
       if (!n->armed && n->morale > los_thresh) {
         int di = ai_find_unsecured_drop(sim, n->pos, 160.0f);
         if (di >= 0) {
@@ -6341,6 +6551,8 @@ void swat3_ai_step(struct swat3_sim *sim)
         n->fire_cooldown = 10;
       }
       n->ai_flags |= SWAT3_AI_FLAG_HAD_LOS;
+      if (sim->tac_graph && i < SWAT3_TAC_MAX_NPCS && sim->tac_graph->npc[i].alt_route != 0u)
+        ai_clear_alt_route(sim, i);
       n->ai_timer = 0u;
       n->state = SWAT3_NPC_ENGAGING;
 
@@ -6553,8 +6765,10 @@ void swat3_ai_step(struct swat3_sim *sim)
         struct swat3_vec3 active_obj_pos;
         const int has_active_obj = is_obj_guard && n->ai_mode == SWAT3_AI_MODE_NORMAL &&
                                    ai_find_active_objective_pos(sim, n->pos, 640.0f, &active_obj_pos);
-        if (has_active_obj && ai_guard_objective(sim, n, i, &active_obj_pos))
+        if (has_active_obj && ai_guard_objective(sim, n, i, &active_obj_pos)) {
+          if (sim->tac_graph->npc[i].alt_route != 0u) ai_clear_alt_route(sim, i);
           continue;
+        }
         const int obj_pursuit = has_active_obj &&
                                ((n->ai_flags & SWAT3_AI_FLAG_HAD_LOS) ||
                                 (i < SWAT3_MAX_NPCS && sim->npc_has_alert[i] &&
@@ -6606,6 +6820,8 @@ void swat3_ai_step(struct swat3_sim *sim)
           }
           if (n->health < 75)
             n->crouched = 1u;
+        } else if (!has_active_obj && ai_follow_alt_portal(sim, n, i)) {
+          continue;
         } else if (i < SWAT3_MAX_NPCS && sim->npc_has_alert[i]) {
           struct swat3_vec3 ap = sim->npc_alert_pos[i];
           struct swat3_vec3 walk_goal = ap;
