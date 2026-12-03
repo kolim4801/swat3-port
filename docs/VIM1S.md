@@ -894,3 +894,30 @@ PREEMPT aarch64`, `Buildroot 2025.02.19`, `/run/wayland-0` under
   ```
 
 * **Hardware deployment status** — The Khadas VIM1S remained offline and unreachable during the 2026-12-02 `363a090` build and packaging pass. Atomic deployment of the `363a090` stripped binaries to `/mnt/games/games/SWAT3/bin/` (`storage-mount saves_open_rw` / `saves_close_rw`) is pending board power-on.
+
+### SWAT 4 AI Tactics, UE2 Material Chains & Interactive World Actors Verification (2026-12-03, [host/qemu])
+
+* **Commits on `main` (`ea634cd`..`992d8e6`)** —
+  * `ea634cd` (plus preceding tactical AI commits): SWAT 3 & SWAT 4 tactical graph navigation (`PatrolPoint`, `CoverNode`, `EscapeNode`), doorway flanking/hold-angle logic, morale-driven surrender/fake-surrender/re-arm/hostage-shield archetypes, and lockstep snapshot v14.
+  * `2f98792`: UE2 `Shader` `SelfIllumination` + `SelfIlluminationMask` composition in `src/fmt/ue2pkg.c`.
+  * `86b7837`: UE2 `ColorModifier` tint and `AlphaBlend` material chain composition in `src/fmt/ue2pkg.c`.
+  * `fd73a67`: Authentic SWAT 4 `.s4m` export for explosive props (`Tenement_PipeBomb`, `SwatBomb`, `BombBase` -> `Info_Explosion`) and security cameras (`SecurityCam`, `WallCam`).
+  * `b4863b2`: Shootable SWAT 4 explosive prop detonation (`SWAT3_WORLD_EXPL_SHOOTABLE`, bit 2 `4u`), `Target` event emission with full-buffer retry, snapshot validation, and `collect_sim_triggers` wiring on SWAT 4 mission load (with regression tests in `tests/test_world_entities.c`).
+  * `992d8e6`: Synthetic UE2 unit tests covering `Shader` masked `SelfIllumination` and `ColorModifier` tint/`AlphaBlend` (`tests/test_swat4_fmt.c`).
+* **Full test verification (`992d8e6`)** —
+  * Host Release (`build`): `78/78` passed (`76.65 s`, including `swat4_s4m_owner`, `swat4_sim_owner`, `spatial_missions_owner`, `raster_missions`, `swat4_fmt`, `world_entities`, `physics_fx`, `ai_tactics`, `ai_behaviors`, `swat4_tactics`).
+  * Host ASan (`build-asan`): `11/11` targeted tests passed (`71.09 s`: `swat4_fmt`, `swat4_s4m`, `swat4_s4m_owner`, `swat4_sim`, `world_entities`, `physics_fx`, `ai_tactics`, `ai_behaviors`, `swat4_tactics`, `vfx_lighting`, `gameplay_net`).
+  * ARM64 `qemu-aarch64` (`build-arm64-static`): `8/8` passed (`test_swat4_fmt`, `test_swat4_s4m`, `test_swat4_sim`, `test_world_entities`, `test_physics_fx`, `test_ai_tactics`, `test_ai_behaviors`, `test_swat4_tactics`).
+* **3-way bit-identical determinism (`992d8e6`, `MissionA --replay 300`, `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy`)** — `run1=8c35f757fdf08a60 run2=8c35f757fdf08a60 MATCH` across `x86_64`, dynamic `arm64` (`qemu-aarch64`), and static `arm64` (`qemu-aarch64`).
+* **Authoritative `dist/` release tarballs and stripped ARM64 binaries (`992d8e6`)** — `tools/check-clean.sh .` reported clean and `sha256sum -c` passed for both `SHA256SUMS-x86_64` and `SHA256SUMS-arm64`.
+  * Stripped ARM64 binaries: `swat3port` (`1,708,336` bytes) and `swat3port-static` (`3,897,008` bytes).
+  * Release tarballs: `dist/swat3-port-0.1.0-arm64.tar.gz` (`4,321,419` bytes) and `dist/swat3-port-0.1.0-x86_64.tar.gz` (`2,429,701` bytes).
+
+  ```text
+  392fc515d7c98fa181c85f9aa579661653780c02b4bf0eca038968c55362f1f9  swat3port
+  82d818a393f1ded478fc7bd8858155d946e7e074ebe92cd24190b715bc096990  swat3port-static
+  93a23b1d3fecfbfcc3b71a98727fd8b980957f8c0e6b922c5014037200e265b5  dist/swat3-port-0.1.0-arm64.tar.gz
+  72ddc7d360fe4cbd28e5fd558eb18cc29653b69ce2d1fae6d9e74c335037f3b5  dist/swat3-port-0.1.0-x86_64.tar.gz
+  ```
+
+* **Hardware deployment status** — `aio-remote status` reported `vim1s` `[OFFLINE]` during the 2026-12-03 `992d8e6` packaging pass. Stripped ARM64 binaries are staged at `/srv/storage/tmp/swat3-vim1s/stage/` ready for atomic deployment to `/mnt/games/games/SWAT3/bin/` (`storage-mount saves_open_rw` / `saves_close_rw`) once the board is powered on.
