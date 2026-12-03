@@ -301,6 +301,81 @@ static int test_shader_graph_depth_and_cycles(void)
   return 0;
 }
 
+static int test_shader_self_illum_and_color_modifier(void)
+{
+  enum {
+    N_NONE, N_SHADER, N_CONSTANT, N_MODIFIER, N_DIFFUSE, N_ILLUM,
+    N_ILLUM_MASK, N_MATERIAL, N_COLOR, N_ALPHA_BLEND, N_COUNT
+  };
+  char *names[] = {
+    "None", "Shader", "ConstantColor", "ColorModifier", "Diffuse",
+    "SelfIllumination", "SelfIlluminationMask", "Material", "Color", "AlphaBlend"
+  };
+  struct swat4_ue2_import imports[] = {
+    {.object_name = N_SHADER}, {.object_name = N_CONSTANT}, {.object_name = N_MODIFIER}
+  };
+  const uint32_t leaf_colors[][3] = {
+    {0xff204060u, 0xff804020u, 0x80808080u}, {0xffc86432u}, {0xffffffffu}
+  };
+  for (int graph = 0; graph < 3; graph++) {
+    struct mem_buf body = {0};
+    struct swat4_ue2_export exports[4] = {{0}};
+    const int n = graph == 0 ? 4 : 2;
+    for (int i = 0; i < n; i++) {
+      exports[i].serial_offset = (int32_t)body.len;
+      if (i > 0) {
+        exports[i].class_idx = -2;
+        exports[i].object_name = N_CONSTANT;
+      } else if (graph == 0) {
+        exports[i].class_idx = -1;
+        exports[i].object_name = N_SHADER;
+        prop_obj(&body, N_DIFFUSE, 2);
+        prop_obj(&body, N_ILLUM, 3);
+        prop_obj(&body, N_ILLUM_MASK, 4);
+      } else {
+        exports[i].class_idx = -3;
+        exports[i].object_name = N_MODIFIER;
+        prop_obj(&body, N_MATERIAL, 2);
+        prop_bool(&body, N_ALPHA_BLEND, graph == 1);
+      }
+      if (i > 0 || graph != 0) {
+        const uint32_t bgra = i > 0 ? leaf_colors[graph][i - 1]
+                                    : (graph == 1 ? 0x8080ff80u : 0x40808080u);
+        mb_ci(&body, N_COLOR);
+        mb_u8(&body, 0x2au); /* four-byte struct, BGRA */
+        mb_ci(&body, N_COLOR);
+        mb_u32(&body, bgra);
+      }
+      prop_none(&body, N_NONE);
+      exports[i].serial_size = (int32_t)(body.len - (size_t)exports[i].serial_offset);
+    }
+    struct swat4_ue2_pkg pkg = {
+      .buf = body.d, .len = body.len, .names = names, .nnames = N_COUNT,
+      .imports = imports, .nimports = 3, .exports = exports, .nexports = (size_t)n
+    };
+    struct swat3_image img = {0};
+    const int rc = swat4_ue2_load_texture_resolved(NULL, &pkg, 0, &img, 0);
+    const int valid = img.px != NULL && img.w == 4u && img.h == 4u;
+    const uint32_t pixel = valid ? img.px[0] : 0u;
+    swat3_fmt_free_image(&img);
+    free(body.d);
+    CHECK(rc == 0 && valid);
+
+    const uint32_t r = pixel >> 24;
+    const uint32_t g = (pixel >> 16) & 0xffu;
+    const uint32_t b = (pixel >> 8) & 0xffu;
+    const uint32_t a = pixel & 0xffu;
+    if (graph == 0) {
+      CHECK(r == 0x50u && g == 0x40u && b == 0x40u && a == 0xffu);
+    } else if (graph == 1) {
+      CHECK(r == 0x64u && g == 0x64u && b == 0x19u && a == 0x80u);
+    } else {
+      CHECK(r == 0x80u && g == 0x80u && b == 0x80u && a == 0xffu);
+    }
+  }
+  return 0;
+}
+
 static int test_synthetic_ue2_pkg(void)
 {
   struct mem_buf b = {0};
@@ -650,5 +725,6 @@ int main(int argc, char **argv)
   return test_synthetic_ini_and_catalog() ||
          test_compact_index_vectors() ||
          test_synthetic_ue2_pkg() ||
-         test_shader_graph_depth_and_cycles();
+         test_shader_graph_depth_and_cycles() ||
+         test_shader_self_illum_and_color_modifier();
 }
