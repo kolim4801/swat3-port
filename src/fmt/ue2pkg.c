@@ -634,6 +634,7 @@ struct tex_props {
   uint8_t output_blending;
   uint8_t has_output_blending;
   uint8_t alpha_tex;
+  uint8_t alpha_blend;
   uint8_t fb_blending;
   uint8_t has_fb_blending;
   uint32_t const_col_rgba;
@@ -676,6 +677,8 @@ static int tex_prop_cb(const struct swat4_ue2_pkg *pkg,
     tp->masked = p->bool_val;
   } else if (ascii_ieq(p->name, "bAlphaTexture")) {
     tp->alpha_tex = p->bool_val;
+  } else if (ascii_ieq(p->name, "AlphaBlend")) {
+    tp->alpha_blend = p->bool_val;
   } else if (ascii_ieq(p->name, "OutputBlending")) {
     if (swat4_ue2_prop_u8(p, &tp->output_blending) == 0)
       tp->has_output_blending = 1;
@@ -1123,13 +1126,14 @@ static int resolve_and_load_ref_dfs(const char *s4_root,
                                     int32_t obj_ref,
                                     struct swat3_image *out,
                                     unsigned max_dim,
+                                    int world_mode,
                                     struct ue2_mat_stack *visited)
 {
   if (!pkg || !out || obj_ref == 0 || !visited)
     return -1;
   if (obj_ref > 0 && (size_t)(obj_ref - 1) < pkg->nexports)
     return load_texture_resolved_dfs(s4_root, pkg, (size_t)(obj_ref - 1),
-                                     out, max_dim, 0, pkg_name, visited);
+                                     out, max_dim, world_mode, pkg_name, visited);
   if (obj_ref < 0 && s4_root && *s4_root) {
     const char *rp = swat4_ue2_obj_package(pkg, obj_ref);
     const char *on = swat4_ue2_obj_name(pkg, obj_ref);
@@ -1140,7 +1144,7 @@ static int resolve_and_load_ref_dfs(const char *s4_root,
       return -1;
     size_t ei = 0;
     int rc = (swat4_ue2_find_export(&np, on, NULL, &ei) == 0)
-           ? load_texture_resolved_dfs(s4_root, &np, ei, out, max_dim, 0, rp, visited)
+           ? load_texture_resolved_dfs(s4_root, &np, ei, out, max_dim, world_mode, rp, visited)
            : -1;
     swat4_ue2_close(&np);
     return rc;
@@ -1234,6 +1238,26 @@ static void apply_self_illumination(struct swat3_image *dst,
   }
 }
 
+static void apply_color_tint(struct swat3_image *dst, uint32_t tint_rgba,
+                             int alpha_blend)
+{
+  const uint32_t tr = (tint_rgba >> 24) & 0xffu;
+  const uint32_t tg = (tint_rgba >> 16) & 0xffu;
+  const uint32_t tb = (tint_rgba >> 8) & 0xffu;
+  const uint32_t ta = tint_rgba & 0xffu;
+  size_t count = image_pixel_count(dst);
+  for (size_t i = 0; i < count; i++) {
+    uint32_t px = dst->px[i];
+    uint32_t r = (((px >> 24) & 0xffu) * tr + 127u) / 255u;
+    uint32_t g = (((px >> 16) & 0xffu) * tg + 127u) / 255u;
+    uint32_t b = (((px >> 8) & 0xffu) * tb + 127u) / 255u;
+    uint32_t a = px & 0xffu;
+    if (alpha_blend)
+      a = (a * ta + 127u) / 255u;
+    dst->px[i] = (r << 24) | (g << 16) | (b << 8) | a;
+  }
+}
+
 static int load_texture_resolved_dfs(const char *s4_root,
                                      const struct swat4_ue2_pkg *pkg,
                                      size_t exp_idx,
@@ -1306,19 +1330,19 @@ static int load_texture_resolved_dfs(const char *s4_root,
       if (tp.diffuse_ref != 0 && (separate_opacity || tp.self_illum_ref)) {
         struct swat3_image diff = {0};
         if (resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name, tp.diffuse_ref,
-                                     &diff, max_dim, visited) == 0) {
+                                     &diff, max_dim, 0, visited) == 0) {
           struct swat3_image op = {0}, illum = {0}, illum_mask = {0};
           if (separate_opacity &&
               resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name, tp.opacity_ref,
-                                       &op, max_dim, visited) == 0)
+                                       &op, max_dim, 0, visited) == 0)
             apply_opacity_mask(&diff, &op);
           free(op.px);
           if (tp.self_illum_ref &&
               resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name, tp.self_illum_ref,
-                                       &illum, max_dim, visited) == 0 &&
+                                       &illum, max_dim, 0, visited) == 0 &&
               tp.self_illum_mask_ref)
             (void)resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name,
-                                           tp.self_illum_mask_ref, &illum_mask, max_dim, visited);
+                                           tp.self_illum_mask_ref, &illum_mask, max_dim, 0, visited);
           if (tp.self_illum_mask_ref != 0 && !image_pixel_count(&illum_mask)) {
             free(illum.px);
             illum = (struct swat3_image){0};
@@ -1342,6 +1366,23 @@ static int load_texture_resolved_dfs(const char *s4_root,
           out->w = 16u; out->h = 16u; out->px = px;
           rc = 0;
         }
+        break;
+      }
+    } else if (ascii_ieq(cname, "ColorModifier")) {
+      int32_t child_ref = tex_props_next_ref(&tp);
+      if ((tp.has_const_col || tp.alpha_blend) && child_ref != 0) {
+        struct swat3_image child = {0};
+        /* AlphaBlend, has_opacity, or force_masked disables world-mode opacity to preserve child alpha. */
+        if (resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name,
+                                     child_ref, &child, max_dim, (tp.alpha_blend || has_opacity || force_masked) ? 0 : world_mode, visited) == 0) {
+          /* Child already finalized its own world_mode/FinalBlend/bMasked alpha. */
+          if (tp.has_const_col) apply_color_tint(&child, tp.const_col_rgba, !force_opaque && tp.alpha_blend);
+          has_opacity = 1;
+          *out = child;
+          rc = 0;
+          break;
+        }
+        free(child.px);
         break;
       }
     } else if (ascii_ieq(cname, "FinalBlend")) {
