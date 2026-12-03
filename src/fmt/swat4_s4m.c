@@ -988,7 +988,11 @@ static int load_world_bsp(const char *install_root,
 
 struct actor_props {
   uint8_t has_loc, has_rot, has_scale3d, has_hinge_l, has_hinge_r, has_knob_l;
+  uint8_t bad_loc;
   uint8_t is_locked, initially_open, is_exit, b_hidden;
+  uint8_t want_tags;
+  uint8_t has_tag;
+  uint8_t alloc_failed;
   uint8_t has_collide_actors, b_collide_actors, has_block_actors, b_block_actors;
   uint8_t has_light_bright, has_light_rad, has_light_hue, has_light_sat;
   uint8_t has_light_cone, light_cone, light_type, light_effect;
@@ -997,21 +1001,180 @@ struct actor_props {
   float loc[3], scale3d[3], draw_scale;
   float hinge_l[3], hinge_r[3], knob_l[3];
   float light_bright, light_rad, amb_vec[3];
+  float expl_damage, expl_radius;
+  uint8_t has_expl_damage, has_expl_radius;
   int32_t rot[3];
   int32_t sm_ref;
   int32_t smi_ref;
   int32_t single_leaf_ref;
   char room_name[48], left_room[48], right_room[48], group_name[64], label[48];
+  const char *tag;
+  const char *event_name;
+  char *owned_tag;
+  char *owned_event;
   char skins[8][80];
   size_t nskins;
 };
+
+static void actor_props_free(struct actor_props *ap)
+{
+  free(ap->owned_tag);
+  free(ap->owned_event);
+}
+
+static char *ue2_utf16le_to_utf8(const uint8_t *data, size_t count,
+                                uint8_t *alloc_failed, uint8_t *out_valid)
+{
+  if (count == 1u) {
+    *out_valid = 1u;
+    return NULL;
+  }
+  if (count > SIZE_MAX / 3u) {
+    *alloc_failed = 1u;
+    return NULL;
+  }
+  char *str = malloc(count * 3u);
+  if (!str) {
+    *alloc_failed = 1u;
+    return NULL;
+  }
+  unsigned char *out = (unsigned char *)str;
+  for (size_t i = 0; i < count - 1u; i++) {
+    uint32_t cp = rd16(data + i * 2u);
+    if (cp >= 0xd800u && cp <= 0xdbffu) {
+      uint32_t low = rd16(data + ++i * 2u);
+      if (low < 0xdc00u || low > 0xdfffu)
+        goto invalid;
+      cp = 0x10000u + ((cp - 0xd800u) << 10) + (low - 0xdc00u);
+    } else if (cp == 0u || (cp >= 0xdc00u && cp <= 0xdfffu)) {
+      goto invalid;
+    }
+
+    if (cp < 0x80u) {
+      *out++ = (unsigned char)cp;
+    } else if (cp < 0x800u) {
+      *out++ = (unsigned char)(0xc0u | (cp >> 6));
+      *out++ = (unsigned char)(0x80u | (cp & 0x3fu));
+    } else if (cp < 0x10000u) {
+      *out++ = (unsigned char)(0xe0u | (cp >> 12));
+      *out++ = (unsigned char)(0x80u | ((cp >> 6) & 0x3fu));
+      *out++ = (unsigned char)(0x80u | (cp & 0x3fu));
+    } else {
+      *out++ = (unsigned char)(0xf0u | (cp >> 18));
+      *out++ = (unsigned char)(0x80u | ((cp >> 12) & 0x3fu));
+      *out++ = (unsigned char)(0x80u | ((cp >> 6) & 0x3fu));
+      *out++ = (unsigned char)(0x80u | (cp & 0x3fu));
+    }
+  }
+  *out = 0;
+  *out_valid = 1u;
+  if (!ieq(str, "None"))
+    return str;
+
+invalid:
+  free(str);
+  return NULL;
+}
+
+static const char *ue2_prop_name_or_str(const struct swat4_ue2_pkg *pkg,
+                                       const struct swat4_ue2_prop *pr,
+                                       char **owned, uint8_t *alloc_failed,
+                                       uint8_t *out_valid)
+{
+  free(*owned);
+  *owned = NULL;
+  *out_valid = 0u;
+  const char *name = NULL;
+  if (pr->type == SWAT4_PROP_NAME) {
+    size_t p = 0;
+    int32_t r = 0;
+    if (pr->data && pr->size > 0 &&
+        swat4_ue2_read_compact_index(pr->data, pr->size, &p, &r) == 0 &&
+        p == pr->size)
+      name = swat4_ue2_name(pkg, r);
+  } else if (pr->type == SWAT4_PROP_STR && pr->data && pr->size > 0) {
+    size_t p = 0;
+    int32_t sl = 0;
+    if (swat4_ue2_read_compact_index(pr->data, pr->size, &p, &sl) != 0)
+      return NULL;
+    if (sl == 0 && p == pr->size) {
+      name = "";
+    } else if (sl > 0 && (size_t)sl == pr->size - p &&
+        pr->data[p + (size_t)sl - 1u] == '\0') {
+      if (memchr(pr->data + p, '\0', (size_t)sl - 1u) != NULL)
+        return NULL;
+      name = (const char *)(pr->data + p);
+    } else if (sl < 0) {
+      int64_t count = -(int64_t)sl;
+      if ((uint64_t)count * 2u == pr->size - p &&
+          rd16(pr->data + p + ((size_t)count - 1u) * 2u) == 0u) {
+        for (size_t i = 0; i < (size_t)count - 1u; i++) {
+          if (rd16(pr->data + p + i * 2u) == 0u)
+            return NULL;
+        }
+        *owned = ue2_utf16le_to_utf8(pr->data + p, (size_t)count, alloc_failed,
+                                    out_valid);
+        return *owned;
+      }
+    }
+  }
+  if (!name)
+    return NULL;
+  *out_valid = 1u;
+  if (!*name || ieq(name, "None"))
+    return NULL;
+
+  const unsigned char *bytes = (const unsigned char *)name;
+  size_t len = 0;
+  size_t high = 0;
+  for (; bytes[len]; len++) {
+    if (bytes[len] >= 0x80u)
+      high++;
+  }
+  if (!high)
+    return name;
+
+  static const uint16_t cp1252[32] = {
+    0x20ac, 0x0081, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021,
+    0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008d, 0x017d, 0x008f,
+    0x0090, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+    0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x009d, 0x017e, 0x0178
+  };
+  if (len > (SIZE_MAX - 1u) / 3u || !(*owned = malloc(3u * len + 1u))) {
+    *alloc_failed = 1u;
+    return NULL;
+  }
+  unsigned char *out = (unsigned char *)*owned;
+  for (size_t i = 0; i < len; i++) {
+    unsigned int cp = bytes[i];
+    if (cp >= 0x80u && cp <= 0x9fu)
+      cp = cp1252[cp - 0x80u];
+    if (cp < 0x80u) {
+      *out++ = (unsigned char)cp;
+    } else if (cp < 0x800u) {
+      *out++ = (unsigned char)(0xc0u | (cp >> 6));
+      *out++ = (unsigned char)(0x80u | (cp & 0x3fu));
+    } else {
+      *out++ = (unsigned char)(0xe0u | (cp >> 12));
+      *out++ = (unsigned char)(0x80u | ((cp >> 6) & 0x3fu));
+      *out++ = (unsigned char)(0x80u | (cp & 0x3fu));
+    }
+  }
+  *out = 0;
+  return *owned;
+}
 
 static int actor_prop_cb(const struct swat4_ue2_pkg *pkg,
                          const struct swat4_ue2_prop *pr, void *ctx)
 {
   struct actor_props *ap = ctx;
-  if (ieq(pr->name, "Location") && swat4_ue2_prop_vec3(pr, ap->loc) == 0) {
-    ap->has_loc = 1u;
+  if (ieq(pr->name, "Location")) {
+    if (swat4_ue2_prop_vec3(pr, ap->loc) == 0) {
+      ap->has_loc = 1u;
+      ap->bad_loc = 0u;
+    } else {
+      ap->bad_loc = 1u;
+    }
   } else if (ieq(pr->name, "Rotation") && swat4_ue2_prop_rotator(pr, ap->rot) == 0) {
     ap->has_rot = 1u;
   } else if (ieq(pr->name, "DrawScale")) {
@@ -1024,6 +1187,30 @@ static int actor_prop_cb(const struct swat4_ue2_pkg *pkg,
     (void)swat4_ue2_prop_compact_ref(pr, &ap->single_leaf_ref);
   } else if (ieq(pr->name, "StaticMeshInstance") && pr->type == SWAT4_PROP_OBJECT) {
     (void)swat4_ue2_prop_compact_ref(pr, &ap->smi_ref);
+  } else if (ieq(pr->name, "ExplosionDamage") ||
+             (ap->has_expl_damage < 2u && ieq(pr->name, "Damage"))) {
+    int32_t value;
+    float v;
+    const uint8_t priority = ieq(pr->name, "ExplosionDamage") ? 2u : 1u;
+    if (swat4_ue2_prop_f32(pr, &v) != 0) {
+      v = swat4_ue2_prop_i32(pr, &value) == 0 ? (float)value : -1.0f;
+    }
+    if (isfinite(v) && v >= 0.0f) {
+      ap->expl_damage = v;
+      ap->has_expl_damage = priority;
+    }
+  } else if (ieq(pr->name, "ExplosionRadius") ||
+             (ap->has_expl_radius < 2u && ieq(pr->name, "DamageRadius"))) {
+    int32_t value;
+    float v;
+    const uint8_t priority = ieq(pr->name, "ExplosionRadius") ? 2u : 1u;
+    if (swat4_ue2_prop_f32(pr, &v) != 0) {
+      v = swat4_ue2_prop_i32(pr, &value) == 0 ? (float)value : -1.0f;
+    }
+    if (isfinite(v) && v >= 0.0f) {
+      ap->expl_radius = v;
+      ap->has_expl_radius = priority;
+    }
   } else if (ieq(pr->name, "LightBrightness")) {
     if (swat4_ue2_prop_f32(pr, &ap->light_bright) == 0) {
       ap->has_light_bright = 1u;
@@ -1101,14 +1288,36 @@ static int actor_prop_cb(const struct swat4_ue2_pkg *pkg,
     ap->initially_open = pr->bool_val;
   } else if (ieq(pr->name, "bIsMissionExit")) {
     ap->is_exit = pr->bool_val;
-  } else if (ieq(pr->name, "bHidden")) {
+  } else if (ieq(pr->name, "bHidden") && pr->type == SWAT4_PROP_BOOL) {
     ap->b_hidden = pr->bool_val;
-  } else if (ieq(pr->name, "bCollideActors")) {
+  } else if (ieq(pr->name, "bCollideActors") && pr->type == SWAT4_PROP_BOOL) {
     ap->has_collide_actors = 1u;
     ap->b_collide_actors = pr->bool_val;
   } else if (ieq(pr->name, "bBlockActors")) {
     ap->has_block_actors = 1u;
     ap->b_block_actors = pr->bool_val;
+  } else if (ap->want_tags && ieq(pr->name, "Tag")) {
+    uint8_t valid;
+    char *owned = NULL;
+    const char *tag = ue2_prop_name_or_str(pkg, pr, &owned, &ap->alloc_failed, &valid);
+    if (valid != 0u) {
+      free(ap->owned_tag);
+      ap->owned_tag = owned;
+      ap->tag = tag;
+      ap->has_tag = 1u;
+    }
+  } else if (ap->want_tags && ieq(pr->name, "Event")) {
+    char *new_owned = NULL;
+    uint8_t valid = 0;
+    const char *event = ue2_prop_name_or_str(pkg, pr, &new_owned, &ap->alloc_failed,
+                                            &valid);
+    if (valid != 0u) {
+      free(ap->owned_event);
+      ap->event_name = event;
+      ap->owned_event = new_owned;
+    } else {
+      free(new_owned);
+    }
   } else if (ieq(pr->name, "SpawnerGroup")) {
     if (pr->type == SWAT4_PROP_NAME) {
       int32_t r = 0;
@@ -1158,7 +1367,7 @@ static int actor_prop_cb(const struct swat4_ue2_pkg *pkg,
       }
     }
   }
-  return 0;
+  return ap->alloc_failed ? -1 : 0;
 }
 
 static int roster_prop_cb(const struct swat4_ue2_pkg *pkg,
@@ -1935,15 +2144,16 @@ static void collect_lights_and_zones(const struct swat4_ue2_pkg *pkg,
     size_t pos = 0, end = 0;
     if (swat4_ue2_export_body(pkg, i, &pos, &end) != 0)
       continue;
-    struct actor_props ap;
-    memset(&ap, 0, sizeof ap);
+    struct actor_props ap = {0};
     ap.light_bright = 64.0f;
     ap.light_rad = 64.0f; /* UE2 Actor default LightRadius=64 */
     ap.light_sat = 255u;
     ap.light_type = 1u;   /* LT_Steady default */
     ap.light_cone = 128u;
     ap.amb_sat = 255u;
-    if (swat4_ue2_walk_props(pkg, &pos, end, actor_prop_cb, &ap) != 0)
+    int props_result = swat4_ue2_walk_props(pkg, &pos, end, actor_prop_cb, &ap);
+    actor_props_free(&ap);
+    if (props_result != 0)
       continue;
 
     if (is_zone) {
@@ -3078,19 +3288,28 @@ int swat4_s4m_load_mission(const char *install_root,
     int is_cover = ieq(cn, "CoverNode") || ieq(cn, "CoverPoint") ||
                    ieq(cn, "AwarenessPoint");
     int is_flee = ieq(cn, "FleePoint") || ieq(cn, "EscapePoint");
+    int is_cam = ieq(cn, "SecurityCam") || ieq(cn, "WallCam");
+    int is_expl = ieq(cn, "Tenement_PipeBomb") || ieq(cn, "SwatBomb") ||
+                  ieq(cn, "BombBase");
     if (!is_ps && !is_os && !is_sp && !is_door && !is_sm &&
-        !(is_patrol || is_cover || is_flee))
+        !(is_patrol || is_cover || is_flee || is_cam || is_expl))
       continue;
 
     size_t pos = 0, end = 0;
     if (swat4_ue2_export_body(&pkg, i, &pos, &end) != 0)
       continue;
-    struct actor_props ap;
-    memset(&ap, 0, sizeof ap);
+    struct actor_props ap = {0};
     ap.draw_scale = 1.0f;
     ap.scale3d[0] = ap.scale3d[1] = ap.scale3d[2] = 1.0f;
-    if (swat4_ue2_walk_props(&pkg, &pos, end, actor_prop_cb, &ap) != 0 || !ap.has_loc)
-      continue;
+    ap.want_tags = (uint8_t)(is_cam || is_expl);
+    int props_result = swat4_ue2_walk_props(&pkg, &pos, end, actor_prop_cb, &ap);
+    if (ap.alloc_failed) {
+      actor_props_free(&ap);
+      goto fail_alloc;
+    }
+    /* UE2 omits default (0,0,0) Location; reject undecodable Location. */
+    if (props_result != 0 || ((is_cam || is_expl) ? ap.bad_loc : !ap.has_loc))
+      goto actor_done;
 
     if (is_ps || is_os) {
       if (out->nentrypoints < 16u) {
@@ -3142,7 +3361,7 @@ int swat4_s4m_load_mission(const char *install_root,
           (dpos.x < bsp_min.x - 256.0f || dpos.x > bsp_max.x + 256.0f ||
            dpos.y < bsp_min.y - 256.0f || dpos.y > bsp_max.y + 256.0f ||
            dpos.z < bsp_min.z - 256.0f || dpos.z > bsp_max.z + 256.0f))
-        continue;
+        goto actor_done;
       size_t didx = out->ndoors++;
       struct swat4_s4m_door *d = &out->doors[didx];
       struct s4_door_build_info *bi = &door_builds[didx];
@@ -3238,23 +3457,84 @@ int swat4_s4m_load_mission(const char *install_root,
     } else if ((is_patrol || is_cover || is_flee) && !is_ps && !is_os && !is_sp && !is_door && !is_sm) {
       /* Approximate UE2 NavigationPoint floor offset; swat3_tactical_graph snaps nodes onto walkable floor geometry. */
       struct swat3_vec3 npos = ue2_to_s3_pos(ap.loc[0], ap.loc[1], ap.loc[2] - 48.0f);
-      if (!isfinite(npos.x) || !isfinite(npos.y) || !isfinite(npos.z)) continue;
+      if (!isfinite(npos.x) || !isfinite(npos.y) || !isfinite(npos.z)) goto actor_done;
       if (has_bsp_bounds &&
           (npos.x < bsp_min.x - 256.0f || npos.x > bsp_max.x + 256.0f ||
            npos.y < bsp_min.y - 256.0f || npos.y > bsp_max.y + 256.0f ||
            npos.z < bsp_min.z - 256.0f || npos.z > bsp_max.z + 256.0f))
-        continue;
+        goto actor_done;
       size_t ne = 0;
       char org[64];
       int org_len = snprintf(org, sizeof org, "%.2f %.2f %.2f",
                              (double)npos.x, (double)npos.y, (double)npos.z);
-      if (org_len <= 0 || (size_t)org_len >= sizeof org) continue;
+      if (org_len <= 0 || (size_t)org_len >= sizeof org) goto actor_done;
       if (ent_begin(&eb, 0, &ne) != 0 ||
           ent_kv(&eb, ne, "classname",
                  is_patrol ? "PatrolPoint" : is_cover ? "CoverNode" : "EscapeNode") != 0 ||
           ent_kv(&eb, ne, "origin", org) != 0)
-        goto fail_alloc;
+        goto actor_fail_alloc;
+    } else if (is_cam || is_expl) {
+      struct swat3_vec3 world_pos = ue2_to_s3_pos(ap.loc[0], ap.loc[1], ap.loc[2]);
+      if (!isfinite(world_pos.x) || !isfinite(world_pos.y) || !isfinite(world_pos.z))
+        goto actor_done;
+      if (has_bsp_bounds &&
+          (world_pos.x < bsp_min.x - 256.0f || world_pos.x > bsp_max.x + 256.0f ||
+           world_pos.y < bsp_min.y - 256.0f || world_pos.y > bsp_max.y + 256.0f ||
+           world_pos.z < bsp_min.z - 256.0f || world_pos.z > bsp_max.z + 256.0f))
+        goto actor_done;
+
+      size_t entity = 0;
+      char org[64];
+      int org_len = snprintf(org, sizeof org, "%.2f %.2f %.2f",
+                             (double)world_pos.x, (double)world_pos.y, (double)world_pos.z);
+      if (org_len <= 0 || (size_t)org_len >= sizeof org)
+        goto actor_done;
+      const char *tname = ap.has_tag ? ap.tag : cn;
+
+      if (is_cam) {
+        char ang[32];
+        snprintf(ang, sizeof ang, "%.2f %.2f %.2f",
+                 (double)((float)((int16_t)(ap.rot[0] & 0xffff)) * (360.0f / 65536.0f)),
+                 (double)(-rot_yaw_rad(ap.rot[1]) * (180.0f / SWAT4_PI)),
+                 (double)((float)((int16_t)(ap.rot[2] & 0xffff)) * (360.0f / 65536.0f)));
+        if (ent_begin(&eb, 0, &entity) != 0 ||
+            ent_kv(&eb, entity, "classname", "SecurityCam") != 0 ||
+            ent_kv(&eb, entity, "origin", org) != 0 ||
+            ent_kv(&eb, entity, "angles", ang) != 0 ||
+            (tname && *tname && ent_kv(&eb, entity, "TargetName", tname) != 0) ||
+            (ap.event_name && ent_kv(&eb, entity, "Target", ap.event_name) != 0) ||
+            ent_kv(&eb, entity, "YawRange", "70") != 0 ||
+            ent_kv(&eb, entity, "YawSpeed", "35") != 0 ||
+            ent_kv(&eb, entity, "LightCone", "55") != 0)
+          goto actor_fail_alloc;
+      } else if (is_expl) {
+        char damage[48], radius[48];
+        snprintf(damage, sizeof(damage), "%.9g",
+                 ap.has_expl_damage && isfinite(ap.expl_damage) && ap.expl_damage >= 0.0f
+                     ? ap.expl_damage : 95.0f);
+        snprintf(radius, sizeof(radius), "%.9g",
+                 ap.has_expl_radius && isfinite(ap.expl_radius) && ap.expl_radius >= 0.0f
+                     ? ap.expl_radius : 144.0f);
+        if (ent_begin(&eb, 0, &entity) != 0 ||
+            ent_kv(&eb, entity, "classname", "Info_Explosion") != 0 ||
+            ent_kv(&eb, entity, "origin", org) != 0 ||
+            (tname && *tname && ent_kv(&eb, entity, "TargetName", tname) != 0) ||
+            (ap.event_name && *ap.event_name &&
+             ent_kv(&eb, entity, "Target", ap.event_name) != 0) ||
+            ent_kv(&eb, entity, "Damage", damage) != 0 ||
+            ent_kv(&eb, entity, "Radius", radius) != 0 ||
+            ent_kv(&eb, entity, "spawnflags",
+                   (ap.has_collide_actors && !ap.b_collide_actors) ? "0" : "1") != 0)
+          goto actor_fail_alloc;
+      }
     }
+actor_done:
+    actor_props_free(&ap);
+    continue;
+
+actor_fail_alloc:
+    actor_props_free(&ap);
+    goto fail_alloc;
   }
 
   for (size_t di = 0; di < ndef_sm && gb.npolys < SWAT4_MAX_WORLD_POLYS - 12u; di++) {
@@ -3262,12 +3542,16 @@ int swat4_s4m_load_mission(const char *install_root,
     size_t pos = 0, end = 0;
     if (swat4_ue2_export_body(&pkg, exp_i, &pos, &end) != 0)
       continue;
-    struct actor_props ap;
-    memset(&ap, 0, sizeof ap);
+    struct actor_props ap = {0};
     ap.draw_scale = 1.0f;
     ap.scale3d[0] = ap.scale3d[1] = ap.scale3d[2] = 1.0f;
-    if (swat4_ue2_walk_props(&pkg, &pos, end, actor_prop_cb, &ap) != 0 ||
-        ap.b_hidden || ap.sm_ref == 0)
+    int props_result = swat4_ue2_walk_props(&pkg, &pos, end, actor_prop_cb, &ap);
+    if (ap.alloc_failed) {
+      actor_props_free(&ap);
+      goto fail_alloc;
+    }
+    actor_props_free(&ap);
+    if (props_result != 0 || ap.b_hidden || ap.sm_ref == 0)
       continue;
     const char *mname = swat4_ue2_obj_name(&pkg, ap.sm_ref);
     const char *mpkg = swat4_ue2_obj_package(&pkg, ap.sm_ref);
