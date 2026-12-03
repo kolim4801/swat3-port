@@ -921,3 +921,26 @@ PREEMPT aarch64`, `Buildroot 2025.02.19`, `/run/wayland-0` under
   ```
 
 * **Hardware deployment status** — `aio-remote status` reported `vim1s` `[OFFLINE]` during the 2026-12-03 `992d8e6` packaging pass. Stripped ARM64 binaries are staged at `/srv/storage/tmp/swat3-vim1s/stage/` ready for atomic deployment to `/mnt/games/games/SWAT3/bin/` (`storage-mount saves_open_rw` / `saves_close_rw`) once the board is powered on.
+
+### UE2 Combiner & Karma Small-Prop Rigid-Body Physics Verification (2026-12-03, [host/qemu])
+
+* **Commits on `main` (`0997dd5`..`cf7db02`)** —
+  * `0997dd5`: UE2 `Combiner` multi-stage material blending (`CombineOperation`, `AlphaOperation`, `InvertMask`, `Modulate2X`/`4X`, `FallbackMaterial`, streaming box downsampling under 64M live pixel budget, DAG memoization) in `src/fmt/ue2pkg.c` with regression tests in `tests/test_swat4_fmt.c`.
+  * `cf7db02`: Karma small-prop rigid-body physics (`src/sim/physics_fx.{c,h}`, `src/sim/sim.{c,h}`), `.s4m` export for destructible glass bottles, electronics, and cardboard boxes (`src/fmt/swat4_s4m.c`), ballistics/blast integration (`src/sim/ballistics.c`, `src/sim/items.c`, `src/sim/world_entities.c`), 3D prop renderer (`src/ui/ui.c`), and regression tests (`tests/test_physics_fx.c`).
+* **Full test verification (`cf7db02`)** —
+  * Host Release (`build`): `78/78` passed (`203.18 s`).
+  * Host ASan (`build-asan`): `12/12` targeted tests passed (`144.06 s`: `gameplay_net`, `swat4_fmt`, `swat4_fmt_owner`, `swat4_s4m`, `swat4_s4m_owner`, `swat4_sim`, `ai_behaviors`, `vfx_lighting`, `world_entities`, `physics_fx`, `swat4_tactics`, `ai_tactics`).
+  * ARM64 `qemu-aarch64` (`build-arm64-static`): `8/8` passed (`test_swat4_fmt`, `test_swat4_s4m`, `test_swat4_sim`, `test_world_entities`, `test_physics_fx`, `test_ai_tactics`, `test_ai_behaviors`, `test_swat4_tactics`).
+* **3-way bit-identical determinism (`cf7db02`, `MissionA --replay 300`, `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy`)** — `run1=8c35f757fdf08a60 run2=8c35f757fdf08a60 MATCH` across `x86_64`, dynamic `arm64` (`qemu-aarch64`), and static `arm64` (`qemu-aarch64`).
+* **Authoritative `dist/` release tarballs and stripped ARM64 binaries (`cf7db02`)** — `tools/check-clean.sh .` reported clean and `sha256sum -c` passed for both `SHA256SUMS-x86_64` and `SHA256SUMS-arm64`.
+  * Stripped ARM64 binaries: `swat3port` (`1,773,888` bytes) and `swat3port-static` (`3,962,544` bytes).
+  * Release tarballs: `dist/swat3-port-0.1.0-arm64.tar.gz` (`4,441,889` bytes) and `dist/swat3-port-0.1.0-x86_64.tar.gz` (`2,510,843` bytes).
+
+  ```text
+  25f4625000f3d237320f53adeb41cf2a29a410448c7c73a21753a079dc0ee98c  swat3port
+  42a0a734bca0cfe528a4941287612cd1111728502bb6fc385cee3ccd441216da  swat3port-static
+  085e2e92148dd3385f14a3254d0a064d32493548ce65b2b500e012016e2d0bbf  dist/swat3-port-0.1.0-arm64.tar.gz
+  e5eb1770e9b491af562129ea7366951ae8aa82fbe18cdac771a6e98e390a4daf  dist/swat3-port-0.1.0-x86_64.tar.gz
+  ```
+
+* **Hardware deployment status** — `aio-remote status` reported `vim1s` `[OFFLINE]` during the 2026-12-03 `cf7db02` packaging pass. Stripped ARM64 binaries are staged at `/srv/storage/tmp/swat3-vim1s/stage/` ready for atomic deployment to `/mnt/games/games/SWAT3/bin/` (`storage-mount saves_open_rw` / `saves_close_rw`) once the board is powered on.
