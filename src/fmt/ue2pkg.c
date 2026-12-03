@@ -642,6 +642,7 @@ struct tex_props {
   int32_t palette_ref;
   int32_t diffuse_ref;
   int32_t self_illum_ref;
+  int32_t self_illum_mask_ref;
   int32_t opacity_ref;
   int32_t material_ref;
   int32_t faces_ref;
@@ -688,6 +689,8 @@ static int tex_prop_cb(const struct swat4_ue2_pkg *pkg,
     swat4_ue2_prop_compact_ref(p, &tp->diffuse_ref);
   } else if (ascii_ieq(p->name, "SelfIllumination") && !tp->self_illum_ref) {
     swat4_ue2_prop_compact_ref(p, &tp->self_illum_ref);
+  } else if (ascii_ieq(p->name, "SelfIlluminationMask") && !tp->self_illum_mask_ref) {
+    swat4_ue2_prop_compact_ref(p, &tp->self_illum_mask_ref);
   } else if (ascii_ieq(p->name, "Opacity") && !tp->opacity_ref) {
     swat4_ue2_prop_compact_ref(p, &tp->opacity_ref);
   } else if ((ascii_ieq(p->name, "Material") ||
@@ -1168,6 +1171,69 @@ static void apply_opacity_mask(struct swat3_image *dst, const struct swat3_image
   }
 }
 
+static size_t image_pixel_count(const struct swat3_image *img)
+{
+  if (!img || !img->px || !img->h || img->w > SIZE_MAX / sizeof *img->px / img->h)
+    return 0;
+  return (size_t)img->w * img->h;
+}
+
+/* Callers validate image dimensions before sampling. */
+static uint32_t sample_material_pixel(const struct swat3_image *img,
+                                      unsigned x, unsigned y,
+                                      unsigned dst_w, unsigned dst_h)
+{
+  size_t sx = (size_t)((uint64_t)x * img->w / dst_w);
+  size_t sy = (size_t)((uint64_t)y * img->h / dst_h);
+  return img->px[sy * img->w + sx];
+}
+
+static int layer_mask_has_alpha(const struct swat3_image *mask)
+{
+  size_t n = image_pixel_count(mask);
+  for (size_t i = 0; i < n; i++)
+    if ((mask->px[i] & 0xffu) < 255u)
+      return 1;
+  return 0;
+}
+
+static uint32_t sample_mask_weight(const struct swat3_image *mask,
+                                   unsigned x, unsigned y,
+                                   unsigned dst_w, unsigned dst_h,
+                                   int has_alpha_var)
+{
+  uint32_t px = sample_material_pixel(mask, x, y, dst_w, dst_h);
+  if (has_alpha_var)
+    return px & 0xffu;
+  return ((px >> 24) + ((px >> 16) & 0xffu) + ((px >> 8) & 0xffu)) / 3u;
+}
+
+static void apply_self_illumination(struct swat3_image *dst,
+                                    const struct swat3_image *illum,
+                                    const struct swat3_image *illum_mask)
+{
+  if (!image_pixel_count(dst) || !image_pixel_count(illum))
+    return;
+  int have_illum_mask = image_pixel_count(illum_mask) != 0;
+  int illum_alpha = have_illum_mask && layer_mask_has_alpha(illum_mask);
+  for (unsigned y = 0; y < dst->h; y++) {
+    for (unsigned x = 0; x < dst->w; x++) {
+      uint32_t ipx = sample_material_pixel(illum, x, y, dst->w, dst->h);
+      uint32_t iw = have_illum_mask
+                  ? sample_mask_weight(illum_mask, x, y, dst->w, dst->h, illum_alpha) : 255u;
+      uint32_t *dp = &dst->px[(size_t)y * dst->w + x];
+      uint32_t px = *dp, layered = px & 0xffu;
+      for (unsigned shift = 8u; shift < 32u; shift += 8u) {
+        uint32_t c = (px >> shift) & 0xffu;
+        uint32_t ic = (ipx >> shift) & 0xffu;
+        c = (c * (255u - iw) + ic * iw + 127u) / 255u;
+        layered |= c << shift;
+      }
+      *dp = layered;
+    }
+  }
+}
+
 static int load_texture_resolved_dfs(const char *s4_root,
                                      const struct swat4_ue2_pkg *pkg,
                                      size_t exp_idx,
@@ -1236,31 +1302,37 @@ static int load_texture_resolved_dfs(const char *s4_root,
         if (!force_masked && !has_opacity)
           force_opaque = 1;
       }
-      if (tp.opacity_ref != 0 && tp.opacity_ref != tp.diffuse_ref) {
-        struct swat3_image diff = {0}, op = {0};
-        int have_diff = (tp.diffuse_ref != 0 &&
-                         resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name,
-                                                  tp.diffuse_ref, &diff, max_dim,
-                                                  visited) == 0);
-        int have_op = (have_diff &&
-                       resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name,
-                                                tp.opacity_ref, &op, max_dim,
-                                                visited) == 0);
-        if (have_diff && have_op) {
-          apply_opacity_mask(&diff, &op);
+      int separate_opacity = tp.opacity_ref != 0 && tp.opacity_ref != tp.diffuse_ref;
+      if (tp.diffuse_ref != 0 && (separate_opacity || tp.self_illum_ref)) {
+        struct swat3_image diff = {0};
+        if (resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name, tp.diffuse_ref,
+                                     &diff, max_dim, visited) == 0) {
+          struct swat3_image op = {0}, illum = {0}, illum_mask = {0};
+          if (separate_opacity &&
+              resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name, tp.opacity_ref,
+                                       &op, max_dim, visited) == 0)
+            apply_opacity_mask(&diff, &op);
           free(op.px);
+          if (tp.self_illum_ref &&
+              resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name, tp.self_illum_ref,
+                                       &illum, max_dim, visited) == 0 &&
+              tp.self_illum_mask_ref)
+            (void)resolve_and_load_ref_dfs(s4_root, cur_pkg, cur_pkg_name,
+                                           tp.self_illum_mask_ref, &illum_mask, max_dim, visited);
+          if (tp.self_illum_mask_ref != 0 && !image_pixel_count(&illum_mask)) {
+            free(illum.px);
+            illum = (struct swat3_image){0};
+          }
+          apply_self_illumination(&diff, &illum, &illum_mask);
+          free(illum.px);
+          free(illum_mask.px);
           *out = diff;
           rc = 0;
+          /* Post-loop applies force_opaque/force_masked and max_dim downsampling. */
           break;
         }
-        free(op.px);
-        if (have_diff) {
-          /* has_opacity or force_masked is already set, so world_mode has no effect here. */
-          *out = diff;
-          rc = 0;
-          break;
-        }
-        if (!have_diff && tp.diffuse_ref != 0 && tex_props_next_ref(&tp) == tp.diffuse_ref)
+        free(diff.px);
+        if (tex_props_next_ref(&tp) == tp.diffuse_ref)
           break;
       }
       if (tex_props_next_ref(&tp) == 0) {
