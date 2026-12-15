@@ -1753,6 +1753,146 @@ static int test_fall_in_corner_recovery(void)
   return 0;
 }
 
+static int test_swat4_suspect_swat3_parity(void)
+{
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim && swat3_sim_init(sim, NULL) == 0);
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+
+  /* 1. SWAT4_SIM_ACTIVE without explicit DIFF_SET defaults to Medium (1), not Easy (0). */
+  sim->swat4.flags = SWAT4_SIM_ACTIVE;
+  CHECK(swat3_sim_get_difficulty(sim) == 1);
+
+  /* 2. Non-boss SWAT 4 armed suspect under 2 covering officers fights like SWAT 3 (stays ENGAGING, fires back, sets muzzle flash). */
+  sim->swat4.flags = SWAT4_SIM_ACTIVE | SWAT3_SIM_DIFF_SET | 1u;
+  sim->player.pos = (struct swat3_vec3){ 0.0f, 0.0f, 0.0f };
+  sim->player.health = 100;
+  sim->npcs[0].pos = (struct swat3_vec3){ -20.0f, 0.0f, -35.0f };
+  sim->npcs[0].fire_cooldown = 1000;
+  sim->npcs[1].pos = (struct swat3_vec3){ -20.0f, 0.0f, 35.0f };
+  sim->npcs[1].fire_cooldown = 1000;
+  sim->npcs[3].active = 0;
+
+  sim->npcs[2].pos = (struct swat3_vec3){ 120.0f, 0.0f, 0.0f };
+  sim->npcs[2].yaw_rad = 3.1415926f;
+  sim->npcs[2].state = SWAT3_NPC_ALERTED;
+  sim->npcs[2].ai_mode = SWAT3_AI_MODE_NORMAL;
+  sim->npcs[2].ai_flags = SWAT3_AI_FLAG_HAD_LOS;
+  sim->npcs[2].armed = 1;
+  sim->npcs[2].morale = 0.68f;
+  sim->npcs[2].primary_wpn = sim->weapons.suspect;
+  sim->npcs[2].primary_ammo = 30u;
+  sim->npcs[2].fire_cooldown = 1;
+
+  int saw_flash = 0;
+  for (int t = 0; t < 45; t++) {
+    swat3_ai_step(sim);
+    if (sim->npcs[2].kit.muzzle_flash_ticks == 1)
+      saw_flash = 1;
+    CHECK(sim->npcs[2].ai_mode != SWAT3_AI_MODE_FLEEING);
+    CHECK(sim->npcs[2].ai_mode != SWAT3_AI_MODE_HIDING);
+  }
+  CHECK(sim->npcs[2].state == SWAT3_NPC_ENGAGING);
+  CHECK(saw_flash == 1);
+  CHECK(sim->npcs[2].primary_ammo < 30u);
+  CHECK(sim->player.health < 100);
+
+  /* 3. Alerted suspect reacts faster than IDLE suspect and detects close CQB rear approach (<= 140"),
+   *    while IDLE suspect facing away retains behind-the-back stealth. */
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  swat3_sim_set_difficulty(sim, 1);
+  sim->player.pos = (struct swat3_vec3){ 0.0f, 0.0f, 0.0f };
+  sim->npcs[0].fire_cooldown = 1000;
+  sim->npcs[1].fire_cooldown = 1000;
+  sim->npcs[3].active = 0;
+
+  sim->npcs[2].pos = (struct swat3_vec3){ 120.0f, 0.0f, 0.0f };
+  sim->npcs[2].yaw_rad = 3.1415926f;
+  sim->npcs[2].state = SWAT3_NPC_IDLE;
+  sim->npcs[2].ai_flags = 0u;
+  sim->npcs[2].fire_cooldown = 0;
+  swat3_ai_step(sim);
+  int cd_idle = sim->npcs[2].fire_cooldown;
+
+  sim->npcs[2].ai_mode = (uint8_t)SWAT3_AI_MODE_BARRICADED;
+  sim->npcs[2].state = SWAT3_NPC_ALERTED;
+  sim->npcs[2].ai_flags = 0u;
+  sim->npcs[2].fire_cooldown = 0;
+  swat3_ai_step(sim);
+  int cd_barricaded = sim->npcs[2].fire_cooldown;
+  CHECK(cd_barricaded < cd_idle);
+
+  /* CQB rear approach: ALERTED turns to engage at 120" behind, IDLE does not. */
+  sim->player.pos = (struct swat3_vec3){ -120.0f, 0.0f, 0.0f };
+  sim->npcs[0].pos = (struct swat3_vec3){ 1000.0f, 0.0f, 1000.0f };
+  sim->npcs[1].pos = (struct swat3_vec3){ 1000.0f, 0.0f, 1000.0f };
+  sim->npcs[2].pos = (struct swat3_vec3){ 0.0f, 0.0f, 0.0f };
+  sim->npcs[2].yaw_rad = 0.0f; /* facing +X, player behind at -X */
+  sim->npcs[2].state = SWAT3_NPC_IDLE;
+  sim->npcs[2].ai_mode = SWAT3_AI_MODE_NORMAL;
+  sim->npcs[2].ai_flags = 0u;
+  swat3_ai_step(sim);
+  CHECK(sim->npcs[2].state == SWAT3_NPC_IDLE);
+
+  sim->npcs[2].state = SWAT3_NPC_ALERTED;
+  swat3_ai_step(sim);
+  CHECK(sim->npcs[2].state == SWAT3_NPC_ENGAGING);
+
+  swat3_sim_shutdown(sim);
+  free(sim);
+  return 0;
+}
+
+static int test_wall_clip_and_camera_trace(void)
+{
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim && swat3_sim_init(sim, NULL) == 0);
+  sim->loaded = 1;
+
+  sim->scn.nplanes = 1;
+  sim->scn.planes = calloc(1, sizeof *sim->scn.planes);
+  sim->scn.nverts = 4;
+  sim->scn.verts = calloc(4, sizeof *sim->scn.verts);
+  sim->scn.ncorners = 4;
+  sim->scn.indices = calloc(4, sizeof *sim->scn.indices);
+  sim->scn.npolys = 1;
+  sim->scn.polys = calloc(1, sizeof *sim->scn.polys);
+  CHECK(sim->scn.planes && sim->scn.verts && sim->scn.indices && sim->scn.polys);
+
+  sim->scn.planes[0] = (struct swat3_plane){ 1.0f, 0.0f, 0.0f, 0.0f };
+  sim->scn.verts[0] = (struct swat3_vec3){ 0.0f, -10.0f, -100.0f };
+  sim->scn.verts[1] = (struct swat3_vec3){ 0.0f, 100.0f, -100.0f };
+  sim->scn.verts[2] = (struct swat3_vec3){ 0.0f, 100.0f,  100.0f };
+  sim->scn.verts[3] = (struct swat3_vec3){ 0.0f, -10.0f,  100.0f };
+  sim->scn.indices[0] = 0; sim->scn.indices[1] = 1;
+  sim->scn.indices[2] = 2; sim->scn.indices[3] = 3;
+  sim->scn.polys[0].num_verts = 4;
+  sim->scn.polys[0].first_corner = 0;
+  sim->scn.polys[0].plane_idx = 0;
+  sim->scn.polys[0].alpha = 255u;
+
+  struct swat3_vec3 from = { 20.0f, 40.0f, 0.0f };
+  struct swat3_vec3 to = { -20.0f, 40.0f, 0.0f };
+  struct swat3_vec3 traced = swat3_sim_trace_camera(sim, from, to, 8.0f);
+  CHECK(fabsf(traced.x - 8.0f) < 1e-3f);
+
+  struct swat3_vec3 p = { 5.0f, 0.0f, 0.0f };
+  CHECK(swat3_sim_walk(sim, &p, -7.0f, 0.0f) == 0);
+  CHECK(p.x >= 5.0f);
+
+  p = (struct swat3_vec3){ 5.0f, 0.0f, 0.0f };
+  CHECK(swat3_sim_walk(sim, &p, 5.0f, 0.0f) == 1);
+  CHECK(fabsf(p.x - 10.0f) < 1e-3f);
+
+  free(sim->scn.polys);   sim->scn.polys = NULL;   sim->scn.npolys = 0;
+  free(sim->scn.indices); sim->scn.indices = NULL; sim->scn.ncorners = 0;
+  free(sim->scn.verts);   sim->scn.verts = NULL;   sim->scn.nverts = 0;
+  free(sim->scn.planes);  sim->scn.planes = NULL;  sim->scn.nplanes = 0;
+  swat3_sim_shutdown(sim);
+  free(sim);
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
   if (sizeof(struct swat3_npc) != 1252 || sizeof(struct swat3_sim_snapshot) > 100352u + sizeof(struct swat3_world_entities_snap) + sizeof(struct swat3_tac_snap)) {
@@ -1775,6 +1915,8 @@ int main(int argc, char **argv)
   if (test_replay_and_snapshot_sanitization() != 0) return 1;
   if (test_smooth_yaw_and_suspect_los() != 0) return 1;
   if (test_suspect_tactical_parity() != 0) return 1;
+  if (test_swat4_suspect_swat3_parity() != 0) return 1;
+  if (test_wall_clip_and_camera_trace() != 0) return 1;
   printf("ai_behaviors synthetic: OK\n");
   return 0;
 }

@@ -172,6 +172,9 @@ struct swat3_ui {
     uint8_t clip_loop, prev_clip_loop, comply_done, s4_move_dir;
     uint8_t move_hold, dir_hold, death_was_crouched, death_was_complying, death_hit_dir;
     float vel_x, vel_z;
+    struct swat3_vec3 vis_pos;
+    float vis_yaw;
+    uint8_t vis_valid;
     uint64_t reload_started, fire_started;
     float stride_dist, last_step_d;
     struct swat4_ukx_pose_blend s4_blend;
@@ -202,6 +205,14 @@ struct swat3_ui {
     uint32_t ndoors;
     float door_open_deg[SWAT3_MAX_DOORS];
   } interp;
+  uint8_t death_cam_active;
+  uint8_t death_cam_was_crouched;
+  uint8_t death_cam_hit_dir;
+  uint8_t death_cam_killer_valid;
+  uint64_t death_cam_start_tick;
+  float death_cam_start_yaw;
+  struct swat3_vec3 death_cam_killer_pos;
+  struct swat4_ukx_pose_blend death_cam_s4_blend;
 };
 
 void swat3_ui_init(struct swat3_ui *ui);

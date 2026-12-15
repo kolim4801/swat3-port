@@ -3853,6 +3853,13 @@ static void draw_world_entities_fx(const struct swat3_sim *sim,
       .image = tc && burst->skin[0] ? swat3_tex_cache_get(tc, burst->skin, 0) : NULL,
       .opacity = (unsigned)((puff ? 105.f : 220.f) * fade), .additive = !puff
     };
+    if (is_swat4_visual(sim, tc)) {
+      const struct swat3_image *s4_img = spark
+          ? swat3_tex_cache_get_swat4_ui(tc, "SwatFXtex", "spark1")
+          : swat3_tex_cache_get_swat4_ui(tc, "SwatFXtex", "CloudWhite");
+      if (s4_img)
+        mat.image = s4_img;
+    }
     draw_quad3d(c, cam, burst->pos, right, up, radius, radius * (spark ? 1.8f : 1.f),
                 world_fx_color(burst->r, burst->g, burst->b), &mat);
   }
@@ -4020,28 +4027,43 @@ static void draw_world_entities_fx(const struct swat3_sim *sim,
 
 static void draw_physics_fx_particles(const struct swat3_sim *sim,
                                      const struct swat3_camera *cam,
-                                     struct swat3_canvas *c)
+                                     struct swat3_canvas *c,
+                                     struct swat3_tex_cache *tc)
 {
   if (!sim->physics_fx)
     return;
 
-  /* Radial opacity profile shared by the expanding billboards. */
-#define CLOUD_ROW(a, b, d, e) \
-  0xffffff00u, 0xffffff00u | (a), 0xffffff00u | (b), 0xffffff00u | (d), \
-  0xffffff00u | (e), 0xffffff00u | (d), 0xffffff00u | (b), 0xffffff00u | (a), 0xffffff00u
-  static uint32_t cloud_pixels[] = {
-    CLOUD_ROW(0, 0, 0, 0),
-    CLOUD_ROW(0, 2, 10, 16),
-    CLOUD_ROW(2, 22, 65, 92),
-    CLOUD_ROW(10, 65, 155, 205),
-    CLOUD_ROW(16, 92, 205, 255),
-    CLOUD_ROW(10, 65, 155, 205),
-    CLOUD_ROW(2, 22, 65, 92),
-    CLOUD_ROW(0, 2, 10, 16),
-    CLOUD_ROW(0, 0, 0, 0)
-  };
-#undef CLOUD_ROW
-  static const struct swat3_image cloud = {9, 9, cloud_pixels};
+  const struct swat3_image *cloud_muzzle = tc
+      ? swat3_tex_cache_get_swat4_ui(tc, "SwatFXtex", "CloudB") : NULL;
+  const struct swat3_image *cloud_smoke = tc
+      ? swat3_tex_cache_get_swat4_ui(tc, "SwatFXtex", "CloudWhite") : NULL;
+  const struct swat3_image *s4_spark = tc ? swat3_tex_cache_get_swat4_ui(tc, "SwatFXtex", "spark1") : NULL;
+  if (!s4_spark && tc) s4_spark = swat3_tex_cache_get_swat4_ui(tc, "SwatFXtex", "spark2");
+  static uint32_t cloud_pixels[64 * 64];
+  static struct swat3_image cloud = {64, 64, cloud_pixels};
+  static int cloud_ready;
+  if (!cloud_ready && (!cloud_muzzle || !cloud_smoke)) {
+    /* Overlapping soft lobes with a feathered radial edge. */
+    for (int y = 0; y < 64; ++y) {
+      for (int x = 0; x < 64; ++x) {
+        float nx = ((float)x - 31.5f) / 31.5f;
+        float ny = ((float)y - 31.5f) / 31.5f;
+        float radial = fmaxf(0.f, 1.f - nx * nx - ny * ny);
+        float lobe1 = fmaxf(0.f, 1.f - 1.8f *
+            ((nx + 0.28f) * (nx + 0.28f) + (ny + 0.10f) * (ny + 0.10f)));
+        float lobe2 = fmaxf(0.f, 1.f - 2.4f *
+            ((nx - 0.25f) * (nx - 0.25f) + (ny + 0.12f) * (ny + 0.12f)));
+        float lobe3 = fmaxf(0.f, 1.f - 3.f *
+            ((nx + 0.02f) * (nx + 0.02f) + (ny - 0.32f) * (ny - 0.32f)));
+        float density = 0.5f * lobe1 * lobe1 + 0.3f * lobe2 * lobe2 +
+                        0.2f * lobe3 * lobe3;
+        float feather = radial * radial * (3.f - 2.f * radial);
+        uint32_t a = (uint32_t)(255.f * fminf(1.f, 1.6f * density * feather));
+        cloud_pixels[y * 64 + x] = 0xffffff00u | a;
+      }
+    }
+    cloud_ready = 1;
+  }
 
   struct swat3_camera_basis basis;
   swat3_camera_basis_init(c, cam, &basis);
@@ -4065,21 +4087,38 @@ static void draw_physics_fx_particles(const struct swat3_sim *sim,
     struct swat3_decal_material mat = {0};
     float opacity = p->alpha * life;
     float hx = p->size, hy = p->size;
+    float cam_dist = sqrtf((p->pos.x - cam->pos.x) * (p->pos.x - cam->pos.x) +
+                           (p->pos.y - cam->pos.y) * (p->pos.y - cam->pos.y) +
+                           (p->pos.z - cam->pos.z) * (p->pos.z - cam->pos.z));
+    float near_fade = cam_dist < 16.0f ? fmaxf(0.0f, (cam_dist - 4.0f) / 12.0f) : 1.0f;
     switch (p->kind) {
     case SWAT3_PARTICLE_SPARK:
+      mat.image = s4_spark ? s4_spark : &cloud;
       mat.additive = 1;
-      hx *= 0.3f;
-      hy *= 1.8f;
+      hx *= 0.65f;
+      hy *= 1.25f;
+      opacity *= near_fade * 0.85f;
       break;
     case SWAT3_PARTICLE_GLASS:
-      hx *= 0.4f;
-      opacity *= 0.4f + 0.6f * cs * cs;
+      mat.image = cloud_smoke ? cloud_smoke : &cloud;
+      hx *= 0.55f;
+      hy *= 0.55f;
+      opacity *= (0.35f + 0.45f * cs * cs) * near_fade;
       break;
     case SWAT3_PARTICLE_CS_GAS:
     case SWAT3_PARTICLE_SMOKE:
-    case SWAT3_PARTICLE_MUZZLE_SMOKE:
-      mat.image = &cloud;
+      mat.image = cloud_smoke ? cloud_smoke : &cloud;
       opacity *= fminf(1.f, 8.f * (1.f - life));
+      if (cloud_smoke)
+        opacity *= 1.35f;
+      opacity *= near_fade;
+      break;
+    case SWAT3_PARTICLE_MUZZLE_SMOKE:
+      mat.image = cloud_muzzle ? cloud_muzzle : &cloud;
+      opacity = p->alpha * (life * life) * fminf(1.f, 6.f * (1.f - life));
+      if (cloud_muzzle)
+        opacity *= 1.35f;
+      opacity *= near_fade;
       break;
     }
     mat.opacity = (unsigned)(255.f * fmaxf(0.f, fminf(1.f, opacity)));
@@ -4155,7 +4194,7 @@ static void draw_world_utility_fx(const struct swat3_sim *sim,
   if (sim->world_entities && (sim->world_entities->count || sim->world_entities->nbursts))
     draw_world_entities_fx(sim, cam, c, tc, map, cam_r, cam_u);
   draw_karma_props(sim, cam, c);
-  draw_physics_fx_particles(sim, cam, c);
+  draw_physics_fx_particles(sim, cam, c, tc);
 
   for (size_t i = 0; i < SWAT3_MAX_DECALS; i++) {
     const struct swat3_decal *dc = &sim->decals[i];
@@ -4335,6 +4374,9 @@ static void draw_world_utility_fx(const struct swat3_sim *sim,
     }
   }
 
+  const struct swat3_image *s4_flash = is_swat4_visual(sim, tc)
+      ? swat3_tex_cache_get_swat4_ui(tc, "SwatFXtex", "MuzzleFlashFront")
+      : NULL;
   for (size_t i = 0; i < sim->nnpcs; i++) {
     const struct swat3_npc *n = &sim->npcs[i];
     if (!n->active || n->state == SWAT3_NPC_INCAPACITATED || n->kit.muzzle_flash_ticks <= 0)
@@ -4344,8 +4386,15 @@ static void draw_world_utility_fx(const struct swat3_sim *sim,
       n->pos.y + (n->crouched ? 34.f : 48.f),
       n->pos.z + sinf(n->yaw_rad) * 24.f
     };
-    draw_effect_billboard(c, cam, tc, map, sim->scene_generation, "gun_flashA", 0.0,
-                          mp, cam_r, cam_u, 8.f, 8.f, 0.90f, 0xffd068d0u);
+    if (s4_flash) {
+      struct swat3_decal_material fmat = {
+        .image = s4_flash, .additive = 1, .opacity = 240
+      };
+      draw_quad3d(c, cam, mp, cam_r, cam_u, 9.f, 9.f, 0xffffffffu, &fmat);
+    } else {
+      draw_effect_billboard(c, cam, tc, map, sim->scene_generation, "gun_flashA", 0.0,
+                            mp, cam_r, cam_u, 8.f, 8.f, 0.90f, 0xffd068d0u);
+    }
   }
 }
 
@@ -4638,12 +4687,18 @@ static void resolve_camera_from_view(const struct swat3_sim *sim,
     gun = &sim->weapons.defs[sim->weapons.primary];
   *cam = (struct swat3_camera){0};
   const float rx = sinf(yaw_rad), rz = -cosf(yaw_rad);
-  cam->pos.x = base_pos.x + rx * lean * 12.0f;
-  cam->pos.y = base_pos.y + eye_h;
-  cam->pos.z = base_pos.z + rz * lean * 12.0f;
+  struct swat3_vec3 eye_origin = { base_pos.x, base_pos.y + eye_h, base_pos.z };
+  struct swat3_vec3 desired = {
+    base_pos.x + rx * lean * 12.0f,
+    base_pos.y + eye_h,
+    base_pos.z + rz * lean * 12.0f
+  };
+  cam->pos = (fabsf(lean) > 0.01f)
+      ? swat3_sim_trace_camera(sim, eye_origin, desired, 6.0f)
+      : eye_origin;
   cam->yaw_rad = yaw_rad;
   cam->pitch_rad = pitch_rad + kit->recoil * (3.14159265f / 180.f);
-  cam->roll_rad = lean * 0.11f;
+  cam->roll_rad = lean * 0.1396f;
   cam->flash_blind = sim->flash_blind;
   cam->flashlight_on = flashlight && gun->flashlight;
   cam->fov_y_deg = kit->zoomed
@@ -4983,14 +5038,17 @@ static int draw_s4_npc_ukx_ex(struct swat3_canvas *c, const struct swat3_camera 
       hit_flinch_sec = (float)(fmax(0.0, cont_tick - (double)ui->anim[npc_idx].hit_ev_tick) / hz);
     }
 
-    const int is_reloading = (n->kit.reload_ticks > 0);
+    const int ai_reloading = (valid_ai && sim->npc_reload_ticks[npc_idx] > 0u);
+    const int is_reloading = (n->kit.reload_ticks > 0 || ai_reloading);
     float reload_sec = 0.0f;
     if (is_reloading) {
       if (valid_ai && ui->anim[npc_idx].reload_started > 0u &&
           cont_tick >= (double)ui->anim[npc_idx].reload_started)
         reload_sec = (float)((cont_tick - (double)ui->anim[npc_idx].reload_started) / hz);
-      else
+      else if (n->kit.reload_ticks > 0)
         reload_sec = fmaxf(0.0f, (float)(45 - n->kit.reload_ticks) / 30.0f);
+      else
+        reload_sec = fmaxf(0.0f, (float)(48 - (int)sim->npc_reload_ticks[npc_idx]) / 30.0f);
     }
 
     int is_firing = (n->kit.muzzle_flash_ticks > 0);
@@ -5578,6 +5636,61 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
   struct swat3_camera cam;
   resolve_camera_from_view(sim, local.pos, local_eye_h, local.yaw_rad, local.pitch_rad,
                            local.lean, &local.kit, local.flashlight_on, &cam);
+
+  const int reset_anim_early = !ui->anim_valid || ui->anim_mission != sim->current_mission || sim->tick < ui->anim_tick;
+  const int local_dead = (sim->loaded == 1 && local.health <= 0);
+  if (reset_anim_early || !local_dead) {
+    ui->death_cam_active = 0;
+    memset(&ui->death_cam_s4_blend, 0, sizeof ui->death_cam_s4_blend);
+  } else if (!ui->death_cam_active) {
+    ui->death_cam_active = 1;
+    ui->death_cam_start_tick = sim->tick;
+    ui->death_cam_start_yaw = local.yaw_rad;
+    ui->death_cam_was_crouched = (self_npc_idx >= 0 ? sim->npcs[self_npc_idx].crouched : (uint8_t)(sim->player.crouched ? 1u : 0u));
+    ui->death_cam_hit_dir = 0u;
+    ui->death_cam_killer_valid = 0u;
+    int nearest_idx = -1;
+    float nearest_dist2 = 1e30f;
+    for (size_t i = 0; i < sim->nnpcs; i++) {
+      const struct swat3_npc *n = &sim->npcs[i];
+      if (n->active && n->role == SWAT3_ROLE_SUSPECT && n->state != SWAT3_NPC_INCAPACITATED) {
+        float dx = n->pos.x - local.pos.x, dy = n->pos.y - local.pos.y, dz = n->pos.z - local.pos.z;
+        float dist2 = dx * dx + dy * dy + dz * dz;
+        if (dist2 < nearest_dist2) {
+          nearest_dist2 = dist2;
+          nearest_idx = (int)i;
+        }
+      }
+    }
+    if (nearest_idx >= 0) {
+      ui->death_cam_killer_valid = 1u;
+      ui->death_cam_killer_pos = sim->npcs[nearest_idx].pos;
+    }
+  }
+
+  if (local_dead && ui->death_cam_active) {
+    float elapsed = (float)fmax(0.0, (cont_tick - (double)ui->death_cam_start_tick) / (double)SWAT3_TICK_RATE_HZ);
+    float a = fminf(1.0f, elapsed / 2.0f);
+    float u = a * a * (3.0f - 2.0f * a);
+    float dist = 54.0f + (190.0f - 54.0f) * u;
+    float start_yaw = ui->death_cam_start_yaw + 3.14159265f;
+    float end_yaw = ui->death_cam_killer_valid
+        ? atan2f(ui->death_cam_killer_pos.z - local.pos.z, ui->death_cam_killer_pos.x - local.pos.x)
+        : (start_yaw + 0.65f);
+    float cyaw = interp_angle(start_yaw, end_yaw, u);
+    float cpitch = -0.06f + (-0.4375f - (-0.06f)) * u;
+    float ccp = cosf(cpitch), scp = sinf(cpitch);
+    struct swat3_vec3 anchor = { local.pos.x, local.pos.y + 12.0f, local.pos.z };
+    struct swat3_vec3 desired_cam = {
+      anchor.x - cosf(cyaw) * ccp * dist,
+      anchor.y - scp * dist,
+      anchor.z - sinf(cyaw) * ccp * dist
+    };
+    cam.pos = swat3_sim_trace_camera(sim, anchor, desired_cam, 10.0f);
+    if (cam.pos.y < local.pos.y + 10.0f) cam.pos.y = local.pos.y + 10.0f;
+    cam.yaw_rad = cyaw; cam.pitch_rad = cpitch; cam.roll_rad = 0.0f; cam.fov_y_deg = 65.0f;
+  }
+
   cam.disable_lightmaps = (settings && !settings->lightmaps) ? 1 : 0;
   cam.brightness = settings ? settings->brightness : 0;
   if (mission_has_atmospheric_fog(sim)) {
@@ -5665,7 +5778,13 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
   const int reset_anim = !ui->anim_valid || ui->anim_mission != sim->current_mission || sim->tick < ui->anim_tick;
   /* When rendering as a Co-op Officer (local_slot > 0), draw Host Lead in world */
   const struct swat3_gsm *lead_gm = swat3_sim_player_mesh(sim);
-  if (self_npc_idx >= 0) {
+  if (self_npc_idx >= 0 || local_dead) {
+    if (local_dead && self_npc_idx < 0) {
+      ui->lead_anim_started = ui->death_cam_start_tick;
+      ui->lead_death_was_crouched = ui->death_cam_was_crouched;
+      ui->lead_death_hit_dir = ui->death_cam_hit_dir;
+      ui->lead_last_state = SWAT3_NPC_INCAPACITATED;
+    }
     struct swat3_camera lcam = cam;
     if (sim->loaded == 1 && !cam.disable_lightmaps) {
       swat3_scn_sample_actor_light_cached(tc, &sim->scn, sim->scene_generation,
@@ -5701,7 +5820,7 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
       ui->lead_anim_started = sim->tick;
       ui->lead_last_state = (int)lead_npc.state;
     }
-    if (!(s4_vis && draw_s4_npc_ukx_ex(c, &lcam, tc, sim, ui, -1, &lead_npc, 0, 0, sim->tick, sub_back, &ui->lead_s4_blend, 0xffffffffu)) &&
+    if (!(s4_vis && draw_s4_npc_ukx_ex(c, &lcam, tc, sim, ui, -1, &lead_npc, 0, 0, sim->tick, sub_back, (local_dead && self_npc_idx < 0) ? &ui->death_cam_s4_blend : &ui->lead_s4_blend, 0xffffffffu)) &&
         lead_gm) {
       float sy_lead = sim->player.crouched ? 0.65f : 1.0f;
       uint8_t lid = sim->player.officer_id;
@@ -5770,6 +5889,9 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
       if (swat3_tex_cache_get_swat4_char_ukx(tc, (int)n->role, s4_var) != NULL) {
         if (reset_anim) {
           ui->anim[i].pos = n->pos;
+          ui->anim[i].vis_pos = n->pos;
+          ui->anim[i].vis_yaw = n->yaw_rad;
+          ui->anim[i].vis_valid = 1u;
           ui->anim[i].vel_x = 0.0f;
           ui->anim[i].vel_z = 0.0f;
           ui->anim[i].moving = 0;
@@ -5809,7 +5931,7 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
               ui->anim[i].hit_ev_tick = sim->tick;
             ui->anim[i].last_health = n->health;
 
-            if (n->kit.reload_ticks > 0) {
+            if (n->kit.reload_ticks > 0 || sim->npc_reload_ticks[i] > 0u) {
               if (ui->anim[i].reload_started == 0u)
                 ui->anim[i].reload_started = sim->tick;
             } else {
@@ -5829,13 +5951,13 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
             float dt_t = (float)(sim->tick - ui->anim_tick);
             if (dt_t < 1.0f) dt_t = 1.0f;
             float inst_vx = dx / dt_t, inst_vz = dz / dt_t;
-            ui->anim[i].vel_x = 0.45f * inst_vx + 0.55f * ui->anim[i].vel_x;
-            ui->anim[i].vel_z = 0.45f * inst_vz + 0.55f * ui->anim[i].vel_z;
+            ui->anim[i].vel_x = 0.30f * inst_vx + 0.70f * ui->anim[i].vel_x;
+            ui->anim[i].vel_z = 0.30f * inst_vz + 0.70f * ui->anim[i].vel_z;
             float filt_spd = hypotf(ui->anim[i].vel_x, ui->anim[i].vel_z);
 
-            if (step_d > 0.20f || filt_spd > 0.35f) {
+            if (filt_spd > 0.75f) {
               ui->anim[i].moving = 1;
-              ui->anim[i].move_hold = 4u;
+              ui->anim[i].move_hold = 6u;
             } else if (ui->anim[i].move_hold > 0u) {
               ui->anim[i].move_hold--;
               ui->anim[i].moving = (ui->anim[i].move_hold > 0u) ? 1 : 0;
@@ -5845,9 +5967,20 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
             ui->anim[i].fast_moving = filt_spd > 3.2f;
             ui->anim[i].last_step_d = ui->anim[i].moving ? filt_spd : 0.0f;
 
+            if (!ui->anim[i].vis_valid || (ui->anim[i].vis_pos.x - n->pos.x)*(ui->anim[i].vis_pos.x - n->pos.x) + (ui->anim[i].vis_pos.y - n->pos.y)*(ui->anim[i].vis_pos.y - n->pos.y) + (ui->anim[i].vis_pos.z - n->pos.z)*(ui->anim[i].vis_pos.z - n->pos.z) > 48.0f * 48.0f) {
+              ui->anim[i].vis_pos = n->pos;
+              ui->anim[i].vis_yaw = n->yaw_rad;
+              ui->anim[i].vis_valid = 1u;
+            } else {
+              float pos_alpha = (n->state == SWAT3_NPC_INCAPACITATED) ? 0.55f : 0.28f;
+              float yaw_alpha = (n->state == SWAT3_NPC_ENGAGING) ? 0.32f : 0.16f;
+              ui->anim[i].vis_pos = interp_v3(ui->anim[i].vis_pos, n->pos, pos_alpha);
+              ui->anim[i].vis_yaw = interp_angle(ui->anim[i].vis_yaw, n->yaw_rad, yaw_alpha);
+            }
+
             if (ui->anim[i].moving) {
-              ui->anim[i].stride_dist += step_d;
-              if (filt_spd > 0.15f) {
+              ui->anim[i].stride_dist += filt_spd;
+              if (filt_spd > 0.45f) {
                 float fx = cosf(n->yaw_rad), fz = sinf(n->yaw_rad);
                 float rx = fz, rz = -fx;
                 float df = ui->anim[i].vel_x * fx + ui->anim[i].vel_z * fz;
@@ -5856,12 +5989,12 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
                                  ? (uint8_t)(df >= 0.0f ? SWAT4_UKX_DIR_FWD : SWAT4_UKX_DIR_BWD)
                                  : (uint8_t)(dr >= 0.0f ? SWAT4_UKX_DIR_RIGHT : SWAT4_UKX_DIR_LEFT);
                 if (cand_dir == ui->anim[i].s4_move_dir) {
-                  ui->anim[i].dir_hold = 5u;
+                  ui->anim[i].dir_hold = 7u;
                 } else if (ui->anim[i].dir_hold > 0u) {
                   ui->anim[i].dir_hold--;
                 } else {
                   ui->anim[i].s4_move_dir = cand_dir;
-                  ui->anim[i].dir_hold = 5u;
+                  ui->anim[i].dir_hold = 7u;
                 }
               }
             }
@@ -5903,6 +6036,11 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
             }
           }
         }
+        if (ui->anim[i].vis_valid) {
+          n_interp.pos = ui->anim[i].vis_pos;
+          n_interp.yaw_rad = ui->anim[i].vis_yaw;
+        }
+
         if (draw_s4_npc_ukx_ex(c, &ncam, tc, sim, ui, (int)i, &n_interp, cur_off_slot,
                                ui->anim[i].moving, sim->tick, sub_back,
                                &ui->anim[i].s4_blend, 0xffffffffu))
@@ -6286,26 +6424,54 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
     swat3_scn_sample_actor_light_cached(tc, &sim->scn, sim->scene_generation,
                                         local.pos, 0, &vm_light);
 
-  float bx = sinf(local.walk_phase) * 0.35f;
-  float by_bob = -fabsf(cosf(local.walk_phase)) * 0.25f -
-                 (local.kit.reload_ticks > 0 ? 3.5f : 0.0f);
-  const struct swat4_ukx_mesh *s4_wpn = s4_vis
-      ? swat3_tex_cache_get_swat4_weapon_ukx(tc, gun->key) : NULL;
-  if (s4_wpn && s4_wpn->gsm.ntris > 0) {
-    swat3_canvas_draw_gsm_viewmodel_lit(
-        c, &s4_wpn->gsm, bx, by_bob, local.kit.recoil / 5.f,
-        0.0f, (struct swat3_vec3){0},
-        local.kit.muzzle_flash_ticks > 0 ? gun->flash_mul : 0.f,
-        &vm_light, cam.flashlight_on, tc);
-  } else {
-    const struct swat3_gsm *viewmodel = swat3_sim_weapon_mesh(sim, w);
-    if (viewmodel) {
-      swat3_canvas_draw_gsm_viewmodel_lit(
-          c, viewmodel, bx, by_bob, local.kit.recoil / 5.f,
-          sim->has_shared_equipment ? 0 : gun->length,
-          sim->has_shared_equipment ? (struct swat3_vec3){0} : gun->render_offset,
-          local.kit.muzzle_flash_ticks > 0 ? gun->flash_mul : 0.f,
-          &vm_light, cam.flashlight_on, tc);
+  if (!local_dead) {
+    float bx = sinf(local.walk_phase) * 0.35f;
+    float by_walk = -fabsf(cosf(local.walk_phase)) * 0.25f;
+    float by_bob = by_walk - (local.kit.reload_ticks > 0 ? 3.5f : 0.0f);
+    const struct swat4_ukx_mesh *s4_wpn = s4_vis
+        ? swat3_tex_cache_get_swat4_weapon_ukx(tc, gun->key) : NULL;
+    if (s4_wpn && s4_wpn->gsm.ntris > 0) {
+      const struct swat4_ukx_mesh *s4_fp_hand = swat3_tex_cache_get_swat4_fp_hand_ukx(tc);
+      const struct swat4_ukx_anim_set *s4_fp_anims = swat3_tex_cache_get_swat4_fp_hand_anims(tc);
+      int fp_drawn = 0;
+      if (s4_fp_hand && s4_fp_anims && s4_fp_hand->npoints > 0u && s4_wpn->npoints > 0u) {
+        struct swat3_vec3 *fp_pts = malloc((s4_fp_hand->npoints + s4_wpn->npoints) * sizeof *fp_pts);
+        if (fp_pts) {
+          struct swat3_gsm hand_gsm, wpn_gsm;
+          struct swat3_vec3 muzzle_cam;
+          float time_sec = (float)(((double)sim->tick + (double)(have_interp ? t : 0.f)) /
+                                   (double)SWAT3_TICK_RATE_HZ);
+          if (swat4_ukx_pose_fp_viewmodel(
+                  s4_fp_hand, s4_fp_anims, s4_wpn, gun->key, time_sec, bx, by_walk,
+                  local.kit.recoil, local.kit.reload_ticks > 0, local.kit.muzzle_flash_ticks > 0,
+                  fp_pts, s4_fp_hand->npoints, &hand_gsm,
+                  fp_pts + s4_fp_hand->npoints, s4_wpn->npoints, &wpn_gsm, &muzzle_cam) == 0) {
+            swat3_canvas_draw_swat4_viewmodel_lit(
+                c, &cam, &hand_gsm, &wpn_gsm, muzzle_cam,
+                local.kit.muzzle_flash_ticks > 0 ? gun->flash_mul : 0.f,
+                &vm_light, cam.flashlight_on, tc);
+            fp_drawn = 1;
+          }
+          free(fp_pts);
+        }
+      }
+      if (!fp_drawn) {
+        swat3_canvas_draw_gsm_viewmodel_lit(
+            c, &s4_wpn->gsm, bx, by_bob, local.kit.recoil / 5.f,
+            0.0f, (struct swat3_vec3){0},
+            local.kit.muzzle_flash_ticks > 0 ? gun->flash_mul : 0.f,
+            &vm_light, cam.flashlight_on, tc);
+      }
+    } else {
+      const struct swat3_gsm *viewmodel = swat3_sim_weapon_mesh(sim, w);
+      if (viewmodel) {
+        swat3_canvas_draw_gsm_viewmodel_lit(
+            c, viewmodel, bx, by_bob, local.kit.recoil / 5.f,
+            sim->has_shared_equipment ? 0 : gun->length,
+            sim->has_shared_equipment ? (struct swat3_vec3){0} : gun->render_offset,
+            local.kit.muzzle_flash_ticks > 0 ? gun->flash_mul : 0.f,
+            &vm_light, cam.flashlight_on, tc);
+      }
     }
   }
 
@@ -6721,14 +6887,32 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
   /* Center Aimpoint / Tactical Crosshair */
   int cx = (int)c->w / 2, cy = (int)c->h / 2;
   int by = (int)c->h - 42 * sc;
-  if (s4_vis) {
-    (void)render_swat4_hud(sim, &local, c, tc, sc, pad, by, pad + 360 * sc);
-  } else if (!asset_hud) {
-    swat3_canvas_fill_rect(c, cx - 10 * sc, cy, 6 * sc, sc, 0x56f278e0u);
-    swat3_canvas_fill_rect(c, cx + 5 * sc,  cy, 6 * sc, sc, 0x56f278e0u);
-    swat3_canvas_fill_rect(c, cx, cy - 10 * sc, sc, 6 * sc, 0x56f278e0u);
-    swat3_canvas_fill_rect(c, cx, cy + 5 * sc,  sc, 6 * sc, 0x56f278e0u);
-    swat3_canvas_fill_rect(c, cx, cy, sc, sc, 0xff5252ffu);
+  if (!local_dead) {
+    if (s4_vis) {
+      (void)render_swat4_hud(sim, &local, c, tc, sc, pad, by, pad + 360 * sc);
+    } else if (!asset_hud) {
+      swat3_canvas_fill_rect(c, cx - 10 * sc, cy, 6 * sc, sc, 0x56f278e0u);
+      swat3_canvas_fill_rect(c, cx + 5 * sc,  cy, 6 * sc, sc, 0x56f278e0u);
+      swat3_canvas_fill_rect(c, cx, cy - 10 * sc, sc, 6 * sc, 0x56f278e0u);
+      swat3_canvas_fill_rect(c, cx, cy + 5 * sc,  sc, 6 * sc, 0x56f278e0u);
+      swat3_canvas_fill_rect(c, cx, cy, sc, sc, 0xff5252ffu);
+    }
+  } else {
+    int v_thick = 16 * sc;
+    swat3_canvas_fill_rect(c, 0, 0, c->w, v_thick, 0x60080868u);
+    swat3_canvas_fill_rect(c, 0, (int)c->h - v_thick, c->w, v_thick, 0x60080868u);
+    swat3_canvas_fill_rect(c, 0, v_thick, v_thick, (int)c->h - 2 * v_thick, 0x60080868u);
+    swat3_canvas_fill_rect(c, (int)c->w - v_thick, v_thick, v_thick, (int)c->h - 2 * v_thick, 0x60080868u);
+
+    const char *banner = "OFFICER DOWN - MISSION FAILED  [R] RESTART  [ESC] MENU";
+    int banner_len = (int)strlen(banner);
+    int char_w = 6 * sc;
+    int banner_w = banner_len * char_w;
+    int bx = cx - banner_w / 2;
+    int by_pos = pad + 78 * sc;
+    swat3_canvas_fill_rect(c, bx - 12 * sc, by_pos - 6 * sc, banner_w + 24 * sc, 20 * sc, 0x800000d0u);
+    swat3_canvas_stroke_rect(c, bx - 12 * sc, by_pos - 6 * sc, banner_w + 24 * sc, 20 * sc, 0xff3030ffu);
+    draw_text_clipped(c, bx, by_pos, sc, 0xffffffffu, c->w, banner);
   }
 
   /* Bottom-left: Mission & Arrest Progress */

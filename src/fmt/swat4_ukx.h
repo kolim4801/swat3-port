@@ -203,6 +203,9 @@ int swat4_ukx_pose_gsm_ex(const struct swat4_ukx_mesh *ukx,
 int swat4_ukx_load_anim_set(const char *install_root,
                             const char *pkg_name,
                             struct swat4_ukx_anim_set *out);
+int swat4_ukx_load_fp_anim_set(const char *install_root,
+                               const char *pkg_name,
+                               struct swat4_ukx_anim_set *out);
 void swat4_ukx_free_anim_set(struct swat4_ukx_anim_set *set);
 
 int swat4_ukx_pose_mocap_gsm(const struct swat4_ukx_mesh *ukx,
@@ -242,5 +245,17 @@ int swat4_ukx_transform_floor_drop(const struct swat3_gsm *wpn_ue2,
                                    struct swat3_vec3 *out_pos,
                                    size_t max_pos,
                                    struct swat3_gsm *out_gsm);
+
+int swat4_ukx_pose_fp_viewmodel(const struct swat4_ukx_mesh *hand_ukx,
+                                const struct swat4_ukx_anim_set *hand_anims,
+                                const struct swat4_ukx_mesh *wpn_ukx,
+                                const char *weapon_key,
+                                float time_sec, float bob_x, float bob_y,
+                                float recoil_deg, int reload_active, int firing,
+                                struct swat3_vec3 *out_hand_pos, size_t max_hand_pos,
+                                struct swat3_gsm *out_hand_gsm,
+                                struct swat3_vec3 *out_wpn_pos, size_t max_wpn_pos,
+                                struct swat3_gsm *out_wpn_gsm,
+                                struct swat3_vec3 *out_muzzle_cam);
 
 #endif

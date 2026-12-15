@@ -923,7 +923,7 @@ void swat3_physics_fx_emit_smoke(struct swat3_physics_fx *pfx, vec3 pos,
       .pos = add(pos, scale(drift, fmaxf(0.f, radius) * 0.5f)),
       .vel = add(scale(drift, 10.f), (vec3){0.f, 12.f, 0.f}),
       .size = fmaxf(4.f, radius * 0.25f), .grow_rate = 20.f,
-      .r = 0.55f, .g = 0.55f, .b = 0.55f, .alpha = 0.5f, .ttl_ticks = 75
+      .r = 0.55f, .g = 0.55f, .b = 0.55f, .alpha = 0.36f, .ttl_ticks = 75
     });
   }
 }
@@ -947,9 +947,17 @@ void swat3_physics_fx_emit_muzzle_smoke(struct swat3_physics_fx *pfx, vec3 pos, 
 {
   emit_particle(pfx, (struct swat3_particle){
     .kind = SWAT3_PARTICLE_MUZZLE_SMOKE, .pos = pos,
-    .vel = add(scale(unit(dir), 38.f), (vec3){0.f, 7.f, 0.f}),
-    .size = 3.f, .grow_rate = 14.f,
-    .r = 0.72f, .g = 0.72f, .b = 0.72f, .alpha = 0.45f, .ttl_ticks = 22
+    .vel = add(add(scale(unit(dir), 24.f), (vec3){0.f, 5.f, 0.f}),
+               scale(random_offset(pfx), 4.f)),
+    .size = 1.15f, .grow_rate = 5.5f,
+    .r = 0.78f, .g = 0.78f, .b = 0.78f, .alpha = 0.24f, .ttl_ticks = 22
+  });
+  emit_particle(pfx, (struct swat3_particle){
+    .kind = SWAT3_PARTICLE_MUZZLE_SMOKE, .pos = pos,
+    .vel = add(add(scale(unit(dir), 8.f), (vec3){0.f, 9.f, 0.f}),
+               scale(random_offset(pfx), 3.f)),
+    .size = 0.85f, .grow_rate = 4.0f,
+    .r = 0.80f, .g = 0.80f, .b = 0.80f, .alpha = 0.18f, .ttl_ticks = 32
   });
 }
 
@@ -978,6 +986,10 @@ static void step_particle(struct swat3_physics_fx *pfx, struct swat3_particle *p
 
   if (p->kind == SWAT3_PARTICLE_SPARK || p->kind == SWAT3_PARTICLE_GLASS) {
     p->vel.y -= 380.f * dt;
+  } else if (p->kind == SWAT3_PARTICLE_MUZZLE_SMOKE) {
+    vec3 turbulence = scale(random_offset(pfx), 10.f);
+    turbulence.y += 10.f;
+    p->vel = add(scale(p->vel, 0.92f), scale(turbulence, dt));
   } else {
     vec3 turbulence = scale(random_offset(pfx), 18.f);
     turbulence.y += 8.f;

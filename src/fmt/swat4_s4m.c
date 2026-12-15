@@ -369,6 +369,8 @@ struct geom_builder {
   uint32_t *crgba;
   uint8_t *has_smi;
   size_t ncorners, cap_corners;
+  struct swat3_prop_box *prop_boxes;
+  uint32_t nprop_boxes, cap_prop_boxes;
 };
 
 static void geom_free(struct geom_builder *g)
@@ -380,6 +382,7 @@ static void geom_free(struct geom_builder *g)
   free(g->indices);
   free(g->crgba);
   free(g->has_smi);
+  free(g->prop_boxes);
   memset(g, 0, sizeof *g);
 }
 
@@ -1978,10 +1981,21 @@ static void populate_archetypes(const char *root, struct swat4_s4m_mission *out)
       }
       v = swat4_ini_get(sec, "AggressiveChance");
       if (v) ad->aggressive_chance = (float)atof(v);
-      v = swat4_ini_get(sec, "PrimaryWeapon");
-      if (v) parse_paren_field(v, "Weapon", ad->primary_weapon, sizeof ad->primary_weapon);
-      v = swat4_ini_get(sec, "BackupWeapon");
-      if (v) parse_paren_field(v, "Weapon", ad->backup_weapon, sizeof ad->backup_weapon);
+      const char *wpn_vals[16];
+      size_t nwpn = swat4_ini_get_all(sec, "PrimaryWeapon", wpn_vals, 16);
+      for (size_t wi = 0; wi < nwpn && !ad->primary_weapon[0]; wi++) {
+        char wbuf[sizeof ad->primary_weapon];
+        parse_paren_field(wpn_vals[wi], "Weapon", wbuf, sizeof wbuf);
+        if (wbuf[0])
+          copy_str(ad->primary_weapon, sizeof ad->primary_weapon, wbuf);
+      }
+      nwpn = swat4_ini_get_all(sec, "BackupWeapon", wpn_vals, 16);
+      for (size_t wi = 0; wi < nwpn && !ad->backup_weapon[0]; wi++) {
+        char wbuf[sizeof ad->backup_weapon];
+        parse_paren_field(wpn_vals[wi], "Weapon", wbuf, sizeof wbuf);
+        if (wbuf[0])
+          copy_str(ad->backup_weapon, sizeof ad->backup_weapon, wbuf);
+      }
       v = swat4_ini_get(sec, "VoiceTypeOverride");
       if (v) copy_str(ad->voice_type, sizeof ad->voice_type, v);
       const char *ct = swat4_ini_get(sec, "CharacterType");
@@ -2351,7 +2365,7 @@ static int s4_occ_grid_build(const struct geom_builder *gb, size_t nbsp_polys,
           e1.x * e2.y - e1.y * e2.x
         };
         float area2 = cr.x * cr.x + cr.y * cr.y + cr.z * cr.z;
-        if (area2 < 96.0f * 96.0f)
+        if (area2 < 24.0f * 24.0f)
           continue;
       }
       struct s4_occ_tri *ot = &og->tris[og->ntris++];
@@ -2515,9 +2529,9 @@ static void eval_s4_surface_light(const struct s4_lighting_info *li,
                                   uint8_t *out_r, uint8_t *out_g, uint8_t *out_b)
 {
   float hemi = 0.76f + 0.24f * (0.5f + 0.5f * (n.x * 0.30f + n.y * 0.84f + n.z * 0.38f));
-  float lr = li->amb_r * hemi;
-  float lg = li->amb_g * hemi;
-  float lb = li->amb_b * hemi;
+  float lr = li->amb_r * hemi * 0.72f;
+  float lg = li->amb_g * hemi * 0.72f;
+  float lb = li->amb_b * hemi * 0.72f;
   struct swat3_vec3 orig = { v.x + n.x * 1.8f, v.y + n.y * 1.8f, v.z + n.z * 1.8f };
 
   for (size_t li_idx = 0; li_idx < li->nlights; li_idx++) {
@@ -2567,7 +2581,7 @@ static void eval_s4_surface_light(const struct s4_lighting_info *li,
     float att = lin_att * lin_att;
     /* Prevent wall-mounted sconces 4-10" off a wall from blowing out hot patches */
     float near_damp = dist < 36.0f ? (0.45f + 0.55f * (dist / 36.0f)) : 1.0f;
-    float c = l->intensity * att * nd * spot * near_damp;
+    float c = l->intensity * att * nd * spot * near_damp * 1.18f;
     if (c <= 0.012f)
       continue;
     if (s4_segment_occluded(og, orig, l->pos, ignore_poly, 1))
@@ -2584,9 +2598,9 @@ static void eval_s4_surface_light(const struct s4_lighting_info *li,
   int ir = (int)(lr * 255.0f + 0.5f);
   int ig = (int)(lg * 255.0f + 0.5f);
   int ib = (int)(lb * 255.0f + 0.5f);
-  if (ir < 16) ir = 16; else if (ir > 255) ir = 255;
-  if (ig < 16) ig = 16; else if (ig > 255) ig = 255;
-  if (ib < 20) ib = 20; else if (ib > 255) ib = 255;
+  if (ir < 10) ir = 10; else if (ir > 255) ir = 255;
+  if (ig < 10) ig = 10; else if (ig > 255) ig = 255;
+  if (ib < 14) ib = 14; else if (ib > 255) ib = 255;
   *out_r = (uint8_t)ir;
   *out_g = (uint8_t)ig;
   *out_b = (uint8_t)ib;
@@ -2765,8 +2779,8 @@ static void bake_s4_lighting(struct geom_builder *gb, size_t nbsp_polys,
                                (pmax.z - pmin.z) * (pmax.z - pmin.z));
       if (!isfinite(world_diag) || world_diag < 1.0f)
         continue;
-      /* Aim for ~14" per lightmap texel while guaranteeing full UV span <= 64x64 */
-      float target_texels = fminf(44.0f, fmaxf(4.0f, world_diag * (1.0f / 14.0f)));
+      /* Aim for ~10" per lightmap texel while guaranteeing full UV span <= 64x64 */
+      float target_texels = fminf(56.0f, fmaxf(4.0f, world_diag * (1.0f / 10.0f)));
       float tw_raw = floorf(target_texels * 16.0f / span_u);
       float th_raw = floorf(target_texels * 16.0f / span_v);
       float tw_f = isfinite(tw_raw) ? fminf(1024.0f, fmaxf(1.0f, tw_raw)) : 128.0f;
@@ -3018,14 +3032,13 @@ static const char *const k_s4_frame_kw[] = { "doorframe", "jamb" };
 
 static const char *const k_s4_noclip_kw[] = {
   "frame", "trim", "molding", "chair", "stool",
-  "broom", "mop", "trash", "garbage", "bottle", "cup", "plate",
+  "broom", "mop", "bottle", "cup", "plate",
   "fryingpan", "saucepan", "flowerpot", "teapot",
   "bowl", "cloth", "towel", "curtain", "blind", "plant", "bush",
   "shrub", "sign", "poster", "picture", "paint", "clock", "light",
   "lamp", "sconce", "bulb", "fluor", "switch", "outlet", "phone",
   "wire", "cord", "cable", "pipe", "duct", "vent", "debris", "paper",
-  "book", "box", "carton", "crate", "bag", "rack", "hose", "cone",
-  "barricade"
+  "book", "carton", "bag", "hose", "cone"
 };
 
 static int s4_matches_any_kw(const char *s, const char *const *kws, size_t nkw)
@@ -3077,8 +3090,9 @@ static void emit_s4_static_mesh_actor(const struct swat4_ue2_pkg *pkg,
       (ap->has_block_actors && !ap->b_block_actors);
   int actor_blocks = !actor_noclip && ap->has_block_actors && ap->b_block_actors;
   int kw_noclip_mesh = s4_matches_any_kw(mname, k_s4_frame_kw, n_fkw) ||
-                       s4_matches_any_kw(mname, k_s4_noclip_kw, n_nkw);
+                       (!actor_blocks && s4_matches_any_kw(mname, k_s4_noclip_kw, n_nkw));
   size_t nsec = sm->nsections ? sm->nsections : 1u;
+  float bx0 = 1e30f, by0 = 1e30f, bz0 = 1e30f, bx1 = -1e30f, by1 = -1e30f, bz1 = -1e30f; int has_solid_prop = 0;
   for (size_t si = 0; si < nsec; si++) {
     uint16_t first = sm->nsections ? sm->sections[si].first_index : 0u;
     uint16_t faces = sm->nsections ? sm->sections[si].num_faces
@@ -3137,9 +3151,31 @@ static void emit_s4_static_mesh_actor(const struct swat4_ue2_pkg *pkg,
         tv[k] = apply_ue2_xfm(sm->pos[ord[k]], ap->rot, ap->draw_scale, ap->scale3d, ap->loc);
         tuv[k] = sm->uv[ord[k]];
         if (smi_cols) tcol[k] = smi_cols[ord[k]];
+        if ((sm_flags & SWAT3_SCN_SURFACE_PROP) && !(sm_flags & SWAT3_SCN_SURFACE_NOCLIP)) {
+          if (tv[k].x < bx0) bx0 = tv[k].x;
+          if (tv[k].y < by0) by0 = tv[k].y;
+          if (tv[k].z < bz0) bz0 = tv[k].z;
+          if (tv[k].x > bx1) bx1 = tv[k].x;
+          if (tv[k].y > by1) by1 = tv[k].y;
+          if (tv[k].z > bz1) bz1 = tv[k].z;
+          has_solid_prop = 1;
+        }
       }
       (void)geom_add_poly_vcol(gb, tv, tuv, smi_cols ? tcol : NULL,
                                3u, mtex, UINT32_MAX, sm_alpha, sm_flags);
+    }
+  }
+  if (has_solid_prop) {
+    float dx = bx1 - bx0, dy = by1 - by0, dz = bz1 - bz0;
+    if (dx >= 8.0f && dx <= 150.0f && dz >= 8.0f && dz <= 150.0f &&
+        dy >= 12.0f && dy <= 115.0f) {
+      if (gb->nprop_boxes == gb->cap_prop_boxes) {
+        uint32_t nc = gb->cap_prop_boxes ? gb->cap_prop_boxes * 2u : 64u;
+        struct swat3_prop_box *nb = realloc(gb->prop_boxes, (size_t)nc * sizeof *nb);
+        if (nb) { gb->prop_boxes = nb; gb->cap_prop_boxes = nc; }
+      }
+      if (gb->nprop_boxes < gb->cap_prop_boxes)
+        gb->prop_boxes[gb->nprop_boxes++] = (struct swat3_prop_box){bx0, bx1, by0, by1, bz0, bz1};
     }
   }
   free(smi_cols);
@@ -3683,6 +3719,10 @@ actor_fail_alloc:
   out->scn.uvs = gb.uvs;
   out->scn.indices = gb.indices;
   out->scn.corner_rgba = gb.crgba;
+   out->scn.prop_boxes = gb.prop_boxes;
+   out->scn.nprop_boxes = gb.nprop_boxes;
+   gb.prop_boxes = NULL;
+   gb.nprop_boxes = 0;
   out->scn.ncompiled_cells = ncells;
   out->scn.compiled_portals = nportals ? portals : NULL;
   out->scn.ncompiled_portals = nportals;

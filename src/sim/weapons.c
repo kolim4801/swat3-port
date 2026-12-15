@@ -34,12 +34,14 @@ static swat3_weapon_id find_key(const struct swat3_weapon_catalog *catalog, cons
 
 static swat3_weapon_id find_alias(const struct swat3_weapon_catalog *catalog, const char *key)
 {
-  if (same_key(key, "m4a1") || same_key(key, "M4A1MG") || same_key(key, "M4MG"))
+  if (same_key(key, "m4a1") || same_key(key, "M4A1MG") || same_key(key, "M4MG") ||
+      same_key(key, "SAWMG") || same_key(key, "BadguySAWMG"))
     return find_key(catalog, "m4");
   if (same_key(key, "mp5sd") || same_key(key, "SilencedMP5SMG") ||
       same_key(key, "BadguySilencedMP5SMG"))
     return find_key(catalog, "mp5s");
-  if (same_key(key, "MP5SMG") || same_key(key, "BadguyMP5SMG"))
+  if (same_key(key, "MP5SMG") || same_key(key, "BadguyMP5SMG") ||
+      same_key(key, "HK53SMG"))
     return find_key(catalog, "mp5");
   if (same_key(key, "ColtM1911HG") || same_key(key, "BadguyColtM1911HG") ||
       same_key(key, "VIPColtM1911HG") || same_key(key, "PythonRevolverHG") ||

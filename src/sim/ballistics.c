@@ -1961,6 +1961,41 @@ static const char *throw_template_name(const char *s)
   return s + 7;
 }
 
+static int weapon_emits_muzzle_smoke(const struct swat3_weapon *gun)
+{
+  if (gun && (b_icontains(gun->key, "taser") || b_icontains(gun->key, "stingray") ||
+              b_icontains(gun->key, "pepper") || b_icontains(gun->key, "paintball") ||
+              b_icontains(gun->key, "csball")))
+    return 0;
+  return 1;
+}
+
+static struct swat3_vec3 ballistics_muzzle_origin(const struct swat3_sim *sim,
+                                                  int shooter_npc_idx,
+                                                  struct swat3_vec3 eye,
+                                                  float yaw_rad, float pitch_rad,
+                                                  struct swat3_vec3 dir)
+{
+  float fwd = shooter_npc_idx < 0 ? 24.0f : 20.0f;
+  float r_off = shooter_npc_idx < 0 ? 4.5f : 3.5f;
+  float u_off = shooter_npc_idx < 0 ? -3.5f : -4.0f;
+  struct seg_hit hit = trace_segment(sim, shooter_npc_idx, eye, dir,
+                                     0.01f, 0.0f, fwd + 4.0f,
+                                     (const int[2]){ SEG_NONE, SEG_NONE },
+                                     (const int[2]){ -1, -1 });
+  if (hit.kind != SEG_NONE && hit.dist < fwd + 3.0f)
+    fwd = fmaxf(4.0f, hit.dist - 3.0f);
+
+  struct swat3_vec3 right = { sinf(yaw_rad), 0.0f, -cosf(yaw_rad) };
+  float cp = cosf(pitch_rad), sp = sinf(pitch_rad);
+  struct swat3_vec3 up = { -cosf(yaw_rad) * sp, cp, -sinf(yaw_rad) * sp };
+  return (struct swat3_vec3){
+    eye.x + dir.x * fwd + right.x * r_off + up.x * u_off,
+    eye.y + dir.y * fwd + right.y * r_off + up.y * u_off,
+    eye.z + dir.z * fwd + right.z * r_off + up.z * u_off
+  };
+}
+
 void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
                            struct swat3_vec3 eye, float yaw_rad, float pitch_rad,
                            const struct swat3_weapon *gun, int ammo_slot,
@@ -2013,8 +2048,11 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
   if (is_launcher_cs || is_launcher_fb || is_launcher_stinger) {
     float cp = cosf(pitch_rad), sp = sinf(pitch_rad);
     struct swat3_vec3 dir = { cosf(yaw_rad) * cp, sp, sinf(yaw_rad) * cp };
-    if (sim->physics_fx)
-      swat3_physics_fx_emit_muzzle_smoke(sim->physics_fx, eye, dir);
+    if (sim->physics_fx && weapon_emits_muzzle_smoke(gun)) {
+      struct swat3_vec3 muz = ballistics_muzzle_origin(sim, shooter_npc_idx, eye,
+                                                      yaw_rad, pitch_rad, dir);
+      swat3_physics_fx_emit_muzzle_smoke(sim->physics_fx, muz, dir);
+    }
     if (tpl && tpl->flysound[0])
       swat3_sim_emit_sound(sim, SWAT3_SA_GUNSHOT_UNSUPPRESSED, eye, -1, tpl->flysound);
     struct seg_hit hit = trace_segment(sim, shooter_npc_idx, eye, dir,
@@ -2052,10 +2090,12 @@ void swat3_ballistics_fire(struct swat3_sim *sim, int shooter_npc_idx,
     ? &sim->ballistics.ammo[ammo_idx] : NULL;
   if (!ammo) return;
 
-  if (sim->physics_fx) {
+  if (sim->physics_fx && weapon_emits_muzzle_smoke(gun)) {
     float cp = cosf(pitch_rad);
     struct swat3_vec3 dir = { cosf(yaw_rad) * cp, sinf(pitch_rad), sinf(yaw_rad) * cp };
-    swat3_physics_fx_emit_muzzle_smoke(sim->physics_fx, eye, dir);
+    struct swat3_vec3 muz = ballistics_muzzle_origin(sim, shooter_npc_idx, eye,
+                                                    yaw_rad, pitch_rad, dir);
+    swat3_physics_fx_emit_muzzle_smoke(sim->physics_fx, muz, dir);
   }
 
   int npellets = ammo->buckshot ? 8 : 1;

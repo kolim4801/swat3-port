@@ -161,6 +161,8 @@ struct swat3_scn_portal {
   uint8_t has_aperture; /* Validated convex quad, ordered around the normal. */
 };
 
+struct swat3_prop_box { float x0, x1, y0, y1, z0, z1; };
+
 struct swat3_scn {
   uint32_t npolys, nplanes, nverts, ncorners, nsubmodels, nentities, nnodes;
   struct swat3_bsp_node *nodes;
@@ -180,6 +182,8 @@ struct swat3_scn {
   size_t entity_bytes; /* allocated bytes for entities, pairs and strings */
   uint8_t *lightmap_data; /* owned tail storage; polygon views remain stable */
   size_t lightmap_bytes;
+  struct swat3_prop_box *prop_boxes;
+  uint32_t nprop_boxes;
   double texture_flow_rate; /* Diffuse U repeats per second. */
   const char *skybox_name, *default_skybox_name; /* Borrowed SCN property text. */
   struct swat3_vec3 bmin, bmax;

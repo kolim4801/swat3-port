@@ -169,6 +169,8 @@ const struct swat4_ukx_mesh *swat3_tex_cache_get_swat4_char_ukx(
     struct swat3_tex_cache *tc, int role, int variant);
 const struct swat4_ukx_anim_set *swat3_tex_cache_get_swat4_char_anims(
     struct swat3_tex_cache *tc);
+const struct swat4_ukx_mesh *swat3_tex_cache_get_swat4_fp_hand_ukx(struct swat3_tex_cache *tc);
+const struct swat4_ukx_anim_set *swat3_tex_cache_get_swat4_fp_hand_anims(struct swat3_tex_cache *tc);
 const struct swat3_gsm *swat3_tex_cache_get_swat4_gear_gsm(
     struct swat3_tex_cache *tc, const char *mesh_name);
 const struct swat3_gsm *swat3_tex_cache_get_swat4_3p_weapon_gsm(
@@ -303,6 +305,16 @@ void swat3_canvas_draw_gsm_viewmodel_lit(struct swat3_canvas *c,
                                          const struct swat3_actor_light *light,
                                          int flashlight_on,
                                          struct swat3_tex_cache *tc);
+
+void swat3_canvas_draw_swat4_viewmodel_lit(struct swat3_canvas *c,
+                                           const struct swat3_camera *world_cam,
+                                           const struct swat3_gsm *hand_gsm,
+                                           const struct swat3_gsm *wpn_gsm,
+                                           struct swat3_vec3 muzzle_cam,
+                                           float muzzle_flash,
+                                           const struct swat3_actor_light *light,
+                                           int flashlight_on,
+                                           struct swat3_tex_cache *tc);
 
 /* 2D UI & HUD primitives */
 void swat3_canvas_fill_rect(struct swat3_canvas *c, int x, int y, int w, int h,

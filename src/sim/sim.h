@@ -814,6 +814,10 @@ int swat3_sim_walk(const struct swat3_sim *sim, struct swat3_vec3 *pos,
                     float delta_x, float delta_z);
 int swat3_sim_walk_ai(const struct swat3_sim *sim, struct swat3_vec3 *pos,
                        float delta_x, float delta_z, float max_step_down);
+struct swat3_vec3 swat3_sim_trace_camera(const struct swat3_sim *sim,
+                                         struct swat3_vec3 from,
+                                         struct swat3_vec3 to, float pad);
+int swat3_sim_wall_clearance_ok(const struct swat3_sim *sim, struct swat3_vec3 cur, struct swat3_vec3 nxt, float min_dist);
 int swat3_sim_find_floor_y(const struct swat3_sim *sim, float x, float y_ref, float z, float *out_y);
 int swat3_sim_segment_has_floor(const struct swat3_sim *sim,
                                  struct swat3_vec3 a, struct swat3_vec3 b,

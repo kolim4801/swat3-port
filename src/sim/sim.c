@@ -2752,7 +2752,7 @@ static int wall_surface(const struct swat3_scn *scn, const struct swat3_scn_poly
     if (v.z < z0) z0 = v.z;
     if (v.z > z1) z1 = v.z;
   }
-  const float pad = (p->flags & SWAT3_SCN_SURFACE_PROP) ? 6.f : 10.f;
+  const float pad = 10.5f;
   *wall = (struct swat3_wall_surface){{x0 - pad, x1 + pad, z0 - pad, z1 + pad},
                                       y0, y1, p->plane_idx, (uint32_t)(p - scn->polys)};
   return 1;
@@ -4940,15 +4940,25 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
       npc->primary_wpn = SWAT3_NO_WEAPON;
       npc->secondary_wpn = SWAT3_NO_WEAPON;
       npc->inj.armor_id = (uint8_t)sim->ballistics.armor_default;
+      const int diff_on = swat3_sim_difficulty_active(sim);
+      const int diff = swat3_sim_get_difficulty(sim);
       float m_lo = arch && arch->morale_min > 0.f ? arch->morale_min : 0.40f;
       float m_hi = arch && arch->morale_max >= m_lo ? arch->morale_max : m_lo + 0.25f;
-      npc->morale = m_lo + ((float)(next_spawn_rng(&spawn_rng) & 0xffu) / 255.0f) * (m_hi - m_lo);
-      if (rg->kind == SWAT4_SPAWN_ENEMY && arch && arch->aggressive_chance > 0.0f) {
+      float raw_m = m_lo + ((float)(next_spawn_rng(&spawn_rng) & 0xffu) / 255.0f) * (m_hi - m_lo);
+      if (rg->kind == SWAT4_SPAWN_ENEMY) {
+        float t = fminf(1.0f, fmaxf(0.0f, (raw_m - 0.30f) / 0.70f));
+        float cm = 0.62f + 0.30f * t +
+                   (diff_on ? ((diff == 0) ? -0.10f : (diff >= 2 ? 0.08f : 0.0f)) : 0.0f);
         float agg_roll = (float)(next_spawn_rng(&spawn_rng) & 0xffu) / 255.0f;
-        if (agg_roll < arch->aggressive_chance) {
-          npc->morale = fmaxf(npc->morale, 0.72f);
+        if (arch && arch->aggressive_chance > 0.0f && agg_roll < arch->aggressive_chance) {
+          cm = fmaxf(cm, 0.78f);
           npc->starting_mode = 2u; /* Active patrol/aggressive posture like SWAT 3 */
+        } else {
+          npc->starting_mode = ((next_spawn_rng(&spawn_rng) % 100u) < 35u) ? 1u : 0u;
         }
+        npc->morale = fminf(0.95f, fmaxf(0.48f, cm));
+      } else {
+        npc->morale = (diff_on && diff >= 2) ? 0.28f : (diff_on && diff == 0) ? 0.10f : 0.15f;
       }
       if (arch && arch->voice_type[0]) {
         snprintf(npc->char_id, sizeof npc->char_id, "%.31s", arch->voice_type);
@@ -4967,15 +4977,26 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
         npc->state = (npc->starting_mode == 2u) ? SWAT3_NPC_PATROL : SWAT3_NPC_IDLE;
         snprintf(npc->name, sizeof npc->name, "%.31s", arch_name);
         swat3_weapon_id pw = SWAT3_NO_WEAPON;
+        int used_backup_as_primary = 0;
         if (arch && arch->primary_weapon[0])
           pw = swat3_weapon_find(&sim->weapons, arch->primary_weapon);
-        if (pw == SWAT3_NO_WEAPON && arch && arch->backup_weapon[0])
+        if (pw == SWAT3_NO_WEAPON && arch && arch->backup_weapon[0]) {
           pw = swat3_weapon_find(&sim->weapons, arch->backup_weapon);
+          if (pw != SWAT3_NO_WEAPON)
+            used_backup_as_primary = 1;
+        }
         if (pw == SWAT3_NO_WEAPON)
           pw = sim->weapons.suspect;
         npc->primary_wpn = pw;
-        npc->armed = (pw != SWAT3_NO_WEAPON);
         npc->primary_ammo = calc_npc_ammo_count(&sim->weapons, pw, 100);
+        if (!used_backup_as_primary && arch && arch->backup_weapon[0]) {
+          swat3_weapon_id bw = swat3_weapon_find(&sim->weapons, arch->backup_weapon);
+          if (bw != SWAT3_NO_WEAPON && bw != pw) {
+            npc->secondary_wpn = bw;
+            npc->secondary_ammo = calc_npc_ammo_count(&sim->weapons, bw, 100);
+          }
+        }
+        npc->armed = (npc->primary_wpn != SWAT3_NO_WEAPON || npc->secondary_wpn != SWAT3_NO_WEAPON);
         sim->score.suspects_total++;
       } else {
         npc->role = SWAT3_ROLE_HOSTAGE;
@@ -5003,8 +5024,11 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
       npc->primary_wpn = (sp->kind == SWAT4_SPAWN_ENEMY) ? sim->weapons.suspect : SWAT3_NO_WEAPON;
       npc->secondary_wpn = SWAT3_NO_WEAPON;
       npc->inj.armor_id = (uint8_t)sim->ballistics.armor_default;
-      npc->morale = 0.60f;
+      const int fb_diff_on = swat3_sim_difficulty_active(sim);
+      const int fb_diff = swat3_sim_get_difficulty(sim);
       if (sp->kind == SWAT4_SPAWN_ENEMY) {
+        npc->morale = (fb_diff_on && fb_diff == 0) ? 0.56f
+                    : (fb_diff_on && fb_diff >= 2) ? 0.76f : 0.68f;
         snprintf(npc->char_id, sizeof npc->char_id, "MaleSuspect%u",
                  (unsigned)(((unsigned)sim->score.suspects_total % 4u) + 1u));
         npc->role = SWAT3_ROLE_SUSPECT;
@@ -5012,6 +5036,8 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
         npc->primary_ammo = calc_npc_ammo_count(&sim->weapons, npc->primary_wpn, 100);
         sim->score.suspects_total++;
       } else {
+        npc->morale = (fb_diff_on && fb_diff >= 2) ? 0.28f
+                    : (fb_diff_on && fb_diff == 0) ? 0.10f : 0.15f;
         snprintf(npc->char_id, sizeof npc->char_id, "MaleHostage%u",
                  (unsigned)(((unsigned)sim->score.hostages_total % 3u) + 1u));
         npc->role = SWAT3_ROLE_HOSTAGE;
@@ -6738,7 +6764,7 @@ int swat3_sim_get_difficulty(const struct swat3_sim *sim)
 {
   if (!sim)
     return 1;
-  if (sim->swat4.flags & (SWAT3_SIM_DIFF_SET | SWAT4_SIM_ACTIVE))
+  if (sim->swat4.flags & SWAT3_SIM_DIFF_SET)
     return (int)(sim->swat4.flags & 3u);
   return 1;
 }
@@ -7406,8 +7432,38 @@ static int crosses_wall(const struct swat3_plane *pl, struct swat3_vec3 a, struc
   return (d0 >= 10.f && d1 < 10.f) || (d0 <= -10.f && d1 > -10.f);
 }
 
+static int crosses_wall_core(const struct swat3_sim *sim,
+                             const struct swat3_plane *pl,
+                             const struct swat3_wall_surface *wall,
+                             struct swat3_vec3 a, struct swat3_vec3 b,
+                             int strict_core)
+{
+  int is_prop = (sim && wall->poly_idx < sim->scn.npolys && (sim->scn.polys[wall->poly_idx].flags & SWAT3_SCN_SURFACE_PROP) != 0u);
+  if (!is_prop && wall->y1 - wall->y0 <= 24.0f) return 0;
+  if (is_prop && wall->y1 - wall->y0 <= 2.0f) return 0;
+  if (fabsf(pl->ny) > (is_prop ? 0.35f : 0.15f)) return 0;
+  const float d0 = pl->nx * a.x + pl->ny * a.y + pl->nz * a.z - pl->dist;
+  const float d1 = pl->nx * b.x + pl->ny * b.y + pl->nz * b.z - pl->dist;
+  if (strict_core == 2 || is_prop) {
+    if (!(d0 > 1e-4f && d1 < -1e-4f)) return 0;
+  } else {
+    if (!((d0 > 1e-4f && d1 < -1e-4f) || (d0 < -1e-4f && d1 > 1e-4f)))
+      return 0;
+  }
+  const float ix = fabsf(pl->nx) < 0.5f ? fminf(10.0f, 0.35f * (wall->bounds.x1 - wall->bounds.x0)) : 0.0f;
+  const float iz = fabsf(pl->nz) < 0.5f ? fminf(10.0f, 0.35f * (wall->bounds.z1 - wall->bounds.z0)) : 0.0f;
+  const float t = d0 / (d0 - d1);
+  const float px = a.x + t * (b.x - a.x);
+  const float py = a.y + t * (b.y - a.y);
+  const float pz = a.z + t * (b.z - a.z);
+  return px >= wall->bounds.x0 + ix && px <= wall->bounds.x1 - ix &&
+         py >= wall->y0 && py <= wall->y1 &&
+         pz >= wall->bounds.z0 + iz && pz <= wall->bounds.z1 - iz;
+}
+
 static int blocked_by_door_or_wall(const struct swat3_sim *sim,
-                                   struct swat3_vec3 cur, struct swat3_vec3 nxt)
+                                   struct swat3_vec3 cur, struct swat3_vec3 nxt,
+                                   int strict_core)
 {
   /* Check closed doors */
   for (size_t i = 0; i < sim->ndoors; i++) {
@@ -7426,47 +7482,132 @@ static int blocked_by_door_or_wall(const struct swat3_sim *sim,
       }
       continue;
     }
-    if (fabsf(d->open_deg) > 35.0f)
+    if (strict_core != 1 && !(sim->swat4.flags & SWAT4_SIM_ACTIVE) && fabsf(d->open_deg) > 35.0f)
       continue;
     if (fabsf(nxt.y - d->hinge.y) > 72.0f)
       continue;
     float vx = d->latch.x - d->hinge.x, vz = d->latch.z - d->hinge.z;
+    float leaf_clear = (fabsf(d->open_deg) > 35.0f) ? 5.5f : 14.0f;
+    float t_min = (fabsf(d->open_deg) > 35.0f) ? 0.12f : -0.05f;
+    float t_max = (fabsf(d->open_deg) > 35.0f) ? 0.88f : 1.05f;
+    if (fabsf(d->open_deg) > 1.0f) {
+      float rad = d->open_deg * (3.14159265f / 180.0f);
+      float cs = cosf(rad), sn = sinf(rad);
+      float rvx = vx * cs - vz * sn;
+      float rvz = vx * sn + vz * cs;
+      vx = rvx;
+      vz = rvz;
+    }
     float l2 = vx * vx + vz * vz;
     if (l2 < 1.0f)
       continue;
     float t = ((nxt.x - d->hinge.x) * vx + (nxt.z - d->hinge.z) * vz) / l2;
-    if (t >= -0.05f && t <= 1.05f) {
+    if (t >= t_min && t <= t_max) {
       float px = d->hinge.x + vx * t, pz = d->hinge.z + vz * t;
       float dx = nxt.x - px, dz = nxt.z - pz;
       float d_nxt2 = dx * dx + dz * dz;
-      if (d_nxt2 < 14.0f * 14.0f) {
+      if (d_nxt2 < leaf_clear * leaf_clear) {
         float t_cur = ((cur.x - d->hinge.x) * vx + (cur.z - d->hinge.z) * vz) / l2;
         float cx_cur = cur.x - (d->hinge.x + vx * t_cur);
         float cz_cur = cur.z - (d->hinge.z + vz * t_cur);
         float d_cur2 = cx_cur * cx_cur + cz_cur * cz_cur;
         float cross_cur = vx * (cur.z - d->hinge.z) - vz * (cur.x - d->hinge.x);
         float cross_nxt = vx * (nxt.z - d->hinge.z) - vz * (nxt.x - d->hinge.x);
-        if (t_cur >= -0.05f && t_cur <= 1.05f && d_cur2 < 14.0f * 14.0f &&
+        if (t_cur >= t_min && t_cur <= t_max && d_cur2 < leaf_clear * leaf_clear &&
             cross_cur * cross_nxt > 0.0f && d_nxt2 >= d_cur2)
           continue;
         return 1;
       }
     }
   }
+  if (sim->scn.prop_boxes && sim->scn.nprop_boxes > 0u) {
+    const float pad_r = 9.0f;
+    for (uint32_t bi = 0; bi < sim->scn.nprop_boxes; bi++) {
+      const struct swat3_prop_box *pb = &sim->scn.prop_boxes[bi];
+      if (pb->y1 < nxt.y + 10.0f || pb->y0 > nxt.y + 56.0f)
+        continue;
+      if (nxt.x >= pb->x0 - pad_r && nxt.x <= pb->x1 + pad_r &&
+          nxt.z >= pb->z0 - pad_r && nxt.z <= pb->z1 + pad_r) {
+        int cur_in = (cur.x >= pb->x0 - pad_r && cur.x <= pb->x1 + pad_r &&
+                      cur.z >= pb->z0 - pad_r && cur.z <= pb->z1 + pad_r);
+        if (!cur_in)
+          return 1;
+        float cx = 0.5f * (pb->x0 + pb->x1), cz = 0.5f * (pb->z0 + pb->z1);
+        float d0 = (cur.x - cx) * (cur.x - cx) + (cur.z - cz) * (cur.z - cz);
+        float d1 = (nxt.x - cx) * (nxt.x - cx) + (nxt.z - cz) * (nxt.z - cz);
+        if (d1 < d0 - 1e-4f)
+          return 1;
+      }
+    }
+  }
   if (sim->loaded != 1)
     return 0;
 
-  /* Check vertical wall planes along eye/chest segment */
-  struct swat3_vec3 a = { cur.x, cur.y + 38.0f, cur.z };
-  struct swat3_vec3 b = { nxt.x, nxt.y + 38.0f, nxt.z };
+  static const float k_h[2] = { 22.0f, 44.0f };
+  for (int hi = 0; hi < 2; hi++) {
+    const float h = k_h[hi];
+    struct swat3_vec3 a = { cur.x, cur.y + h, cur.z };
+    struct swat3_vec3 b = { nxt.x, nxt.y + h, nxt.z };
+    if (sim->wall_surfaces) {
+      uint32_t count = sim->nwall_surfaces;
+      const uint32_t *surfaces = sim->wall_grid ?
+          move_grid_surfaces(sim->wall_grid, b.x, b.z, &count) : NULL;
+      for (uint32_t i = 0; i < count; i++) {
+        const struct swat3_wall_surface *wall = &sim->wall_surfaces[surfaces ? surfaces[i] : i];
+        const struct swat3_plane *pl = &sim->scn.planes[wall->plane_idx];
+        if ((wall_contains(wall, b) && crosses_wall(pl, a, b)) || (strict_core && crosses_wall_core(sim, pl, wall, a, b, strict_core)))
+          return 1;
+      }
+    } else {
+      const struct swat3_scn *scn = &sim->scn;
+      for (uint32_t i = 0; i < scn->npolys; i++) {
+        const struct swat3_scn_poly *p = &scn->polys[i];
+        if (p->num_verts < 3 || p->plane_idx >= scn->nplanes)
+          continue;
+        const struct swat3_plane *pl = &scn->planes[p->plane_idx];
+        struct swat3_wall_surface wall;
+        if (!(fabsf(pl->ny) > 0.45f) && wall_surface(scn, p, &wall)) {
+          if ((wall_contains(&wall, b) && crosses_wall(pl, a, b)) || crosses_wall_core(sim, pl, &wall, a, b, strict_core))
+            return 1;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+struct swat3_vec3 swat3_sim_trace_camera(const struct swat3_sim *sim,
+                                         struct swat3_vec3 from,
+                                         struct swat3_vec3 to, float pad)
+{
+  if (!sim || sim->loaded != 1)
+    return to;
+
+  float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
+  float len = sqrtf(dx * dx + dy * dy + dz * dz);
+  if (len < 1e-4f)
+    return to;
+
+  float min_t = 1.0f;
+  int hit = 0;
+
   if (sim->wall_surfaces) {
-    uint32_t count = sim->nwall_surfaces;
-    const uint32_t *surfaces = sim->wall_grid ?
-        move_grid_surfaces(sim->wall_grid, b.x, b.z, &count) : NULL;
-    for (uint32_t i = 0; i < count; i++) {
-      const struct swat3_wall_surface *wall = &sim->wall_surfaces[surfaces ? surfaces[i] : i];
-      if (wall_contains(wall, b) && crosses_wall(&sim->scn.planes[wall->plane_idx], a, b))
-        return 1;
+    for (uint32_t i = 0; i < sim->nwall_surfaces; i++) {
+      const struct swat3_wall_surface *wall = &sim->wall_surfaces[i];
+      if (wall->plane_idx >= sim->scn.nplanes)
+        continue;
+      const struct swat3_plane *pl = &sim->scn.planes[wall->plane_idx];
+      float denom = pl->nx * dx + pl->ny * dy + pl->nz * dz;
+      if (fabsf(denom) < 1e-6f)
+        continue;
+      float t = (pl->dist - (pl->nx * from.x + pl->ny * from.y + pl->nz * from.z)) / denom;
+      if (t >= 0.0f && t < min_t) {
+        struct swat3_vec3 pt = { from.x + t * dx, from.y + t * dy, from.z + t * dz };
+        if (wall_contains(wall, pt)) {
+          min_t = t;
+          hit = 1;
+        }
+      }
     }
   } else {
     const struct swat3_scn *scn = &sim->scn;
@@ -7475,13 +7616,145 @@ static int blocked_by_door_or_wall(const struct swat3_sim *sim,
       if (p->num_verts < 3 || p->plane_idx >= scn->nplanes)
         continue;
       const struct swat3_plane *pl = &scn->planes[p->plane_idx];
-      struct swat3_wall_surface wall;
-      if (!(fabsf(pl->ny) > 0.45f) && crosses_wall(pl, a, b) &&
-          wall_surface(scn, p, &wall) && wall_contains(&wall, b))
-        return 1;
+      float denom = pl->nx * dx + pl->ny * dy + pl->nz * dz;
+      if (fabsf(denom) < 1e-6f)
+        continue;
+      float t = (pl->dist - (pl->nx * from.x + pl->ny * from.y + pl->nz * from.z)) / denom;
+      if (t >= 0.0f && t < min_t) {
+        struct swat3_vec3 pt = { from.x + t * dx, from.y + t * dy, from.z + t * dz };
+        struct swat3_wall_surface wall;
+        if (wall_surface(scn, p, &wall) && wall_contains(&wall, pt)) {
+          min_t = t;
+          hit = 1;
+        }
+      }
     }
   }
-  return 0;
+
+  for (size_t i = 0; i < sim->ndoors; i++) {
+    const struct swat3_door *d = &sim->doors[i];
+    if (swat3_door_is_deleted(d))
+      continue;
+    if (d->door_flags & SWAT3_DOOR_SLIDING)
+      continue;
+    if (fabsf(d->open_deg) > 25.0f)
+      continue;
+    float vx = d->latch.x - d->hinge.x, vz = d->latch.z - d->hinge.z;
+    if (fabsf(d->open_deg) > 1.0f) {
+      float rad = d->open_deg * (3.14159265f / 180.0f);
+      float cs = cosf(rad), sn = sinf(rad);
+      float rvx = vx * cs - vz * sn;
+      float rvz = vx * sn + vz * cs;
+      vx = rvx;
+      vz = rvz;
+    }
+    float l2 = vx * vx + vz * vz;
+    if (l2 < 1.0f)
+      continue;
+    float nx = -vz, nz = vx;
+    float nlen = sqrtf(nx * nx + nz * nz);
+    if (nlen < 1e-4f)
+      continue;
+    nx /= nlen;
+    nz /= nlen;
+    float dist = nx * d->hinge.x + nz * d->hinge.z;
+    float denom = nx * dx + nz * dz;
+    if (fabsf(denom) < 1e-6f)
+      continue;
+    float t = (dist - (nx * from.x + nz * from.z)) / denom;
+    if (t >= 0.0f && t < min_t) {
+      struct swat3_vec3 pt = { from.x + t * dx, from.y + t * dy, from.z + t * dz };
+      if (fabsf(pt.y - d->hinge.y) <= 72.0f) {
+        float door_t = ((pt.x - d->hinge.x) * vx + (pt.z - d->hinge.z) * vz) / l2;
+        if (door_t >= -0.05f && door_t <= 1.05f) {
+          min_t = t;
+          hit = 1;
+        }
+      }
+    }
+  }
+
+  if (!hit)
+    return to;
+
+  float back_t = min_t - (pad / len);
+  if (back_t < 0.0f)
+    back_t = 0.0f;
+  if (back_t > 1.0f)
+    back_t = 1.0f;
+
+  struct swat3_vec3 res = { from.x + back_t * dx, from.y + back_t * dy, from.z + back_t * dz };
+  return res;
+}
+
+int swat3_sim_wall_clearance_ok(const struct swat3_sim *sim, struct swat3_vec3 cur,
+                                struct swat3_vec3 nxt, float min_dist)
+{
+  if (!sim || sim->loaded != 1 || min_dist <= 0.0f)
+    return 1;
+
+  static const float k_h[2] = { 22.0f, 44.0f };
+  for (int hi = 0; hi < 2; hi++) {
+    const float h = k_h[hi];
+    struct swat3_vec3 a = { cur.x, cur.y + h, cur.z };
+    struct swat3_vec3 b = { nxt.x, nxt.y + h, nxt.z };
+
+    if (sim->wall_surfaces) {
+      uint32_t count = sim->nwall_surfaces;
+      const uint32_t *surfaces = sim->wall_grid ?
+          move_grid_surfaces(sim->wall_grid, b.x, b.z, &count) : NULL;
+      for (uint32_t i = 0; i < count; i++) {
+        const struct swat3_wall_surface *wall = &sim->wall_surfaces[surfaces ? surfaces[i] : i];
+        if (wall->plane_idx >= sim->scn.nplanes)
+          continue;
+        const struct swat3_plane *pl = &sim->scn.planes[wall->plane_idx];
+        int is_prop = (wall->poly_idx < sim->scn.npolys && (sim->scn.polys[wall->poly_idx].flags & SWAT3_SCN_SURFACE_PROP) != 0u);
+        if (!is_prop && (fabsf(pl->ny) > 0.15f || (wall->y1 - wall->y0) <= 24.0f))
+          continue;
+        if (is_prop && (fabsf(pl->ny) > 0.35f || (wall->y1 - wall->y0) <= 2.0f))
+          continue;
+        float ix = fabsf(pl->nx) < 0.5f ? fminf(9.0f, 0.35f * (wall->bounds.x1 - wall->bounds.x0)) : 0.0f;
+        float iz = fabsf(pl->nz) < 0.5f ? fminf(9.0f, 0.35f * (wall->bounds.z1 - wall->bounds.z0)) : 0.0f;
+        if (b.x >= wall->bounds.x0 + ix && b.x <= wall->bounds.x1 - ix &&
+            b.y >= wall->y0 && b.y <= wall->y1 &&
+            b.z >= wall->bounds.z0 + iz && b.z <= wall->bounds.z1 - iz) {
+          float d0 = fabsf(pl->nx * a.x + pl->ny * a.y + pl->nz * a.z - pl->dist);
+          float d1 = fabsf(pl->nx * b.x + pl->ny * b.y + pl->nz * b.z - pl->dist);
+          if (d1 < min_dist && d1 < d0 - 1e-4f)
+            return 0;
+        }
+      }
+    } else {
+      const struct swat3_scn *scn = &sim->scn;
+      for (uint32_t i = 0; i < scn->npolys; i++) {
+        const struct swat3_scn_poly *p = &scn->polys[i];
+        if (p->num_verts < 3 || p->plane_idx >= scn->nplanes)
+          continue;
+        const struct swat3_plane *pl = &scn->planes[p->plane_idx];
+        struct swat3_wall_surface wall;
+        if (wall_surface(scn, p, &wall)) {
+          if (wall.plane_idx >= sim->scn.nplanes)
+            continue;
+          int is_prop = (wall.poly_idx < sim->scn.npolys && (sim->scn.polys[wall.poly_idx].flags & SWAT3_SCN_SURFACE_PROP) != 0u);
+          if (!is_prop && (fabsf(pl->ny) > 0.15f || (wall.y1 - wall.y0) <= 24.0f))
+            continue;
+          if (is_prop && (fabsf(pl->ny) > 0.35f || (wall.y1 - wall.y0) <= 2.0f))
+            continue;
+          float ix = fabsf(pl->nx) < 0.5f ? fminf(9.0f, 0.35f * (wall.bounds.x1 - wall.bounds.x0)) : 0.0f;
+          float iz = fabsf(pl->nz) < 0.5f ? fminf(9.0f, 0.35f * (wall.bounds.z1 - wall.bounds.z0)) : 0.0f;
+          if (b.x >= wall.bounds.x0 + ix && b.x <= wall.bounds.x1 - ix &&
+              b.y >= wall.y0 && b.y <= wall.y1 &&
+              b.z >= wall.bounds.z0 + iz && b.z <= wall.bounds.z1 - iz) {
+            float d0 = fabsf(pl->nx * a.x + pl->ny * a.y + pl->nz * a.z - pl->dist);
+            float d1 = fabsf(pl->nx * b.x + pl->ny * b.y + pl->nz * b.z - pl->dist);
+            if (d1 < min_dist && d1 < d0 - 1e-4f)
+              return 0;
+          }
+        }
+      }
+    }
+  }
+  return 1;
 }
 
 static int segment_hits_wall_surface(const struct swat3_sim *sim,
@@ -8698,16 +8971,77 @@ int swat3_sim_obb_find_floor_y(const struct swat3_sim *sim,
   return found;
 }
 
+static int has_floor_geometry(const struct swat3_sim *sim)
+{
+  return sim->floor_surfaces != NULL ||
+         (sim->scn.polys != NULL && sim->scn.planes != NULL &&
+          sim->scn.verts != NULL && sim->scn.indices != NULL);
+}
+
+static int player_step_valid(const struct swat3_sim *sim, struct swat3_vec3 cur, struct swat3_vec3 *nxt)
+{
+  if (blocked_by_door_or_wall(sim, cur, *nxt, 1))
+    return 0;
+  if (!swat3_sim_wall_clearance_ok(sim, cur, *nxt, 12.0f))
+    return 0;
+  if (sim->loaded == 1) {
+    if (has_floor_geometry(sim)) {
+      float next_y = cur.y, cur_y = cur.y;
+      int next_ok = find_floor_probe_opt(sim, nxt->x, cur.y, nxt->z, NULL, &next_y);
+      int cur_ok = find_floor_probe_opt(sim, cur.x, cur.y, cur.z, NULL, &cur_y);
+      if (cur_ok && !next_ok)
+        return 0;
+      if (cur_ok && (next_y - cur_y) > 22.0f)
+        return 0;
+      nxt->y = next_ok ? next_y : (cur_ok ? cur_y : find_floor_y(sim, nxt->x, cur.y, nxt->z));
+    } else {
+      nxt->y = find_floor_y(sim, nxt->x, cur.y, nxt->z);
+    }
+  }
+  return 1;
+}
+
 int swat3_sim_walk(const struct swat3_sim *sim, struct swat3_vec3 *pos,
                     float delta_x, float delta_z)
 {
   struct swat3_vec3 next = {pos->x + delta_x, pos->y, pos->z + delta_z};
-  if (blocked_by_door_or_wall(sim, *pos, next))
-    return 0;
-  if (sim->loaded == 1)
-    next.y = find_floor_y(sim, next.x, pos->y, next.z);
-  *pos = next;
-  return 1;
+  if (player_step_valid(sim, *pos, &next)) {
+    *pos = next;
+    return 1;
+  }
+  if (fabsf(delta_x) > 1e-3f) {
+    struct swat3_vec3 try_x = {pos->x + delta_x, pos->y, pos->z};
+    if (player_step_valid(sim, *pos, &try_x)) {
+      *pos = try_x;
+      return 1;
+    }
+  }
+  if (fabsf(delta_z) > 1e-3f) {
+    struct swat3_vec3 try_z = {pos->x, pos->y, pos->z + delta_z};
+    if (player_step_valid(sim, *pos, &try_z)) {
+      *pos = try_z;
+      return 1;
+    }
+  }
+  if (fabsf(delta_x) > 1e-3f && fabsf(delta_z) > 1e-3f) {
+    static const float k_slide_ang[6] = {
+      0.523599f, -0.523599f, 0.959931f, -0.959931f, 1.308997f, -1.308997f
+    };
+    for (int k = 0; k < 6; k++) {
+      float cs = cosf(k_slide_ang[k]), sn = sinf(k_slide_ang[k]);
+      float scale = fabsf(cs);
+      struct swat3_vec3 cand = {
+        pos->x + (delta_x * cs - delta_z * sn) * scale,
+        pos->y,
+        pos->z + (delta_x * sn + delta_z * cs) * scale
+      };
+      if (player_step_valid(sim, *pos, &cand)) {
+        *pos = cand;
+        return 1;
+      }
+    }
+  }
+  return 0;
 }
 
 static int floor_drops_at(const struct swat3_sim *sim, float x, float z, float surface_y)
@@ -8747,20 +9081,14 @@ static int ai_floor_under_rail(const struct swat3_sim *sim, float x, float z,
   return ai_floor_under_rail_ex(sim, x, z, base_y, next_y, NULL);
 }
 
-static int has_floor_geometry(const struct swat3_sim *sim)
-{
-  return sim->floor_surfaces != NULL ||
-         (sim->scn.polys != NULL && sim->scn.planes != NULL &&
-          sim->scn.verts != NULL && sim->scn.indices != NULL);
-}
-
 int swat3_sim_walk_ai(const struct swat3_sim *sim, struct swat3_vec3 *pos,
                        float delta_x, float delta_z, float max_step_down)
 {
   if (!sim || !pos)
     return 0;
   struct swat3_vec3 next = {pos->x + delta_x, pos->y, pos->z + delta_z};
-  if (blocked_by_door_or_wall(sim, *pos, next))
+  if (blocked_by_door_or_wall(sim, *pos, next,
+      (fabsf(delta_x) > 1e-5f || fabsf(delta_z) > 1e-5f) ? 2 : 0))
     return 0;
   if (sim->loaded == 1) {
     if (has_floor_geometry(sim)) {
@@ -9274,7 +9602,7 @@ void swat3_sim_compute_score(struct swat3_sim *sim)
   if (sim->swat4.flags & SWAT4_SIM_ACTIVE) {
     struct swat4_leadership_breakdown lb;
     swat4_score_evaluate(sim, sim->swat4_cat,
-                         (enum swat4_difficulty)(sim->swat4.flags & 3u),
+                         (enum swat4_difficulty)swat3_sim_get_difficulty(sim),
                          sim->score.mission_complete, &lb);
     sim->score.total_score = lb.total_score;
   }

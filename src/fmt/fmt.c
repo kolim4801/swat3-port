@@ -1700,6 +1700,7 @@ void swat3_fmt_free_scn(struct swat3_scn *scn)
   free(scn->entity_kv);
   free(scn->entities);
   free(scn->lightmap_data);
+  free(scn->prop_boxes);
   memset(scn, 0, sizeof *scn);
 }
 

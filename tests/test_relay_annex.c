@@ -532,14 +532,14 @@ static int play_freight(struct swat3_sim *sim, struct swat3_vfs *vfs, const char
   interact(sim);
   CHECK(sim->score.hostages_rescued == 1 && sim->score.evidence_secured == 0);
   CHECK(!sim->score.mission_complete);
-  CHECK(move_to(sim, 0, 88) && move_to(sim, 1, -60));
+  CHECK(move_to(sim, 0, 32) && move_to(sim, 1, -60) && move_to(sim, 0, 88));
   interact(sim);
   CHECK(sim->score.evidence_secured == 1 && sim->score.mission_complete && !sim->score.mission_failed);
 
-  CHECK(move_to(sim, 1, 72) && move_to(sim, 0, 219));
+  CHECK(move_to(sim, 0, 32) && move_to(sim, 1, 72) && move_to(sim, 0, 219));
   swat3_sim_issue_command(sim, SWAT3_CMD_FALL_IN);
   const struct swat3_input_state idle = {0};
-  for (unsigned tick = 0; tick < 260; tick++)
+  for (unsigned tick = 0; tick < 420; tick++)
     swat3_sim_step(sim, &idle);
   for (size_t i = 0; i < sim->nnpcs; i++)
     if (sim->npcs[i].role == SWAT3_ROLE_OFFICER)

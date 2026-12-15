@@ -371,6 +371,9 @@ struct swat4_tex_source {
   struct swat4_ukx_anim_set char_anims;
   int char_anims_tried;
   int char_anims_ok;
+  struct swat4_ukx_anim_set fp_hand_anims;
+  int fp_hand_anims_tried;
+  int fp_hand_anims_ok;
   uint64_t clock;
 };
 
@@ -389,6 +392,8 @@ static void tex_cache_free_s4(struct swat3_tex_cache *tc)
     swat3_fmt_free_gsm(&s->gear[i].gsm);
   if (s->char_anims_ok)
     swat4_ukx_free_anim_set(&s->char_anims);
+  if (s->fp_hand_anims_ok)
+    swat4_ukx_free_anim_set(&s->fp_hand_anims);
   free(s);
   tc->s4_src = NULL;
 }
@@ -1154,6 +1159,29 @@ const struct swat4_ukx_anim_set *swat3_tex_cache_get_swat4_char_anims(
                                                 &s->char_anims) == 0);
   }
   return s->char_anims_ok ? &s->char_anims : NULL;
+}
+
+const struct swat4_ukx_mesh *swat3_tex_cache_get_swat4_fp_hand_ukx(struct swat3_tex_cache *tc)
+{
+  return get_or_load_s4_ukx(tc, "FP_Hand", NULL, 1);
+}
+
+const struct swat4_ukx_anim_set *swat3_tex_cache_get_swat4_fp_hand_anims(struct swat3_tex_cache *tc)
+{
+  if (!tc || !tc->swat4_root[0])
+    return NULL;
+  if (!tc->s4_src) {
+    tc->s4_src = calloc(1, sizeof *tc->s4_src);
+    if (!tc->s4_src)
+      return NULL;
+  }
+  struct swat4_tex_source *s = tc->s4_src;
+  if (!s->fp_hand_anims_tried) {
+    s->fp_hand_anims_tried = 1;
+    s->fp_hand_anims_ok = (swat4_ukx_load_fp_anim_set(tc->swat4_root, "FP_Hand",
+                                                    &s->fp_hand_anims) == 0);
+  }
+  return s->fp_hand_anims_ok ? &s->fp_hand_anims : NULL;
 }
 
 const struct swat3_gsm *swat3_tex_cache_get_swat4_gear_gsm(
@@ -2355,9 +2383,9 @@ static void draw_bsp_face(struct swat3_canvas *c, const struct swat3_camera_basi
     float r = (float)((lc >> 24) & 0xffu) * dir_shade * 1.25f;
     float g = (float)((lc >> 16) & 0xffu) * dir_shade * 1.25f;
     float b = (float)((lc >> 8)  & 0xffu) * dir_shade * 1.25f;
-    if (r < 42.f) r = 42.f; else if (r > 255.f) r = 255.f;
-    if (g < 42.f) g = 42.f; else if (g > 255.f) g = 255.f;
-    if (b < 42.f) b = 42.f; else if (b > 255.f) b = 255.f;
+    if (r < 22.f) r = 22.f; else if (r > 255.f) r = 255.f;
+    if (g < 22.f) g = 22.f; else if (g > 255.f) g = 255.f;
+    if (b < 24.f) b = 24.f; else if (b > 255.f) b = 255.f;
     cv[k].r = r; cv[k].g = g; cv[k].b = b;
   }
   const int has_lightmap = !cb->disable_lightmaps && p->lightmap_rgb &&
@@ -4427,6 +4455,197 @@ void swat3_canvas_draw_gsm_viewmodel_lit(struct swat3_canvas *c,
     const struct swat3_image *blast = tc
         ? swat3_tex_cache_get_asset(tc, NULL, "SWATDATA/Textures/GlobalSprites/9mm_blastB.bmp", 1)
         : NULL;
+    if (!blast && tc)
+      blast = swat3_tex_cache_get_asset(tc, NULL, "SWATDATA/Textures/GlobalSprites/9mm_blastB.tga", 1);
+    if (blast && blast->px && blast->w && blast->h) {
+      const int dw = (int)fmaxf(4.f, c->h * 0.16f * flash_mul);
+      const int dh = (int)fmaxf(4.f, (float)dw * (float)blast->h / (float)blast->w);
+      const int x0 = mx - dw / 2, y0 = my - dh / 2;
+      const unsigned intensity = (unsigned)(fminf(1.f, 0.75f * flash_mul) * 255.f);
+      for (int py = 0; py < dh; py++) {
+        const int dy = y0 + py;
+        if (dy < 0 || dy >= (int)c->h)
+          continue;
+        const unsigned sy = (unsigned)py * blast->h / (unsigned)dh;
+        uint32_t *drow = c->fb + (size_t)dy * c->w;
+        const uint32_t *srow = blast->px + (size_t)sy * blast->w;
+        for (int px_i = 0; px_i < dw; px_i++) {
+          const int dx = x0 + px_i;
+          if (dx < 0 || dx >= (int)c->w)
+            continue;
+          const uint32_t sp = srow[(unsigned)px_i * blast->w / (unsigned)dw];
+          const unsigned sa = ((sp & 0xffu) * intensity + 127u) / 255u;
+          if (sa)
+            drow[dx] = add_decal_px(drow[dx], (sp >> 24) & 0xffu,
+                                    (sp >> 16) & 0xffu, (sp >> 8) & 0xffu, sa);
+        }
+      }
+    } else {
+      int r = (int)fmaxf(1.f, c->h * 0.055f * flash_mul);
+      swat3_canvas_fill_rect(c, mx - r * 2, my - r / 3, r * 4, (r * 2) / 3, 0xffd860c0u);
+      swat3_canvas_fill_rect(c, mx - r / 3, my - r * 2, (r * 2) / 3, r * 4, 0xfff090c0u);
+      swat3_canvas_fill_rect(c, mx - r, my - r, r * 2, r * 2, 0xffffe0d8u);
+    }
+  }
+}
+
+static void draw_swat4_vm_gsm(struct swat3_canvas *c,
+                               const struct swat3_camera_basis *cb,
+                               const struct swat3_gsm *gsm,
+                               float env_r, float env_g, float env_b,
+                               float muzzle_flash, float gpu_sx, float gpu_sy,
+                               struct swat3_tex_cache *tc)
+{
+  if (!gsm || !gsm->pos || !gsm->tris || !gsm->corners)
+    return;
+  enum { VM_MAT_CACHE = 64 };
+  const struct swat3_image *mat_tex[VM_MAT_CACHE] = {0};
+  uint8_t mat_ready[VM_MAT_CACHE] = {0};
+  const int gpu_dynamic = c->gpu_world && c->gpu_dynamic_active;
+  struct gsm_mesh_batch batch;
+  batch.count = 0;
+
+  for (uint32_t t = 0; t < gsm->ntris; t++) {
+    const struct swat3_gsm_tri *tri = &gsm->tris[t];
+    const struct swat3_image *tex = NULL;
+    if (tc && tri->mat_id < gsm->ntex && gsm->tex_names[tri->mat_id][0]) {
+      if (tri->mat_id < VM_MAT_CACHE) {
+        if (!mat_ready[tri->mat_id]) {
+          mat_tex[tri->mat_id] = swat3_tex_cache_get(tc, gsm->tex_names[tri->mat_id], 0);
+          mat_ready[tri->mat_id] = 1u;
+        }
+        tex = mat_tex[tri->mat_id];
+      } else {
+        tex = swat3_tex_cache_get(tc, gsm->tex_names[tri->mat_id], 0);
+      }
+    }
+
+    uint16_t cs[3] = { tri->c0, tri->c1, tri->c2 };
+    if (cs[0] >= gsm->ncorners || cs[1] >= gsm->ncorners || cs[2] >= gsm->ncorners)
+      continue;
+    if (gsm->corners[cs[0]].pos_idx >= gsm->npos ||
+        gsm->corners[cs[1]].pos_idx >= gsm->npos ||
+        gsm->corners[cs[2]].pos_idx >= gsm->npos)
+      continue;
+    struct cvtx cv[3];
+    for (int k = 0; k < 3; k++) {
+      const struct swat3_gsm_corner *cor = &gsm->corners[cs[k]];
+      struct swat3_vec3 gp = gsm->pos[cor->pos_idx];
+      cv[k].cx = gp.x;
+      cv[k].cy = gp.y;
+      cv[k].cz = gp.z;
+      if (gsm->uvs && cor->uv_idx < gsm->nuvs) {
+        cv[k].u = gsm->uvs[cor->uv_idx].u;
+        cv[k].v = gsm->uvs[cor->uv_idx].v;
+      } else {
+        cv[k].u = cv[k].v = 0.0f;
+      }
+    }
+    struct swat3_vec3 e1 = { cv[1].cx - cv[0].cx, cv[1].cy - cv[0].cy, cv[1].cz - cv[0].cz };
+    struct swat3_vec3 e2 = { cv[2].cx - cv[0].cx, cv[2].cy - cv[0].cy, cv[2].cz - cv[0].cz };
+    struct swat3_vec3 cn = {
+      e1.y * e2.z - e1.z * e2.y,
+      e1.z * e2.x - e1.x * e2.z,
+      e1.x * e2.y - e1.y * e2.x
+    };
+    float nlen = sqrtf(cn.x * cn.x + cn.y * cn.y + cn.z * cn.z);
+    float facet = 0.82f;
+    if (nlen > 1e-5f) {
+      cn.x /= nlen; cn.y /= nlen; cn.z /= nlen;
+      if (cn.x * cv[0].cx + cn.y * cv[0].cy + cn.z * cv[0].cz > 0.0f) {
+        cn.x = -cn.x; cn.y = -cn.y; cn.z = -cn.z;
+      }
+      float nd = fmaxf(0.0f, -0.35f * cn.x + 0.78f * cn.y - 0.52f * cn.z);
+      facet = 0.56f + 0.54f * nd;
+    }
+    for (int k = 0; k < 3; k++) {
+      float base = (192.0f + fmaxf(-12.0f, fminf(8.0f, cv[k].cy)) * 2.5f) * facet;
+      float flash_add = 68.0f * muzzle_flash;
+      float sr = fminf(255.0f, fmaxf(44.0f, base * env_r + flash_add));
+      float sg = fminf(255.0f, fmaxf(44.0f, base * env_g + flash_add * 0.88f));
+      float sb_v = fminf(255.0f, fmaxf(48.0f, base * env_b + flash_add * 0.62f));
+      if (!tex) {
+        uint32_t flat = (tri->mat_id < 64u && gsm->mat_rgba[tri->mat_id])
+                      ? gsm->mat_rgba[tri->mat_id] : 0x383d44ffu;
+        cv[k].r = sr * (float)((flat >> 24) & 0xffu) / 255.0f;
+        cv[k].g = sg * (float)((flat >> 16) & 0xffu) / 255.0f;
+        cv[k].b = sb_v * (float)((flat >> 8)  & 0xffu) / 255.0f;
+      } else {
+        cv[k].r = sr; cv[k].g = sg; cv[k].b = sb_v;
+      }
+    }
+    if (gpu_dynamic) {
+      struct cvtx cv_gpu[3];
+      memcpy(cv_gpu, cv, sizeof cv_gpu);
+      for (int k = 0; k < 3; k++) {
+        cv_gpu[k].cx *= gpu_sx;
+        cv_gpu[k].cy *= gpu_sy;
+      }
+      append_gsm_triangle(c, cb, &batch, cv_gpu, NULL, tex, tri->mat_id);
+      /* Queue failures draw with the viewmodel basis and unscaled coordinates. */
+      memcpy(&batch.cpu[batch.count - 3u], cv, sizeof cv);
+    } else {
+      draw_cam_poly(c, cb, cv, 3, tex, NULL, UINT32_MAX, NULL, 0, 0.f);
+    }
+  }
+  if (gpu_dynamic)
+    submit_gsm_batch(c, cb, &batch, 1);
+}
+
+void swat3_canvas_draw_swat4_viewmodel_lit(struct swat3_canvas *c,
+                                           const struct swat3_camera *world_cam,
+                                           const struct swat3_gsm *hand_gsm,
+                                           const struct swat3_gsm *wpn_gsm,
+                                           struct swat3_vec3 muzzle_cam,
+                                           float muzzle_flash,
+                                           const struct swat3_actor_light *light,
+                                           int flashlight_on,
+                                           struct swat3_tex_cache *tc)
+{
+  if (!c || !c->fb || !c->zb || !c->w || !c->h)
+    return;
+  size_t np = (size_t)c->w * c->h;
+  memset(c->zb, 0, np * sizeof *c->zb);
+
+  struct swat3_camera vcam;
+  memset(&vcam, 0, sizeof vcam);
+  vcam.yaw_rad = 1.5707963f;
+  /* SwatPawn.ini FirstPersonFOV is horizontal. */
+  vcam.fov_y_deg = 2.0f * atanf(tanf(85.0f * 0.5f * 3.14159265f / 180.0f) *
+                                ((float)c->h / (float)c->w)) * (180.0f / 3.14159265f);
+  struct swat3_camera_basis cb;
+  swat3_camera_basis_init(c, &vcam, &cb);
+  float gpu_sx = 1.0f, gpu_sy = 1.0f;
+  if (c->gpu_world && c->gpu_dynamic_active && world_cam) {
+    struct swat3_camera_basis wcb;
+    swat3_camera_basis_init(c, world_cam, &wcb);
+    gpu_sx = cb.focal_x / wcb.focal_x;
+    gpu_sy = cb.focal_y / wcb.focal_y;
+  }
+
+  float env_r = 1.0f, env_g = 1.0f, env_b = 1.02f;
+  if (light && light->active) {
+    float rr = (light->amb_r + light->dir_r * 0.75f) * (1.0f / 215.0f);
+    float rg = (light->amb_g + light->dir_g * 0.75f) * (1.0f / 215.0f);
+    float rb = (light->amb_b + light->dir_b * 0.75f) * (1.0f / 215.0f);
+    float fl_bounce = flashlight_on ? 0.24f : 0.0f;
+    env_r = fminf(1.12f, 0.36f + 0.68f * rr + fl_bounce);
+    env_g = fminf(1.12f, 0.36f + 0.68f * rg + fl_bounce * 0.96f);
+    env_b = fminf(1.14f, 0.38f + 0.68f * rb + fl_bounce * 0.88f);
+  }
+  draw_swat4_vm_gsm(c, &cb, hand_gsm, env_r, env_g, env_b, muzzle_flash, gpu_sx, gpu_sy, tc);
+  draw_swat4_vm_gsm(c, &cb, wpn_gsm, env_r, env_g, env_b, muzzle_flash, gpu_sx, gpu_sy, tc);
+
+  if (muzzle_flash > 0.f && muzzle_cam.z > 2.5f) {
+    int mx = (int)(cb.half_w + muzzle_cam.x * cb.focal_x / muzzle_cam.z);
+    int my = (int)(cb.half_h - muzzle_cam.y * cb.focal_y / muzzle_cam.z);
+    const float flash_mul = fminf(muzzle_flash, 2.f);
+    const struct swat3_image *blast = tc
+        ? swat3_tex_cache_get_swat4_ui(tc, "SwatFXtex", "MuzzleFlashFront") : NULL;
+    if (!blast && tc)
+      blast = swat3_tex_cache_get_swat4_ui(tc, "SwatFXtex", "MuzzleFlash");
+    if (!blast && tc)
+      blast = swat3_tex_cache_get_asset(tc, NULL, "SWATDATA/Textures/GlobalSprites/9mm_blastB.bmp", 1);
     if (!blast && tc)
       blast = swat3_tex_cache_get_asset(tc, NULL, "SWATDATA/Textures/GlobalSprites/9mm_blastB.tga", 1);
     if (blast && blast->px && blast->w && blast->h) {
