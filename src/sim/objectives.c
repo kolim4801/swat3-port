@@ -468,7 +468,7 @@ static struct swat3_arrest_progress eval_goal_group(const struct swat3_sim *sim,
   if (!ngoals)
     return progress;
   uint64_t available = 0, done = 0;
-  for (size_t i = 0; i < sim->nnpcs; i++) {
+  for (size_t i = 0; i < sim->nnpcs && i < 64u && i < SWAT3_MAX_NPCS; i++) {
     const struct swat3_npc *actor = &sim->npcs[i];
     const uint64_t bit = UINT64_C(1) << i;
     if (mode == 2) {

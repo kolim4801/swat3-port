@@ -3,6 +3,7 @@
 
 #include <ctype.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -388,6 +389,9 @@ static int prepare_sky_view(struct sky_view *view, const struct swat3_scn *scene
     return 0;
   mark_sky_routes(view, scene, cube);
   if (!view->cells[canvas->skybox_cell - 1].may_find_alternate)
+    return 0;
+  if (canvas->w == 0 || canvas->h == 0 ||
+      (size_t)canvas->w > SIZE_MAX / sizeof(*view->next_pixel) / (size_t)canvas->h)
     return 0;
   const size_t count = (size_t)canvas->w * canvas->h;
   if (view->pixel_cap < count) {

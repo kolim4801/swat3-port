@@ -108,9 +108,13 @@ static int16_t sample(struct swat3_pcm_stream *s)
     break;
   }
   int32_t d1=sign?-(int32_t)magnitude:(int32_t)magnitude;
-  s->step+=d1;
-  s->acc+=s->step;
-  int32_t scaled=s->acc*32;
+  int64_t step64=(int64_t)s->step+d1;
+  if(step64>INT32_MAX)step64=INT32_MAX;else if(step64<INT32_MIN)step64=INT32_MIN;
+  s->step=(int32_t)step64;
+  int64_t acc64=(int64_t)s->acc+step64;
+  if(acc64>INT32_MAX)acc64=INT32_MAX;else if(acc64<INT32_MIN)acc64=INT32_MIN;
+  s->acc=(int32_t)acc64;
+  int64_t scaled=(int64_t)s->acc*32;
   if(scaled>32767)scaled=32767;else if(scaled< -32768)scaled=-32768;
   return (int16_t)scaled;
 }

@@ -257,13 +257,13 @@ static void shatter(struct swat3_physics_fx *pfx, struct swat3_breakable *panel,
 int swat3_physics_fx_bullet_glass(struct swat3_physics_fx *pfx, vec3 start,
                                  vec3 end, float damage)
 {
-  if (!(damage > 0.f))
+  if (!pfx || !(damage > 0.f))
     return 0;
 
   vec3 delta = sub(end, start);
   struct swat3_breakable *hit = NULL;
   float best = 2.f;
-  for (size_t i = 0; i < pfx->nbreakables; ++i) {
+  for (size_t i = 0; i < pfx->nbreakables && i < SWAT3_MAX_BREAKABLES; ++i) {
     struct swat3_breakable *panel = &pfx->breakables[i];
     float entry;
     if (!panel->shattered &&
@@ -283,9 +283,9 @@ int swat3_physics_fx_bullet_glass(struct swat3_physics_fx *pfx, vec3 start,
 
 void swat3_physics_fx_blast_glass(struct swat3_physics_fx *pfx, vec3 center, float radius)
 {
-  if (!(radius >= 0.f))
+  if (!pfx || !(radius >= 0.f))
     return;
-  for (size_t i = 0; i < pfx->nbreakables; ++i) {
+  for (size_t i = 0; i < pfx->nbreakables && i < SWAT3_MAX_BREAKABLES; ++i) {
     struct swat3_breakable *panel = &pfx->breakables[i];
     if (panel->shattered)
       continue;

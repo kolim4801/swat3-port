@@ -5849,7 +5849,7 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
   for (size_t k = 0; k < sim->nnpcs && k < SWAT3_MAX_NPCS; k++)
     prev_state[k] = reset_anim ? (int)sim->npcs[k].state : ui->anim[k].last_state;
   int off_ord = 0;
-  for (size_t i = 0; i < sim->nnpcs; i++) {
+  for (size_t i = 0; i < sim->nnpcs && i < SWAT3_MAX_NPCS; i++) {
     const struct swat3_npc *n = &sim->npcs[i];
     if (!n->active)
       continue;
@@ -5947,7 +5947,6 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
 
             float dx = n->pos.x - ui->anim[i].pos.x;
             float dz = n->pos.z - ui->anim[i].pos.z;
-            float step_d = hypotf(dx, dz);
             float dt_t = (float)(sim->tick - ui->anim_tick);
             if (dt_t < 1.0f) dt_t = 1.0f;
             float inst_vx = dx / dt_t, inst_vz = dz / dt_t;
@@ -6354,7 +6353,7 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
   }
   ui->anim_valid=1;ui->anim_tick=sim->tick;ui->anim_mission=sim->current_mission;
   ui->anim_command_generation=sim->command_generation;
-  for(size_t i=0;i<sim->nnpcs;i++)ui->anim[i].last_state=sim->npcs[i].state;
+  for(size_t i=0;i<sim->nnpcs && i<SWAT3_MAX_NPCS;i++)ui->anim[i].last_state=sim->npcs[i].state;
 
   struct swat3_camera_basis cb;
   swat3_camera_basis_init(c, &cam, &cb);

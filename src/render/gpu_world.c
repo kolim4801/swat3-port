@@ -724,6 +724,8 @@ static GLsizei prepare_scene(struct swat3_gpu_world *g, const struct swat3_scn *
 
   for (uint32_t i = 0; i < s->npolys; i++) {
     const struct swat3_scn_poly *p = &s->polys[i];
+    if (p->num_verts < 3u)
+      continue;
     if (!swat3_bsp_face_drawable(p))
       continue;
     const struct swat3_tex_entry *entry = swat3_tex_cache_world_entry(textures, p->tex_name);
@@ -811,6 +813,8 @@ static GLsizei prepare_scene(struct swat3_gpu_world *g, const struct swat3_scn *
     if (!faces[i].writes_depth)
       continue;
     const struct swat3_scn_poly *p = &s->polys[i];
+    if (p->num_verts < 3u)
+      continue;
     float shade = 1.05f;
     if (p->plane_idx < s->nplanes) {
       const struct swat3_plane *plane = &s->planes[p->plane_idx];

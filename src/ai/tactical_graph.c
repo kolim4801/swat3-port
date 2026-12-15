@@ -822,7 +822,7 @@ int swat3_tactical_graph_select_alt_portal(struct swat3_tactical_graph *tg,
 
     struct portal_candidate best = {.score = INFINITY, .door = -1};
     uint8_t door_seen[SWAT3_MAX_DOORS] = {0};
-    for (int i = 0; i < sim->sa.nportals; ++i) {
+    for (int i = 0; i < sim->sa.nportals && i < SWAT3_SA_MAX_PORTALS; ++i) {
         const int door = sim->sa.portals[i].door_idx;
         if (door >= 0 && (size_t)door < SWAT3_MAX_DOORS)
             door_seen[door] = 1u;
@@ -900,6 +900,7 @@ void swat3_tactical_graph_import_snap(struct swat3_tactical_graph *tg,
         const int8_t group_idx = npc->group_idx;
         state->group_idx = -1;
         if (group_idx >= 0 && (size_t)group_idx < tg->ngroups &&
+            (size_t)group_idx < SWAT3_TAC_MAX_GROUPS &&
             tg->groups[group_idx].member_count < 16) {
             struct swat3_tac_group *group = &tg->groups[group_idx];
             state->group_idx = group_idx;
@@ -908,14 +909,17 @@ void swat3_tactical_graph_import_snap(struct swat3_tactical_graph *tg,
 
         const int16_t patrol_node = npc->patrol_node;
         state->patrol_node = patrol_node >= 0 && (size_t)patrol_node < tg->nnodes &&
+                             (size_t)patrol_node < SWAT3_TAC_MAX_NODES &&
                              (tg->nodes[patrol_node].flags & SWAT3_TAC_NODE_HAS_NEXT)
                                  ? patrol_node : -1;
 
         const int16_t door_idx = npc->alt_door_idx;
         const int portal_idx = -(int)door_idx - 2;
         state->alt_door_idx =
-            ((door_idx >= 0 && (size_t)door_idx < sim->ndoors) ||
+            ((door_idx >= 0 && (size_t)door_idx < sim->ndoors &&
+              (size_t)door_idx < SWAT3_MAX_DOORS) ||
              (door_idx <= -2 && portal_idx < sim->sa.nportals &&
+              portal_idx < SWAT3_SA_MAX_PORTALS &&
               sim->sa.portals[portal_idx].door_idx < 0)) ? door_idx : -1;
         state->alt_route_ticks = npc->alt_route_ticks;
         const struct swat3_vec3 goal = npc->alt_goal;

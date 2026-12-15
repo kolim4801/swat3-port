@@ -461,7 +461,10 @@ int swat4_ukx_load_mesh(const char *install_root,
     }
   }
 
-  out->gsm.bmin = out->gsm.bmax = out->gsm.pos[0];
+  if (out->gsm.npos > 0)
+    out->gsm.bmin = out->gsm.bmax = out->gsm.pos[0];
+  else
+    out->gsm.bmin = out->gsm.bmax = (struct swat3_vec3){0};
   for (uint32_t i = 1; i < out->gsm.npos; i++) {
     struct swat3_vec3 v = out->gsm.pos[i];
     if (v.x < out->gsm.bmin.x) out->gsm.bmin.x = v.x;
