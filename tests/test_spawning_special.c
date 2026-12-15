@@ -1334,34 +1334,40 @@ static int test_asset_free_spawning_and_specials(void)
   {
     struct swat3_canvas cv;
     struct swat3_tex_cache tc;
-    struct swat3_ui ui;
-    CHECK(swat3_canvas_init(&cv, 320, 240) == 0);
-    swat3_tex_cache_init(&tc, v);
-    swat3_ui_init(&ui);
-    ui.screen = SWAT3_UI_IN_GAME;
-    swat3_ui_render(&ui, sim, NULL, &cv, &tc);
-
     CHECK(sim->nscenario_defs > 0);
+    struct swat3_ui *ui = calloc(1, sizeof *ui);
+    CHECK(ui != NULL);
+    int cv_ok = (swat3_canvas_init(&cv, 320, 240) == 0);
+    if (!cv_ok) free(ui);
+    CHECK(cv_ok);
+    swat3_tex_cache_init(&tc, v);
+    swat3_ui_init(ui);
+    ui->screen = SWAT3_UI_IN_GAME;
+    swat3_ui_render(ui, sim, NULL, &cv, &tc);
+
     char saved_vpath[96];
     snprintf(saved_vpath, sizeof saved_vpath, "%s", sim->scenario_defs[0].vpath);
     snprintf(sim->scenario_defs[0].vpath, sizeof sim->scenario_defs[0].vpath,
              "scenarios/does_not_exist.sse");
-    ui.screen = SWAT3_UI_MISSION_SELECT;
-    ui.scenario_cursor = 1;
-    swat3_ui_render(&ui, sim, NULL, &cv, &tc);
-    for (int bi = 0; bi < ui.nbtns; bi++) {
-      if (ui.btns[bi].id == 3) {
-        swat3_ui_pointer_tap(&ui, sim, NULL,
-                             ((float)ui.btns[bi].x + (float)ui.btns[bi].w * 0.5f) / (float)cv.w,
-                             ((float)ui.btns[bi].y + (float)ui.btns[bi].h * 0.5f) / (float)cv.h);
+    ui->screen = SWAT3_UI_MISSION_SELECT;
+    ui->scenario_cursor = 1;
+    swat3_ui_render(ui, sim, NULL, &cv, &tc);
+    int tapped = 0;
+    for (int bi = 0; bi < ui->nbtns; bi++) {
+      if (ui->btns[bi].id == 3) {
+        swat3_ui_pointer_tap(ui, sim, NULL,
+                             ((float)ui->btns[bi].x + (float)ui->btns[bi].w * 0.5f) / (float)cv.w,
+                             ((float)ui->btns[bi].y + (float)ui->btns[bi].h * 0.5f) / (float)cv.h);
+        tapped = 1;
         break;
       }
     }
-    CHECK(ui.screen == SWAT3_UI_MISSION_SELECT);
+    int ui_ok = (ui->screen == SWAT3_UI_MISSION_SELECT);
     snprintf(sim->scenario_defs[0].vpath, sizeof sim->scenario_defs[0].vpath, "%s", saved_vpath);
-
+    free(ui);
     swat3_tex_cache_free(&tc);
     swat3_canvas_free(&cv);
+    CHECK(tapped && ui_ok);
   }
 
   /* G. Round-3 review regressions: sparse entrypoints, terr_start precedence,
