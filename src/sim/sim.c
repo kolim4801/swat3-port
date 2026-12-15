@@ -7439,7 +7439,7 @@ static int crosses_wall_core(const struct swat3_sim *sim,
                              int strict_core)
 {
   int is_prop = (sim && wall->poly_idx < sim->scn.npolys && (sim->scn.polys[wall->poly_idx].flags & SWAT3_SCN_SURFACE_PROP) != 0u);
-  if (!is_prop && wall->y1 - wall->y0 <= 24.0f) return 0;
+  if (!is_prop && wall->y1 - wall->y0 <= 14.0f) return 0;
   if (is_prop && wall->y1 - wall->y0 <= 2.0f) return 0;
   if (fabsf(pl->ny) > (is_prop ? 0.35f : 0.15f)) return 0;
   const float d0 = pl->nx * a.x + pl->ny * a.y + pl->nz * a.z - pl->dist;
@@ -7543,8 +7543,8 @@ static int blocked_by_door_or_wall(const struct swat3_sim *sim,
   if (sim->loaded != 1)
     return 0;
 
-  static const float k_h[2] = { 22.0f, 44.0f };
-  for (int hi = 0; hi < 2; hi++) {
+  static const float k_h[3] = { 16.0f, 22.0f, 44.0f };
+  for (int hi = 0; hi < 3; hi++) {
     const float h = k_h[hi];
     struct swat3_vec3 a = { cur.x, cur.y + h, cur.z };
     struct swat3_vec3 b = { nxt.x, nxt.y + h, nxt.z };
@@ -7693,8 +7693,8 @@ int swat3_sim_wall_clearance_ok(const struct swat3_sim *sim, struct swat3_vec3 c
   if (!sim || sim->loaded != 1 || min_dist <= 0.0f)
     return 1;
 
-  static const float k_h[2] = { 22.0f, 44.0f };
-  for (int hi = 0; hi < 2; hi++) {
+  static const float k_h[3] = { 16.0f, 22.0f, 44.0f };
+  for (int hi = 0; hi < 3; hi++) {
     const float h = k_h[hi];
     struct swat3_vec3 a = { cur.x, cur.y + h, cur.z };
     struct swat3_vec3 b = { nxt.x, nxt.y + h, nxt.z };
@@ -7709,7 +7709,7 @@ int swat3_sim_wall_clearance_ok(const struct swat3_sim *sim, struct swat3_vec3 c
           continue;
         const struct swat3_plane *pl = &sim->scn.planes[wall->plane_idx];
         int is_prop = (wall->poly_idx < sim->scn.npolys && (sim->scn.polys[wall->poly_idx].flags & SWAT3_SCN_SURFACE_PROP) != 0u);
-        if (!is_prop && (fabsf(pl->ny) > 0.15f || (wall->y1 - wall->y0) <= 24.0f))
+        if (!is_prop && (fabsf(pl->ny) > 0.15f || (wall->y1 - wall->y0) <= 14.0f))
           continue;
         if (is_prop && (fabsf(pl->ny) > 0.35f || (wall->y1 - wall->y0) <= 2.0f))
           continue;
@@ -7736,7 +7736,7 @@ int swat3_sim_wall_clearance_ok(const struct swat3_sim *sim, struct swat3_vec3 c
           if (wall.plane_idx >= sim->scn.nplanes)
             continue;
           int is_prop = (wall.poly_idx < sim->scn.npolys && (sim->scn.polys[wall.poly_idx].flags & SWAT3_SCN_SURFACE_PROP) != 0u);
-          if (!is_prop && (fabsf(pl->ny) > 0.15f || (wall.y1 - wall.y0) <= 24.0f))
+          if (!is_prop && (fabsf(pl->ny) > 0.15f || (wall.y1 - wall.y0) <= 14.0f))
             continue;
           if (is_prop && (fabsf(pl->ny) > 0.35f || (wall.y1 - wall.y0) <= 2.0f))
             continue;
