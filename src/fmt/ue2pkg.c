@@ -24,6 +24,26 @@ static int32_t rds32(const uint8_t *p)
   return (int32_t)rd32(p);
 }
 
+static size_t put_utf8(char *dst, size_t n, uint32_t c)
+{
+  if (c < 0x80u) {
+    dst[n++] = (char)c;
+  } else if (c < 0x800u) {
+    dst[n++] = (char)(0xc0u | (c >> 6));
+    dst[n++] = (char)(0x80u | (c & 0x3fu));
+  } else if (c < 0x10000u) {
+    dst[n++] = (char)(0xe0u | (c >> 12));
+    dst[n++] = (char)(0x80u | ((c >> 6) & 0x3fu));
+    dst[n++] = (char)(0x80u | (c & 0x3fu));
+  } else {
+    dst[n++] = (char)(0xf0u | (c >> 18));
+    dst[n++] = (char)(0x80u | ((c >> 12) & 0x3fu));
+    dst[n++] = (char)(0x80u | ((c >> 6) & 0x3fu));
+    dst[n++] = (char)(0x80u | (c & 0x3fu));
+  }
+  return n;
+}
+
 static char ch_lo(char c)
 {
   return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
@@ -106,17 +126,67 @@ static int parse_pkg(const uint8_t *buf, size_t len, struct swat4_ue2_pkg *out)
     return -1;
 
   size_t p = noff;
+  static const uint16_t cp1252[32] = {
+    0x20ac, 0x0081, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021,
+    0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008d, 0x017d, 0x008f,
+    0x0090, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+    0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x009d, 0x017e, 0x0178
+  };
   for (uint32_t i = 0; i < ncnt; i++) {
     int32_t sl = 0;
     if (swat4_ue2_read_compact_index(buf, len, &p, &sl) != 0 ||
-        sl <= 0 || sl > 4096 || p + (size_t)sl + 4u > len)
+        sl == 0 || sl > 4096 || sl < -4096)
       return -1;
-    out->names[i] = malloc((size_t)sl + 1u);
-    if (!out->names[i])
+    size_t units = (size_t)(sl > 0 ? sl : -sl);
+    size_t bytes = units * (sl > 0 ? 1u : 2u);
+    if (p > len || len - p < bytes + 4u)
       return -1;
-    memcpy(out->names[i], buf + p, (size_t)sl);
-    out->names[i][sl] = '\0';
-    p += (size_t)sl + 4u;
+    if (sl > 0) {
+      /* UE2 FString length includes the trailing NUL terminator; reject missing or embedded NULs. */
+      if (buf[p + (size_t)sl - 1u] != '\0' || memchr(buf + p, '\0', (size_t)sl - 1u) != NULL) return -1;
+    }
+    char *dst = malloc(units * 3u + 1u);
+    if (!dst)
+      return -1;
+    size_t n = 0;
+    int saw_nul = 0;
+    for (size_t j = 0; j < units; j++) {
+      uint32_t c = sl > 0 ? buf[p + j] : rd16(buf + p + j * 2u);
+      if (c == 0) {
+        if (sl < 0 && j + 1u != units) {
+          free(dst);
+          return -1;
+        }
+        saw_nul = 1;
+        break;
+      }
+      if (sl > 0 && c >= 0x80u && c <= 0x9fu)
+        c = cp1252[c - 0x80u];
+      if (sl < 0 && c >= 0xd800u && c <= 0xdbffu) {
+        if (j + 1u == units) {
+          free(dst);
+          return -1;
+        }
+        uint32_t low = rd16(buf + p + (j + 1u) * 2u);
+        if (low < 0xdc00u || low > 0xdfffu) {
+          free(dst);
+          return -1;
+        }
+        c = 0x10000u + ((c - 0xd800u) << 10) + (low - 0xdc00u);
+        j++;
+      } else if (sl < 0 && c >= 0xdc00u && c <= 0xdfffu) {
+        free(dst);
+        return -1;
+      }
+      n = put_utf8(dst, n, c);
+    }
+    if (sl < 0 && !saw_nul) {
+      free(dst);
+      return -1;
+    }
+    dst[n] = '\0';
+    out->names[i] = dst;
+    p += bytes + 4u;
     out->nnames++;
   }
 
@@ -125,7 +195,7 @@ static int parse_pkg(const uint8_t *buf, size_t len, struct swat4_ue2_pkg *out)
     struct swat4_ue2_import im;
     if (swat4_ue2_read_compact_index(buf, len, &p, &im.class_pkg) != 0 ||
         swat4_ue2_read_compact_index(buf, len, &p, &im.class_name) != 0 ||
-        p + 4u > len)
+        p > len || len - p < 4u)
       return -1;
     im.outer_idx = rds32(buf + p);
     p += 4u;
