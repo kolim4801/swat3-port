@@ -14,6 +14,8 @@
 #if defined(__aarch64__) && defined(__AARCH64EL__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #define SWAT3_GPU_NEON 1
+#elif defined(__SSSE3__)
+#include <tmmintrin.h>
 #endif
 
 #include "core/log.h"
@@ -911,9 +913,9 @@ static void prepare_packed_readback(struct swat3_gpu_world *g)
 {
   g->pack_checked = 1;
   const size_t pixels = (size_t)g->width * g->height;
-  /* Small frames already overlap efficiently. Bound the extra storage to
-   * eight MiB and retain the RGBA byte order of the direct readback. */
-  if (pixels < 640u * 360u || pixels > 1024u * 1024u || SDL_BYTEORDER != SDL_LIL_ENDIAN)
+  /* Small frames already overlap efficiently. Allow up to 1440p (30 MiB
+   * packed SSBO) and retain the RGBA byte order of the direct readback. */
+  if (pixels < 640u * 360u || pixels > 2560u * 1440u || SDL_BYTEORDER != SDL_LIL_ENDIAN)
     return;
 
   struct gpu_gl *gl = &g->gl;
@@ -1472,6 +1474,27 @@ int swat3_gpu_world_draw_interleaved(struct swat3_gpu_world *g, uint64_t revisio
         mask = vandq_u32(mask, vcgeq_f32(depth, vld1q_f32(&canvas->zb[dst])));
       vst1q_u32(&canvas->fb[dst], vbslq_u32(mask, vorrq_u32(color, alpha), vld1q_u32(&canvas->fb[dst])));
       vst1q_f32(&canvas->zb[dst], vbslq_f32(mask, depth, vld1q_f32(&canvas->zb[dst])));
+    }
+#elif defined(__SSSE3__)
+    const __m128i bswap_mask = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4,
+                                              11, 10, 9, 8, 15, 14, 13, 12);
+    const __m128i alpha_mask = _mm_set1_epi32(255);
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i all_ones = _mm_set1_epi32(-1);
+    for (; x + 4 <= g->width; x += 4, dst += 4, src += 16) {
+      const __m128i raw = _mm_loadu_si128((const __m128i *)&g->rgba[src]);
+      const __m128i color = _mm_shuffle_epi8(raw, bswap_mask);
+      __m128i mask = _mm_andnot_si128(_mm_cmpeq_epi32(_mm_and_si128(color, alpha_mask), zero), all_ones);
+      const __m128 depth = _mm_loadu_ps((const float *)&g->inverse_depth[src]);
+      const __m128 old_depth = _mm_loadu_ps(&canvas->zb[dst]);
+      if (compare_depth)
+        mask = _mm_and_si128(mask, _mm_castps_si128(_mm_cmpge_ps(depth, old_depth)));
+      const __m128i old_color = _mm_loadu_si128((const __m128i *)&canvas->fb[dst]);
+      const __m128i new_color = _mm_or_si128(color, alpha_mask);
+      _mm_storeu_si128((__m128i *)&canvas->fb[dst],
+                       _mm_or_si128(_mm_and_si128(mask, new_color), _mm_andnot_si128(mask, old_color)));
+      _mm_storeu_ps(&canvas->zb[dst], _mm_castsi128_ps(_mm_or_si128(
+          _mm_and_si128(mask, _mm_castps_si128(depth)), _mm_andnot_si128(mask, _mm_castps_si128(old_depth)))));
     }
 #endif
     for (; x < g->width; x++, dst++, src += 4) {
