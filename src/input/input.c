@@ -611,6 +611,21 @@ void swat3_input_set_assist_target(const float *offset_xy)
   }
 }
 
+void swat3_input_peek_look(float *out_dx, float *out_dy)
+{
+  if (out_dx) *out_dx = 0.0f;
+  if (out_dy) *out_dy = 0.0f;
+  if (!out_dx || !out_dy || !g.inited || g.window_unfocused)
+    return;
+  float mdx, mdy;
+  const float raw_my = g.cfg.invert_mouse ? -g.mouse_dy : g.mouse_dy;
+  /* Mouse look is never aim-assisted, so these match the next tick's angles. */
+  swat3_input_map_look(g.mouse_dx, raw_my, g.cfg.sensitivity_x,
+                       g.cfg.sensitivity_y, &mdx, &mdy);
+  *out_dx = mdx;
+  *out_dy = mdy;
+}
+
 int swat3_input_tick(struct swat3_input_state *out)
 {
   if (!g.inited || !out)

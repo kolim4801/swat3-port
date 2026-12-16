@@ -5,6 +5,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include <SDL2/SDL.h>
+#include <ctype.h>
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
@@ -87,6 +88,28 @@ struct app {
   int last_rel_mouse;
   struct app_profile profile;
 };
+
+static int video_driver_is_headless(const char *vdrv)
+{
+  int found = 0;
+  while (vdrv && *vdrv) {
+    const char *end = strchr(vdrv, ',');
+    const char *token_end = end ? end : vdrv + strlen(vdrv);
+    while (vdrv < token_end && isspace((unsigned char)*vdrv))
+      vdrv++;
+    while (token_end > vdrv && isspace((unsigned char)token_end[-1]))
+      token_end--;
+    size_t len = (size_t)(token_end - vdrv);
+    if (len) {
+      if (!((len == 5 && !strncmp(vdrv, "dummy", len)) ||
+            (len == 9 && !strncmp(vdrv, "offscreen", len))))
+        return 0;
+      found = 1;
+    }
+    vdrv = end ? end + 1 : NULL;
+  }
+  return found;
+}
 
 static void replay_key(int scancode, int down)
 {
@@ -686,6 +709,8 @@ static void on_tick(void *ctx, uint64_t tickno)
     a->dirty = 1;
 
   struct swat3_input_state in;
+  float pre_mdx = 0.0f, pre_mdy = 0.0f;
+  swat3_input_peek_look(&pre_mdx, &pre_mdy);
   if (swat3_input_tick(&in) != 0)
     return;
   in.actions |= a->pending_key_actions | a->pending_pad_actions;
@@ -829,6 +854,9 @@ static void on_tick(void *ctx, uint64_t tickno)
         }
         a->prev_sniper_fire = sniper_fire;
         swat3_sim_step(&a->sim, &in);
+        if ((pre_mdx != 0.0f || pre_mdy != 0.0f) && !app_network_active(a) && a->sim.player.health > 0 &&
+            swat3_ui_sniper_viewport_active(&a->ui, &a->sim) < 0)
+          swat3_ui_sync_interp_look(&a->ui, -pre_mdx * 0.0045f, -pre_mdy * 0.0040f);
       }
       if (start_cpu) {
         const uint64_t end_cpu = cpu_clock_ns(CLOCK_THREAD_CPUTIME_ID);
@@ -937,6 +965,14 @@ static int on_render(void *ctx, double alpha)
   struct app_profile *profile = &a->profile;
   const uint64_t start = profile->frequency ? SDL_GetPerformanceCounter() : 0;
   if (a->has_game) {
+    if (live_game && !app_network_active(a) && a->sim.player.health > 0 &&
+        swat3_ui_sniper_viewport_active(&a->ui, &a->sim) < 0) {
+      float pdx, pdy;
+      swat3_input_peek_look(&pdx, &pdy);
+      swat3_ui_set_look_preview(&a->ui, -pdx * 0.0045f, -pdy * 0.0040f);
+    } else {
+      swat3_ui_set_look_preview(&a->ui, 0.0f, 0.0f);
+    }
     swat3_ui_render_world_interp(&a->ui, &a->sim, &a->st, &a->canvas,
                                  a->world_canvas.fb ? &a->world_canvas : NULL, &a->tc,
                                  swat3_audio_sprite_state(a->audio, &a->sim),
@@ -1184,7 +1220,8 @@ int main(int argc, char **argv)
   int lsan_check = 0;
   int profile = 0;
   int no_saved_mods = 0;
-  int gpu_world = 0;
+  int gpu_world = -1;
+  int gpu_world_auto = 0;
   int gpu_actors = 1;
   int width = 0, height = 0;
   unsigned world_percent = 100;
@@ -1429,19 +1466,25 @@ int main(int argc, char **argv)
   memset(&a, 0, sizeof a);
   a.start_wpn = SWAT3_NO_WEAPON;
   a.dirty = 1;
+  const char *video_driver = SDL_getenv("SDL_VIDEODRIVER");
+  const int headless = video_driver_is_headless(video_driver);
+  const int interactive = !headless && !replay_ticks && !max_ticks;
   swat3_settings_defaults(&a.st);
   if (swat3_settings_load_ini(&a.st, settings_path) == 0)
     swat3_log(SWAT3_LOG_INFO, "settings", "loaded %s", settings_path);
   else
     swat3_log(SWAT3_LOG_WARN, "settings",
               "using built-in defaults (%s not found)", settings_path);
-
   /* Replay and timed test runs use their explicit/default INI in isolation. */
   if (!replay_ticks && !max_ticks &&
       swat3_settings_preferences_path(a.preferences_path) == 0 &&
       swat3_settings_load_preferences(&a.st, a.preferences_path) != 0)
     swat3_log(SWAT3_LOG_WARN, "settings", "using base settings after preferences read failure");
-
+  if (gpu_world < 0) {
+    gpu_world = (interactive && path != SWAT3_RENDER_SOFT) ? 1 : 0;
+    if (gpu_world)
+      gpu_world_auto = 1;
+  }
   if (width && height) {
     a.st.window_w = width;
     a.st.window_h = height;
@@ -1715,6 +1758,12 @@ int main(int argc, char **argv)
 
   if (swat3_platform_init() != 0)
     return 1;
+  const char *actual_drv = SDL_GetCurrentVideoDriver();
+  if (actual_drv && (!strcmp(actual_drv, "dummy") || !strcmp(actual_drv, "offscreen"))) {
+    if (gpu_world_auto) {
+      gpu_world = 0;
+    }
+  }
   if (swat3_platform_open_window(a.st.window_w, a.st.window_h, a.st.fullscreen) != 0) {
     if (!a.st.fullscreen || swat3_platform_open_window(a.st.window_w, a.st.window_h, 0) != 0) {
       swat3_platform_shutdown();

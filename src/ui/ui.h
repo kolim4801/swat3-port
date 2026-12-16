@@ -58,6 +58,7 @@ enum swat3_ui_coop_action {
 };
 
 struct swat3_ui {
+  float look_preview_yaw, look_preview_pitch;
   enum swat3_ui_screen screen;
   int selected_idx;
   int local_slot; /* 0 = Element Lead / Host; 1..9 = Co-op Officer slot */
@@ -216,6 +217,8 @@ struct swat3_ui {
 };
 
 void swat3_ui_init(struct swat3_ui *ui);
+void swat3_ui_set_look_preview(struct swat3_ui *ui, float yaw_delta, float pitch_delta);
+void swat3_ui_sync_interp_look(struct swat3_ui *ui, float yaw_delta, float pitch_delta);
 enum swat3_hud_role swat3_ui_active_hud_role(const struct swat3_ui *ui, const struct swat3_sim *sim);
 void swat3_ui_set_hud_mode(struct swat3_ui *ui, int match_mode, int force_subordinate);
 void swat3_ui_open_mods(struct swat3_ui *ui, enum swat3_ui_screen return_to);

@@ -83,6 +83,29 @@ void swat3_ui_set_hud_mode(struct swat3_ui *ui, int match_mode, int force_subord
 
 static int game_view_officer(const struct swat3_ui *ui, const struct swat3_sim *sim);
 
+void swat3_ui_set_look_preview(struct swat3_ui *ui, float yaw_delta, float pitch_delta)
+{
+  if (!ui)
+    return;
+  ui->look_preview_yaw = yaw_delta;
+  ui->look_preview_pitch = pitch_delta;
+}
+
+static float clamp_look_pitch(float pitch)
+{
+  if (pitch > 1.22f) return 1.22f;
+  if (pitch < -1.22f) return -1.22f;
+  return pitch;
+}
+
+void swat3_ui_sync_interp_look(struct swat3_ui *ui, float yaw_delta, float pitch_delta)
+{
+  if (!ui || !ui->interp.valid)
+    return;
+  ui->interp.player_yaw += yaw_delta;
+  ui->interp.player_pitch = clamp_look_pitch(ui->interp.player_pitch + pitch_delta);
+}
+
 void swat3_ui_init(struct swat3_ui *ui)
 {
   if (!ui)
@@ -5607,6 +5630,15 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
   const int self_npc_idx = game_view_officer(ui, sim);
   struct swat3_player local = ip_player;
   float local_eye_h = player_eye_h;
+  if (self_npc_idx < 0 && sim->player.health > 0 &&
+      (ui->look_preview_yaw != 0.0f || ui->look_preview_pitch != 0.0f)) {
+    local.yaw_rad += ui->look_preview_yaw;
+    if (have_interp && interp_within_reach(ui->interp.player_pos, sim->player.pos))
+      local.pitch_rad = interp_f(clamp_look_pitch(ui->interp.player_pitch + ui->look_preview_pitch),
+                                 clamp_look_pitch(sim->player.pitch_rad + ui->look_preview_pitch), t);
+    else
+      local.pitch_rad = clamp_look_pitch(local.pitch_rad + ui->look_preview_pitch);
+  }
   if (self_npc_idx >= 0) {
     const struct swat3_npc *me = &sim->npcs[self_npc_idx];
     local.pos = me->pos;
