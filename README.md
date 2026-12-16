@@ -1,41 +1,42 @@
-# swat3-port
+# swat3-port — SWAT 3 + 4 Native 64-Bit Port (v0.1.0 Unified Release)
 
-A clean-room, native C11/SDL2 engine for running the 1999/2001 tactical first-person
-shooter **SWAT 3: Close Quarters Battle** ("Tactical Game of the Year Edition" / Elite
-Edition content) natively from your own legally purchased **GOG copy** (`setup_swat3_tgoty_2.0.0.32.exe`).
-Targets **Linux x86_64** and **Linux ARM64** (plus macOS development builds), with
-first-class handheld support (**MSI Claw**) and the **Khadas VIM1S** as the verified
-minimum hardware target.
+A clean-room ISO C11 & SDL2 (`GPL-3.0-or-later`) 64-bit engine for *SWAT 3: Close Quarters Battle* (Tactical GOTY / Elite Edition) and *SWAT 4: Gold Edition* (Base Game + *The Stetchkov Syndicate*), targeting Linux `x86_64`, Linux `ARM64`, handhelds (**MSI Claw**), and **Khadas VIM1S**.
 
-> **Status:** Code parity complete across all **28 GOG SWAT 3 TGOTY missions** + optional
-> **SWAT 4 Gold / Stetchkov** campaign, visual, mocap & lightmap bridge (`L0`–`L6` C11 engine:
-> VFS, clean-room `.scn`/`.gsm`/`.gsa`/`.cmp`/`.dat`/`.sse`/`.bmp`/`.tga`/`.jpg`/`.ogg`/`.wav`/`.uax`/`.utx`/`.usx`/`.ukx`/`.s4m`
-> readers, runtime `dlopen` Indeo 5 `.avi` video/audio with non-libav static fallback,
-> perspective-correct Z-buffered 3D renderer + `opengles2` streaming + ES3 `gpu_world`,
-> baked `.scn`/`.s4m` ray-cast lightmaps, `SWAT 3 GOTY` 1:1 graphical shell menus paired with
-> 100% SWAT 4 in-game textures, `SwatFXtex`/`Coronas` decals (`MODULATE2X`), 3D `SWATgear_sm.usx`
-> gear, UKX mocap animations, and floor contact shadows across both `.scn` and `.s4m` missions,
-> cell-and-portal Spatial Awareness with adaptive AABB sight/LOS culling across up to
-> `1,000,000`-poly scenes, 5-officer SWAT Element AI (`FALL_IN` breadcrumb/doorway recovery)
-> & 625-row contextual command menus, authentic suspect Enemy AI (patrols, alert investigation,
-> auto bursts, mag reloads, sidearm fallback, morale shock) & original `@NPC3`/`@S4VO` voices,
-> zero-glitch all-73-map parity (28 `.scn` + 21 SP / 24 MP `.s4m`, grounded SWAT van deck &
-> stoop spawns, `8192`/3.6M ES3 `gpu_world` caps), Education/`MissionW` training, Credits & Career Medals,
-> suspect/civilian compliance & RoE scoring, Shell/HUD with menus-only touch and mapping-layer
-> controller Aim Assist, and self-hosted 5/10-player Co-op, Team Co-op, Deathmatch, Team DM &
-> LMS with dual-team Observer PiP, unlocked 60–120+ FPS sub-tick render interpolation & VRR
-> `--vsync`/`--no-vsync` keeping the deterministic 30 Hz `D-009` simulation tick intact, and full
-> original SWAT 3 audio parity). **74/74** tests pass in Release & ASan+UBSan+LSan (`2026-11-26`), **MSI Claw
-> `[hw]`** (`gamescope -r 120 --adaptive-sync`, `--gpu-world --world-percent 70`) hits
-> **117.15–119.46 FPS** in live Xbox360 pad + PipeWire playtests (`0` dropped frames, `0`
-> late/over-budget audio callbacks, `PAR-V2` closed), and **physical Khadas VIM1S `[hw]`** passes
-> native `--replay 300`, `28`-map/`53`-entry `sa_bench` (`1.225 ms/tick` slowest SA PASS), and
-> live Wayland + Mali-G31 Panfrost ES3 + ALSA playback at **37.33–48.57 FPS** unlocked (`0` ALSA
-> glitches, `PAR-V1` closed). Only original `swat.exe` SA envelope measurements (`PAR-R2`) and
-> owner `D-006` tool scope (`PAR-OWN`) remain external (see [`ROADMAP.md`](ROADMAP.md) &
-> [`docs/HANDOVER.md`](docs/HANDOVER.md)).
+## Clean-Room Disclaimer
 
-## Binding requirements (owner, 2026-11-17)
+`swat3-port` is `GPL-3.0-or-later` clean-room software. It ships **zero** original game data, artwork, maps, audio, dialogue, videos, or original executables.
+
+- Required base copy: [SWAT 3: Tactical Game of the Year Edition on GOG.com](https://www.gog.com/en/game/swat_3_tactical_game_of_the_year_edition)
+- Required for SWAT 4 visuals, mocap & 21 SP / 24 MP campaigns: [SWAT 4: Gold Edition on GOG.com](https://www.gog.com/en/game/swat_4_gold_edition)
+
+This is an independent non-commercial preservation project by **Hedgehog Studios**, unaffiliated with Sierra, Sierra Northwest, Irrational Games, Activision, or GOG.com. See [LEGAL.md](LEGAL.md).
+
+## Official Links (v0.1.0 Unified Release)
+
+- Website, Screenshots & Downloads: [English](https://goodoldgames.dev/en/page/swat-3) · [Deutsch](https://goodoldgames.dev/de/page/swat-3-4-nativer-64-bit-taktik-cqb-port-in-entwicklung)
+- [Good Old Games Dev Portal](https://goodoldgames.dev)
+- Minimum Hardware Target Guide: [Khadas VIM1S](https://goodoldgames.dev/en/page/khadas-vim1s)
+- Bug Forum & Community Hub: [Bug Forum (`#bugreport`)](https://goodoldgames.dev/en/social/hashtag/bugreport?content_type=thread) · [Port Forum Hub](https://goodoldgames.dev/en/social)
+- Support / Donate: [Donate & Support](https://goodoldgames.dev/en/page/donate)
+- Public Source Repository: [kolim4801/swat3-port](https://github.com/kolim4801/swat3-port)
+
+## What Our SWAT 3 + 4 Port Is About
+
+1. **Authentic SWAT 3 Menu Shell, Squad Tactics, 1:1 Lethality & Cell Acoustics** — 1:1 SWAT 3 GOTY menu screens (*Main Menu*, *TOC Mission Briefing*, *D-Platoon Armory*, *After-Action Debrief*, *Roster*, *Options*, *Education*, *Credits*) at `800×600` and widescreen/handheld scales; 4-officer D-Platoon Element AI & contextual command tree (*Fall In*, *Move & Clear*, *Open & Clear*, *Bang & Clear*, *Gas & Clear*, *Breach & Clear*, *Restrain & Secure*) + strict LAPD RoE scoring; cell-and-portal Spatial Awareness (`SA-P01`..`SA-P10`) where gunfire/footsteps route through open doors/portals, suppressed MP5SD shots keep adjacent rooms calm, closed doors attenuate with live low-pass filtering, dark rooms require your flashlight, and original `@NPC3`/`@S4VO` voices play per speaker/posture; authentic lethal Suspect & Civilian AI with tactical waypoint graphs, doorway guarding/flanking, disciplined bursts with spread/reloads, morale shock, surrender/fake surrender, re-arming, hostage shields, and 1:1 SWAT 4 DeathCam.
+2. **Full SWAT 4 Gold + The Stetchkov Syndicate Graphics, Mocap, 49-Mission Career & Collision Hardening** — Mounting SWAT 4 Gold alongside SWAT 3 GOTY upgrades 100% of in-game visuals (even inside classic SWAT 3 maps like *3743 Major Drive* / `MissionA`) to SWAT 4 UE2 textures, 3D `.ukx` characters/weapons, skeletal mocap animations, 3D `SWATgear_sm.usx` gear, and `SwatFXtex` decals (`MODULATE2X`) rotating with hinged doors; loads all 21 SWAT 4 & Stetchkov SP `.s4m` missions (+ 24 MP `.s4m` maps) alongside all 28 SWAT 3 GOTY missions into one unified **49-mission** career with baked 10" ray-cast BSP lightmaps, `StaticMeshInstance` vertex colors, radial-Gaussian floor contact shadows, UE2 `Shader`/`ColorModifier`/`Combiner` materials, Karma small-prop physics, shootable explosive `.s4m` props, and security cameras; full **49-mission collision audit** enforcing solid open doors, props, and low walls/planters (>14") with `16"/22"/44"` height checks and `0.25` sloped retaining-wall threshold.
+3. **Unlocked 60–120+ FPS VRR, Hor+ Widescreen, 1080p/1440p GPU Readback & Self-Hosted Cross-Platform Co-op** — Surfaceless OpenGL ES 3 (`--gpu-world`) with packed 1080p/1440p compute readback and 4-pixel `x86_64` SSSE3 SIMD blit, unlocked 60–120+ Hz sub-tick render interpolation keeping the deterministic `30 Hz` simulation tick intact, Hor+ widescreen support, **`107–119 FPS`** on **MSI Claw** and **`37–48 FPS`** on **[Khadas VIM1S](https://goodoldgames.dev/en/page/khadas-vim1s)**; SDL2 GameController with mapping-layer Aim Assist (`off | on | auto`) and Menus-Only Touch; self-hosted `1–5` / `10`-player Co-op, Team Co-op, Deathmatch, Team DM & LMS via TCP lockstep `v14` (`--host 27960`, `--join IP:27960`, `--host-players 10` with field packs mounted for 10-player sessions, `--input-buffer 0..6`) and UDP LAN discovery (`:27963`) with zero master servers; use the same build on all peers; bit-identical `x86_64` / `ARM64` deterministic replays.
+
+## Engineering Progress & Verification Summary (2026-12-16)
+
+| Area | Progress & verification |
+| --- | --- |
+| Clean-Room VFS & SWAT 3/UE2 Container Loaders | Hardened UE2 package bounds and Windows-1252/UTF-16LE decoding. |
+| 1:1 GOTY Shell / UE2 Combiner / Karma Physics / UKX Mocap / 49-Mission Collision Audit | Unified shell, materials, physics, mocap and collision coverage across the 49-mission career. |
+| Authentic Enemy AI / Spatial Awareness / Lockstep `v14` | Tactical AI, cell-and-portal awareness and deterministic self-hosted multiplayer. |
+| ES3 `--gpu-world` (1080p/1440p + SSSE3) & Multi-Arch Verification | `78/78` Host Release; full-port ASan+UBSan+LSan audit with 11 memory/bounds/overflow fixes; ARM64 `qemu-aarch64`; MSI Claw & Khadas VIM1S hardware verified. |
+| Minimum-target baseline | Khadas VIM1S: 4× Cortex-A35, Mali-G31 Panfrost GLES2/ES3, KMSDRM; frame, memory, and binary-size budgets enforced via `perf-check`. |
+
+## Multiplayer Menu & Binding Requirements
 
 1. **Full feature parity** with the GOG Tactical GOTY / Elite Edition copy (all 28
    missions, career flow, self-hosted multiplayer).
@@ -62,30 +63,27 @@ minimum hardware target.
 5. **Minimum target Khadas VIM1S** (4× Cortex-A35, Mali-G31 Panfrost GLES2, KMSDRM):
    measurable frame, memory, and binary size budgets enforced via `perf-check`.
 
-## Quick Start (3 Steps)
+## Quick Start
 
 1. Obtain your legally purchased GOG offline installer (`setup_swat3_tgoty_2.0.0.32.exe`).
-2. Verify SHA-256 manifests and extract game data into your user directory (never
-   modifying your original copy):
+2. Verify the SHA-256 manifests and extract the game data:
    ```sh
    ./tools/install.sh --source /path/to/setup_swat3_tgoty_2.0.0.32.exe
    ```
-3. Build and launch `swat3port`:
+3. Build and launch:
    ```sh
    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
    cmake --build build
    ./build/swat3port
    ```
+   SWAT 3 GOTY runs standalone out of the box. To unlock optional SWAT 4 visuals, mocap, and 21 SP / 24 MP campaigns, launch with:
+   ```sh
+   ./build/swat3port --swat4-dir /path/to/swat4
+   ```
+   Or run `export SWAT4_DIR=/path/to/swat4`, pointing to your extracted GOG *SWAT 4: Gold Edition* install directory containing `Content/` (and optionally `ContentExpansion/`).
 
-## Disclaimer
-
-swat3-port is an independent fan project. It is **not affiliated with, endorsed by or
-sponsored by** Sierra, Sierra Northwest, Activision, GOG or any rights holder. "SWAT 3"
-and related marks belong to their owners and are used here only to describe
-interoperability. **This repository contains zero game data, code, music, video, or
-artwork.** See `LEGAL.md`.
+Prebuilt Linux `x86_64` and `ARM64` tarballs are available on the [SWAT 3 + 4 website](https://goodoldgames.dev/en/page/swat-3).
 
 ## Licence
 
-Code: GPL-3.0-or-later (`LICENSE`). Docs: CC BY 4.0 (`LICENSE-docs`). Game data: yours,
-never redistributed.
+Code: `GPL-3.0-or-later` ([LICENSE](LICENSE)). Docs: `CC BY 4.0` ([LICENSE-docs](LICENSE-docs)). Game data: yours, never redistributed.
