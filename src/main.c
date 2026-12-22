@@ -61,6 +61,7 @@ struct app {
   struct swat3_ui ui;
   struct swat3_canvas canvas;
   struct swat3_canvas world_canvas;
+  const char *screenshot_path;
   struct swat3_gpu_world *gpu_world;
   struct swat3_tex_cache tc;
   struct swat3_net *net;
@@ -973,11 +974,23 @@ static int on_render(void *ctx, double alpha)
     } else {
       swat3_ui_set_look_preview(&a->ui, 0.0f, 0.0f);
     }
+    const char *backend_name = swat3_renderer_name(a->ren);
+    a->canvas.hud_overlay_only = a->world_canvas.fb && backend_name &&
+        strcmp(backend_name, "gles2") == 0 && !a->screenshot_path;
+    a->scene.world_fb = NULL;
+    a->scene.world_gl_tex = 0;
     swat3_ui_render_world_interp(&a->ui, &a->sim, &a->st, &a->canvas,
                                  a->world_canvas.fb ? &a->world_canvas : NULL, &a->tc,
                                  swat3_audio_sprite_state(a->audio, &a->sim),
                                  live_game ? alpha : 1.0);
     a->scene.fb = a->canvas.fb;
+    if (a->canvas.hud_overlay_only) {
+      a->scene.world_gl_tex = a->canvas.world_gl_tex;
+      if (!a->scene.world_gl_tex)
+        a->scene.world_fb = a->world_canvas.fb;
+      a->scene.world_w = a->world_canvas.w;
+      a->scene.world_h = a->world_canvas.h;
+    }
   }
   const int drew = swat3_renderer_draw(a->ren, &a->scene) == 0;
   char shot_name[64];
@@ -1774,6 +1787,7 @@ int main(int argc, char **argv)
   }
   sync_text_input(&a);
 
+  a.screenshot_path = screenshot_path;
   a.ren = swat3_renderer_create(path, swat3_platform_window(),
                                 (unsigned)a.st.window_w, (unsigned)a.st.window_h);
   if (!a.ren) {

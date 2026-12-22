@@ -260,6 +260,7 @@ struct swat3_gsm {
   uint16_t *vertex_bone;
   uint8_t *blend_stream;
   size_t blend_size;
+  uint8_t skin_validated;
   uint16_t ngrips, ngrippers;
   struct swat3_gsm_grip *grips, *grippers;
 };

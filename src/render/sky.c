@@ -8,6 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 
 enum sky_side { SKY_FRONT, SKY_BACK, SKY_RIGHT, SKY_LEFT, SKY_UP, SKY_DOWN, SKY_SIDES };
 enum { SKY_CACHE_CUBES = 4, SKY_NAME_CAP = 96 };
@@ -499,7 +502,21 @@ void swat3_canvas_draw_sky(struct swat3_canvas *canvas, const struct swat3_camer
       !textures->active_map[0] || (!names[0] && !names[1] && !names[2]))
     return;
   const size_t count = (size_t)canvas->w * canvas->h;
+#ifdef __aarch64__
+  /* A NaN must not cause an early return: the scalar scan below defines it. */
+  float32x4_t min_z = vdupq_n_f32(INFINITY);
+  size_t i = 0;
+  for (; i + 4 <= count; i += 4)
+    min_z = vminq_f32(min_z, vld1q_f32(canvas->zb + i));
+  float minimum = vminvq_f32(min_z);
+  for (; i < count; i++) {
+    if (!(canvas->zb[i] > 0.f)) { minimum = 0.f; break; }
+  }
+  if (minimum > 0.f)
+    return;
+#endif
   size_t first = 0;
+
   while (first < count && canvas->zb[first] != 0.f) first++;
   if (first == count)
     return;

@@ -28,6 +28,9 @@ struct swat3_scene {
   /* Optional full-frame 0xRRGGBBAA buffer (3D rasterizer + UI). When NULL,
    * backends draw clear + quads[] (preserving L0 test-pattern parity). */
   const uint32_t *fb;
+  const uint32_t *world_fb;
+  unsigned world_gl_tex;
+  unsigned world_w, world_h;
 };
 
 void swat3_scene_test_pattern(struct swat3_scene *s, unsigned w, unsigned h);

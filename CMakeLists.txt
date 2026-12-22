@@ -26,6 +26,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
   endif()
 endif()
 
+find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
 option(SWAT3_WITH_VORBISFILE "Link libvorbisfile for Ogg/Vorbis decoding when available" ON)
@@ -87,9 +88,9 @@ target_sources(swat3_render PRIVATE
   src/render/scene.c src/render/gles2.c src/render/soft.c src/render/raster3d.c
   src/render/gpu_world.c src/render/decals.c src/render/sky.c)
 target_link_libraries(swat3_render PUBLIC swat3_fmt swat3_vfs m
-  PRIVATE PkgConfig::SDL2 swat3_core)
+  PRIVATE PkgConfig::SDL2 swat3_core Threads::Threads)
 
-target_link_libraries(swat3_sa PUBLIC swat3_fmt m)
+target_link_libraries(swat3_sa PUBLIC swat3_fmt m Threads::Threads)
 add_library(swat3_audio STATIC src/sa/audio.c src/sa/dialog.c src/sa/music.c)
 target_include_directories(swat3_audio PUBLIC src)
 target_link_libraries(swat3_audio PUBLIC swat3_sim swat3_sa swat3_vfs swat3_core PkgConfig::SDL2)

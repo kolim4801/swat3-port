@@ -5,6 +5,7 @@
 #include <SDL2/SDL.h>
 #define SDL_USE_BUILTIN_OPENGL_DEFINITIONS
 #include <SDL2/SDL_opengles2.h>
+#include <float.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -37,16 +38,18 @@ enum {
   GPU_MAJOR_VERSION = 0x821b, GPU_MINOR_VERSION = 0x821c, GPU_COMPUTE_SHADER = 0x91b9,
   GPU_STORAGE_BUFFER = 0x90d2, GPU_STREAM_READ = 0x88e1,
   GPU_BUFFER_UPDATE_BARRIER = 0x0200, GPU_MAP_READ_BIT = 0x0001,
-  GPU_MESH_VERT_LIMIT = 65536, GPU_MESH_BATCH_LIMIT = 1024,
-  GPU_MESH_TEXTURES = 64
+  GPU_MESH_VERT_LIMIT = 131072, GPU_MESH_BATCH_LIMIT = 2048,
+  GPU_MESH_TEXTURES = 512
 };
 
 #define GL_FUNCTIONS(X) \
  X(PFNGLGETERRORPROC, GetError) X(PFNGLGETSTRINGPROC, GetString) \
  X(PFNGLGETINTEGERVPROC, GetIntegerv) \
  X(PFNGLGENFRAMEBUFFERSPROC, GenFramebuffers) X(PFNGLBINDFRAMEBUFFERPROC, BindFramebuffer) \
+ X(PFNGLDELETEFRAMEBUFFERSPROC, DeleteFramebuffers) \
  X(PFNGLFRAMEBUFFERTEXTURE2DPROC, FramebufferTexture2D) X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, CheckFramebufferStatus) \
  X(PFNGLGENRENDERBUFFERSPROC, GenRenderbuffers) X(PFNGLBINDRENDERBUFFERPROC, BindRenderbuffer) \
+ X(PFNGLDELETERENDERBUFFERSPROC, DeleteRenderbuffers) \
  X(PFNGLRENDERBUFFERSTORAGEPROC, RenderbufferStorage) X(PFNGLFRAMEBUFFERRENDERBUFFERPROC, FramebufferRenderbuffer) \
  X(PFNGLGENTEXTURESPROC, GenTextures) X(PFNGLBINDTEXTUREPROC, BindTexture) \
  X(PFNGLTEXIMAGE2DPROC, TexImage2D) X(PFNGLTEXSUBIMAGE2DPROC, TexSubImage2D) \
@@ -66,7 +69,8 @@ enum {
  X(PFNGLENABLEVERTEXATTRIBARRAYPROC, EnableVertexAttribArray) \
  X(gen_vertex_arrays_fn, GenVertexArrays) X(bind_vertex_array_fn, BindVertexArray) \
  X(PFNGLDEPTHMASKPROC, DepthMask) X(PFNGLBLENDFUNCPROC, BlendFunc) X(PFNGLDRAWARRAYSPROC, DrawArrays) \
- X(PFNGLVIEWPORTPROC, Viewport) X(PFNGLENABLEPROC, Enable) X(PFNGLDISABLEPROC, Disable) \
+ X(PFNGLSCISSORPROC, Scissor) X(PFNGLVIEWPORTPROC, Viewport) X(PFNGLENABLEPROC, Enable) X(PFNGLDISABLEPROC, Disable) \
+ X(PFNGLCULLFACEPROC, CullFace) X(PFNGLFRONTFACEPROC, FrontFace) \
  X(PFNGLFLUSHPROC, Flush) X(PFNGLCLEARCOLORPROC, ClearColor) X(PFNGLCLEARPROC, Clear) X(PFNGLDRAWELEMENTSPROC, DrawElements) \
  X(draw_buffers_fn, DrawBuffers) X(read_buffer_fn, ReadBuffer) X(PFNGLREADPIXELSPROC, ReadPixels)
 
@@ -113,18 +117,37 @@ struct egl_binding {
   egl_handle display, draw, read, context;
 };
 
-enum { GPU_ATLAS_LIMIT = 8192, GPU_INDEX_LIMIT = 3600000, GPU_MAX_RUNS = 16 };
+enum {
+  GPU_ATLAS_LIMIT = 8192, GPU_INDEX_LIMIT = 3600000, GPU_MAX_RUNS = 24,
+  GPU_WORLD_GRID = 3, GPU_WORLD_CHUNKS = GPU_WORLD_GRID * GPU_WORLD_GRID
+};
 _Static_assert(GPU_ATLAS_LIMIT < INT16_MAX, "signed atlas rectangles must fit");
+_Static_assert(2 * GPU_WORLD_CHUNKS <= GPU_MAX_RUNS, "all world chunks must fit");
 
 struct gpu_world_prog {
   GLuint shader;
-  GLint eye, right, up, forward, scale, flashlight, size, diffuse, lightmap;
+  GLint eye, right, up, forward, scale, u_proj_offset, u_clip_plane, flashlight, size, diffuse, lightmap;
   GLint use_lightmaps, ndlights, dlight_pos, dlight_col;
   GLint u_fog_color, u_fog_range;
+  GLint u_brush_hinge, u_brush_offset, u_brush_mode, u_brush_axis, u_brush_pitch;
   int fog_active;
 };
 
-struct gpu_run { uint32_t first_index; GLsizei count; uint8_t cutout; };
+struct gpu_run {
+  uint32_t first_index;
+  GLsizei count;
+  uint8_t cutout;
+  struct swat3_vec3 center;
+  float radius;
+  int has_bounds;
+};
+
+struct gpu_submodel {
+  uint32_t first_opaque, first_cutout;
+  GLsizei count_opaque, count_cutout;
+  struct swat3_vec3 bounds_min, bounds_max;
+  int has_bounds;
+};
 
 struct gpu_mesh_batch {
   const struct swat3_image *texture;
@@ -145,9 +168,15 @@ struct swat3_gpu_world {
   struct gpu_gl gl;
   egl_handle display, surface, context;
   int owns_display, unavailable;
+  int shared_with_present, skip_readback;
+  float clear_r, clear_g, clear_b;
   unsigned width, height;
   GLuint framebuffer, results[2], depth, positions, vertices, indices, atlas[2];
-  struct gpu_world_prog opaque_prog, cutout_prog;
+  GLuint direct_color[2], direct_fbo[2], direct_depth[2];
+  int direct_slot;
+  GLuint dyn_bg_tex, blit_prog, blit_vao;
+  GLint blit_tex;
+  struct gpu_world_prog opaque_prog, opaque_clip_prog, cutout_prog;
   struct gpu_world_prog mesh_prog;
   GLint mesh_has_tex, mesh_tex, mesh_viewmodel, mesh_blend;
   GLuint mesh_vao, mesh_vbo;
@@ -159,7 +188,10 @@ struct swat3_gpu_world {
   struct gpu_mesh_texture mesh_textures[GPU_MESH_TEXTURES];
   struct gpu_run runs[GPU_MAX_RUNS];
   unsigned nruns;
-  uint8_t *rgba, *inverse_depth;
+  uint8_t *rgba, *dyn_rgba, *inverse_depth, *sub_rgba, *sub_depth;
+  size_t sub_capacity;
+  GLuint sub_framebuffer, sub_results[2], sub_z;
+  unsigned sub_width, sub_height;
   GLuint pack_shader, pack_buffer;
   int pack_checked;
   uint64_t revision, render_count;
@@ -169,6 +201,11 @@ struct swat3_gpu_world {
   } profile;
   const struct swat3_scn *scene;
   GLsizei nindices;
+  struct gpu_submodel *submodels;
+  size_t nsubmodels;
+  struct swat3_submodel_xfm *sub_xfms, *last_sub_xfms;
+  size_t nsub_xfms, sub_xfm_capacity, last_nsub_xfms;
+  int sub_xfm_failed;
   int view_valid, has_flowing, flowing_cutouts, view_has_flowing;
   float last_flow_phase;
   struct swat3_camera_basis last_view;
@@ -241,37 +278,52 @@ static const char vs_source[] =
   "layout(location=0) in vec3 position; layout(location=1) in vec2 uv;\n"
   "layout(location=2) in vec3 shade; layout(location=3) in vec4 tex_rect;\n"
   "layout(location=4) in vec4 lm_rect; layout(location=5) in vec4 lm_transform;\n"
-  "uniform vec3 eye, right, up, forward, size; uniform vec2 scale;\n"
-  "out vec2 v_uv; out vec3 v_shade, v_world_pos; flat out vec4 v_tex, v_lm, v_lm_transform;\n"
-  "flat out float v_flow_u;\n"
+  "uniform vec3 eye, right, up, forward, size; uniform vec2 scale, u_proj_offset;\n"
+  "uniform vec4 u_brush_hinge, u_brush_offset, u_brush_axis, u_brush_pitch;\n"
+  "uniform int u_brush_mode;\n"
+  "out vec2 v_uv; out mediump vec3 v_shade; out vec3 v_world_pos; flat out vec4 v_tex, v_lm, v_lm_transform;\n"
+  "flat out float v_flow_u; flat out int v_brush;\n"
   "invariant gl_Position;\n"
-  "void main(){vec3 at=position-eye; float z=dot(at,forward);\n"
-  "gl_Position=vec4(dot(at,right)*scale.x,dot(at,up)*scale.y,z-5.0,z);\n"
-  "v_uv=uv; v_shade=shade; v_world_pos=position; v_tex=tex_rect;\n"
+  "void main(){vec3 wp=position;\n"
+  "if(u_brush_mode>1){\n"
+  "vec3 h=u_brush_hinge.xyz, p=wp-h;\n"
+  "if(u_brush_mode>=4){vec3 a=u_brush_pitch.xyz;\n"
+  "float pc=u_brush_axis.w, ps=u_brush_pitch.w;\n"
+  "vec3 q=p*pc+cross(a,p)*ps+a*(dot(a,p)*(1.0-pc));\n"
+  "wp.y=h.y+q.y; p=vec3(q.x,wp.y-h.y,q.z);}\n"
+  "float co=u_brush_offset.w, sn=u_brush_hinge.w;\n"
+  "if(u_brush_mode==3 || u_brush_mode==5){vec3 a=u_brush_axis.xyz;\n"
+  "wp=h+p*co+cross(a,p)*sn+a*(dot(a,p)*(1.0-co));\n"
+  "}else{wp.x=h.x+p.x*co-p.z*sn; wp.z=h.z+p.x*sn+p.z*co;}\n"
+  "}\n"
+  "if(u_brush_mode!=0) wp+=u_brush_offset.xyz;\n"
+  "vec3 at=wp-eye; float z=dot(at,forward);\n"
+  "gl_Position=vec4(dot(at,right)*scale.x+z*u_proj_offset.x,dot(at,up)*scale.y+z*u_proj_offset.y,z-5.0,z);\n"
+  "v_uv=uv; v_shade=shade; v_world_pos=wp; v_tex=tex_rect; v_brush=u_brush_mode!=0?1:0;\n"
   "v_flow_u=tex_rect.z<0.0?size.z:0.0; v_lm=lm_rect; v_lm_transform=lm_transform;}\n";
 
-#define FOG_UNIFORMS "uniform vec4 u_fog_color; uniform vec2 u_fog_range;\n"
+#define FOG_UNIFORMS "uniform vec4 u_fog_color; uniform highp vec2 u_fog_range;\n"
 #define FOG_BLEND \
-  "float v_depth=1.0/gl_FragCoord.w;\n" \
+  "highp float v_depth=1.0/gl_FragCoord.w;\n" \
   "float fog=clamp((v_depth-u_fog_range.x)/max(1.0,u_fog_range.y-u_fog_range.x),0.0,0.85);\n" \
   "color.rgb=mix(clamp(color.rgb,0.0,1.0),u_fog_color.rgb,fog);\n"
 
-#define FS_SOURCE(CUTOUT_LINE) \
-  "#version 300 es\nprecision highp float; precision highp int; precision highp sampler2D;\n" \
+#define FS_SOURCE(CLIP_LINE, CUTOUT_LINE) \
+  "#version 300 es\nprecision mediump float; precision highp int; precision highp sampler2D;\n" \
   FOG_UNIFORMS \
-  "uniform sampler2D diffuse, lightmap; uniform vec3 size; uniform bool flashlight;\n" \
+  "uniform sampler2D diffuse, lightmap; uniform highp vec3 size; uniform bool flashlight; uniform highp vec4 u_clip_plane;\n" \
   "uniform int use_lightmaps, ndlights; uniform vec4 dlight_pos[8], dlight_col[8];\n" \
-  "in vec2 v_uv; in vec3 v_shade, v_world_pos; flat in vec4 v_tex, v_lm, v_lm_transform;\n" \
-  "flat in float v_flow_u;\n" \
+  "in highp vec2 v_uv; in highp vec3 v_world_pos; in vec3 v_shade; flat in highp vec4 v_tex, v_lm, v_lm_transform;\n" \
+  "flat in highp float v_flow_u; flat in int v_brush;\n" \
   "layout(location=0) out vec4 color; layout(location=1) out vec4 inverse_depth;\n" \
-  "void main(){float width=abs(v_tex.z);\n" \
+  "void main(){" CLIP_LINE "highp float width=abs(v_tex.z);\n" \
   "ivec2 t=ivec2(floor(fract(v_uv+vec2(v_flow_u,0.0))*vec2(width,v_tex.w)));\n" \
   "if(t.x>=int(width)) t.x=0; if(t.y>=int(v_tex.w)) t.y=0;\n" \
-  "bool mirror=v_tex.x<0.0; vec2 tile=vec2(mirror?-v_tex.x-1.0:v_tex.x,v_tex.y);\n" \
+  "bool mirror=v_tex.x<0.0; highp vec2 tile=vec2(mirror?-v_tex.x-1.0:v_tex.x,v_tex.y);\n" \
   "vec4 albedo=texelFetch(diffuse,ivec2(tile)+t,0);\n" \
   CUTOUT_LINE \
   "vec3 illumination=v_shade;\n" \
-  "if(use_lightmaps!=0 && v_lm.z>0.0){vec2 p=clamp(v_uv*v_lm_transform.xy-v_lm_transform.zw,vec2(0.5),v_lm.zw-0.5);\n" \
+  "if(use_lightmaps!=0 && v_lm.z>0.0){highp vec2 p=clamp(v_uv*v_lm_transform.xy-v_lm_transform.zw,vec2(0.5),v_lm.zw-0.5);\n" \
   "illumination=texture(lightmap,(v_lm.xy+p)/vec2(textureSize(lightmap,0))).rgb;}\n" \
   "if(ndlights>0){for(int i=0;i<8;i++){if(i>=ndlights) break; float rad=dlight_pos[i].w;\n" \
   "if(rad>0.0){float d=length(v_world_pos-dlight_pos[i].xyz);\n" \
@@ -279,32 +331,35 @@ static const char vs_source[] =
   "if(flashlight){vec2 delta=gl_FragCoord.xy-size.xy*0.5; float radius=size.y*0.22;\n" \
   "float spot=max(0.0,1.0-dot(delta,delta)/(radius*radius))*max(0.0,1.0-1.0/(650.0*gl_FragCoord.w));\n" \
   "illumination+=spot*vec3(190.0,182.0,155.0)/255.0;}\n" \
-  "color=vec4(albedo.rgb*illumination,v_tex.z<0.0?0.5:1.0);\n" \
+  "color=vec4(albedo.rgb*illumination,((v_tex.z<0.0?127.0:255.0)-float(v_brush))/255.0);\n" \
   "if(u_fog_color.a>0.5){\n" FOG_BLEND "}\n" \
   "uint d=floatBitsToUint(gl_FragCoord.w);\n" \
   "inverse_depth=vec4(uvec4(d,d>>8u,d>>16u,d>>24u)&255u)/255.0;}\n"
 
-static const char opaque_fs_source[] = FS_SOURCE("");
-static const char cutout_fs_source[] = FS_SOURCE("if(albedo.a<(mirror?15.5:254.5)/255.0) discard;\n");
+#define CLIP_LINE "if(dot(u_clip_plane.xyz,u_clip_plane.xyz)>0.0 && dot(v_world_pos,u_clip_plane.xyz)<=u_clip_plane.w+0.25) discard;\n"
+static const char opaque_fs_source[] = FS_SOURCE("", "");
+static const char opaque_clip_fs_source[] = FS_SOURCE(CLIP_LINE, "");
+static const char cutout_fs_source[] = FS_SOURCE(CLIP_LINE, "if(albedo.a<(mirror?15.5:254.5)/255.0) discard;\n");
 #undef FS_SOURCE
+#undef CLIP_LINE
 
 static const char mesh_vs_source[] =
   "#version 300 es\n"
   "layout(location=0) in vec3 position; layout(location=1) in vec2 uv;\n"
   "layout(location=2) in vec4 rgba;\n"
-  "uniform vec3 eye, right, up, forward; uniform vec2 scale;\n"
-  "uniform bool u_viewmodel; out vec2 v_uv; out vec4 v_rgba;\n"
+  "uniform vec3 eye, right, up, forward; uniform vec2 scale, u_proj_offset;\n"
+  "uniform bool u_viewmodel; out vec2 v_uv; out mediump vec4 v_rgba;\n"
   "invariant gl_Position;\n"
   "void main(){vec3 at=position-eye;\n"
   "vec3 p=u_viewmodel?position:vec3(dot(at,right),dot(at,up),dot(at,forward));\n"
-  "gl_Position=vec4(p.xy*scale,p.z-5.0,p.z); v_uv=uv; v_rgba=rgba;}\n";
+  "gl_Position=vec4(p.xy*scale+p.z*u_proj_offset,p.z-5.0,p.z); v_uv=uv; v_rgba=rgba;}\n";
 
 static const char mesh_fs_source[] =
-  "#version 300 es\nprecision highp float; precision highp int;\n"
+  "#version 300 es\nprecision mediump float; precision highp int;\n"
   FOG_UNIFORMS
   "uniform bool u_viewmodel;\n"
   "uniform bool u_has_tex; uniform sampler2D u_tex; uniform int u_blend;\n"
-  "in vec2 v_uv; in vec4 v_rgba;\n"
+  "in highp vec2 v_uv; in vec4 v_rgba;\n"
   "layout(location=0) out vec4 color; layout(location=1) out vec4 inverse_depth;\n"
   "void main(){color=v_rgba*(u_has_tex?texture(u_tex,v_uv):vec4(1.0));\n"
   "if(color.a<=0.0) discard;\n"
@@ -360,10 +415,12 @@ static int link_world_prog(struct gpu_gl *gl, struct gpu_world_prog *prog,
   if (!success) return -1;
   prog->shader = shader;
 #define UNIFORM(name) prog->name = gl->GetUniformLocation(shader, #name)
-  UNIFORM(eye); UNIFORM(right); UNIFORM(up); UNIFORM(forward); UNIFORM(scale);
+  UNIFORM(eye); UNIFORM(right); UNIFORM(up); UNIFORM(forward); UNIFORM(scale); UNIFORM(u_proj_offset); UNIFORM(u_clip_plane);
   UNIFORM(flashlight); UNIFORM(size); UNIFORM(diffuse); UNIFORM(lightmap);
   UNIFORM(use_lightmaps); UNIFORM(ndlights);
   UNIFORM(u_fog_color); UNIFORM(u_fog_range);
+  UNIFORM(u_brush_hinge); UNIFORM(u_brush_offset); UNIFORM(u_brush_mode);
+  UNIFORM(u_brush_axis); UNIFORM(u_brush_pitch);
   prog->fog_active = 0;
   prog->dlight_pos = gl->GetUniformLocation(shader, "dlight_pos[0]");
   prog->dlight_col = gl->GetUniformLocation(shader, "dlight_col[0]");
@@ -378,7 +435,8 @@ static int build_program(struct swat3_gpu_world *g)
   if (!vs)
     return -1;
   const int failed = link_world_prog(gl, &g->opaque_prog, vs, opaque_fs_source) ||
-                     link_world_prog(gl, &g->cutout_prog, vs, cutout_fs_source);
+                     link_world_prog(gl, &g->cutout_prog, vs, cutout_fs_source) ||
+                     link_world_prog(gl, &g->opaque_clip_prog, vs, opaque_clip_fs_source);
   gl->DeleteShader(vs);
   if (failed && g->opaque_prog.shader) {
     gl->DeleteProgram(g->opaque_prog.shader);
@@ -387,6 +445,10 @@ static int build_program(struct swat3_gpu_world *g)
   if (failed && g->cutout_prog.shader) {
     gl->DeleteProgram(g->cutout_prog.shader);
     g->cutout_prog.shader = 0;
+  }
+  if (failed && g->opaque_clip_prog.shader) {
+    gl->DeleteProgram(g->opaque_clip_prog.shader);
+    g->opaque_clip_prog.shader = 0;
   }
   return failed ? -1 : 0;
 }
@@ -446,6 +508,43 @@ static void texture_storage(struct gpu_gl *gl, GLuint image,
                  width, height, 0, source_fmt, GL_UNSIGNED_BYTE, pixels);
 }
 
+static int setup_dynamic_blit(struct swat3_gpu_world *g)
+{
+  static const char vs_source[] =
+    "#version 300 es\n"
+    "out vec2 v_uv;\n"
+    "void main() {\n"
+    "  vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0,"
+    "                  (gl_VertexID == 2) ? 3.0 : -1.0);\n"
+    "  v_uv = pos * 0.5 + 0.5;\n"
+    "  gl_Position = vec4(pos, 0.0, 1.0);\n"
+    "}\n";
+  static const char fs_source[] =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "in vec2 v_uv;\n"
+    "uniform sampler2D u_tex;\n"
+    "layout(location=0) out vec4 color;\n"
+    "void main() { color = texture(u_tex, v_uv); }\n";
+  struct gpu_gl *gl = &g->gl;
+  GLuint vs = compile_shader(gl, GL_VERTEX_SHADER, vs_source);
+  if (!vs)
+    return -1;
+  struct gpu_world_prog prog = {0};
+  const int linked = link_world_prog(gl, &prog, vs, fs_source) == 0;
+  gl->DeleteShader(vs);
+  if (!linked)
+    return -1;
+  g->blit_prog = prog.shader;
+  g->blit_tex = gl->GetUniformLocation(g->blit_prog, "u_tex");
+  gl->GenVertexArrays(1, &g->blit_vao);
+  gl->GenTextures(1, &g->dyn_bg_tex);
+  if (!g->blit_vao || !g->dyn_bg_tex || g->blit_tex < 0)
+    return -1;
+  texture_storage(gl, g->dyn_bg_tex, g->width, g->height, GL_RGBA, GL_NEAREST, NULL);
+  return gl->GetError() == GL_NO_ERROR ? 0 : -1;
+}
+
 static int setup_targets(struct swat3_gpu_world *g)
 {
   struct gpu_gl *gl = &g->gl;
@@ -462,6 +561,26 @@ static int setup_targets(struct swat3_gpu_world *g)
   gl->RenderbufferStorage(GL_RENDERBUFFER, GPU_DEPTH24, g->width, g->height);
   gl->FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g->depth);
   gl->DrawBuffers(2, outputs);
+  if (gl->CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+    return -1;
+  if (g->shared_with_present) {
+    gl->GenTextures(2, g->direct_color);
+    gl->GenFramebuffers(2, g->direct_fbo);
+    gl->GenRenderbuffers(2, g->direct_depth);
+    for (size_t i = 0; i < 2; i++) {
+      gl->BindFramebuffer(GL_FRAMEBUFFER, g->direct_fbo[i]);
+      texture_storage(gl, g->direct_color[i], g->width, g->height, GL_RGBA, GL_NEAREST, NULL);
+      gl->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g->direct_color[i], 0);
+      gl->BindRenderbuffer(GL_RENDERBUFFER, g->direct_depth[i]);
+      gl->RenderbufferStorage(GL_RENDERBUFFER, GPU_DEPTH24, g->width, g->height);
+      gl->FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g->direct_depth[i]);
+      gl->DrawBuffers(1, outputs);
+      if (!g->direct_color[i] || !g->direct_fbo[i] || !g->direct_depth[i] ||
+          gl->CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        return -1;
+    }
+    gl->BindFramebuffer(GL_FRAMEBUFFER, g->framebuffer);
+  }
   gl->Disable(GL_DITHER);
   gl->Enable(GL_DEPTH_TEST);
   gl->PixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -473,37 +592,74 @@ static int setup_targets(struct swat3_gpu_world *g)
          gl->GetError() == GL_NO_ERROR ? 0 : -1;
 }
 
+static int try_shared_context(struct swat3_gpu_world *g, struct egl_binding saved,
+                              const int *format, const int *context_attributes,
+                              const int *surface_attributes)
+{
+  egl_handle config = NULL;
+  int count = 0;
+  const int surfaceless_format[] = {EGL_SURFACE_TYPE_VALUE, 0,
+                                    EGL_RENDERABLE_TYPE_VALUE, EGL_ES3_BIT, EGL_NONE_VALUE};
+  const int pbuffer = g->egl.ChooseConfig(saved.display, format, &config, 1, &count) && count;
+  if (!pbuffer &&
+      (!g->egl.ChooseConfig(saved.display, surfaceless_format, &config, 1, &count) || !count))
+    return 0;
+
+  egl_handle context = g->egl.CreateContext(saved.display, config, saved.context, context_attributes);
+  if (!context)
+    return 0;
+  egl_handle surface = pbuffer ? g->egl.CreatePbufferSurface(saved.display, config, surface_attributes) : NULL;
+  if (surface && !g->egl.MakeCurrent(saved.display, surface, surface, context)) {
+    g->egl.DestroySurface(saved.display, surface);
+    surface = NULL;
+  }
+  if (!surface && !g->egl.MakeCurrent(saved.display, NULL, NULL, context)) {
+    g->egl.DestroyContext(saved.display, context);
+    return 0;
+  }
+  g->display = saved.display;
+  g->context = context;
+  g->surface = surface;
+  g->owns_display = 0;
+  g->shared_with_present = 1;
+  return 1;
+}
+
 static int initialize_context(struct swat3_gpu_world *g)
 {
   if (load_api(g))
     return -1;
-  g->display = g->egl.GetPlatformDisplay(EGL_SURFACELESS, NULL, NULL);
-  if (!g->display)
-    return -1;
-  const int needs_initialization = !g->egl.QueryString(g->display, EGL_VERSION_VALUE);
-  if (needs_initialization && !g->egl.Initialize(g->display, NULL, NULL))
-    return -1;
-  g->owns_display = needs_initialization;
-  struct egl_binding saved = binding(&g->egl);
+  const struct egl_binding saved = binding(&g->egl);
   if (g->egl.QueryAPI() != EGL_OPENGL_ES_API_VALUE)
     return -1;
-  egl_handle config = NULL;
-  int count = 0;
   const int format[] = {EGL_SURFACE_TYPE_VALUE, EGL_PBUFFER, EGL_RENDERABLE_TYPE_VALUE, EGL_ES3_BIT,
                         EGL_RED, 8, EGL_GREEN, 8, EGL_BLUE, 8, EGL_NONE_VALUE};
   const int context_attributes[] = {EGL_CLIENT_VERSION_VALUE, 3, EGL_NONE_VALUE};
   const int surface_attributes[] = {EGL_WIDTH_VALUE, 1, EGL_HEIGHT_VALUE, 1, EGL_NONE_VALUE};
-  if (!g->egl.ChooseConfig(g->display, format, &config, 1, &count) || !count)
-    return -1;
-  g->context = g->egl.CreateContext(g->display, config, NULL, context_attributes);
-  g->surface = g->egl.CreatePbufferSurface(g->display, config, surface_attributes);
-  if (!g->context || !g->surface ||
-      !g->egl.MakeCurrent(g->display, g->surface, g->surface, g->context))
-    return -1;
-  const int ready = !build_program(g) && !setup_targets(g);
+  if (!(saved.display && saved.context &&
+        try_shared_context(g, saved, format, context_attributes, surface_attributes))) {
+    g->display = g->egl.GetPlatformDisplay(EGL_SURFACELESS, NULL, NULL);
+    if (!g->display)
+      return -1;
+    const int needs_initialization = !g->egl.QueryString(g->display, EGL_VERSION_VALUE);
+    if (needs_initialization && !g->egl.Initialize(g->display, NULL, NULL))
+      return -1;
+    g->owns_display = needs_initialization;
+    egl_handle config = NULL;
+    int count = 0;
+    if (!g->egl.ChooseConfig(g->display, format, &config, 1, &count) || !count)
+      return -1;
+    g->context = g->egl.CreateContext(g->display, config, NULL, context_attributes);
+    g->surface = g->egl.CreatePbufferSurface(g->display, config, surface_attributes);
+    if (!g->context || !g->surface ||
+        !g->egl.MakeCurrent(g->display, g->surface, g->surface, g->context))
+      return -1;
+  }
+  const int ready = !build_program(g) && !setup_targets(g) && !setup_dynamic_blit(g);
   if (ready) {
     setup_mesh(g);
-    swat3_log(SWAT3_LOG_INFO, "gpu-world", "ES3 world targets ready on %s",
+    swat3_log(SWAT3_LOG_INFO, "gpu-world", g->shared_with_present
+              ? "ES3 shared direct-present context ready on %s" : "ES3 world targets ready on %s",
               (const char *)g->gl.GetString(GL_RENDERER));
   }
   return restore_binding(g, saved) && ready ? 0 : -1;
@@ -536,10 +692,35 @@ struct swat3_gpu_world *swat3_gpu_world_create(unsigned width, unsigned height)
 void swat3_gpu_world_destroy(struct swat3_gpu_world *g)
 {
   if (!g) return;
-  /* GL objects, including mesh cache textures, belong to the nonshared,
-   * unbound context, so DestroyContext
-   * releases them without binding or altering caller EGL state. Do not terminate
-   * a display that SDL or another renderer may also have initialized. */
+  if (g->context && (g->shared_with_present || g->blit_prog || g->dyn_bg_tex)) {
+    const struct egl_binding previous = binding(&g->egl);
+    if (g->egl.MakeCurrent(g->display, g->surface, g->surface, g->context)) {
+      if (g->blit_prog) g->gl.DeleteProgram(g->blit_prog);
+      if (g->dyn_bg_tex) g->gl.DeleteTextures(1, &g->dyn_bg_tex);
+      if (g->shared_with_present) {
+        struct gpu_gl *gl = &g->gl;
+        const GLuint programs[] = {g->opaque_prog.shader, g->opaque_clip_prog.shader,
+                                   g->cutout_prog.shader, g->mesh_prog.shader, g->pack_shader};
+        const GLuint buffers[] = {g->positions, g->vertices, g->indices, g->mesh_vbo, g->pack_buffer};
+        const GLuint renderbuffers[] = {g->depth, g->sub_z};
+        for (size_t i = 0; i < sizeof programs / sizeof programs[0]; i++)
+          if (programs[i]) gl->DeleteProgram(programs[i]);
+        gl->DeleteBuffers(sizeof buffers / sizeof buffers[0], buffers);
+        gl->DeleteRenderbuffers(sizeof renderbuffers / sizeof renderbuffers[0], renderbuffers);
+        gl->DeleteRenderbuffers(2, g->direct_depth);
+        gl->DeleteTextures(2, g->results);
+        gl->DeleteTextures(2, g->direct_color);
+        gl->DeleteFramebuffers(2, g->direct_fbo);
+        gl->DeleteTextures(2, g->sub_results);
+        gl->DeleteTextures(2, g->atlas);
+        for (size_t i = 0; i < GPU_MESH_TEXTURES; i++)
+          if (g->mesh_textures[i].id) gl->DeleteTextures(1, &g->mesh_textures[i].id);
+      }
+      restore_binding(g, previous);
+    }
+  }
+  /* Context destruction releases the remaining GL objects. SDL retains
+   * ownership of the presentation display and context. */
   if (g->context) g->egl.DestroyContext(g->display, g->context);
   if (g->surface) g->egl.DestroySurface(g->display, g->surface);
   if (g->owns_display) {
@@ -550,9 +731,15 @@ void swat3_gpu_world_destroy(struct swat3_gpu_world *g)
   if (g->gl_lib) SDL_UnloadObject(g->gl_lib);
   if (g->egl_lib) SDL_UnloadObject(g->egl_lib);
   free(g->rgba);
+  free(g->dyn_rgba);
   free(g->inverse_depth);
+  free(g->sub_rgba);
+  free(g->sub_depth);
   free(g->mesh_vertices);
   free(g->mesh_batches);
+  free(g->submodels);
+  free(g->sub_xfms);
+  free(g->last_sub_xfms);
   free(g);
 }
 
@@ -572,6 +759,7 @@ struct gpu_face {
   size_t diffuse;
   size_t lightmap; /* zero denotes a face without a lightmap */
   int writes_depth, cutout;
+  unsigned chunk;
 };
 
 static int compare_tiles(const void *left, const void *right)
@@ -660,15 +848,17 @@ static void tile_rect(int16_t out[4], const struct atlas_tile *tile)
   out[3] = (int16_t)tile->h;
 }
 
-static void make_vertex(struct gpu_vertex *v, const struct swat3_scn *s,
+static void make_vertex(struct gpu_vertex *v, const struct swat3_scn_submodel *s,
                         const struct swat3_scn_poly *p, uint32_t corner, float shade,
-                        const struct atlas_tile *diffuse, const struct atlas_tile *lightmap)
+                        const struct atlas_tile *diffuse, const struct atlas_tile *lightmap,
+                        int brush)
 {
   v->uv = s->uvs[corner];
   uint32_t rgb = s->corner_rgba ? s->corner_rgba[corner] : 0xdcdcdcffu;
   for (unsigned k = 0; k < 3; k++) {
     float tint = ((rgb >> (24 - k * 8)) & 255u) * shade * 1.25f;
-    v->shade[k] = fminf(255.f, fmaxf(42.f, tint)) / 255.f;
+    const float minimum = brush ? (k == 2 ? 24.f : 22.f) : 42.f;
+    v->shade[k] = fminf(255.f, fmaxf(minimum, tint)) / 255.f;
   }
   tile_rect(v->diffuse, diffuse);
   /* A negative X encodes the mirror fallback's legacy cutout mode. */
@@ -699,100 +889,227 @@ static int has_nonopaque_texels(const struct swat3_image *texture)
   return 0;
 }
 
-static GLsizei prepare_scene(struct swat3_gpu_world *g, const struct swat3_scn *s,
-                             struct swat3_tex_cache *textures)
+static unsigned world_grid_cell(double centroid, float min, float max)
+{
+  if (max <= min)
+    return 0;
+  const double cell = (centroid - min) * GPU_WORLD_GRID / ((double)max - min);
+  return (unsigned)fmin(GPU_WORLD_GRID - 1, fmax(0, cell));
+}
+
+static void extend_bounds(struct swat3_vec3 *min, struct swat3_vec3 *max,
+                          struct swat3_vec3 pos)
+{
+  min->x = fminf(min->x, pos.x);
+  min->y = fminf(min->y, pos.y);
+  min->z = fminf(min->z, pos.z);
+  max->x = fmaxf(max->x, pos.x);
+  max->y = fmaxf(max->y, pos.y);
+  max->z = fmaxf(max->z, pos.z);
+}
+
+static int upload_scene(struct swat3_gpu_world *g, const struct swat3_scn *s,
+                        struct swat3_tex_cache *textures, size_t nsubmodels)
 {
   static const uint32_t white = 0xffffffffu;
+  const struct swat3_scn_submodel world = {
+    .npolys = s->npolys, .polys = s->polys, .nplanes = s->nplanes, .planes = s->planes,
+    .nverts = s->nverts, .verts = s->verts, .ncorners = s->ncorners,
+    .indices = s->indices, .uvs = s->uvs, .corner_rgba = s->corner_rgba
+  };
   g->has_flowing = 0;
   g->nruns = 0;
   g->flowing_cutouts = 0;
-  if (!s->npolys || s->npolys > GPU_INDEX_LIMIT / 3 ||
-      !s->polys || !s->verts || !s->uvs || !s->indices || (s->nplanes && !s->planes))
-    return 0;
+  if ((nsubmodels && !s->submodels) || nsubmodels > GPU_INDEX_LIMIT / 3)
+    return -1;
+  size_t nfaces = 0;
+  for (size_t m = 0; m <= nsubmodels; m++) {
+    const struct swat3_scn_submodel *model = m ? &s->submodels[m - 1] : &world;
+    if (!model->npolys)
+      continue;
+    if (model->npolys > GPU_INDEX_LIMIT / 3 - nfaces || !model->polys ||
+        !model->verts || !model->uvs || !model->indices || (model->nplanes && !model->planes))
+      return -1;
+    nfaces += model->npolys;
+  }
+  if (!nfaces)
+    return -1;
 
   struct gpu_gl *gl = &g->gl;
   struct atlas_tile *diffuse = calloc(SWAT3_TEX_CACHE_MAX + 1, sizeof *diffuse);
-  struct atlas_tile *lightmaps = calloc(s->npolys, sizeof *lightmaps);
-  struct gpu_face *faces = calloc(s->npolys, sizeof *faces);
+  struct atlas_tile *lightmaps = calloc(nfaces, sizeof *lightmaps);
+  struct gpu_face *faces = calloc(nfaces, sizeof *faces);
+  struct gpu_submodel *submodels = nsubmodels ? calloc(nsubmodels, sizeof *submodels) : NULL;
+  struct swat3_submodel_xfm *last_xfms = nsubmodels ? malloc(nsubmodels * sizeof *last_xfms) : NULL;
   uint8_t tile_cutout[SWAT3_TEX_CACHE_MAX + 1] = {0};
   size_t ndiffuse = 1, nlightmaps = 0, nvertices = 0, nindices = 0;
   struct swat3_vec3 *positions = NULL;
   struct gpu_vertex *vertices = NULL;
   uint32_t *indices = NULL;
-  GLsizei result = 0;
-  if (!diffuse || !lightmaps || !faces)
+  GLsizei world_nindices = 0;
+  float wx0 = INFINITY, wx1 = -INFINITY;
+  float wz0 = INFINITY, wz1 = -INFINITY;
+  struct {
+    struct swat3_vec3 min, max;
+    GLsizei count;
+    uint32_t next_index;
+  } chunks[2 * GPU_WORLD_CHUNKS] = {0};
+  int result = -1;
+  if (!diffuse || !lightmaps || !faces || (nsubmodels && (!submodels || !last_xfms)))
     goto cleanup;
   diffuse[0] = (struct atlas_tile){.w = 1, .h = 1, .pixels = &white};
 
-  for (uint32_t i = 0; i < s->npolys; i++) {
-    const struct swat3_scn_poly *p = &s->polys[i];
-    if (p->num_verts < 3u)
-      continue;
-    if (!swat3_bsp_face_drawable(p))
-      continue;
-    const struct swat3_tex_entry *entry = swat3_tex_cache_world_entry(textures, p->tex_name);
-    if (!swat3_bsp_face_writes_depth(p, entry))
-      continue;
-    const struct swat3_image *tex = entry ? &entry->img : NULL;
-    faces[i].writes_depth = 1;
-    if (p->first_corner > s->ncorners || p->num_verts > s->ncorners - p->first_corner)
-      goto cleanup;
-    /* Keep malformed geometry on the CPU path, which rejects non-finite
-     * camera vertices and guards its texture lookups. */
-    for (uint32_t j = 0; j < p->num_verts; j++) {
-      const uint32_t corner = p->first_corner + j;
-      const uint32_t index = s->indices[corner];
-      if (index >= s->nverts)
+  struct gpu_face *face = faces;
+  for (size_t m = 0; m <= nsubmodels; m++) {
+    const struct swat3_scn_submodel *model = m ? &s->submodels[m - 1] : &world;
+    struct gpu_submodel *range = m ? &submodels[m - 1] : NULL;
+    const uint32_t first_index = (uint32_t)nindices;
+    for (uint32_t i = 0; i < model->npolys; i++, face++) {
+      const struct swat3_scn_poly *p = &model->polys[i];
+      if (p->num_verts < 3u || (range && p->num_verts > 24u))
+        continue;
+      if (!swat3_bsp_face_drawable(p))
+        continue;
+      const struct swat3_tex_entry *entry = swat3_tex_cache_world_entry(textures, p->tex_name);
+      if (!swat3_bsp_face_writes_depth(p, entry))
+        continue;
+      const struct swat3_image *tex = entry ? &entry->img : NULL;
+      face->writes_depth = 1;
+      if (p->first_corner > model->ncorners || p->num_verts > model->ncorners - p->first_corner)
         goto cleanup;
-      const struct swat3_vec3 pos = s->verts[index];
-      const struct swat3_vec2 uv = s->uvs[corner];
-      if (!isfinite(pos.x) || !isfinite(pos.y) || !isfinite(pos.z) ||
-          !isfinite(uv.u) || !isfinite(uv.v))
-        goto cleanup;
-    }
-    if (p->plane_idx < s->nplanes) {
-      const struct swat3_plane *plane = &s->planes[p->plane_idx];
-      if (!isfinite(plane->nx) || !isfinite(plane->ny))
-        goto cleanup;
-    }
-    nvertices += p->num_verts;
-    nindices += (p->num_verts - 2u) * 3u;
-    if (nindices > GPU_INDEX_LIMIT)
-      goto cleanup;
-
-    if (tex && tex->px && tex->w && tex->h) {
-      size_t index = 1;
-      while (index < ndiffuse && diffuse[index].pixels != tex->px)
-        index++;
-      if (index == ndiffuse) {
-        if (ndiffuse > SWAT3_TEX_CACHE_MAX)
+      /* Keep malformed geometry on the CPU path, which rejects non-finite
+       * camera vertices and guards its texture lookups. */
+      for (uint32_t j = 0; j < p->num_verts; j++) {
+        const uint32_t corner = p->first_corner + j;
+        const uint32_t index = model->indices[corner];
+        if (index >= model->nverts)
           goto cleanup;
-        diffuse[index] = (struct atlas_tile){
-          .w = tex->w, .h = tex->h, .index = index, .pixels = tex->px
-        };
-        tile_cutout[index] = has_nonopaque_texels(tex);
-        ndiffuse++;
+        const struct swat3_vec3 pos = model->verts[index];
+        const struct swat3_vec2 uv = model->uvs[corner];
+        if (!isfinite(pos.x) || !isfinite(pos.y) || !isfinite(pos.z) ||
+            !isfinite(uv.u) || !isfinite(uv.v))
+          goto cleanup;
+        if (range) {
+          if (!range->has_bounds) {
+            range->bounds_min = range->bounds_max = pos;
+            range->has_bounds = 1;
+          } else {
+            extend_bounds(&range->bounds_min, &range->bounds_max, pos);
+          }
+        } else {
+          wx0 = fminf(wx0, pos.x);
+          wx1 = fmaxf(wx1, pos.x);
+          wz0 = fminf(wz0, pos.z);
+          wz1 = fmaxf(wz1, pos.z);
+        }
       }
-      faces[i].diffuse = index;
-      if (p->flowing && tex->w > 1) {
+      if (p->plane_idx < model->nplanes) {
+        const struct swat3_plane *plane = &model->planes[p->plane_idx];
+        if (!isfinite(plane->nx) || !isfinite(plane->ny))
+          goto cleanup;
+      }
+      nvertices += p->num_verts;
+      const GLsizei count = (GLsizei)((p->num_verts - 2u) * 3u);
+      nindices += count;
+      if (nindices > GPU_INDEX_LIMIT)
+        goto cleanup;
+
+      if (tex && tex->px && tex->w && tex->h) {
+        size_t index = 1;
+        while (index < ndiffuse && diffuse[index].pixels != tex->px)
+          index++;
+        if (index == ndiffuse) {
+          if (ndiffuse > SWAT3_TEX_CACHE_MAX)
+            goto cleanup;
+          diffuse[index] = (struct atlas_tile){
+            .w = tex->w, .h = tex->h, .index = index, .pixels = tex->px
+          };
+          tile_cutout[index] = has_nonopaque_texels(tex);
+          ndiffuse++;
+        }
+        face->diffuse = index;
+      }
+      face->cutout = (p->flags & SWAT3_SCN_SURFACE_REFLECTIVE) || tile_cutout[face->diffuse];
+      if (p->flowing && diffuse[face->diffuse].w > 1) {
         g->has_flowing = 1;
-        g->flowing_cutouts |= tile_cutout[index];
+        g->flowing_cutouts |= face->cutout;
+      }
+      if (range) {
+        if (face->cutout)
+          range->count_cutout += count;
+        else
+          range->count_opaque += count;
+      }
+      if (p->lightmap_rgb && p->lmap_w && p->lmap_h) {
+        if (!isfinite(p->u_off) || !isfinite(p->v_off))
+          goto cleanup;
+        lightmaps[nlightmaps] = (struct atlas_tile){
+          .w = p->lmap_w, .h = p->lmap_h, .index = nlightmaps, .pixels = p->lightmap_rgb
+        };
+        face->lightmap = ++nlightmaps;
       }
     }
-    faces[i].cutout = (p->flags & SWAT3_SCN_SURFACE_REFLECTIVE) ||
-                     (faces[i].diffuse && tile_cutout[faces[i].diffuse]);
-    if (p->lightmap_rgb && p->lmap_w && p->lmap_h) {
-      if (!isfinite(p->u_off) || !isfinite(p->v_off))
-        goto cleanup;
-      lightmaps[nlightmaps] = (struct atlas_tile){
-        .w = p->lmap_w, .h = p->lmap_h, .index = nlightmaps, .pixels = p->lightmap_rgb
-      };
-      faces[i].lightmap = ++nlightmaps;
+    if (range) {
+      range->first_opaque = first_index;
+      range->first_cutout = first_index + (uint32_t)range->count_opaque;
+    } else {
+      world_nindices = (GLsizei)nindices;
     }
   }
 
   if (!nindices)
     goto cleanup;
+
+  for (size_t i = 0; i < world.npolys; i++) {
+    if (!faces[i].writes_depth)
+      continue;
+    const struct swat3_scn_poly *p = &world.polys[i];
+    const uint32_t *corners = world.indices + p->first_corner;
+    struct swat3_vec3 min = world.verts[corners[0]], max = min;
+    double cx = 0, cz = 0;
+    for (uint32_t j = 0; j < p->num_verts; j++) {
+      const struct swat3_vec3 pos = world.verts[corners[j]];
+      cx += pos.x;
+      cz += pos.z;
+      extend_bounds(&min, &max, pos);
+    }
+    const unsigned gx = world_grid_cell(cx / p->num_verts, wx0, wx1);
+    const unsigned gz = world_grid_cell(cz / p->num_verts, wz0, wz1);
+    const unsigned chunk = gz * GPU_WORLD_GRID + gx;
+    const unsigned slot = chunk + faces[i].cutout * GPU_WORLD_CHUNKS;
+    faces[i].chunk = slot;
+    if (chunks[slot].count) {
+      extend_bounds(&chunks[slot].min, &chunks[slot].max, min);
+      extend_bounds(&chunks[slot].min, &chunks[slot].max, max);
+    } else {
+      chunks[slot].min = min;
+      chunks[slot].max = max;
+    }
+    chunks[slot].count += (GLsizei)((p->num_verts - 2u) * 3u);
+  }
+
+  /* Reserve the opaque ranges first, followed by the cutout ranges. */
+  uint32_t first_index = 0;
+  for (unsigned slot = 0; slot < 2 * GPU_WORLD_CHUNKS; slot++) {
+    if (!chunks[slot].count)
+      continue;
+    const struct swat3_vec3 min = chunks[slot].min, max = chunks[slot].max;
+    const double dx = (double)max.x - min.x;
+    const double dy = (double)max.y - min.y;
+    const double dz = (double)max.z - min.z;
+    const double radius = 0.5 * sqrt(dx * dx + dy * dy + dz * dz);
+    chunks[slot].next_index = first_index;
+    g->runs[g->nruns++] = (struct gpu_run){
+      .first_index = first_index,
+      .count = chunks[slot].count,
+      .cutout = slot >= GPU_WORLD_CHUNKS,
+      .center = {min.x + 0.5 * dx, min.y + 0.5 * dy, min.z + 0.5 * dz},
+      .radius = radius <= FLT_MAX ? (float)radius : INFINITY,
+      .has_bounds = 1
+    };
+    first_index += (uint32_t)chunks[slot].count;
+  }
+
   positions = malloc(nvertices * sizeof *positions);
   vertices = malloc(nvertices * sizeof *vertices);
   indices = malloc(nindices * sizeof *indices);
@@ -810,46 +1127,52 @@ static GLsizei prepare_scene(struct swat3_gpu_world *g, const struct swat3_scn *
     goto cleanup;
 
   uint32_t next_vertex = 0;
-  uint32_t *triangle = indices;
-  for (uint32_t i = 0; i < s->npolys; i++) {
-    if (!faces[i].writes_depth)
-      continue;
-    const struct swat3_scn_poly *p = &s->polys[i];
-    if (p->num_verts < 3u)
-      continue;
-    float shade = 1.05f;
-    if (p->plane_idx < s->nplanes) {
-      const struct swat3_plane *plane = &s->planes[p->plane_idx];
-      shade = 0.82f + 0.25f * fabsf(plane->ny) + 0.12f * fabsf(plane->nx);
+  face = faces;
+  for (size_t m = 0; m <= nsubmodels; m++) {
+    const struct swat3_scn_submodel *model = m ? &s->submodels[m - 1] : &world;
+    const struct gpu_submodel *range = m ? &submodels[m - 1] : NULL;
+    uint32_t opaque = range ? range->first_opaque : 0;
+    uint32_t cutout = range ? range->first_cutout : 0;
+    for (uint32_t i = 0; i < model->npolys; i++) {
+      const struct gpu_face *current = &face[i];
+      if (!current->writes_depth)
+        continue;
+      const struct swat3_scn_poly *p = &model->polys[i];
+      float shade = 1.05f;
+      if (p->plane_idx < model->nplanes) {
+        const struct swat3_plane *plane = &model->planes[p->plane_idx];
+        shade = 0.82f + 0.25f * fabsf(plane->ny) + 0.12f * fabsf(plane->nx);
+      }
+      const struct atlas_tile *tex = &diffuse[current->diffuse];
+      const struct atlas_tile *lm = current->lightmap ? &lightmaps[current->lightmap - 1] : NULL;
+      const uint32_t first = p->first_corner;
+      /* Keep face order within each run and share the polygon's corner vertices. */
+      for (uint32_t j = 0; j < p->num_verts; j++) {
+        positions[next_vertex + j] = model->verts[model->indices[first + j]];
+        make_vertex(&vertices[next_vertex + j], model, p, first + j, shade, tex, lm, range != NULL);
+      }
+      uint32_t *next_index = range ? (current->cutout ? &cutout : &opaque)
+                                   : &chunks[current->chunk].next_index;
+      uint32_t *triangle = indices + *next_index;
+      for (uint32_t j = 1; j + 1 < p->num_verts; j++) {
+        uint32_t i1 = next_vertex + j, i2 = next_vertex + j + 1;
+        if (!range && !current->cutout && p->plane_idx < model->nplanes) {
+          const struct swat3_vec3 a = positions[next_vertex], b = positions[i1], c = positions[i2];
+          const struct swat3_plane *pl = &model->planes[p->plane_idx];
+          const double x1 = (double)b.x - a.x, y1 = (double)b.y - a.y, z1 = (double)b.z - a.z;
+          const double x2 = (double)c.x - a.x, y2 = (double)c.y - a.y, z2 = (double)c.z - a.z;
+          if ((y1*z2-z1*y2)*pl->nx + (z1*x2-x1*z2)*pl->ny + (x1*y2-y1*x2)*pl->nz < 0.0) {
+            const uint32_t swap = i1; i1 = i2; i2 = swap;
+          }
+        }
+        *triangle++ = next_vertex;
+        *triangle++ = i1;
+        *triangle++ = i2;
+      }
+      *next_index = (uint32_t)(triangle - indices);
+      next_vertex += p->num_verts;
     }
-    const struct atlas_tile *tex = &diffuse[faces[i].diffuse];
-    const struct atlas_tile *lm = faces[i].lightmap ? &lightmaps[faces[i].lightmap - 1] : NULL;
-    const uint32_t first = p->first_corner;
-    /* Keep face and fan order while sharing the polygon's corner vertices. */
-    for (uint32_t j = 0; j < p->num_verts; j++) {
-      positions[next_vertex + j] = s->verts[s->indices[first + j]];
-      make_vertex(&vertices[next_vertex + j], s, p, first + j, shade, tex, lm);
-    }
-    for (uint32_t j = 1; j + 1 < p->num_verts; j++) {
-      *triangle++ = next_vertex;
-      *triangle++ = next_vertex + j;
-      *triangle++ = next_vertex + j + 1;
-    }
-    next_vertex += p->num_verts;
-    const GLsizei tri_count = (GLsizei)((p->num_verts - 2u) * 3u);
-    const uint8_t is_cutout = faces[i].cutout ? 1u : 0u;
-    if (g->nruns > 0 && g->nruns <= GPU_MAX_RUNS &&
-        g->runs[g->nruns - 1].cutout == is_cutout) {
-      g->runs[g->nruns - 1].count += tri_count;
-    } else if (g->nruns < GPU_MAX_RUNS) {
-      g->runs[g->nruns++] = (struct gpu_run){
-        .first_index = (uint32_t)(triangle - indices) - (uint32_t)tri_count,
-        .count = tri_count,
-        .cutout = is_cutout
-      };
-    } else {
-      g->nruns = GPU_MAX_RUNS + 1u;
-    }
+    face += model->npolys;
   }
   /* Store positions together for the GPU clipping and binning passes. */
   gl->BindBuffer(GL_ARRAY_BUFFER, g->positions);
@@ -870,778 +1193,1337 @@ static GLsizei prepare_scene(struct swat3_gpu_world *g, const struct swat3_scn *
   ATTRIBUTE(4, lightmap, 4, GL_SHORT);
   ATTRIBUTE(5, lightmap_transform, 4, GL_FLOAT);
 #undef ATTRIBUTE
-  if (gl->GetError() == GL_NO_ERROR)
-    result = (GLsizei)nindices;
+  if (gl->GetError() == GL_NO_ERROR) {
+    g->nindices = world_nindices;
+    g->submodels = submodels;
+    g->nsubmodels = nsubmodels;
+    g->last_sub_xfms = last_xfms;
+    submodels = NULL;
+    last_xfms = NULL;
+    result = 0;
+  }
 cleanup:
-  free(indices);
-  free(vertices);
-  free(positions);
-  free(faces);
-  free(lightmaps);
-  free(diffuse);
-  return result;
+    free(last_xfms);
+    free(submodels);
+    free(indices);
+    free(vertices);
+    free(positions);
+    free(faces);
+    free(lightmaps);
+    free(diffuse);
+    return result;
+  }
+
+  static int same_position(struct swat3_vec3 a, struct swat3_vec3 b)
+  {
+    return a.x == b.x && a.y == b.y && a.z == b.z;
+  }
+
+void swat3_gpu_world_set_submodels(struct swat3_gpu_world *g,
+                                  const struct swat3_submodel_xfm *sub_xfms, size_t nsub_xfms)
+{
+  if (!g || g->unavailable)
+    return;
+  if (!sub_xfms)
+    nsub_xfms = 0;
+  g->sub_xfm_failed = 0;
+  if (nsub_xfms > g->sub_xfm_capacity) {
+    struct swat3_submodel_xfm *copy = nsub_xfms <= SIZE_MAX / sizeof *copy
+      ? realloc(g->sub_xfms, nsub_xfms * sizeof *copy) : NULL;
+    if (!copy) {
+      g->sub_xfm_failed = 1;
+      return;
+    }
+    g->sub_xfms = copy;
+    g->sub_xfm_capacity = nsub_xfms;
+  }
+  if (nsub_xfms)
+    memcpy(g->sub_xfms, sub_xfms, nsub_xfms * sizeof *sub_xfms);
+  g->nsub_xfms = nsub_xfms;
 }
 
-static int same_position(struct swat3_vec3 a, struct swat3_vec3 b)
+int swat3_gpu_world_has_submodels(const struct swat3_gpu_world *g)
 {
-  return a.x == b.x && a.y == b.y && a.z == b.z;
+  return g && !g->unavailable && !g->sub_xfm_failed && g->nsubmodels != 0;
 }
 
-static int same_camera(const struct swat3_camera_basis *a, const struct swat3_camera_basis *b)
+static size_t active_sub_xfms(const struct swat3_gpu_world *g)
 {
-  if (!same_position(a->pos, b->pos) || !same_position(a->right, b->right) ||
-      !same_position(a->up, b->up) || !same_position(a->fwd, b->fwd) ||
-      a->focal_x != b->focal_x || a->focal_y != b->focal_y ||
-      a->half_w != b->half_w || a->half_h != b->half_h ||
-      a->flashlight_on != b->flashlight_on ||
-      a->disable_lightmaps != b->disable_lightmaps ||
-      a->fog_enabled != b->fog_enabled ||
-      (a->fog_enabled && (a->fog_start != b->fog_start || a->fog_end != b->fog_end ||
-                          a->fog_r != b->fog_r || a->fog_g != b->fog_g || a->fog_b != b->fog_b)) ||
-      a->ndlights != b->ndlights)
+  return g->nsub_xfms < g->nsubmodels ? g->nsub_xfms : g->nsubmodels;
+}
+
+static int sphere_in_frustum(double cx, double cy, double cz, double radius,
+                             const struct swat3_camera_basis *cam,
+                             double sx, double sy, double ox, double oy)
+{
+  const double z = cx * cam->fwd.x + cy * cam->fwd.y + cz * cam->fwd.z;
+  const double x = cx * cam->right.x + cy * cam->right.y + cz * cam->right.z;
+  const double y = cx * cam->up.x + cy * cam->up.y + cz * cam->up.z;
+  /* Invalid or degenerate inputs must conservatively remain visible. */
+  if (!isfinite(z) || !isfinite(x) || !isfinite(y) || !isfinite(radius) ||
+      !isfinite(sx) || !isfinite(sy) || !isfinite(ox) || !isfinite(oy)) return 1;
+  /* Cover float rounding in the vertex shader and transformation uniforms. */
+  radius += 1e-4 * (1.0 + fabs(cx) + fabs(cy) + fabs(cz) + radius);
+  const double f = hypot(hypot(cam->fwd.x, cam->fwd.y), cam->fwd.z);
+  if (z + radius * f < 2.5) return 0;
+  const struct swat3_vec3 axes[] = {cam->right, cam->up};
+  const double scales[] = {sx, sy}, offsets[] = {ox, oy}, coords[] = {x, y};
+  for (int i = 0; i < 2; i++) for (int sign = -1; sign <= 1; sign += 2) {
+    const double a = sign * scales[i];
+    const double b = 1.0 + sign * offsets[i];
+    const double nx = b * cam->fwd.x + a * axes[i].x;
+    const double ny = b * cam->fwd.y + a * axes[i].y;
+    const double nz = b * cam->fwd.z + a * axes[i].z;
+    if (b * z + a * coords[i] + radius * hypot(hypot(nx, ny), nz) < -1e-4) return 0;
+  }
+  return 1;
+}
+
+static int submodel_in_frustum(const struct gpu_submodel *sm,
+                               const struct swat3_submodel_xfm *xf,
+                               const struct swat3_camera_basis *cam)
+{
+  if (!sm->has_bounds || (xf && xf->hidden)) return 0;
+  const struct brush_rotation rot = swat3_brush_rotation(xf);
+  double cx = ((double)sm->bounds_min.x + sm->bounds_max.x) * .5;
+  double cy = ((double)sm->bounds_min.y + sm->bounds_max.y) * .5;
+  double cz = ((double)sm->bounds_min.z + sm->bounds_max.z) * .5;
+  const double dx = ((double)sm->bounds_max.x - sm->bounds_min.x) * .5;
+  const double dy = ((double)sm->bounds_max.y - sm->bounds_min.y) * .5;
+  const double dz = ((double)sm->bounds_max.z - sm->bounds_min.z) * .5;
+  double radius = sqrt(dx * dx + dy * dy + dz * dz);
+  /* A sphere around the hinge encloses every orientation, including pitch. */
+  if (rot.active) {
+    const double x = cx - rot.hinge.x, y = cy - rot.hinge.y, z = cz - rot.hinge.z;
+    radius += sqrt(x * x + y * y + z * z);
+    cx = rot.hinge.x; cy = rot.hinge.y; cz = rot.hinge.z;
+  }
+  cx += rot.offset.x - cam->pos.x;
+  cy += rot.offset.y - cam->pos.y;
+  cz += rot.offset.z - cam->pos.z;
+  return sphere_in_frustum(cx, cy, cz, radius, cam,
+                           (double)cam->focal_x / cam->half_w,
+                           (double)cam->focal_y / cam->half_h, 0, 0);
+}
+
+static int same_submodels(const struct swat3_gpu_world *g, const struct swat3_camera_basis *camera)
+{
+  const size_t count = active_sub_xfms(g);
+  if (count != g->last_nsub_xfms)
     return 0;
-  for (unsigned i = 0; i < a->ndlights && i < SWAT3_MAX_DLIGHTS; i++) {
-    const struct swat3_dlight *da = &a->dlights[i], *db = &b->dlights[i];
-    if (da->pos.x != db->pos.x || da->pos.y != db->pos.y || da->pos.z != db->pos.z ||
-        da->radius != db->radius || da->r != db->r || da->g != db->g || da->b != db->b)
+  for (size_t i = 0; i < count; i++) {
+    const struct swat3_submodel_xfm *a = &g->sub_xfms[i], *b = &g->last_sub_xfms[i];
+    if (!submodel_in_frustum(&g->submodels[i], a, camera) &&
+        !submodel_in_frustum(&g->submodels[i], b, camera))
+      continue;
+    if (a->hidden != b->hidden || a->yaw_deg != b->yaw_deg || a->pitch_deg != b->pitch_deg ||
+        a->has_pitch != b->has_pitch || !same_position(a->axis, b->axis) ||
+        !same_position(a->hinge, b->hinge) || !same_position(a->offset, b->offset))
       return 0;
   }
   return 1;
 }
 
-static void prepare_packed_readback(struct swat3_gpu_world *g)
-{
-  g->pack_checked = 1;
-  const size_t pixels = (size_t)g->width * g->height;
-  /* Small frames already overlap efficiently. Allow up to 1440p (30 MiB
-   * packed SSBO) and retain the RGBA byte order of the direct readback. */
-  if (pixels < 640u * 360u || pixels > 2560u * 1440u || SDL_BYTEORDER != SDL_LIL_ENDIAN)
-    return;
-
-  struct gpu_gl *gl = &g->gl;
-  GLint major = 0, minor = 0;
-  gl->GetIntegerv(GPU_MAJOR_VERSION, &major);
-  gl->GetIntegerv(GPU_MINOR_VERSION, &minor);
-  if (major < 3 || (major == 3 && minor == 0))
-    return;
-#define LOAD_PACK(type, name) do { \
-    void *address = SDL_LoadFunction(g->gl_lib, "gl" #name); \
-    if (!address) return; \
-    memcpy(&gl->name, &address, sizeof gl->name); \
-  } while (0);
-  GPU_PACK_FUNCTIONS(LOAD_PACK)
-#undef LOAD_PACK
-
-  static const char source[] =
-    "#version 310 es\n"
-    "precision highp float; precision highp int; precision highp sampler2D;\n"
-    "layout(local_size_x=8, local_size_y=8) in;\n"
-    "uniform sampler2D color_result, depth_result;\n"
-    "layout(std430,binding=0) writeonly buffer Packed { uint words[]; };\n"
-    "void main(){ivec2 p=ivec2(gl_GlobalInvocationID.xy);\n"
-    "ivec2 size=textureSize(color_result,0); if(any(greaterThanEqual(p,size))) return;\n"
-    "int offset=p.y*size.x+p.x;\n"
-    "words[offset]=packUnorm4x8(texelFetch(color_result,p,0));\n"
-    "words[offset+size.x*size.y]=packUnorm4x8(texelFetch(depth_result,p,0));}\n";
-  const GLuint shader = compile_shader(gl, GPU_COMPUTE_SHADER, source);
-  if (!shader) {
-    (void)gl->GetError();
-    return;
-  }
-  const GLuint program = gl->CreateProgram();
-  GLint linked = 0;
-  if (program) {
-    gl->AttachShader(program, shader);
-    gl->LinkProgram(program);
-    gl->GetProgramiv(program, GL_LINK_STATUS, &linked);
-  }
-  gl->DeleteShader(shader);
-  GLuint buffer = 0;
-  if (linked) {
-    gl->UseProgram(program);
-    gl->Uniform1i(gl->GetUniformLocation(program, "color_result"), 0);
-    gl->Uniform1i(gl->GetUniformLocation(program, "depth_result"), 1);
-    gl->GenBuffers(1, &buffer);
-    if (buffer) {
-      gl->BindBuffer(GPU_STORAGE_BUFFER, buffer);
-      gl->BufferData(GPU_STORAGE_BUFFER, pixels * 8, NULL, GPU_STREAM_READ);
-    }
-  }
-  if (gl->GetError() == GL_NO_ERROR && buffer) {
-    g->pack_shader = program;
-    g->pack_buffer = buffer;
-    return;
-  }
-  if (buffer)
-    gl->DeleteBuffers(1, &buffer);
-  if (program)
-    gl->DeleteProgram(program);
-}
-
-static void submit_packed_readback(struct swat3_gpu_world *g)
-{
-  struct gpu_gl *gl = &g->gl;
-  gl->BindFramebuffer(GL_FRAMEBUFFER, 0);
-  gl->UseProgram(g->pack_shader);
-  gl->ActiveTexture(GL_TEXTURE0);
-  gl->BindTexture(GL_TEXTURE_2D, g->results[0]);
-  gl->ActiveTexture(GL_TEXTURE1);
-  gl->BindTexture(GL_TEXTURE_2D, g->results[1]);
-  gl->BindBufferBase(GPU_STORAGE_BUFFER, 0, g->pack_buffer);
-  gl->DispatchCompute((g->width + 7) / 8, (g->height + 7) / 8, 1);
-  /* The CPU map must observe the shader's writes to the storage buffer. */
-  gl->MemoryBarrier(GPU_BUFFER_UPDATE_BARRIER);
-}
-
-static int read_packed_world(struct swat3_gpu_world *g)
-{
-  struct gpu_gl *gl = &g->gl;
-  const size_t bytes = (size_t)g->width * g->height * 4;
-  const uint8_t *mapped = gl->MapBufferRange(GPU_STORAGE_BUFFER, 0, 2 * bytes, GPU_MAP_READ_BIT);
-  int copied = 0;
-  if (mapped) {
-    memcpy(g->rgba, mapped, bytes);
-    memcpy(g->inverse_depth, mapped + bytes, bytes);
-    copied = gl->UnmapBuffer(GPU_STORAGE_BUFFER);
-  }
-  gl->BindFramebuffer(GL_FRAMEBUFFER, g->framebuffer);
-  if (gl->GetError() == GL_NO_ERROR && copied)
-    return 1;
-
-  /* Read both attachments conventionally before publishing this frame. */
-  gl->DeleteBuffers(1, &g->pack_buffer);
-  gl->DeleteProgram(g->pack_shader);
-  g->pack_shader = g->pack_buffer = 0;
-  swat3_log(SWAT3_LOG_WARN, "gpu-world", "packed readback failed, using direct reads");
-  return 0;
-}
-
-static void set_camera_uniforms(struct gpu_gl *gl, struct gpu_world_prog *prog,
-                                const struct swat3_camera_basis *camera)
-{
-  gl->UseProgram(prog->shader);
-  gl->Uniform3f(prog->eye, camera->pos.x, camera->pos.y, camera->pos.z);
-  gl->Uniform3f(prog->right, camera->right.x, camera->right.y, camera->right.z);
-  gl->Uniform3f(prog->up, camera->up.x, camera->up.y, camera->up.z);
-  gl->Uniform3f(prog->forward, camera->fwd.x, camera->fwd.y, camera->fwd.z);
-  gl->Uniform2f(prog->scale, camera->focal_x / camera->half_w,
-                camera->focal_y / camera->half_h);
-  const int fog_active = camera->fog_enabled && camera->fog_end > camera->fog_start;
-  if (fog_active || prog->fog_active) {
-    const GLfloat color[4] = {camera->fog_r, camera->fog_g, camera->fog_b, (GLfloat)fog_active};
-    gl->Uniform4fv(prog->u_fog_color, 1, color);
-    if (fog_active)
-      gl->Uniform2f(prog->u_fog_range, camera->fog_start, camera->fog_end);
-    prog->fog_active = fog_active;
-  }
-}
-
-static void reset_mesh_queue(struct swat3_gpu_world *g)
-{
-  g->mesh_nverts = 0;
-  g->mesh_nbatches = 0;
-}
-
-void swat3_gpu_world_begin_dynamic(struct swat3_gpu_world *g)
-{
-  if (g) {
-    reset_mesh_queue(g);
-    g->mesh_tri_count = 0;
-  }
-}
-
-int swat3_gpu_world_queue_tris(struct swat3_gpu_world *g,
-                              const struct swat3_gpu_mesh_vtx *verts, size_t nverts,
-                              const struct swat3_image *tex, int blend_mode,
-                              int depth_write, int is_viewmodel)
-{
-  if (!g || g->unavailable || !g->mesh_prog.shader || !verts || nverts < 3 || nverts % 3 ||
-      nverts > GPU_MESH_VERT_LIMIT - g->mesh_nverts || g->mesh_nbatches == GPU_MESH_BATCH_LIMIT)
-    return -1;
-
-  const size_t needed = g->mesh_nverts + nverts;
-  if (needed > g->mesh_vert_cap) {
-    size_t cap = g->mesh_vert_cap ? g->mesh_vert_cap : 256;
-    while (cap < needed)
-      cap *= 2;
-    struct swat3_gpu_mesh_vtx *storage = realloc(g->mesh_vertices, cap * sizeof *storage);
-    if (!storage)
-      return -1;
-    g->mesh_vertices = storage;
-    g->mesh_vert_cap = cap;
-  }
-  if (g->mesh_nbatches == g->mesh_batch_cap) {
-    const size_t cap = g->mesh_batch_cap ? 2 * g->mesh_batch_cap : 16;
-    struct gpu_mesh_batch *storage = realloc(g->mesh_batches, cap * sizeof *storage);
-    if (!storage)
-      return -1;
-    g->mesh_batches = storage;
-    g->mesh_batch_cap = cap;
-  }
-  memcpy(g->mesh_vertices + g->mesh_nverts, verts, nverts * sizeof *verts);
-  g->mesh_batches[g->mesh_nbatches++] = (struct gpu_mesh_batch){
-    tex, g->mesh_nverts, nverts, blend_mode, depth_write, is_viewmodel
-  };
-  g->mesh_nverts = needed;
-  return 0;
-}
-
-static void rgba_bytes(uint8_t *dst, const uint32_t *src, size_t count)
-{
-  for (size_t i = 0; i < count; i++) {
-    const uint32_t pixel = src[i];
-    dst[4 * i] = (uint8_t)(pixel >> 24);
-    dst[4 * i + 1] = (uint8_t)(pixel >> 16);
-    dst[4 * i + 2] = (uint8_t)(pixel >> 8);
-    dst[4 * i + 3] = (uint8_t)pixel;
-  }
-}
-
-static int bind_mesh_texture(struct swat3_gpu_world *g, const struct swat3_image *image)
-{
-  struct gpu_gl *gl = &g->gl;
-  gl->Uniform1i(g->mesh_has_tex, image != NULL);
-  if (!image)
-    return 0;
-  if (!image->px || !image->w || !image->h ||
-      image->w > g->mesh_tex_limit || image->h > g->mesh_tex_limit ||
-      image->w > SIZE_MAX / 4 / image->h)
-    return -1;
-
-  /* Image storage may change or be recycled between flushes. */
-  const size_t count = (size_t)image->w * image->h;
-  uint64_t hash = UINT64_C(14695981039346656037);
-  for (size_t i = 0; i < count; i++)
-    hash = (hash ^ image->px[i]) * UINT64_C(1099511628211);
-
-  const uintptr_t key = (uintptr_t)image;
-  struct gpu_mesh_texture *entry = &g->mesh_textures[0];
-  for (size_t i = 0; i < GPU_MESH_TEXTURES; i++) {
-    struct gpu_mesh_texture *candidate = &g->mesh_textures[i];
-    if (candidate->used && candidate->image == key &&
-        candidate->width == image->w && candidate->height == image->h) {
-      if (candidate->hash == hash) {
-        candidate->used = ++g->mesh_texture_clock;
-        gl->BindTexture(GL_TEXTURE_2D, candidate->id);
+  static int same_camera(const struct swat3_camera_basis *a, const struct swat3_camera_basis *b)
+  {
+    if (!same_position(a->pos, b->pos) || !same_position(a->right, b->right) ||
+        !same_position(a->up, b->up) || !same_position(a->fwd, b->fwd) ||
+        a->focal_x != b->focal_x || a->focal_y != b->focal_y ||
+        a->half_w != b->half_w || a->half_h != b->half_h ||
+        a->flashlight_on != b->flashlight_on ||
+        a->disable_lightmaps != b->disable_lightmaps ||
+        a->fog_enabled != b->fog_enabled ||
+        (a->fog_enabled && (a->fog_start != b->fog_start || a->fog_end != b->fog_end ||
+                            a->fog_r != b->fog_r || a->fog_g != b->fog_g || a->fog_b != b->fog_b)) ||
+        a->ndlights != b->ndlights)
+      return 0;
+    for (unsigned i = 0; i < a->ndlights && i < SWAT3_MAX_DLIGHTS; i++) {
+      const struct swat3_dlight *da = &a->dlights[i], *db = &b->dlights[i];
+      if (da->pos.x != db->pos.x || da->pos.y != db->pos.y || da->pos.z != db->pos.z ||
+          da->radius != db->radius || da->r != db->r || da->g != db->g || da->b != db->b)
         return 0;
+    }
+    return 1;
+  }
+
+  static void prepare_packed_readback(struct swat3_gpu_world *g)
+  {
+    g->pack_checked = 1;
+    const size_t pixels = (size_t)g->width * g->height;
+    /* Allow up to 1440p (30 MiB
+     * packed SSBO) and retain the RGBA byte order of the direct readback. */
+    if (pixels < 240u * 180u || pixels > 2560u * 1440u || SDL_BYTEORDER != SDL_LIL_ENDIAN)
+      return;
+
+    struct gpu_gl *gl = &g->gl;
+    GLint major = 0, minor = 0;
+    gl->GetIntegerv(GPU_MAJOR_VERSION, &major);
+    gl->GetIntegerv(GPU_MINOR_VERSION, &minor);
+    if (major < 3 || (major == 3 && minor == 0))
+      return;
+  #define LOAD_PACK(type, name) do { \
+      void *address = SDL_LoadFunction(g->gl_lib, "gl" #name); \
+      if (!address) return; \
+      memcpy(&gl->name, &address, sizeof gl->name); \
+    } while (0);
+    GPU_PACK_FUNCTIONS(LOAD_PACK)
+  #undef LOAD_PACK
+
+    static const char source[] =
+      "#version 310 es\n"
+      "precision highp float; precision highp int; precision highp sampler2D;\n"
+      "layout(local_size_x=8, local_size_y=8) in;\n"
+      "uniform sampler2D color_result, depth_result;\n"
+      "layout(std430,binding=0) writeonly buffer Packed { uint words[]; };\n"
+      "void main(){ivec2 p=ivec2(gl_GlobalInvocationID.xy);\n"
+      "ivec2 size=textureSize(color_result,0); if(any(greaterThanEqual(p,size))) return;\n"
+      "int offset=p.y*size.x+p.x;\n"
+      "words[offset]=packUnorm4x8(texelFetch(color_result,p,0));\n"
+      "words[offset+size.x*size.y]=packUnorm4x8(texelFetch(depth_result,p,0));}\n";
+    const GLuint shader = compile_shader(gl, GPU_COMPUTE_SHADER, source);
+    if (!shader) {
+      (void)gl->GetError();
+      return;
+    }
+    const GLuint program = gl->CreateProgram();
+    GLint linked = 0;
+    if (program) {
+      gl->AttachShader(program, shader);
+      gl->LinkProgram(program);
+      gl->GetProgramiv(program, GL_LINK_STATUS, &linked);
+    }
+    gl->DeleteShader(shader);
+    GLuint buffer = 0;
+    if (linked) {
+      gl->UseProgram(program);
+      gl->Uniform1i(gl->GetUniformLocation(program, "color_result"), 0);
+      gl->Uniform1i(gl->GetUniformLocation(program, "depth_result"), 1);
+      gl->GenBuffers(1, &buffer);
+      if (buffer) {
+        gl->BindBuffer(GPU_STORAGE_BUFFER, buffer);
+        gl->BufferData(GPU_STORAGE_BUFFER, pixels * 8, NULL, GPU_STREAM_READ);
       }
-      entry = candidate;
-      break;
     }
-    if (candidate->used < entry->used)
-      entry = candidate;
+    if (gl->GetError() == GL_NO_ERROR && buffer) {
+      g->pack_shader = program;
+      g->pack_buffer = buffer;
+      return;
+    }
+    if (buffer)
+      gl->DeleteBuffers(1, &buffer);
+    if (program)
+      gl->DeleteProgram(program);
   }
 
-  uint8_t *pixels = malloc(count * 4);
-  if (!pixels)
-    return -1;
-  rgba_bytes(pixels, image->px, count);
-  if (!entry->id)
-    gl->GenTextures(1, &entry->id);
-  entry->used = 0;
-  if (entry->id)
-    texture_storage(gl, entry->id, image->w, image->h, GL_RGBA, GL_LINEAR, pixels);
-  free(pixels);
-  if (gl->GetError() != GL_NO_ERROR || !entry->id)
-    return -1;
-  *entry = (struct gpu_mesh_texture){
-    key, image->w, image->h, hash, ++g->mesh_texture_clock, entry->id
-  };
-  return 0;
-}
-
-static int draw_mesh_batch(struct swat3_gpu_world *g, const struct gpu_mesh_batch *batch)
-{
-  struct gpu_gl *gl = &g->gl;
-  if (bind_mesh_texture(g, batch->texture) != 0)
-    return -1;
-  gl->DepthMask(batch->depth_write ? GL_TRUE : GL_FALSE);
-  gl->Uniform1i(g->mesh_blend, batch->blend);
-  if (batch->blend == SWAT3_GPU_BLEND_OPAQUE) {
-    gl->Disable(GL_BLEND);
-  } else {
-    gl->Enable(GL_BLEND);
-    switch (batch->blend) {
-    case SWAT3_GPU_BLEND_ADDITIVE: gl->BlendFunc(GL_SRC_ALPHA, GL_ONE); break;
-    case SWAT3_GPU_BLEND_MULTIPLY: gl->BlendFunc(GL_DST_COLOR, GL_ZERO); break;
-    case SWAT3_GPU_BLEND_MODULATE2X: gl->BlendFunc(GL_DST_COLOR, GL_SRC_COLOR); break;
-    default: gl->BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); break;
-    }
+  static void submit_packed_readback(struct swat3_gpu_world *g)
+  {
+    struct gpu_gl *gl = &g->gl;
+    gl->BindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl->UseProgram(g->pack_shader);
+    gl->ActiveTexture(GL_TEXTURE0);
+    gl->BindTexture(GL_TEXTURE_2D, g->results[0]);
+    gl->ActiveTexture(GL_TEXTURE1);
+    gl->BindTexture(GL_TEXTURE_2D, g->results[1]);
+    gl->BindBufferBase(GPU_STORAGE_BUFFER, 0, g->pack_buffer);
+    gl->DispatchCompute((g->width + 7) / 8, (g->height + 7) / 8, 1);
+    /* The CPU map must observe the shader's writes to the storage buffer. */
+    gl->MemoryBarrier(GPU_BUFFER_UPDATE_BARRIER);
   }
-  gl->DrawArrays(GL_TRIANGLES, (GLint)batch->first, (GLsizei)batch->count);
-  return 0;
-}
 
-int swat3_gpu_world_flush_dynamic(struct swat3_gpu_world *g, struct swat3_canvas *canvas,
-                                  const struct swat3_camera_basis *camera)
-{
-  if (!g || !g->mesh_nbatches)
+  static int read_packed_world(struct swat3_gpu_world *g)
+  {
+    struct gpu_gl *gl = &g->gl;
+    const size_t bytes = (size_t)g->width * g->height * 4;
+    const uint8_t *mapped = gl->MapBufferRange(GPU_STORAGE_BUFFER, 0, 2 * bytes, GPU_MAP_READ_BIT);
+    int copied = 0;
+    if (mapped) {
+      memcpy(g->rgba, mapped, bytes);
+      memcpy(g->inverse_depth, mapped + bytes, bytes);
+      copied = gl->UnmapBuffer(GPU_STORAGE_BUFFER);
+    }
+    gl->BindFramebuffer(GL_FRAMEBUFFER, g->framebuffer);
+    if (gl->GetError() == GL_NO_ERROR && copied)
+      return 1;
+
+    /* Read both attachments conventionally before publishing this frame. */
+    gl->DeleteBuffers(1, &g->pack_buffer);
+    gl->DeleteProgram(g->pack_shader);
+    g->pack_shader = g->pack_buffer = 0;
+    swat3_log(SWAT3_LOG_WARN, "gpu-world", "packed readback failed, using direct reads");
     return 0;
-  const size_t count = g->mesh_nbatches;
-  const size_t nverts = g->mesh_nverts;
-  reset_mesh_queue(g);
-  if (g->unavailable || !canvas || !canvas->fb || !camera ||
-      canvas->w != g->width || canvas->h != g->height)
-    return -1;
+  }
 
-  const struct egl_binding previous = binding(&g->egl);
-  if (!g->egl.MakeCurrent(g->display, g->surface, g->surface, g->context))
-    return -1;
-
-  struct gpu_gl *gl = &g->gl;
-  swat3_lsan_external_begin();
-  gl->BindFramebuffer(GL_FRAMEBUFFER, g->framebuffer);
-  const GLenum outputs[] = {GL_COLOR_ATTACHMENT0, GPU_COLOR1};
-  gl->DrawBuffers(1, outputs);
-  gl->DepthMask(GL_TRUE);
-  if (!g->view_valid || !same_camera(&g->last_view, camera))
-    gl->Clear(GL_DEPTH_BUFFER_BIT);
-  /* Seed the blend destination with the composited canvas in GL row order. */
-  g->view_valid = 0;
-  const size_t stride = g->width;
-  for (unsigned y = 0; y < g->height; y++)
-    rgba_bytes(g->rgba + 4 * y * stride, canvas->fb + (g->height - 1 - y) * stride, stride);
-  gl->ActiveTexture(GL_TEXTURE0);
-  gl->BindTexture(GL_TEXTURE_2D, g->results[0]);
-  gl->TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g->width, g->height,
-                    GL_RGBA, GL_UNSIGNED_BYTE, g->rgba);
-  gl->BindTexture(GL_TEXTURE_2D, 0);
-  set_camera_uniforms(gl, &g->mesh_prog, camera);
-  gl->Uniform1i(g->mesh_tex, 0);
-  gl->BindVertexArray(g->mesh_vao);
-  gl->BindBuffer(GL_ARRAY_BUFFER, g->mesh_vbo);
-  gl->BufferData(GL_ARRAY_BUFFER, nverts * sizeof *g->mesh_vertices, g->mesh_vertices, GL_STREAM_DRAW);
-
-  int ok = 1;
-  for (int pass = 0; pass < 3 && ok; pass++) {
-    gl->Uniform1i(g->mesh_viewmodel, pass == 2);
-    if (pass == 2) {
-      gl->DepthMask(GL_TRUE);
-      gl->Clear(GL_DEPTH_BUFFER_BIT);
-    }
-    for (size_t i = 0; i < count && ok; i++) {
-      const struct gpu_mesh_batch *batch = &g->mesh_batches[i];
-      const int batch_pass = batch->viewmodel ? 2 : (batch->blend != SWAT3_GPU_BLEND_OPAQUE);
-      if (batch_pass == pass)
-        ok = draw_mesh_batch(g, batch) == 0;
+  static void set_camera_uniforms(struct gpu_gl *gl, struct gpu_world_prog *prog,
+                                  const struct swat3_camera_basis *camera, unsigned vw, unsigned vh)
+  {
+    gl->UseProgram(prog->shader);
+    gl->Uniform3f(prog->eye, camera->pos.x, camera->pos.y, camera->pos.z);
+    gl->Uniform3f(prog->right, camera->right.x, camera->right.y, camera->right.z);
+    gl->Uniform3f(prog->up, camera->up.x, camera->up.y, camera->up.z);
+    gl->Uniform3f(prog->forward, camera->fwd.x, camera->fwd.y, camera->fwd.z);
+    gl->Uniform2f(prog->scale, 2.f * camera->focal_x / (float)vw,
+                  2.f * camera->focal_y / (float)vh);
+    gl->Uniform2f(prog->u_proj_offset, 2.f * camera->half_w / (float)vw - 1.f,
+                  1.f - 2.f * camera->half_h / (float)vh);
+    const int fog_active = camera->fog_enabled && camera->fog_end > camera->fog_start;
+    if (fog_active || prog->fog_active) {
+      const GLfloat color[4] = {camera->fog_r, camera->fog_g, camera->fog_b, (GLfloat)fog_active};
+      gl->Uniform4fv(prog->u_fog_color, 1, color);
+      if (fog_active)
+        gl->Uniform2f(prog->u_fog_range, camera->fog_start, camera->fog_end);
+      prog->fog_active = fog_active;
     }
   }
-  gl->Disable(GL_BLEND);
-  gl->DepthMask(GL_TRUE);
-  gl->BindVertexArray(0);
-  gl->DrawBuffers(2, outputs);
-  if (ok) {
-    gl->ReadBuffer(GL_COLOR_ATTACHMENT0);
-    gl->ReadPixels(0, 0, g->width, g->height, GL_RGBA, GL_UNSIGNED_BYTE, g->rgba);
+
+  static void reset_mesh_queue(struct swat3_gpu_world *g)
+  {
+    g->mesh_nverts = 0;
+    g->mesh_nbatches = 0;
   }
-  ok = (gl->GetError() == GL_NO_ERROR) && ok;
-  swat3_lsan_external_end();
-  if (!restore_binding(g, previous)) {
-    g->unavailable = 1;
-    return -1;
-  }
-  if (!ok)
-    return -1;
 
-  for (unsigned y = 0; y < g->height; y++) {
-    const uint8_t *src = g->rgba + 4 * (g->height - 1 - y) * stride;
-    uint32_t *dst = canvas->fb + y * stride;
-    for (unsigned x = 0; x < g->width; x++, src += 4)
-      dst[x] = (uint32_t)src[0] << 24 | (uint32_t)src[1] << 16 | (uint32_t)src[2] << 8 | src[3];
-  }
-  g->mesh_tri_count += nverts / 3;
-  return 0;
-}
-
-uint64_t swat3_gpu_world_dynamic_tri_count(const struct swat3_gpu_world *g)
-{
-  return g ? g->mesh_tri_count : 0;
-}
-
-static void set_world_uniforms(struct gpu_gl *gl, struct gpu_world_prog *prog,
-                               const struct swat3_gpu_world *g,
-                               const struct swat3_camera_basis *camera, float flow_phase)
-{
-  set_camera_uniforms(gl, prog, camera);
-  gl->Uniform3f(prog->size, (float)g->width, (float)g->height, flow_phase);
-  gl->Uniform1i(prog->flashlight, camera->flashlight_on);
-  gl->Uniform1i(prog->use_lightmaps, camera->disable_lightmaps ? 0 : 1);
-  const unsigned ndl = camera->ndlights <= SWAT3_MAX_DLIGHTS ? camera->ndlights : SWAT3_MAX_DLIGHTS;
-  gl->Uniform1i(prog->ndlights, (GLint)ndl);
-  if (ndl > 0) {
-    float dl_pos[SWAT3_MAX_DLIGHTS * 4] = {0};
-    float dl_col[SWAT3_MAX_DLIGHTS * 4] = {0};
-    for (unsigned i = 0; i < ndl; i++) {
-      dl_pos[i * 4 + 0] = camera->dlights[i].pos.x;
-      dl_pos[i * 4 + 1] = camera->dlights[i].pos.y;
-      dl_pos[i * 4 + 2] = camera->dlights[i].pos.z;
-      dl_pos[i * 4 + 3] = camera->dlights[i].radius;
-      dl_col[i * 4 + 0] = camera->dlights[i].r;
-      dl_col[i * 4 + 1] = camera->dlights[i].g;
-      dl_col[i * 4 + 2] = camera->dlights[i].b;
-      dl_col[i * 4 + 3] = 1.0f;
-    }
-    gl->Uniform4fv(prog->dlight_pos, (GLsizei)ndl, dl_pos);
-    gl->Uniform4fv(prog->dlight_col, (GLsizei)ndl, dl_col);
-  }
-  gl->Uniform1i(prog->diffuse, 0);
-  gl->Uniform1i(prog->lightmap, 1);
-}
-
-static int render_world(struct swat3_gpu_world *g, uint64_t revision,
-                        const struct swat3_camera_basis *camera, const struct swat3_scn *scene,
-                        struct swat3_tex_cache *textures, float flow_phase,
-                        void (*cpu_pass)(void *), void *cpu_data)
-{
-  g->view_valid = 0;
-  const struct egl_binding previous = binding(&g->egl);
-  if (!g->egl.MakeCurrent(g->display, g->surface, g->surface, g->context))
-    return -1;
-
-  if (g->scene != scene || g->revision != revision) {
-    g->scene = scene;
-    g->revision = revision;
-    const uint64_t start = SDL_GetPerformanceCounter();
-    g->nindices = prepare_scene(g, scene, textures);
-    if (g->nindices) {
-      const double ms = 1000. * (SDL_GetPerformanceCounter() - start) / SDL_GetPerformanceFrequency();
-      swat3_log(SWAT3_LOG_INFO, "gpu-world", "uploaded %d indexed world triangles in %.1f ms", g->nindices / 3, ms);
-    } else {
-      swat3_log(SWAT3_LOG_WARN, "gpu-world", "scene unavailable in ES3, using CPU");
+  void swat3_gpu_world_begin_dynamic(struct swat3_gpu_world *g)
+  {
+    if (g) {
+      reset_mesh_queue(g);
+      g->mesh_tri_count = 0;
     }
   }
-  const int profiling = g->profile.enabled;
-  uint64_t submit = 0, queued = 0, read = 0, color = 0, depth = 0, done = 0;
-  int drawn = 0, packed = 0;
-  if (g->nindices) {
+
+  int swat3_gpu_world_queue_tris(struct swat3_gpu_world *g,
+                                const struct swat3_gpu_mesh_vtx *verts, size_t nverts,
+                                const struct swat3_image *tex, int blend_mode,
+                                int depth_write, int is_viewmodel)
+  {
+    if (!g || g->unavailable || !g->mesh_prog.shader || !verts || nverts < 3 || nverts % 3 ||
+        nverts > GPU_MESH_VERT_LIMIT - g->mesh_nverts || g->mesh_nbatches == GPU_MESH_BATCH_LIMIT)
+      return -1;
+
+    const size_t needed = g->mesh_nverts + nverts;
+    if (needed > g->mesh_vert_cap) {
+      size_t cap = g->mesh_vert_cap ? g->mesh_vert_cap : 256;
+      while (cap < needed)
+        cap *= 2;
+      struct swat3_gpu_mesh_vtx *storage = realloc(g->mesh_vertices, cap * sizeof *storage);
+      if (!storage)
+        return -1;
+      g->mesh_vertices = storage;
+      g->mesh_vert_cap = cap;
+    }
+    if (g->mesh_nbatches == g->mesh_batch_cap) {
+      const size_t cap = g->mesh_batch_cap ? 2 * g->mesh_batch_cap : 16;
+      struct gpu_mesh_batch *storage = realloc(g->mesh_batches, cap * sizeof *storage);
+      if (!storage)
+        return -1;
+      g->mesh_batches = storage;
+      g->mesh_batch_cap = cap;
+    }
+    memcpy(g->mesh_vertices + g->mesh_nverts, verts, nverts * sizeof *verts);
+    g->mesh_batches[g->mesh_nbatches++] = (struct gpu_mesh_batch){
+      tex, g->mesh_nverts, nverts, blend_mode, depth_write, is_viewmodel
+    };
+    g->mesh_nverts = needed;
+    return 0;
+  }
+
+  static void rgba_bytes(uint8_t *dst, const uint32_t *src, size_t count)
+  {
+    size_t i = 0;
+  #if defined(SWAT3_GPU_NEON)
+    for (; i + 4 <= count; i += 4)
+      vst1q_u8(dst + 4 * i, vrev32q_u8(vreinterpretq_u8_u32(vld1q_u32(src + i))));
+  #endif
+    for (; i < count; i++) {
+      const uint32_t pixel = src[i];
+      dst[4 * i] = (uint8_t)(pixel >> 24);
+      dst[4 * i + 1] = (uint8_t)(pixel >> 16);
+      dst[4 * i + 2] = (uint8_t)(pixel >> 8);
+      dst[4 * i + 3] = (uint8_t)pixel;
+    }
+  }
+
+  static int bind_mesh_texture(struct swat3_gpu_world *g, const struct swat3_image *image)
+  {
+    struct gpu_gl *gl = &g->gl;
+    if (!image || !image->px || !image->w || !image->h) {
+      gl->Uniform1i(g->mesh_has_tex, 0);
+      return 0;
+    }
+    gl->Uniform1i(g->mesh_has_tex, 1);
+    if (image->w > g->mesh_tex_limit || image->h > g->mesh_tex_limit ||
+        image->w > SIZE_MAX / 4 / image->h)
+      return -1;
+
+    /* Image storage may change or be recycled between flushes. */
+    const size_t count = (size_t)image->w * image->h;
+    uint64_t hash = UINT64_C(14695981039346656037);
+    const size_t step = count > 8 ? count / 8 : 1;
+    for (size_t i = 0; i < count; i += step)
+      hash = (hash ^ image->px[i]) * UINT64_C(1099511628211);
+    hash = (hash ^ image->px[count - 1]) * UINT64_C(1099511628211);
+    hash = (hash ^ (uintptr_t)image->px) * UINT64_C(1099511628211);
+
+    const uintptr_t key = (uintptr_t)image;
+    const size_t slot = ((key >> 4) ^ (key >> 12)) & (GPU_MESH_TEXTURES - 1);
+    struct gpu_mesh_texture *entry = &g->mesh_textures[slot];
+    for (size_t i = 0; i < 16; i++) {
+      struct gpu_mesh_texture *candidate = &g->mesh_textures[(slot + i) & (GPU_MESH_TEXTURES - 1)];
+      if (candidate->used && candidate->image == key &&
+          candidate->width == image->w && candidate->height == image->h) {
+        if (candidate->hash == hash) {
+          candidate->used = ++g->mesh_texture_clock;
+          gl->BindTexture(GL_TEXTURE_2D, candidate->id);
+          return 0;
+        }
+        entry = candidate;
+        break;
+      }
+      if (candidate->used < entry->used)
+        entry = candidate;
+    }
+
+    uint8_t *pixels = malloc(count * 4);
+    if (!pixels)
+      return -1;
+    rgba_bytes(pixels, image->px, count);
+    if (!entry->id)
+      gl->GenTextures(1, &entry->id);
+    entry->used = 0;
+    if (entry->id)
+      texture_storage(gl, entry->id, image->w, image->h, GL_RGBA, GL_LINEAR, pixels);
+    free(pixels);
+    if (gl->GetError() != GL_NO_ERROR || !entry->id)
+      return -1;
+    *entry = (struct gpu_mesh_texture){
+      key, image->w, image->h, hash, ++g->mesh_texture_clock, entry->id
+    };
+    return 0;
+  }
+
+  static int draw_mesh_batch(struct swat3_gpu_world *g, const struct gpu_mesh_batch *batch,
+                             const struct swat3_image **last_tex, int *last_blend,
+                             int *last_depth_write)
+  {
+    struct gpu_gl *gl = &g->gl;
+    if (*last_tex != batch->texture) {
+      if (bind_mesh_texture(g, batch->texture) != 0)
+        return -1;
+      *last_tex = batch->texture;
+    }
+    if (*last_depth_write != batch->depth_write) {
+      gl->DepthMask(batch->depth_write ? GL_TRUE : GL_FALSE);
+      *last_depth_write = batch->depth_write;
+    }
+    if (*last_blend != batch->blend) {
+      gl->Uniform1i(g->mesh_blend, batch->blend);
+      if (batch->blend == SWAT3_GPU_BLEND_OPAQUE) {
+        gl->Disable(GL_BLEND);
+      } else {
+        gl->Enable(GL_BLEND);
+        switch (batch->blend) {
+        case SWAT3_GPU_BLEND_ADDITIVE: gl->BlendFunc(GL_SRC_ALPHA, GL_ONE); break;
+        case SWAT3_GPU_BLEND_MULTIPLY: gl->BlendFunc(GL_DST_COLOR, GL_ZERO); break;
+        case SWAT3_GPU_BLEND_MODULATE2X: gl->BlendFunc(GL_DST_COLOR, GL_SRC_COLOR); break;
+        default: gl->BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); break;
+        }
+      }
+      *last_blend = batch->blend;
+    }
+    gl->DrawArrays(GL_TRIANGLES, (GLint)batch->first, (GLsizei)batch->count);
+    return 0;
+  }
+
+  static int draw_queued_dynamic_meshes(struct swat3_gpu_world *g,
+                                        const struct swat3_camera_basis *camera, int color_only)
+  {
+    const size_t count = g->mesh_nbatches;
+    const size_t nverts = g->mesh_nverts;
+    reset_mesh_queue(g);
+
+    struct gpu_gl *gl = &g->gl;
+    const GLenum outputs[] = {GL_COLOR_ATTACHMENT0, GPU_COLOR1};
+    gl->Viewport(0, 0, (GLsizei)g->width, (GLsizei)g->height);
+    gl->ActiveTexture(GL_TEXTURE0);
+    set_camera_uniforms(gl, &g->mesh_prog, camera, g->width, g->height);
+    gl->Uniform1i(g->mesh_tex, 0);
+    gl->BindVertexArray(g->mesh_vao);
+    gl->BindBuffer(GL_ARRAY_BUFFER, g->mesh_vbo);
+    gl->BufferData(GL_ARRAY_BUFFER, nverts * sizeof *g->mesh_vertices, g->mesh_vertices, GL_STREAM_DRAW);
+
+    int ok = 1, viewmodel_started = 0;
+    for (int pass = 0; pass < 3 && ok; pass++) {
+      int any = 0;
+      for (size_t i = 0; i < count; i++) {
+        const struct gpu_mesh_batch *batch = &g->mesh_batches[i];
+        const int batch_pass = batch->viewmodel ? 2 : (batch->blend != SWAT3_GPU_BLEND_OPAQUE);
+        if (batch_pass == pass) {
+          any = 1;
+          break;
+        }
+      }
+      if (!any)
+        continue;
+      const struct swat3_image *last_tex = (const struct swat3_image *)(uintptr_t)1;
+      int last_blend = -1, last_depth_write = -1;
+      gl->Uniform1i(g->mesh_viewmodel, pass == 2);
+      gl->DrawBuffers(color_only || pass == 1 ? 1 : 2, outputs);
+      for (size_t i = 0; i < count && ok; i++) {
+        const struct gpu_mesh_batch *batch = &g->mesh_batches[i];
+        const int batch_pass = batch->viewmodel ? 2 : (batch->blend != SWAT3_GPU_BLEND_OPAQUE);
+        if (batch_pass != pass)
+          continue;
+        if (pass == 2 && !viewmodel_started) {
+          gl->DepthMask(GL_TRUE);
+          gl->Clear(GL_DEPTH_BUFFER_BIT);
+          viewmodel_started = 1;
+        }
+        ok = draw_mesh_batch(g, batch, &last_tex, &last_blend, &last_depth_write) == 0;
+      }
+    }
+    gl->Disable(GL_BLEND);
+    gl->DepthMask(GL_TRUE);
+    gl->BindVertexArray(0);
+    if (!color_only)
+      gl->DrawBuffers(2, outputs);
+    gl->ActiveTexture(GL_TEXTURE0);
+    gl->BindTexture(GL_TEXTURE_2D, 0);
+    return ok ? 0 : -1;
+  }
+
+  struct dynamic_pixels_ctx { struct swat3_gpu_world *g; struct swat3_canvas *canvas; int download; };
+
+  static void dynamic_pixels_rows(unsigned y0, unsigned y1, void *arg)
+  {
+    struct dynamic_pixels_ctx *ctx = arg;
+    const size_t width = ctx->g->width;
+    for (unsigned y = y0; y < y1; y++) {
+      uint8_t *rgba = ctx->g->dyn_rgba + 4 * (size_t)(ctx->g->height - 1 - y) * width;
+      uint32_t *pixels = ctx->canvas->fb + (size_t)y * width;
+      if (!ctx->download) {
+        rgba_bytes(rgba, pixels, width);
+      } else {
+        size_t x = 0;
+      #if defined(SWAT3_GPU_NEON)
+        for (; x + 4 <= width; x += 4)
+          vst1q_u32(pixels + x, vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(rgba + 4 * x))));
+      #endif
+        for (; x < width; x++) {
+          const uint8_t *p = rgba + 4 * x;
+          pixels[x] = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+        }
+      }
+    }
+  }
+
+  int swat3_gpu_world_flush_dynamic(struct swat3_gpu_world *g, struct swat3_canvas *canvas,
+                                    const struct swat3_camera_basis *camera)
+  {
+    if (!g || !g->mesh_nbatches)
+      return 0;
+    const size_t nverts = g->mesh_nverts;
+    if (g->unavailable || !canvas || !canvas->fb || !camera ||
+        canvas->w != g->width || canvas->h != g->height)
+      goto discard_queue;
+    if (!g->dyn_rgba) {
+      g->dyn_rgba = malloc((size_t)g->width * g->height * 4);
+      if (!g->dyn_rgba)
+        goto discard_queue;
+    }
+
+    const struct egl_binding previous = binding(&g->egl);
+    if (!g->egl.MakeCurrent(g->display, g->surface, g->surface, g->context))
+      goto discard_queue;
+
     struct gpu_gl *gl = &g->gl;
     swat3_lsan_external_begin();
-    if (!g->pack_checked)
-      prepare_packed_readback(g);
+    /* Seed the blend destination with the composited canvas in GL row order. */
+    struct dynamic_pixels_ctx pixels = {g, canvas, 0};
+    swat3_raster_parallel_rows(0, g->height, dynamic_pixels_rows, &pixels);
     gl->ActiveTexture(GL_TEXTURE0);
-    gl->BindTexture(GL_TEXTURE_2D, g->atlas[0]);
-    gl->ActiveTexture(GL_TEXTURE1);
-    gl->BindTexture(GL_TEXTURE_2D, g->atlas[1]);
-    gl->ClearColor(0, 0, 0, 0);
-    gl->Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-    if (profiling) submit = SDL_GetPerformanceCounter();
-    if (g->nruns > 0 && g->nruns <= GPU_MAX_RUNS) {
-      int has_opaque = 0, has_cutout = 0;
-      for (unsigned r = 0; r < g->nruns; r++) {
-        if (g->runs[r].cutout) has_cutout = 1;
-        else has_opaque = 1;
-      }
-      GLuint active_prog = 0;
-      if (has_opaque) {
-        set_world_uniforms(gl, &g->opaque_prog, g, camera, flow_phase);
-        active_prog = g->opaque_prog.shader;
-      }
-      if (has_cutout) {
-        set_world_uniforms(gl, &g->cutout_prog, g, camera, flow_phase);
-        active_prog = g->cutout_prog.shader;
-      }
-      for (unsigned r = 0; r < g->nruns; r++) {
-        const GLuint want = g->runs[r].cutout ? g->cutout_prog.shader : g->opaque_prog.shader;
-        if (want != active_prog) {
-          gl->UseProgram(want);
-          active_prog = want;
+    gl->BindTexture(GL_TEXTURE_2D, g->dyn_bg_tex);
+    gl->TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)g->width, (GLsizei)g->height,
+                      GL_RGBA, GL_UNSIGNED_BYTE, g->dyn_rgba);
+    gl->BindFramebuffer(GL_FRAMEBUFFER, g->framebuffer);
+    gl->Viewport(0, 0, (GLsizei)g->width, (GLsizei)g->height);
+    const GLenum outputs[] = {GL_COLOR_ATTACHMENT0, GPU_COLOR1};
+    gl->DrawBuffers(1, outputs);
+    gl->DepthMask(GL_TRUE);
+    if (!g->view_valid || !same_camera(&g->last_view, camera))
+      gl->Clear(GL_DEPTH_BUFFER_BIT);
+    gl->Disable(GL_DEPTH_TEST);
+    gl->Disable(GL_BLEND);
+    gl->DepthMask(GL_FALSE);
+    gl->UseProgram(g->blit_prog);
+    gl->Uniform1i(g->blit_tex, 0);
+    /* The fullscreen triangle uses gl_VertexID and an attribute-free VAO. */
+    gl->BindVertexArray(g->blit_vao);
+    gl->BindBuffer(GL_ARRAY_BUFFER, 0);
+    gl->DrawArrays(GL_TRIANGLES, 0, 3);
+    gl->Enable(GL_DEPTH_TEST);
+    gl->DepthMask(GL_TRUE);
+    gl->BindTexture(GL_TEXTURE_2D, 0);
+    g->view_valid = 0;
+    int ok = draw_queued_dynamic_meshes(g, camera, 0) == 0;
+    if (ok) {
+      if (g->pack_shader && g->pack_buffer) {
+        const size_t bytes = (size_t)g->width * g->height * 4;
+        submit_packed_readback(g);
+        const void *mapped = gl->MapBufferRange(GPU_STORAGE_BUFFER, 0, bytes, GPU_MAP_READ_BIT);
+        if (mapped) {
+          memcpy(g->dyn_rgba, mapped, bytes);
+          ok = gl->UnmapBuffer(GPU_STORAGE_BUFFER);
+        } else {
+          ok = 0;
         }
-        gl->DrawElements(GL_TRIANGLES, g->runs[r].count, GL_UNSIGNED_INT,
-                         (const void *)((uintptr_t)g->runs[r].first_index * sizeof(uint32_t)));
+        gl->BindFramebuffer(GL_FRAMEBUFFER, g->framebuffer);
+        gl->ActiveTexture(GL_TEXTURE0);
+        gl->BindTexture(GL_TEXTURE_2D, 0);
+        gl->ActiveTexture(GL_TEXTURE1);
+        gl->BindTexture(GL_TEXTURE_2D, 0);
+        gl->ActiveTexture(GL_TEXTURE0);
+        if (!ok) {
+          while (gl->GetError() != GL_NO_ERROR) {}
+          gl->BindFramebuffer(GL_FRAMEBUFFER, g->framebuffer);
+          gl->ReadBuffer(GL_COLOR_ATTACHMENT0);
+          gl->ReadPixels(0, 0, g->width, g->height, GL_RGBA, GL_UNSIGNED_BYTE, g->dyn_rgba);
+          ok = (gl->GetError() == GL_NO_ERROR);
+        }
+      } else {
+        gl->ReadBuffer(GL_COLOR_ATTACHMENT0);
+        gl->ReadPixels(0, 0, g->width, g->height, GL_RGBA, GL_UNSIGNED_BYTE, g->dyn_rgba);
       }
+    }
+    ok = (gl->GetError() == GL_NO_ERROR) && ok;
+    swat3_lsan_external_end();
+    if (!restore_binding(g, previous)) {
+      g->unavailable = 1;
+      return -1;
+    }
+    if (!ok)
+      return -1;
+
+    pixels.download = 1;
+    swat3_raster_parallel_rows(0, g->height, dynamic_pixels_rows, &pixels);
+    g->mesh_tri_count += nverts / 3;
+    return 0;
+
+  discard_queue:
+    reset_mesh_queue(g);
+    return -1;
+  }
+
+  uint64_t swat3_gpu_world_dynamic_tri_count(const struct swat3_gpu_world *g)
+  {
+    return g ? g->mesh_tri_count + g->mesh_nverts / 3 : 0;
+  }
+
+  static void set_world_uniforms(struct gpu_gl *gl, struct gpu_world_prog *prog,
+                                 const struct swat3_gpu_world *g,
+                                 const struct swat3_camera_basis *camera, float flow_phase, unsigned vw, unsigned vh)
+  {
+    (void)g;
+    set_camera_uniforms(gl, prog, camera, vw, vh);
+    gl->Uniform3f(prog->size, (float)vw, (float)vh, flow_phase);
+    gl->Uniform1i(prog->flashlight, camera->flashlight_on);
+    gl->Uniform1i(prog->use_lightmaps, camera->disable_lightmaps ? 0 : 1);
+    const unsigned ndl = camera->ndlights <= SWAT3_MAX_DLIGHTS ? camera->ndlights : SWAT3_MAX_DLIGHTS;
+    gl->Uniform1i(prog->ndlights, (GLint)ndl);
+    if (ndl > 0) {
+      float dl_pos[SWAT3_MAX_DLIGHTS * 4] = {0};
+      float dl_col[SWAT3_MAX_DLIGHTS * 4] = {0};
+      for (unsigned i = 0; i < ndl; i++) {
+        dl_pos[i * 4 + 0] = camera->dlights[i].pos.x;
+        dl_pos[i * 4 + 1] = camera->dlights[i].pos.y;
+        dl_pos[i * 4 + 2] = camera->dlights[i].pos.z;
+        dl_pos[i * 4 + 3] = camera->dlights[i].radius;
+        dl_col[i * 4 + 0] = camera->dlights[i].r;
+        dl_col[i * 4 + 1] = camera->dlights[i].g;
+        dl_col[i * 4 + 2] = camera->dlights[i].b;
+        dl_col[i * 4 + 3] = 1.0f;
+      }
+      gl->Uniform4fv(prog->dlight_pos, (GLsizei)ndl, dl_pos);
+      gl->Uniform4fv(prog->dlight_col, (GLsizei)ndl, dl_col);
+    }
+    gl->Uniform1i(prog->diffuse, 0);
+    gl->Uniform1i(prog->lightmap, 1);
+  }
+
+  static void set_brush_uniforms(struct gpu_gl *gl, const struct gpu_world_prog *prog,
+                                 const struct swat3_submodel_xfm *xfm, int brush)
+  {
+    const struct brush_rotation r = swat3_brush_rotation(xfm);
+    const float hinge[4] = {r.hinge.x, r.hinge.y, r.hinge.z, r.sine};
+    const float offset[4] = {r.offset.x, r.offset.y, r.offset.z, r.cosine};
+    const float axis[4] = {r.axis.x, r.axis.y, r.axis.z, r.pitch_cosine};
+    const float pitch[4] = {r.pitch_axis.x, r.pitch_axis.y, r.pitch_axis.z, r.pitch_sine};
+    gl->Uniform4fv(prog->u_brush_hinge, 1, hinge);
+    gl->Uniform4fv(prog->u_brush_offset, 1, offset);
+    gl->Uniform4fv(prog->u_brush_axis, 1, axis);
+    gl->Uniform4fv(prog->u_brush_pitch, 1, pitch);
+    gl->Uniform1i(prog->u_brush_mode, !brush ? 0 :
+                  !r.active ? 1 : (r.has_pitch ? 4 : 2) + r.has_axis);
+  }
+
+  static void draw_world_geometry(struct swat3_gpu_world *g, const struct swat3_camera_basis *camera,
+                                  float flow_phase, unsigned vw, unsigned vh, int cull, int clip_opaque)
+  {
+    struct gpu_gl *gl = &g->gl;
+    struct gpu_world_prog *opaque = clip_opaque ? &g->opaque_clip_prog : &g->opaque_prog;
+    if (g->nruns > 0 && g->nruns <= GPU_MAX_RUNS) {
+      const float sx = 2.f * camera->focal_x / (float)vw;
+      const float sy = 2.f * camera->focal_y / (float)vh;
+      const float ox = 2.f * camera->half_w / (float)vw - 1.f;
+      const float oy = 1.f - 2.f * camera->half_h / (float)vh;
+      struct gpu_world_prog *active_prog = NULL;
+      unsigned opaque_runs[GPU_MAX_RUNS], nopaque = 0;
+      float depths[GPU_MAX_RUNS];
+      unsigned cutout_runs[GPU_MAX_RUNS], ncutout = 0;
+      for (unsigned r = 0; r < g->nruns; r++) {
+        const struct gpu_run *run = &g->runs[r];
+        if (cull && run->has_bounds) {
+          const struct swat3_vec3 center = run->center;
+          /* Include the rounding of the stored float center. */
+          const double radius = run->radius +
+            FLT_EPSILON * (fabs((double)center.x) + fabs((double)center.y) + fabs((double)center.z));
+          if (!sphere_in_frustum((double)center.x - camera->pos.x,
+                                 (double)center.y - camera->pos.y,
+                                 (double)center.z - camera->pos.z,
+                                 radius, camera, sx, sy, ox, oy))
+            continue;
+        }
+        if (run->cutout) {
+          cutout_runs[ncutout++] = r;
+        } else {
+          const float depth = (run->center.x - camera->pos.x) * camera->fwd.x +
+                              (run->center.y - camera->pos.y) * camera->fwd.y +
+                              (run->center.z - camera->pos.z) * camera->fwd.z;
+          unsigned i = nopaque++;
+          while (i > 0 && depths[i - 1] > depth) {
+            depths[i] = depths[i - 1];
+            opaque_runs[i] = opaque_runs[i - 1];
+            i--;
+          }
+          depths[i] = depth;
+          opaque_runs[i] = r;
+        }
+      }
+      /* right x up = -forward; a normal facing the eye projects CCW. */
+      gl->Enable(GL_CULL_FACE);
+      gl->CullFace(GL_BACK);
+      gl->FrontFace(GL_CCW);
+      for (unsigned i = 0; i < nopaque + ncutout; i++) {
+        if (i == nopaque)
+          gl->Disable(GL_CULL_FACE);
+        const struct gpu_run *run = &g->runs[i < nopaque ? opaque_runs[i] : cutout_runs[i - nopaque]];
+        struct gpu_world_prog *prog = run->cutout ? &g->cutout_prog : opaque;
+        if (prog != active_prog) {
+          set_world_uniforms(gl, prog, g, camera, flow_phase, vw, vh);
+          set_brush_uniforms(gl, prog, NULL, 0);
+          active_prog = prog;
+        }
+        gl->DrawElements(GL_TRIANGLES, run->count, GL_UNSIGNED_INT,
+                         (const void *)((uintptr_t)run->first_index * sizeof(uint32_t)));
+      }
+      gl->Disable(GL_CULL_FACE);
     } else {
-      set_world_uniforms(gl, &g->cutout_prog, g, camera, flow_phase);
+      gl->Disable(GL_CULL_FACE);
+      set_world_uniforms(gl, &g->cutout_prog, g, camera, flow_phase, vw, vh);
+      set_brush_uniforms(gl, &g->cutout_prog, NULL, 0);
       gl->DrawElements(GL_TRIANGLES, g->nindices, GL_UNSIGNED_INT, NULL);
     }
-    const int use_pack = g->pack_shader != 0;
-    const int draw_ok = !use_pack || gl->GetError() == GL_NO_ERROR;
-    if (use_pack && draw_ok)
-      submit_packed_readback(g);
-    if (cpu_pass)
-      gl->Flush();
-    if (profiling) queued = SDL_GetPerformanceCounter();
-    if (cpu_pass) {
-      swat3_lsan_external_end();
-      cpu_pass(cpu_data);
-      swat3_lsan_external_begin();
-    }
-    if (draw_ok) {
-      if (profiling) read = cpu_pass ? SDL_GetPerformanceCounter() : queued;
-      packed = use_pack && read_packed_world(g);
-      if (!packed) {
-        if (profiling) color = use_pack ? SDL_GetPerformanceCounter() : read;
-        gl->ReadBuffer(GL_COLOR_ATTACHMENT0);
-        gl->ReadPixels(0, 0, g->width, g->height, GL_RGBA, GL_UNSIGNED_BYTE, g->rgba);
-        if (profiling) depth = SDL_GetPerformanceCounter();
-        gl->ReadBuffer(GPU_COLOR1);
-        gl->ReadPixels(0, 0, g->width, g->height, GL_RGBA, GL_UNSIGNED_BYTE, g->inverse_depth);
+    for (int pass = 0; pass < 2; pass++) {
+      struct gpu_world_prog *prog = pass ? &g->cutout_prog : opaque;
+      int active = 0;
+      for (size_t i = 0; i < g->nsubmodels; i++) {
+        const struct swat3_submodel_xfm *xfm = i < g->nsub_xfms ? &g->sub_xfms[i] : NULL;
+        if (xfm && xfm->hidden)
+          continue;
+        const struct gpu_submodel *model = &g->submodels[i];
+        const GLsizei count = pass ? model->count_cutout : model->count_opaque;
+        if (!count)
+          continue;
+        if (cull && !submodel_in_frustum(model, xfm, camera))
+          continue;
+        const uint32_t first = pass ? model->first_cutout : model->first_opaque;
+        if (!active) {
+          set_world_uniforms(gl, prog, g, camera, flow_phase, vw, vh);
+          active = 1;
+        }
+        set_brush_uniforms(gl, prog, xfm, 1);
+        gl->DrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT,
+                         (const void *)((uintptr_t)first * sizeof(uint32_t)));
       }
-      if (profiling) done = SDL_GetPerformanceCounter();
-      drawn = gl->GetError() == GL_NO_ERROR;
-    }
-    swat3_lsan_external_end();
-    if (!drawn) {
-      g->nindices = 0;
-      swat3_log(SWAT3_LOG_WARN, "gpu-world", "ES3 draw failed, using CPU");
+      if (active)
+        set_brush_uniforms(gl, prog, NULL, 0);
     }
   }
-  if (!restore_binding(g, previous)) {
-    g->unavailable = 1;
-    return -1;
-  }
-  if (!drawn)
-    return -1;
-  g->render_count++;
-  if (profiling) {
-    g->profile.frames++;
-    g->profile.submit += queued - submit;
-    if (packed) {
-      g->profile.packed_frames++;
-      g->profile.packed_wait += done - read;
-    } else {
-      g->profile.color += depth - color;
-      g->profile.depth += done - depth;
-    }
-  }
-  g->last_view = *camera;
-  g->last_flow_phase = flow_phase;
-  g->view_valid = 1;
-  return 0;
-}
 
-/* The depth-tested target uses alpha zero for empty pixels, full alpha for
- * static surfaces and intermediate alpha for flowing surfaces. Composite
- * every covered pixel back as opaque so the marker stays internal. */
-static int frame_contains_flow(const struct swat3_gpu_world *g)
-{
-  const size_t pixels = (size_t)g->width * g->height;
-  size_t i = 0;
-#if defined(SWAT3_GPU_NEON)
-  const uint8x16_t empty = vdupq_n_u8(0), opaque = vdupq_n_u8(255);
-  for (; i + 16 <= pixels; i += 16) {
-    const uint8x16_t alpha = vld4q_u8(g->rgba + 4 * i).val[3];
-    if (!vminvq_u8(vorrq_u8(vceqq_u8(alpha, empty), vceqq_u8(alpha, opaque))))
-      return 1;
-  }
-#endif
-  for (; i < pixels; i++) {
-    const uint8_t alpha = g->rgba[4 * i + 3];
-    if (alpha && alpha != 255)
-      return 1;
-  }
-  return 0;
-}
-
-int swat3_gpu_world_draw_interleaved(struct swat3_gpu_world *g, uint64_t revision,
-                                    struct swat3_canvas *canvas, const struct swat3_camera_basis *camera,
-                                    const struct swat3_scn *scene, struct swat3_tex_cache *textures,
-                                     void (*cpu_pass)(void *), void *cpu_data)
-{
-  if (!g || g->unavailable || !scene || !camera || !canvas || !canvas->fb || !canvas->zb ||
-      canvas->w != g->width || canvas->h != g->height)
-    return -1;
-  const int same_scene = g->scene == scene && g->revision == revision;
-  if (same_scene && !g->nindices)
-    return -1;
-  const int same_view = same_scene && g->view_valid && same_camera(&g->last_view, camera);
-  const float flow_phase = same_scene && !g->has_flowing
-                           ? 0.f : swat3_world_flow_phase_f(scene, canvas->scene_tick, canvas->scene_flow_frac);
-  int compare_depth = 0;
-  if (!same_view || (g->view_has_flowing && g->last_flow_phase != flow_phase)) {
-    if (render_world(g, revision, camera, scene, textures, flow_phase, cpu_pass, cpu_data) != 0)
+  static int render_world(struct swat3_gpu_world *g, uint64_t revision,
+                          const struct swat3_camera_basis *camera, const struct swat3_scn *scene,
+                          struct swat3_tex_cache *textures, float flow_phase,
+                          void (*cpu_pass)(void *), void *cpu_data)
+  {
+    g->view_valid = 0;
+    const struct egl_binding previous = binding(&g->egl);
+    if (!g->egl.MakeCurrent(g->display, g->surface, g->surface, g->context))
       return -1;
+
+    if (g->scene != scene || g->revision != revision) {
+      g->scene = scene;
+      g->revision = revision;
+      const uint64_t start = SDL_GetPerformanceCounter();
+      free(g->submodels);
+      free(g->last_sub_xfms);
+      g->submodels = NULL;
+      g->last_sub_xfms = NULL;
+      g->nsubmodels = 0;
+      g->last_nsub_xfms = 0;
+      g->nindices = 0;
+      if (upload_scene(g, scene, textures, scene->nsubmodels) != 0)
+        g->nindices = 0;
+      if (g->nindices) {
+        const double ms = 1000. * (SDL_GetPerformanceCounter() - start) / SDL_GetPerformanceFrequency();
+        swat3_log(SWAT3_LOG_INFO, "gpu-world", "uploaded %d indexed world triangles in %.1f ms", g->nindices / 3, ms);
+      } else {
+        swat3_log(SWAT3_LOG_WARN, "gpu-world", "scene unavailable in ES3, using CPU");
+      }
+    }
+    const int profiling = g->profile.enabled;
+    uint64_t submit = 0, queued = 0, read = 0, color = 0, depth = 0, done = 0;
+    int drawn = 0, packed = 0, has_dynamic = 0;
+    size_t dynamic_nverts = 0;
+    if (g->nindices) {
+      struct gpu_gl *gl = &g->gl;
+      const int direct = g->skip_readback && g->shared_with_present &&
+                         g->direct_fbo[0] && g->direct_fbo[1];
+      const GLenum outputs[] = {GL_COLOR_ATTACHMENT0, GPU_COLOR1};
+      swat3_lsan_external_begin();
+      if (!direct && !g->pack_checked)
+        prepare_packed_readback(g);
+      gl->ActiveTexture(GL_TEXTURE0);
+      gl->BindTexture(GL_TEXTURE_2D, g->atlas[0]);
+      gl->ActiveTexture(GL_TEXTURE1);
+      gl->BindTexture(GL_TEXTURE_2D, g->atlas[1]);
+      if (direct)
+        gl->ClearColor(g->clear_r, g->clear_g, g->clear_b, 1.0f);
+      else
+        gl->ClearColor(0, 0, 0, 0);
+      if (direct) g->direct_slot ^= 1;
+      gl->BindFramebuffer(GL_FRAMEBUFFER, direct ? g->direct_fbo[g->direct_slot] : g->framebuffer);
+      if (direct)
+        gl->DrawBuffers(1, outputs);
+      gl->Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      if (profiling && !direct) submit = SDL_GetPerformanceCounter();
+      draw_world_geometry(g, camera, flow_phase, g->width, g->height, 1, 0);
+      if (direct) {
+        gl->Flush();
+        if (cpu_pass) {
+          swat3_lsan_external_end();
+          cpu_pass(cpu_data);
+          swat3_lsan_external_begin();
+        }
+        dynamic_nverts = g->mesh_nverts;
+        has_dynamic = g->mesh_nbatches > 0;
+        const int mesh_ok = !has_dynamic || draw_queued_dynamic_meshes(g, camera, 1) == 0;
+        if (has_dynamic) gl->Flush();
+        gl->BindFramebuffer(GL_FRAMEBUFFER, g->framebuffer);
+        const int gl_ok = gl->GetError() == GL_NO_ERROR;
+        swat3_lsan_external_end();
+        if (!restore_binding(g, previous)) {
+          g->unavailable = 1;
+          return -1;
+        }
+        if (!mesh_ok || !gl_ok) {
+          g->nindices = 0;
+          swat3_log(SWAT3_LOG_WARN, "gpu-world", "ES3 draw failed, using CPU");
+          return -1;
+        }
+        g->mesh_tri_count += dynamic_nverts / 3;
+        g->render_count++;
+        return 0;
+      }
+      const int use_pack = g->pack_shader != 0;
+      int draw_ok = !use_pack || gl->GetError() == GL_NO_ERROR;
+      if (cpu_pass) {
+        if (profiling) queued = SDL_GetPerformanceCounter();
+        swat3_lsan_external_end();
+        gl->Flush();
+        cpu_pass(cpu_data);
+        swat3_lsan_external_begin();
+        if (draw_ok && g->mesh_nbatches) {
+          has_dynamic = 1;
+          dynamic_nverts = g->mesh_nverts;
+          draw_ok = draw_queued_dynamic_meshes(g, camera, 0) == 0 && gl->GetError() == GL_NO_ERROR;
+        }
+      }
+      if (use_pack && draw_ok)
+        submit_packed_readback(g);
+      if (profiling && !cpu_pass) queued = SDL_GetPerformanceCounter();
+      if (draw_ok) {
+        if (profiling) read = cpu_pass ? SDL_GetPerformanceCounter() : queued;
+        packed = use_pack && read_packed_world(g);
+        if (!packed) {
+          if (profiling) color = use_pack ? SDL_GetPerformanceCounter() : read;
+          gl->ReadBuffer(GL_COLOR_ATTACHMENT0);
+          gl->ReadPixels(0, 0, g->width, g->height, GL_RGBA, GL_UNSIGNED_BYTE, g->rgba);
+          if (profiling) depth = SDL_GetPerformanceCounter();
+          gl->ReadBuffer(GPU_COLOR1);
+          gl->ReadPixels(0, 0, g->width, g->height, GL_RGBA, GL_UNSIGNED_BYTE, g->inverse_depth);
+        }
+        if (profiling) done = SDL_GetPerformanceCounter();
+        drawn = gl->GetError() == GL_NO_ERROR;
+      }
+      swat3_lsan_external_end();
+      if (!drawn) {
+        g->nindices = 0;
+        swat3_log(SWAT3_LOG_WARN, "gpu-world", "ES3 draw failed, using CPU");
+      }
+    }
+    if (!restore_binding(g, previous)) {
+      g->unavailable = 1;
+      return -1;
+    }
+    if (!drawn)
+      return -1;
+    g->mesh_tri_count += dynamic_nverts / 3;
+    g->render_count++;
+    if (profiling) {
+      g->profile.frames++;
+      g->profile.submit += queued - submit;
+      if (packed) {
+        g->profile.packed_frames++;
+        g->profile.packed_wait += done - read;
+      } else {
+        g->profile.color += depth - color;
+        g->profile.depth += done - depth;
+      }
+    }
+    g->last_view = *camera;
+    g->last_nsub_xfms = active_sub_xfms(g);
+    if (g->last_nsub_xfms)
+      memcpy(g->last_sub_xfms, g->sub_xfms, g->last_nsub_xfms * sizeof *g->sub_xfms);
+    g->last_flow_phase = flow_phase;
+    g->view_valid = !has_dynamic;
+    return 0;
+  }
+
+  int swat3_gpu_world_render_subview(struct swat3_gpu_world *g, uint64_t revision,
+                                    struct swat3_canvas *sub, const struct swat3_camera_basis *camera,
+                                    const struct swat3_scn *scene, struct swat3_tex_cache *textures)
+  {
+    (void)textures;
+    if (!g || g->unavailable || g->sub_xfm_failed || !camera || !scene || !sub ||
+        !sub->fb || !sub->zb || !sub->w || !sub->h || sub->w > g->width ||
+        sub->h > g->height || g->scene != scene || g->revision != revision || !g->nindices)
+      return -1;
+    const size_t pixels = (size_t)sub->w * sub->h;
+    if (pixels > SIZE_MAX / 4) return -1;
+    const size_t bytes = pixels * 4;
+    if (bytes > g->sub_capacity) {
+      uint8_t *color = malloc(bytes), *depth = malloc(bytes);
+      if (!color || !depth) { free(color); free(depth); return -1; }
+      free(g->sub_rgba); free(g->sub_depth);
+      g->sub_rgba = color; g->sub_depth = depth; g->sub_capacity = bytes;
+    }
+    const struct egl_binding previous = binding(&g->egl);
+    if (!g->egl.MakeCurrent(g->display, g->surface, g->surface, g->context)) return -1;
+    struct gpu_gl *gl = &g->gl;
+    swat3_lsan_external_begin();
+    if (!g->sub_framebuffer) {
+      gl->GenFramebuffers(1, &g->sub_framebuffer);
+      gl->GenTextures(2, g->sub_results);
+      gl->GenRenderbuffers(1, &g->sub_z);
+    }
+    gl->BindFramebuffer(GL_FRAMEBUFFER, g->sub_framebuffer);
+    const GLenum outputs[] = {GL_COLOR_ATTACHMENT0, GPU_COLOR1};
+    if (g->sub_width != sub->w || g->sub_height != sub->h) {
+      for (size_t i = 0; i < 2; i++) {
+        texture_storage(gl, g->sub_results[i], sub->w, sub->h, GL_RGBA, GL_NEAREST, NULL);
+        gl->FramebufferTexture2D(GL_FRAMEBUFFER, outputs[i], GL_TEXTURE_2D, g->sub_results[i], 0);
+      }
+      gl->BindRenderbuffer(GL_RENDERBUFFER, g->sub_z);
+      gl->RenderbufferStorage(GL_RENDERBUFFER, GPU_DEPTH24, sub->w, sub->h);
+      gl->FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g->sub_z);
+      g->sub_width = sub->w; g->sub_height = sub->h;
+    }
+    gl->DrawBuffers(2, outputs);
+    int ok = g->sub_framebuffer && g->sub_results[0] && g->sub_results[1] && g->sub_z &&
+             gl->CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+             gl->GetError() == GL_NO_ERROR;
+    if (ok) {
+      gl->Viewport(0, 0, sub->w, sub->h);
+      gl->Enable(GL_SCISSOR_TEST);
+      gl->Scissor(0, 0, sub->w, sub->h);
+      gl->DepthMask(GL_TRUE);
+      gl->ClearColor(0, 0, 0, 0);
+      gl->Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      gl->ActiveTexture(GL_TEXTURE0); gl->BindTexture(GL_TEXTURE_2D, g->atlas[0]);
+      gl->ActiveTexture(GL_TEXTURE1); gl->BindTexture(GL_TEXTURE_2D, g->atlas[1]);
+      const float clip[4] = {camera->has_clip_plane ? camera->clip_normal.x : 0.f,
+                             camera->has_clip_plane ? camera->clip_normal.y : 0.f,
+                             camera->has_clip_plane ? camera->clip_normal.z : 0.f,
+                             camera->has_clip_plane ? camera->clip_dist : 0.f};
+      gl->UseProgram(g->opaque_clip_prog.shader); gl->Uniform4fv(g->opaque_clip_prog.u_clip_plane, 1, clip);
+      gl->UseProgram(g->cutout_prog.shader); gl->Uniform4fv(g->cutout_prog.u_clip_plane, 1, clip);
+      const float flow = swat3_world_flow_phase_f(scene, sub->scene_tick, sub->scene_flow_frac);
+      /* The main-view frustum test assumes a centered projection. */
+      draw_world_geometry(g, camera, flow, sub->w, sub->h, 0, camera->has_clip_plane);
+      gl->ReadBuffer(GL_COLOR_ATTACHMENT0);
+      gl->ReadPixels(0, 0, sub->w, sub->h, GL_RGBA, GL_UNSIGNED_BYTE, g->sub_rgba);
+      gl->ReadBuffer(GPU_COLOR1);
+      gl->ReadPixels(0, 0, sub->w, sub->h, GL_RGBA, GL_UNSIGNED_BYTE, g->sub_depth);
+      ok = gl->GetError() == GL_NO_ERROR;
+    }
+    const float zero[4] = {0, 0, 0, 0};
+    gl->UseProgram(g->opaque_clip_prog.shader); gl->Uniform4fv(g->opaque_clip_prog.u_clip_plane, 1, zero);
+    gl->UseProgram(g->cutout_prog.shader); gl->Uniform4fv(g->cutout_prog.u_clip_plane, 1, zero);
+    gl->Disable(GL_SCISSOR_TEST);
+    gl->Viewport(0, 0, g->width, g->height);
+    gl->BindFramebuffer(GL_FRAMEBUFFER, g->framebuffer);
+    swat3_lsan_external_end();
+    if (!restore_binding(g, previous)) { g->unavailable = 1; return -1; }
+    if (!ok) return -1;
+    for (unsigned y = 0; y < sub->h; y++) for (unsigned x = 0; x < sub->w; x++) {
+      const size_t dst = (size_t)y * sub->w + x;
+      const size_t src = ((size_t)(sub->h - 1 - y) * sub->w + x) * 4;
+      const uint8_t *c = &g->sub_rgba[src], *d = &g->sub_depth[src];
+      if (!c[3]) continue;
+      const uint32_t bits = d[0] | (uint32_t)d[1] << 8 | (uint32_t)d[2] << 16 | (uint32_t)d[3] << 24;
+      memcpy(&sub->zb[dst], &bits, sizeof bits);
+      sub->fb[dst] = (uint32_t)c[0] << 24 | (uint32_t)c[1] << 16 | (uint32_t)c[2] << 8 | 255u;
+    }
+    return 0;
+  }
+
+  /* Flowing world and brush surfaces use alpha 127 and 126 respectively.
+   * Static brushes use 254, static world surfaces 255, and empty pixels 0. Composite
+   * every covered pixel back as opaque so the marker stays internal. */
+  static int frame_contains_flow(const struct swat3_gpu_world *g)
+  {
+    const size_t pixels = (size_t)g->width * g->height;
+    size_t i = 0;
+  #if defined(SWAT3_GPU_NEON)
+    const uint8x16_t flow_world = vdupq_n_u8(127), flow_brush = vdupq_n_u8(126);
+    for (; i + 16 <= pixels; i += 16) {
+      const uint8x16_t alpha = vld4q_u8(g->rgba + 4 * i).val[3];
+      if (vmaxvq_u8(vorrq_u8(vceqq_u8(alpha, flow_world), vceqq_u8(alpha, flow_brush))))
+        return 1;
+    }
+  #endif
+    for (; i < pixels; i++) {
+      const uint8_t alpha = g->rgba[4 * i + 3];
+      if (alpha == 126 || alpha == 127)
+        return 1;
+    }
+    return 0;
+  }
+
+  struct world_blit_ctx { struct swat3_gpu_world *g; struct swat3_canvas *canvas; int compare_depth; };
+  static void blit_world_rows(unsigned y0, unsigned y1, void *arg)
+  {
+    struct world_blit_ctx *ctx = arg;
+    struct swat3_gpu_world *g = ctx->g;
+    struct swat3_canvas *canvas = ctx->canvas;
+    int compare_depth = ctx->compare_depth;
+    for (unsigned y = y0; y < y1; y++) {
+      size_t dst = (size_t)y * g->width;
+      size_t src = (size_t)(g->height - 1 - y) * g->width * 4;
+      unsigned x = 0;
+  #if defined(SWAT3_GPU_NEON)
+      /* RGBA bytes become canvas words. Float depth bits need no byte swap
+       * on little-endian ARM, and uncovered pixels retain the backdrop. */
+      for (; x + 4 <= g->width; x += 4, dst += 4, src += 16) {
+        const uint32x4_t color = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(&g->rgba[src])));
+        const uint32x4_t alpha = vdupq_n_u32(255);
+        uint32x4_t mask = vtstq_u32(color, alpha);
+        const float32x4_t depth = vreinterpretq_f32_u8(vld1q_u8(&g->inverse_depth[src]));
+        if (compare_depth)
+          mask = vandq_u32(mask, vcgeq_f32(depth, vld1q_f32(&canvas->zb[dst])));
+        vst1q_u32(&canvas->fb[dst], vbslq_u32(mask, vorrq_u32(color, alpha), vld1q_u32(&canvas->fb[dst])));
+        vst1q_f32(&canvas->zb[dst], vbslq_f32(mask, depth, vld1q_f32(&canvas->zb[dst])));
+      }
+  #elif defined(__SSSE3__)
+      const __m128i bswap_mask = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4,
+                                                11, 10, 9, 8, 15, 14, 13, 12);
+      const __m128i alpha_mask = _mm_set1_epi32(255);
+      const __m128i zero = _mm_setzero_si128();
+      const __m128i all_ones = _mm_set1_epi32(-1);
+      for (; x + 4 <= g->width; x += 4, dst += 4, src += 16) {
+        const __m128i raw = _mm_loadu_si128((const __m128i *)&g->rgba[src]);
+        const __m128i color = _mm_shuffle_epi8(raw, bswap_mask);
+        __m128i mask = _mm_andnot_si128(_mm_cmpeq_epi32(_mm_and_si128(color, alpha_mask), zero), all_ones);
+        const __m128 depth = _mm_loadu_ps((const float *)&g->inverse_depth[src]);
+        const __m128 old_depth = _mm_loadu_ps(&canvas->zb[dst]);
+        if (compare_depth)
+          mask = _mm_and_si128(mask, _mm_castps_si128(_mm_cmpge_ps(depth, old_depth)));
+        const __m128i old_color = _mm_loadu_si128((const __m128i *)&canvas->fb[dst]);
+        const __m128i new_color = _mm_or_si128(color, alpha_mask);
+        _mm_storeu_si128((__m128i *)&canvas->fb[dst],
+                         _mm_or_si128(_mm_and_si128(mask, new_color), _mm_andnot_si128(mask, old_color)));
+        _mm_storeu_ps(&canvas->zb[dst], _mm_castsi128_ps(_mm_or_si128(
+            _mm_and_si128(mask, _mm_castps_si128(depth)), _mm_andnot_si128(mask, _mm_castps_si128(old_depth)))));
+      }
+  #endif
+      for (; x < g->width; x++, dst++, src += 4) {
+  #if SDL_BYTEORDER == SDL_LIL_ENDIAN
+        uint32_t rgba_le;
+        memcpy(&rgba_le, &g->rgba[src], sizeof rgba_le);
+        if ((rgba_le & 0xff000000u) == 0u)
+          continue;
+        float inverse_depth;
+        memcpy(&inverse_depth, &g->inverse_depth[src], sizeof inverse_depth);
+        if (compare_depth && inverse_depth < canvas->zb[dst])
+          continue;
+        canvas->zb[dst] = inverse_depth;
+        canvas->fb[dst] = __builtin_bswap32(rgba_le) | 255u;
+  #else
+        const uint8_t *color = &g->rgba[src];
+        if (!color[3])
+          continue;
+        const uint8_t *depth = &g->inverse_depth[src];
+        const uint32_t raw_depth = depth[0] | (uint32_t)depth[1] << 8 |
+                                   (uint32_t)depth[2] << 16 | (uint32_t)depth[3] << 24;
+        float inverse_depth;
+        memcpy(&inverse_depth, &raw_depth, sizeof raw_depth);
+        if (compare_depth && inverse_depth < canvas->zb[dst])
+          continue;
+        canvas->zb[dst] = inverse_depth;
+        canvas->fb[dst] = (uint32_t)color[0] << 24 | (uint32_t)color[1] << 16 |
+                          (uint32_t)color[2] << 8 | 255u;
+  #endif
+      }
+    }
+  }
+
+  int swat3_gpu_world_draw_interleaved(struct swat3_gpu_world *g, uint64_t revision,
+                                      struct swat3_canvas *canvas, const struct swat3_camera_basis *camera,
+                                      const struct swat3_scn *scene, struct swat3_tex_cache *textures,
+                                       void (*cpu_pass)(void *), void *cpu_data)
+  {
+    if (!g || g->unavailable || !scene || !camera || !canvas ||
+        canvas->w != g->width || canvas->h != g->height || g->sub_xfm_failed)
+      return -1;
+    const int direct = g->skip_readback && g->shared_with_present;
+    if (!direct && (!canvas->fb || !canvas->zb))
+      return -1;
+    const int same_scene = g->scene == scene && g->revision == revision;
+    if (same_scene && !g->nindices)
+      return -1;
+    const float flow_phase = same_scene && !g->has_flowing
+                             ? 0.f : swat3_world_flow_phase_f(scene, canvas->scene_tick, canvas->scene_flow_frac);
+    if (direct)
+      return render_world(g, revision, camera, scene, textures, flow_phase, cpu_pass, cpu_data);
+    const int same_view = same_scene && g->view_valid && same_camera(&g->last_view, camera) &&
+                          same_submodels(g, camera);
+    const int compare_depth = cpu_pass != NULL;
+    if (!same_view || (g->view_has_flowing && g->last_flow_phase != flow_phase)) {
+      if (render_world(g, revision, camera, scene, textures, flow_phase, cpu_pass, cpu_data) != 0)
+        return -1;
+      /* Opaque animation cannot uncover a hidden surface. A cutout can, so
+       * views of scenes with animated cutouts always follow phase changes. */
+      if (!same_view && g->view_valid)
+        g->view_has_flowing = g->has_flowing && (g->flowing_cutouts || frame_contains_flow(g));
+    }
+
     /* The GPU world originally drew first, so it wins equal-depth ties. */
-    compare_depth = cpu_pass != NULL;
-    /* Opaque animation cannot uncover a hidden surface. A cutout can, so
-     * views of scenes with animated cutouts always follow phase changes. */
-    if (!same_view)
-      g->view_has_flowing = g->has_flowing && (g->flowing_cutouts || frame_contains_flow(g));
+    struct world_blit_ctx ctx = {g, canvas, compare_depth};
+    swat3_raster_parallel_rows(0, g->height, blit_world_rows, &ctx);
+    return 0;
   }
 
-  for (unsigned y = 0; y < g->height; y++) {
-    size_t dst = (size_t)y * g->width;
-    size_t src = (size_t)(g->height - 1 - y) * g->width * 4;
-    unsigned x = 0;
-#if defined(SWAT3_GPU_NEON)
-    /* RGBA bytes become canvas words. Float depth bits need no byte swap
-     * on little-endian ARM, and uncovered pixels retain the backdrop. */
-    for (; x + 4 <= g->width; x += 4, dst += 4, src += 16) {
-      const uint32x4_t color = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(&g->rgba[src])));
-      const uint32x4_t alpha = vdupq_n_u32(255);
-      uint32x4_t mask = vtstq_u32(color, alpha);
-      const float32x4_t depth = vreinterpretq_f32_u8(vld1q_u8(&g->inverse_depth[src]));
-      if (compare_depth)
-        mask = vandq_u32(mask, vcgeq_f32(depth, vld1q_f32(&canvas->zb[dst])));
-      vst1q_u32(&canvas->fb[dst], vbslq_u32(mask, vorrq_u32(color, alpha), vld1q_u32(&canvas->fb[dst])));
-      vst1q_f32(&canvas->zb[dst], vbslq_f32(mask, depth, vld1q_f32(&canvas->zb[dst])));
-    }
-#elif defined(__SSSE3__)
-    const __m128i bswap_mask = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4,
-                                              11, 10, 9, 8, 15, 14, 13, 12);
-    const __m128i alpha_mask = _mm_set1_epi32(255);
-    const __m128i zero = _mm_setzero_si128();
-    const __m128i all_ones = _mm_set1_epi32(-1);
-    for (; x + 4 <= g->width; x += 4, dst += 4, src += 16) {
-      const __m128i raw = _mm_loadu_si128((const __m128i *)&g->rgba[src]);
-      const __m128i color = _mm_shuffle_epi8(raw, bswap_mask);
-      __m128i mask = _mm_andnot_si128(_mm_cmpeq_epi32(_mm_and_si128(color, alpha_mask), zero), all_ones);
-      const __m128 depth = _mm_loadu_ps((const float *)&g->inverse_depth[src]);
-      const __m128 old_depth = _mm_loadu_ps(&canvas->zb[dst]);
-      if (compare_depth)
-        mask = _mm_and_si128(mask, _mm_castps_si128(_mm_cmpge_ps(depth, old_depth)));
-      const __m128i old_color = _mm_loadu_si128((const __m128i *)&canvas->fb[dst]);
-      const __m128i new_color = _mm_or_si128(color, alpha_mask);
-      _mm_storeu_si128((__m128i *)&canvas->fb[dst],
-                       _mm_or_si128(_mm_and_si128(mask, new_color), _mm_andnot_si128(mask, old_color)));
-      _mm_storeu_ps(&canvas->zb[dst], _mm_castsi128_ps(_mm_or_si128(
-          _mm_and_si128(mask, _mm_castps_si128(depth)), _mm_andnot_si128(mask, _mm_castps_si128(old_depth)))));
-    }
-#endif
-    for (; x < g->width; x++, dst++, src += 4) {
-#if SDL_BYTEORDER == SDL_LIL_ENDIAN
-      uint32_t rgba_le;
-      memcpy(&rgba_le, &g->rgba[src], sizeof rgba_le);
-      if ((rgba_le & 0xff000000u) == 0u)
-        continue;
-      float inverse_depth;
-      memcpy(&inverse_depth, &g->inverse_depth[src], sizeof inverse_depth);
-      if (compare_depth && inverse_depth < canvas->zb[dst])
-        continue;
-      canvas->zb[dst] = inverse_depth;
-      canvas->fb[dst] = __builtin_bswap32(rgba_le) | 255u;
-#else
-      const uint8_t *color = &g->rgba[src];
-      if (!color[3])
-        continue;
-      const uint8_t *depth = &g->inverse_depth[src];
-      const uint32_t raw_depth = depth[0] | (uint32_t)depth[1] << 8 |
-                                 (uint32_t)depth[2] << 16 | (uint32_t)depth[3] << 24;
-      float inverse_depth;
-      memcpy(&inverse_depth, &raw_depth, sizeof raw_depth);
-      if (compare_depth && inverse_depth < canvas->zb[dst])
-        continue;
-      canvas->zb[dst] = inverse_depth;
-      canvas->fb[dst] = (uint32_t)color[0] << 24 | (uint32_t)color[1] << 16 |
-                        (uint32_t)color[2] << 8 | 255u;
-#endif
+  uint64_t swat3_gpu_world_render_count(const struct swat3_gpu_world *g)
+  {
+    return g ? g->render_count : 0;
+  }
+
+  int swat3_gpu_world_can_present_direct(const struct swat3_gpu_world *world)
+  {
+    return world && !world->unavailable && world->shared_with_present;
+  }
+
+  int swat3_gpu_world_is_direct_active(const struct swat3_gpu_world *world)
+  {
+    return world && world->skip_readback && world->shared_with_present;
+  }
+
+  unsigned swat3_gpu_world_color_texture(const struct swat3_gpu_world *world)
+  {
+    if (!swat3_gpu_world_can_present_direct(world)) return 0;
+    return world->skip_readback && world->direct_color[world->direct_slot]
+      ? world->direct_color[world->direct_slot] : world->results[0];
+  }
+
+  void swat3_gpu_world_set_skip_readback(struct swat3_gpu_world *world, int skip)
+  {
+    if (world)
+      world->skip_readback = skip != 0;
+  }
+
+  void swat3_gpu_world_set_clear_color(struct swat3_gpu_world *world, float r, float g, float b)
+  {
+    if (world) {
+      world->clear_r = r;
+      world->clear_g = g;
+      world->clear_b = b;
     }
   }
+
+  void swat3_gpu_world_enable_profiling(struct swat3_gpu_world *world)
+  {
+    if (world)
+      world->profile.enabled = 1;
+  }
+
+  struct swat3_gpu_world_timings swat3_gpu_world_get_timings(const struct swat3_gpu_world *world)
+  {
+    if (!world || !world->profile.frames)
+      return (struct swat3_gpu_world_timings){0};
+    const double ms = 1000.0 / SDL_GetPerformanceFrequency();
+    const uint64_t packed_frames = world->profile.packed_frames;
+    const uint64_t direct_frames = world->profile.frames - packed_frames;
+    return (struct swat3_gpu_world_timings){
+      .frames = world->profile.frames,
+      .packed_frames = packed_frames,
+      .submit_ms = world->profile.submit * ms / world->profile.frames,
+      .color_wait_ms = direct_frames ? world->profile.color * ms / direct_frames : 0,
+      .depth_read_ms = direct_frames ? world->profile.depth * ms / direct_frames : 0,
+      .packed_wait_ms = packed_frames ? world->profile.packed_wait * ms / packed_frames : 0,
+    };
+  }
+
+#else
+void swat3_gpu_world_set_submodels(struct swat3_gpu_world *world,
+                                   const struct swat3_submodel_xfm *sub_xfms, size_t nsub_xfms)
+{
+  (void)world; (void)sub_xfms; (void)nsub_xfms;
+}
+
+int swat3_gpu_world_has_submodels(const struct swat3_gpu_world *world)
+{
+  (void)world;
   return 0;
 }
 
-uint64_t swat3_gpu_world_render_count(const struct swat3_gpu_world *g)
+int swat3_gpu_world_render_subview(struct swat3_gpu_world *world, uint64_t revision,
+                                  struct swat3_canvas *sub, const struct swat3_camera_basis *camera,
+                                  const struct swat3_scn *scene, struct swat3_tex_cache *textures)
 {
-  return g ? g->render_count : 0;
+  (void)world; (void)revision; (void)sub; (void)camera; (void)scene; (void)textures;
+  return -1;
 }
 
-void swat3_gpu_world_enable_profiling(struct swat3_gpu_world *world)
-{
-  if (world)
-    world->profile.enabled = 1;
-}
+  void swat3_gpu_world_begin_dynamic(struct swat3_gpu_world *world)
+  {
+    (void)world;
+  }
 
-struct swat3_gpu_world_timings swat3_gpu_world_get_timings(const struct swat3_gpu_world *world)
-{
-  if (!world || !world->profile.frames)
+  int swat3_gpu_world_queue_tris(struct swat3_gpu_world *world,
+                                const struct swat3_gpu_mesh_vtx *verts, size_t nverts,
+                                const struct swat3_image *tex, int blend_mode,
+                                int depth_write, int is_viewmodel)
+  {
+    (void)world;
+    (void)verts;
+    (void)nverts;
+    (void)tex;
+    (void)blend_mode;
+    (void)depth_write;
+    (void)is_viewmodel;
+    return -1;
+  }
+
+  int swat3_gpu_world_flush_dynamic(struct swat3_gpu_world *world, struct swat3_canvas *canvas,
+                                    const struct swat3_camera_basis *camera)
+  {
+    (void)world;
+    (void)canvas;
+    (void)camera;
+    return 0;
+  }
+
+  uint64_t swat3_gpu_world_dynamic_tri_count(const struct swat3_gpu_world *world)
+  {
+    (void)world;
+    return 0;
+  }
+
+  struct swat3_gpu_world *swat3_gpu_world_create(unsigned width, unsigned height)
+  {
+    (void)width;
+    (void)height;
+    return NULL;
+  }
+
+  void swat3_gpu_world_destroy(struct swat3_gpu_world *world)
+  {
+    (void)world;
+  }
+
+  int swat3_gpu_world_can_present_direct(const struct swat3_gpu_world *world)
+  {
+    (void)world;
+    return 0;
+  }
+
+  int swat3_gpu_world_is_direct_active(const struct swat3_gpu_world *world)
+  {
+    (void)world;
+    return 0;
+  }
+
+  unsigned swat3_gpu_world_color_texture(const struct swat3_gpu_world *world)
+  {
+    (void)world;
+    return 0;
+  }
+
+  void swat3_gpu_world_set_skip_readback(struct swat3_gpu_world *world, int skip)
+  {
+    (void)world;
+    (void)skip;
+  }
+
+  void swat3_gpu_world_set_clear_color(struct swat3_gpu_world *world, float r, float g, float b)
+  {
+    (void)world; (void)r; (void)g; (void)b;
+  }
+
+  int swat3_gpu_world_draw_interleaved(struct swat3_gpu_world *world, uint64_t revision,
+                                      struct swat3_canvas *canvas, const struct swat3_camera_basis *camera,
+                                      const struct swat3_scn *scene, struct swat3_tex_cache *textures,
+                                       void (*cpu_pass)(void *), void *cpu_data)
+  {
+    (void)cpu_pass;
+    (void)cpu_data;
+    (void)world;
+    (void)revision;
+    (void)canvas;
+    (void)camera;
+    (void)scene;
+    (void)textures;
+    return -1;
+  }
+
+  uint64_t swat3_gpu_world_render_count(const struct swat3_gpu_world *world)
+  {
+    (void)world;
+    return 0;
+  }
+
+  void swat3_gpu_world_enable_profiling(struct swat3_gpu_world *world)
+  {
+    (void)world;
+  }
+
+  struct swat3_gpu_world_timings swat3_gpu_world_get_timings(const struct swat3_gpu_world *world)
+  {
+    (void)world;
     return (struct swat3_gpu_world_timings){0};
-  const double ms = 1000.0 / SDL_GetPerformanceFrequency();
-  const uint64_t packed_frames = world->profile.packed_frames;
-  const uint64_t direct_frames = world->profile.frames - packed_frames;
-  return (struct swat3_gpu_world_timings){
-    .frames = world->profile.frames,
-    .packed_frames = packed_frames,
-    .submit_ms = world->profile.submit * ms / world->profile.frames,
-    .color_wait_ms = direct_frames ? world->profile.color * ms / direct_frames : 0,
-    .depth_read_ms = direct_frames ? world->profile.depth * ms / direct_frames : 0,
-    .packed_wait_ms = packed_frames ? world->profile.packed_wait * ms / packed_frames : 0,
-  };
-}
+  }
+  #endif
 
-#else
-void swat3_gpu_world_begin_dynamic(struct swat3_gpu_world *world)
-{
-  (void)world;
-}
-
-int swat3_gpu_world_queue_tris(struct swat3_gpu_world *world,
-                              const struct swat3_gpu_mesh_vtx *verts, size_t nverts,
-                              const struct swat3_image *tex, int blend_mode,
-                              int depth_write, int is_viewmodel)
-{
-  (void)world;
-  (void)verts;
-  (void)nverts;
-  (void)tex;
-  (void)blend_mode;
-  (void)depth_write;
-  (void)is_viewmodel;
-  return -1;
-}
-
-int swat3_gpu_world_flush_dynamic(struct swat3_gpu_world *world, struct swat3_canvas *canvas,
-                                  const struct swat3_camera_basis *camera)
-{
-  (void)world;
-  (void)canvas;
-  (void)camera;
-  return 0;
-}
-
-uint64_t swat3_gpu_world_dynamic_tri_count(const struct swat3_gpu_world *world)
-{
-  (void)world;
-  return 0;
-}
-
-struct swat3_gpu_world *swat3_gpu_world_create(unsigned width, unsigned height)
-{
-  (void)width;
-  (void)height;
-  return NULL;
-}
-
-void swat3_gpu_world_destroy(struct swat3_gpu_world *world)
-{
-  (void)world;
-}
-
-int swat3_gpu_world_draw_interleaved(struct swat3_gpu_world *world, uint64_t revision,
-                                    struct swat3_canvas *canvas, const struct swat3_camera_basis *camera,
-                                    const struct swat3_scn *scene, struct swat3_tex_cache *textures,
-                                     void (*cpu_pass)(void *), void *cpu_data)
-{
-  (void)cpu_pass;
-  (void)cpu_data;
-  (void)world;
-  (void)revision;
-  (void)canvas;
-  (void)camera;
-  (void)scene;
-  (void)textures;
-  return -1;
-}
-
-uint64_t swat3_gpu_world_render_count(const struct swat3_gpu_world *world)
-{
-  (void)world;
-  return 0;
-}
-
-void swat3_gpu_world_enable_profiling(struct swat3_gpu_world *world)
-{
-  (void)world;
-}
-
-struct swat3_gpu_world_timings swat3_gpu_world_get_timings(const struct swat3_gpu_world *world)
-{
-  (void)world;
-  return (struct swat3_gpu_world_timings){0};
-}
-#endif
-
-int swat3_gpu_world_draw(struct swat3_gpu_world *world, uint64_t revision,
-                         struct swat3_canvas *canvas, const struct swat3_camera_basis *camera,
-                         const struct swat3_scn *scene, struct swat3_tex_cache *textures)
-{
-  return swat3_gpu_world_draw_interleaved(world, revision, canvas, camera, scene, textures, NULL, NULL);
-}
+  int swat3_gpu_world_draw(struct swat3_gpu_world *world, uint64_t revision,
+                           struct swat3_canvas *canvas, const struct swat3_camera_basis *camera,
+                           const struct swat3_scn *scene, struct swat3_tex_cache *textures)
+  {
+    return swat3_gpu_world_draw_interleaved(world, revision, canvas, camera, scene, textures, NULL, NULL);
+  }

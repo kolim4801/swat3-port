@@ -24,6 +24,9 @@ struct swat3_canvas {
   uint32_t *face_priority; /* Optional original face order for depth ties. */
   float scene_flow_frac; /* Sub-tick interpolation [0, 1) added to scene_tick for water flow. */
   int gpu_dynamic_active; /* Opt in during a GPU dynamic pass. */
+  int gpu_queue_only; /* Leave canvas pixels and depth untouched while queueing. */
+  int hud_overlay_only;
+  unsigned world_gl_tex;
 };
 
 int swat3_canvas_init(struct swat3_canvas *c, unsigned w, unsigned h);
@@ -85,6 +88,11 @@ struct swat3_camera_basis {
 };
 void swat3_camera_basis_init(const struct swat3_canvas *c, const struct swat3_camera *camera,
                               struct swat3_camera_basis *basis);
+void swat3_canvas_snapshot_depth_tiles(const struct swat3_canvas *c, float *tile_min_z,
+                                       unsigned *out_cols, unsigned *out_rows, size_t max_tiles);
+int swat3_canvas_aabb_visible(const struct swat3_canvas *c, const struct swat3_camera_basis *cb,
+                              struct swat3_vec3 bmin, struct swat3_vec3 bmax,
+                              const float *tile_min_z, unsigned cols, unsigned rows);
 struct swat3_tex_cache;
 void swat3_scn_sample_actor_light(const struct swat3_scn *scn,
                                   struct swat3_vec3 foot_pos,
@@ -217,6 +225,12 @@ void swat3_canvas_draw_scn(struct swat3_canvas *c,
                            size_t nsub_xfms,
                            struct swat3_tex_cache *tc);
 /* Insert depth-writing objects between these passes when drawing a live view. */
+void swat3_canvas_draw_scn_opaque_ex(struct swat3_canvas *c,
+                           const struct swat3_camera *cam,
+                           const struct swat3_scn *scn,
+                           const struct swat3_submodel_xfm *sub_xfms,
+                           size_t nsub_xfms, struct swat3_tex_cache *tc,
+                           void (*in_flight_cpu)(void *), void *in_flight_ctx);
 void swat3_canvas_draw_scn_opaque(struct swat3_canvas *c,
                            const struct swat3_camera *cam,
                            const struct swat3_scn *scn,
@@ -324,6 +338,11 @@ void swat3_canvas_stroke_rect(struct swat3_canvas *c, int x, int y, int w, int h
 void swat3_canvas_blit_scaled(struct swat3_canvas *c,
                               const struct swat3_image *img,
                               int dx, int dy, int dw, int dh, int alpha_blend);
+void swat3_raster_parallel_rows(unsigned start, unsigned end,
+                                void (*fn)(unsigned y0, unsigned y1, void *ctx), void *ctx);
+void swat3_raster_parallel_for(unsigned count,
+                               void (*fn)(unsigned, unsigned, void *), void *ctx);
+
 void swat3_canvas_blit_region_scaled(struct swat3_canvas *c,
                               const struct swat3_image *img,
                               unsigned sx, unsigned sy, unsigned sw, unsigned sh,

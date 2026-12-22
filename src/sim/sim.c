@@ -9,8 +9,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <SDL2/SDL_timer.h>
 
 #include "ai/ai.h"
+#include "core/grid_ray.h"
 #include "core/loop.h"
 #include "core/log.h"
 #include "fmt/mission.h"
@@ -2949,8 +2951,9 @@ void swat3_sim_cache_movement_surfaces(struct swat3_sim *sim)
         ceil_surface(scn, i, &scn->polys[i], &sim->ceil_surfaces[sim->nceil_surfaces]))
       sim->nceil_surfaces++;
     if (sim->wall_surfaces &&
-        wall_surface(scn, &scn->polys[i], &sim->wall_surfaces[sim->nwall_surfaces]))
+        wall_surface(scn, &scn->polys[i], &sim->wall_surfaces[sim->nwall_surfaces])) {
       sim->nwall_surfaces++;
+    }
   }
   sim->floor_grid = build_move_grid(sim->floor_surfaces, sizeof *sim->floor_surfaces,
                                     sim->nfloor_surfaces);
@@ -8349,58 +8352,54 @@ int swat3_sim_segment_blocked_by_wall(const struct swat3_sim *sim,
       if (!(sx1 >= grid->bounds.x0 && sx0 <= grid->bounds.x1 &&
             sz1 >= grid->bounds.z0 && sz0 <= grid->bounds.z1))
         return 0;
-      const unsigned gx0 = move_grid_axis(sx0, grid->bounds.x0, grid->x_scale);
-      const unsigned gx1 = move_grid_axis(sx1, grid->bounds.x0, grid->x_scale);
-      const unsigned gz0 = move_grid_axis(sz0, grid->bounds.z0, grid->z_scale);
-      const unsigned gz1 = move_grid_axis(sz1, grid->bounds.z0, grid->z_scale);
-      if (gx0 == gx1 && gz0 == gz1) {
-        const unsigned cell = gz0 * MOVE_GRID_SIDE + gx0;
-        const uint32_t first = grid->offsets[cell];
-        const uint32_t end = grid->offsets[cell + 1];
-        for (uint32_t k = first; k < end; k++) {
-          const uint32_t idx = grid->surfaces[k];
-          if (idx >= sim->nwall_surfaces)
-            continue;
-          if (segment_hits_wall_surface(sim, &sim->wall_surfaces[idx],
-                                        ca, cb, sx0, sx1, sy0, sy1, sz0, sz1))
-            return 1;
-        }
-        return 0;
-      }
-      uint32_t box_refs = 0;
-      for (unsigned gz = gz0; gz <= gz1; gz++) {
-        const uint32_t first = grid->offsets[gz * MOVE_GRID_SIDE + gx0];
-        const uint32_t end = grid->offsets[gz * MOVE_GRID_SIDE + gx1 + 1];
-        if (end < first || end - first >= sim->nwall_surfaces - box_refs) {
-          box_refs = sim->nwall_surfaces;
-          break;
-        }
-        box_refs += end - first;
-      }
-      if (box_refs == 0)
-        return 0;
-      if (box_refs < sim->nwall_surfaces && sim->nwall_surfaces <= 32768u) {
-        uint64_t seen[512];
+      struct swat3_grid_rect rect = {
+        move_grid_axis(sx0, grid->bounds.x0, grid->x_scale),
+        move_grid_axis(sx1, grid->bounds.x0, grid->x_scale),
+        move_grid_axis(sz0, grid->bounds.z0, grid->z_scale),
+        move_grid_axis(sz1, grid->bounds.z0, grid->z_scale)
+      };
+      const int cells = (rect.x1 - rect.x0 + 1) * (rect.z1 - rect.z0 + 1);
+      const int use_ray = cells > 9;
+      const int dedup = cells > 1 && sim->nwall_surfaces <= 32768u;
+      uint64_t seen[512];
+      if (dedup) {
         const uint32_t words = (sim->nwall_surfaces + 63u) >> 6;
         memset(seen, 0, (size_t)words * sizeof seen[0]);
-        for (unsigned gz = gz0; gz <= gz1; gz++) {
-          const uint32_t row_first = grid->offsets[gz * MOVE_GRID_SIDE + gx0];
-          const uint32_t row_end = grid->offsets[gz * MOVE_GRID_SIDE + gx1 + 1];
+      }
+      struct swat3_grid_ray ray = {0};
+      if (use_ray) {
+        /* Enclose the float interpolation used by the wall hit test. */
+        const double x_pad = 4.0 * FLT_EPSILON * (fabs(ca.x) + fabs(cb.x));
+        const double z_pad = 4.0 * FLT_EPSILON * (fabs(ca.z) + fabs(cb.z));
+        ray.x = grid_ray_axis(((double)ca.x - grid->bounds.x0) * grid->x_scale,
+                              ((double)cb.x - grid->bounds.x0) * grid->x_scale,
+                              x_pad * grid->x_scale, MOVE_GRID_SIDE, rect.x0, rect.x1);
+        ray.z = grid_ray_axis(((double)ca.z - grid->bounds.z0) * grid->z_scale,
+                              ((double)cb.z - grid->bounds.z0) * grid->z_scale,
+                              z_pad * grid->z_scale, MOVE_GRID_SIDE, rect.z0, rect.z1);
+        rect = grid_ray_first(&ray);
+      }
+      do {
+        for (int gz = rect.z0; gz <= rect.z1; gz++) {
+          const uint32_t row_first = grid->offsets[gz * MOVE_GRID_SIDE + rect.x0];
+          const uint32_t row_end = grid->offsets[gz * MOVE_GRID_SIDE + rect.x1 + 1];
           for (uint32_t k = row_first; k < row_end; k++) {
             const uint32_t idx = grid->surfaces[k];
             if (idx >= sim->nwall_surfaces)
               continue;
-            const uint64_t bit = UINT64_C(1) << (idx & 63u);
-            if (seen[idx >> 6] & bit)
-              continue;
-            seen[idx >> 6] |= bit;
+            if (dedup) {
+              const uint64_t bit = UINT64_C(1) << (idx & 63u);
+              if (seen[idx >> 6] & bit)
+                continue;
+              seen[idx >> 6] |= bit;
+            }
             if (segment_hits_wall_surface(sim, &sim->wall_surfaces[idx],
                                           ca, cb, sx0, sx1, sy0, sy1, sz0, sz1))
               return 1;
           }
         }
-        return 0;
-      }
+      } while (use_ray && grid_ray_next(&ray, &rect));
+      return 0;
     }
     for (uint32_t i = 0; i < sim->nwall_surfaces; i++) {
       if (segment_hits_wall_surface(sim, &sim->wall_surfaces[i],
@@ -8433,6 +8432,216 @@ int swat3_sim_segment_blocked_by_wall(const struct swat3_sim *sim,
         hit.z >= wall.bounds.z0 + 5.f && hit.z <= wall.bounds.z1 - 5.f)
       return 1;
   }
+  return 0;
+}
+
+/* scn.polys contains world geometry; submodels have separate polygon arrays. */
+struct opaque_poly {
+  struct move_bounds bounds;
+  float y0, y1;
+  uint32_t poly_idx;
+};
+
+struct opaque_world_grid {
+  const struct swat3_scn_poly *source;
+  uint32_t npolys, count;
+  uint64_t generation;
+  struct opaque_poly *polys;
+  struct swat3_move_grid *grid;
+};
+static struct opaque_world_grid opaque_cache;
+
+static struct swat3_move_grid *build_opaque_grid(const struct opaque_poly *polys, uint32_t count)
+{
+  if (!count) return NULL;
+  struct move_bounds bounds = polys[0].bounds;
+  for (uint32_t i = 1; i < count; ++i) {
+    bounds.x0 = fminf(bounds.x0, polys[i].bounds.x0);
+    bounds.x1 = fmaxf(bounds.x1, polys[i].bounds.x1);
+    bounds.z0 = fminf(bounds.z0, polys[i].bounds.z0);
+    bounds.z1 = fmaxf(bounds.z1, polys[i].bounds.z1);
+  }
+  const double xs = bounds.x1 > bounds.x0 ? MOVE_GRID_SIDE / ((double)bounds.x1-bounds.x0) : 0.0;
+  const double zs = bounds.z1 > bounds.z0 ? MOVE_GRID_SIDE / ((double)bounds.z1-bounds.z0) : 0.0;
+  uint32_t offsets[MOVE_GRID_CELLS + 1] = {0};
+  uint64_t refs = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const struct move_bounds *b = &polys[i].bounds;
+    const unsigned x0 = move_grid_axis(b->x0, bounds.x0, xs), x1 = move_grid_axis(b->x1, bounds.x0, xs);
+    const unsigned z0 = move_grid_axis(b->z0, bounds.z0, zs), z1 = move_grid_axis(b->z1, bounds.z0, zs);
+    refs += (x1-x0+1u)*(z1-z0+1u);
+    if (refs > UINT32_MAX || refs > (SIZE_MAX-sizeof(struct swat3_move_grid))/sizeof(uint32_t)) return NULL;
+    for (unsigned z = z0; z <= z1; ++z)
+      for (unsigned x = x0; x <= x1; ++x) ++offsets[z*MOVE_GRID_SIDE+x+1];
+  }
+  for (unsigned i = 1; i <= MOVE_GRID_CELLS; ++i) offsets[i] += offsets[i-1];
+  struct swat3_move_grid *grid = malloc(sizeof *grid + (size_t)refs * sizeof *grid->surfaces);
+  if (!grid) return NULL;
+  grid->bounds = bounds; grid->x_scale = xs; grid->z_scale = zs;
+  memcpy(grid->offsets, offsets, sizeof offsets);
+  for (uint32_t i = 0; i < count; ++i) {
+    const struct move_bounds *b = &polys[i].bounds;
+    const unsigned x0 = move_grid_axis(b->x0, bounds.x0, xs), x1 = move_grid_axis(b->x1, bounds.x0, xs);
+    const unsigned z0 = move_grid_axis(b->z0, bounds.z0, zs), z1 = move_grid_axis(b->z1, bounds.z0, zs);
+    for (unsigned z = z0; z <= z1; ++z)
+      for (unsigned x = x0; x <= x1; ++x) grid->surfaces[offsets[z*MOVE_GRID_SIDE+x]++] = i;
+  }
+  return grid;
+}
+
+static int opaque_tex_name(const char *name)
+{
+  static const char *const excluded[] = {
+    "tool", "portal", "hint", "skip", "clip", "nodraw", "trigger", "windowbox",
+    "sky", "mirror", "water", "transparent", "glass", "window", "fence", "grate",
+    "bars", "chain", "wire", "screen", "net", "mesh", "plant", "foliage", "bush",
+    "tree", "leaf", "leaves", "grill", "vent", "rail", "ladder", "sign"
+  };
+  if (!name[0]) return 0;
+  for (size_t i = 0; i < sizeof excluded / sizeof excluded[0]; ++i)
+    if (sm_icontains(name, excluded[i])) return 0;
+  return 1;
+}
+
+static int opaque_poly_box(const struct swat3_scn *scn, uint32_t i, struct opaque_poly *op)
+{
+  const struct swat3_scn_poly *p = &scn->polys[i];
+  if (p->num_verts < 3 || p->plane_idx >= scn->nplanes || p->alpha < 255u ||
+      (p->flags & (SWAT3_SCN_SURFACE_REFLECTIVE | SWAT3_SCN_SURFACE_NOCLIP)) ||
+      !opaque_tex_name(p->tex_name) || p->first_corner > scn->ncorners ||
+      p->num_verts > scn->ncorners - p->first_corner)
+    return 0;
+  struct opaque_poly box = {{INFINITY, -INFINITY, INFINITY, -INFINITY},
+                            INFINITY, -INFINITY, i};
+  for (uint32_t k = 0; k < p->num_verts; ++k) {
+    const uint32_t vi = scn->indices[p->first_corner + k];
+    if (vi >= scn->nverts) return 0;
+    const struct swat3_vec3 v = scn->verts[vi];
+    if (!isfinite(v.x) || !isfinite(v.y) || !isfinite(v.z)) return 0;
+    box.bounds.x0 = fminf(box.bounds.x0, v.x); box.bounds.x1 = fmaxf(box.bounds.x1, v.x);
+    box.bounds.z0 = fminf(box.bounds.z0, v.z); box.bounds.z1 = fmaxf(box.bounds.z1, v.z);
+    box.y0 = fminf(box.y0, v.y); box.y1 = fmaxf(box.y1, v.y);
+  }
+  *op = box;
+  return 1;
+}
+
+static int opaque_poly_hit(const struct swat3_scn *scn, const struct opaque_poly *op,
+                           struct swat3_vec3 a, struct swat3_vec3 b,
+                           float sx0, float sx1, float sy0, float sy1, float sz0, float sz1)
+{
+  if (op->bounds.x1 < sx0 || op->bounds.x0 > sx1 || op->y1 < sy0 || op->y0 > sy1 ||
+      op->bounds.z1 < sz0 || op->bounds.z0 > sz1) return 0;
+  const struct swat3_scn_poly *p = &scn->polys[op->poly_idx];
+  const struct swat3_plane *pl = &scn->planes[p->plane_idx];
+  const float d0 = pl->nx*a.x + pl->ny*a.y + pl->nz*a.z - pl->dist;
+  const float d1 = pl->nx*b.x + pl->ny*b.y + pl->nz*b.z - pl->dist;
+  if (!((d0 > 0.01f && d1 < -0.01f) || (d0 < -0.01f && d1 > 0.01f))) return 0;
+  const float t = d0 / (d0 - d1);
+  if (t <= 0.01f || t >= 0.99f) return 0;
+  const struct swat3_vec3 h = {a.x + (b.x-a.x)*t, a.y + (b.y-a.y)*t,
+                               a.z + (b.z-a.z)*t};
+  const float nx = fabsf(pl->nx), ny = fabsf(pl->ny), nz = fabsf(pl->nz);
+  const int drop_x = nx >= ny && nx >= nz, drop_y = !drop_x && ny >= nz;
+  const double hx = drop_x ? h.y : h.x, hy = (drop_x || drop_y) ? h.z : h.y;
+  int inside = 0;
+  for (uint32_t k = 0; k < p->num_verts; ++k) {
+    const struct swat3_vec3 v = scn->verts[scn->indices[p->first_corner + k]];
+    const struct swat3_vec3 w = scn->verts[scn->indices[p->first_corner + (k+1u)%p->num_verts]];
+    const double vx = drop_x ? v.y : v.x, vy = (drop_x || drop_y) ? v.z : v.y;
+    const double wx = drop_x ? w.y : w.x, wy = (drop_x || drop_y) ? w.z : w.y;
+    const double cross = (hx-vx)*(wy-vy) - (hy-vy)*(wx-vx);
+    if (cross == 0.0 && hx >= fmin(vx, wx) && hx <= fmax(vx, wx) &&
+        hy >= fmin(vy, wy) && hy <= fmax(vy, wy)) return 1;
+    if ((vy > hy) != (wy > hy) && hx < vx + (hy-vy)*(wx-vx)/(wy-vy)) inside = !inside;
+  }
+  return inside;
+}
+
+void swat3_sim_prepare_opaque_ray_grid(const struct swat3_sim *sim)
+{
+  struct opaque_world_grid *c = &opaque_cache;
+  if (!sim || sim->loaded != 1 || !sim->scn.planes || !sim->scn.polys ||
+      !sim->scn.indices || !sim->scn.verts) return;
+  const struct swat3_scn *scn = &sim->scn;
+  struct opaque_world_grid cache = *c;
+  if (cache.source != scn->polys || cache.npolys != scn->npolys ||
+      cache.generation != sim->scene_generation) {
+    free(cache.polys); free(cache.grid);
+    cache = (struct opaque_world_grid){0};
+    cache.source = scn->polys; cache.npolys = scn->npolys;
+    cache.generation = sim->scene_generation;
+    cache.polys = calloc(scn->npolys, sizeof *cache.polys);
+    if (cache.polys) {
+      for (uint32_t i = 0; i < scn->npolys; ++i)
+        if (opaque_poly_box(scn, i, &cache.polys[cache.count])) ++cache.count;
+      cache.grid = build_opaque_grid(cache.polys, cache.count);
+    }
+    *c = cache;
+  }
+}
+
+int swat3_sim_ray_blocked_opaque(const struct swat3_sim *sim,
+                                 struct swat3_vec3 a, struct swat3_vec3 b)
+{
+  if (!sim || sim->loaded != 1 || !sim->scn.planes || !sim->scn.polys ||
+      !sim->scn.indices || !sim->scn.verts || !isfinite(a.x) || !isfinite(a.y) ||
+      !isfinite(a.z) || !isfinite(b.x) || !isfinite(b.y) || !isfinite(b.z)) return 0;
+  const struct swat3_scn *scn = &sim->scn;
+  if (opaque_cache.source != scn->polys || opaque_cache.npolys != scn->npolys ||
+      opaque_cache.generation != sim->scene_generation)
+    swat3_sim_prepare_opaque_ray_grid(sim);
+  const struct opaque_world_grid cache = opaque_cache;
+  const float sx0 = fminf(a.x,b.x), sx1 = fmaxf(a.x,b.x);
+  const float sy0 = fminf(a.y,b.y), sy1 = fmaxf(a.y,b.y);
+  const float sz0 = fminf(a.z,b.z), sz1 = fmaxf(a.z,b.z);
+  if (!cache.grid) {
+    for (uint32_t i = 0; i < (cache.polys ? cache.count : scn->npolys); ++i) {
+      struct opaque_poly box;
+      const struct opaque_poly *op = cache.polys ? &cache.polys[i] : &box;
+      if ((!cache.polys && !opaque_poly_box(scn, i, &box))) continue;
+      if (opaque_poly_hit(scn, op, a,b,sx0,sx1,sy0,sy1,sz0,sz1)) return 1;
+    }
+    return 0;
+  }
+  const struct swat3_move_grid *grid = cache.grid;
+  if (sx1 < grid->bounds.x0 || sx0 > grid->bounds.x1 ||
+      sz1 < grid->bounds.z0 || sz0 > grid->bounds.z1) return 0;
+  uint64_t seen[512];
+  if (cache.count <= 32768u)
+    memset(seen, 0, ((cache.count + 63u) >> 6) * sizeof *seen);
+  struct swat3_grid_rect rect = {
+    move_grid_axis(sx0, grid->bounds.x0, grid->x_scale),
+    move_grid_axis(sx1, grid->bounds.x0, grid->x_scale),
+    move_grid_axis(sz0, grid->bounds.z0, grid->z_scale),
+    move_grid_axis(sz1, grid->bounds.z0, grid->z_scale)
+  };
+  const int use_ray = (rect.x1-rect.x0+1)*(rect.z1-rect.z0+1) > 9;
+  struct swat3_grid_ray ray = {0};
+  if (use_ray) {
+    const double xp = 4.0 * FLT_EPSILON * (fabs(a.x) + fabs(b.x));
+    const double zp = 4.0 * FLT_EPSILON * (fabs(a.z) + fabs(b.z));
+    ray.x = grid_ray_axis(((double)a.x-grid->bounds.x0)*grid->x_scale,
+                          ((double)b.x-grid->bounds.x0)*grid->x_scale,
+                          xp*grid->x_scale, MOVE_GRID_SIDE, rect.x0, rect.x1);
+    ray.z = grid_ray_axis(((double)a.z-grid->bounds.z0)*grid->z_scale,
+                          ((double)b.z-grid->bounds.z0)*grid->z_scale,
+                          zp*grid->z_scale, MOVE_GRID_SIDE, rect.z0, rect.z1);
+    rect = grid_ray_first(&ray);
+  }
+  do {
+    for (int z = rect.z0; z <= rect.z1; ++z)
+      for (uint32_t k = grid->offsets[z*MOVE_GRID_SIDE+rect.x0];
+           k < grid->offsets[z*MOVE_GRID_SIDE+rect.x1+1]; ++k) {
+        const uint32_t id = grid->surfaces[k];
+        if (cache.count <= 32768u) {
+          const uint64_t bit = UINT64_C(1) << (id & 63u);
+          if (seen[id >> 6] & bit) continue;
+          seen[id >> 6] |= bit;
+        }
+        if (opaque_poly_hit(scn, &cache.polys[id], a,b,sx0,sx1,sy0,sy1,sz0,sz1)) return 1;
+      }
+  } while (use_ray && grid_ray_next(&ray, &rect));
   return 0;
 }
 
@@ -9305,6 +9514,80 @@ static float advance_lean(float current, uint32_t actions)
   return current + (target - current) * 0.25f;
 }
 
+static int actor_blocks_pos(const struct swat3_sim *sim, struct swat3_vec3 cur,
+                            struct swat3_vec3 cand, struct swat3_vec3 other, float radius)
+{
+  (void)sim;
+  float ox = cur.x - other.x, oz = cur.z - other.z;
+  float d_old = ox * ox + oz * oz;
+  float min_dist2 = radius * radius;
+  float seg_x = cand.x - cur.x, seg_z = cand.z - cur.z;
+  float seg_len2 = seg_x * seg_x + seg_z * seg_z;
+  float th0 = 0.0f, th1 = 1.0f, tv0 = 0.0f, tv1 = 1.0f;
+  if (seg_len2 > 0.0f) {
+    float b = ox * seg_x + oz * seg_z;
+    float disc = b * b - seg_len2 * (d_old - min_dist2);
+    if (disc <= 0.0f) return 0;
+    float root = sqrtf(disc);
+    th0 = fmaxf(0.0f, (-b - root) / seg_len2);
+    th1 = fminf(1.0f, (-b + root) / seg_len2);
+    if (th0 > th1) return 0;
+  } else if (d_old >= min_dist2) return 0;
+  float dy = cand.y - cur.y, oy = cur.y - other.y;
+  if (dy != 0.0f) {
+    float t0 = (-22.0f - oy) / dy, t1 = (22.0f - oy) / dy;
+    tv0 = fmaxf(0.0f, fminf(t0, t1));
+    tv1 = fminf(1.0f, fmaxf(t0, t1));
+  } else if (fabsf(oy) >= 22.0f) return 0;
+  float ta = fmaxf(th0, tv0), tb = fminf(th1, tv1);
+  if (ta > tb) return 0;
+  if (ta == tb) {
+    float x = ox + seg_x * ta, z = oz + seg_z * ta;
+    if (x * x + z * z >= min_dist2 || fabsf(oy + dy * ta) >= 22.0f) return 0;
+  }
+  return ta <= tb;
+}
+
+static int officer_blocks_player_pos(const struct swat3_sim *sim, struct swat3_vec3 cur,
+                                     struct swat3_vec3 cand, const struct swat3_npc *n)
+{
+  if (!n->active || n->role != SWAT3_ROLE_OFFICER || n->health <= 0 ||
+      n->state == SWAT3_NPC_INCAPACITATED)
+    return 0;
+  /* 12" matches player wall/sliding-door clearance (12") and closed-door clearance (14"), preventing cross-wall or cross-door blocking. */
+  if (!actor_blocks_pos(sim, cur, cand, n->pos, 12.0f)) return 0;
+  return 1;
+}
+
+static int any_officer_blocks_player(const struct swat3_sim *sim, struct swat3_vec3 cur,
+                                     struct swat3_vec3 cand)
+{
+  float seg_x = cand.x - cur.x, seg_z = cand.z - cur.z;
+  float seg_len2 = seg_x * seg_x + seg_z * seg_z;
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    const struct swat3_npc *n = &sim->npcs[i];
+    if (!n->active || n->role != SWAT3_ROLE_OFFICER || n->health <= 0 ||
+        n->state == SWAT3_NPC_INCAPACITATED)
+      continue;
+    float ox = cur.x - n->pos.x, oz = cur.z - n->pos.z;
+    float nx = cand.x - n->pos.x, nz = cand.z - n->pos.z;
+    float d_old = ox * ox + oz * oz, d_new = nx * nx + nz * nz;
+    if (fabsf(cur.y - n->pos.y) < 22.0f && d_old < 12.0f * 12.0f) {
+      float t = seg_len2 > 0.0f ? -(ox * seg_x + oz * seg_z) / seg_len2 : 0.0f;
+      t = fmaxf(0.0f, fminf(1.0f, t));
+      float sx = ox + t * seg_x, sz = oz + t * seg_z;
+      float d_seg = sx * sx + sz * sz;
+      if (!(d_seg >= d_old - 1e-4f &&
+            (d_new > d_old ||
+             (d_new >= d_old - 1e-4f &&
+              fabsf(cand.y - n->pos.y) > fabsf(cur.y - n->pos.y))))) return 1;
+    } else if (officer_blocks_player_pos(sim, cur, cand, n)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
 {
   if (!sim || !in)
@@ -9346,7 +9629,30 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
   if (mlen > 0.01f) {
     if (mlen > 1.0f) { mx /= mlen; mz /= mlen; }
     struct swat3_vec3 prev_pos = sim->player.pos;
-    swat3_sim_walk(sim, &sim->player.pos, mx * spd, mz * spd);
+    float dx = mx * spd, dz = mz * spd;
+    int nsub = (int)ceilf(hypotf(dx, dz));
+    if (nsub < 1) nsub = 1;
+    float sdx = dx / nsub, sdz = dz / nsub;
+    for (int sub = 0; sub < nsub; sub++) {
+      struct swat3_vec3 cand = sim->player.pos;
+      if (swat3_sim_walk(sim, &cand, sdx, sdz) &&
+          !any_officer_blocks_player(sim, sim->player.pos, cand)) {
+        sim->player.pos = cand;
+        continue;
+      }
+      const float sx[2] = {sdx, 0.0f}, sz[2] = {0.0f, sdz};
+      int moved = 0;
+      for (int k = 0; k < 2; k++) {
+        struct swat3_vec3 slide = sim->player.pos;
+        if (swat3_sim_walk(sim, &slide, sx[k], sz[k]) &&
+            !any_officer_blocks_player(sim, sim->player.pos, slide)) {
+          sim->player.pos = slide;
+          moved = 1;
+          break;
+        }
+      }
+      if (!moved) break;
+    }
     if (sim->physics_fx && sim->physics_fx->nprops > 0) {
       struct swat3_vec3 pvel = {
         (sim->player.pos.x - prev_pos.x) * 30.0f,

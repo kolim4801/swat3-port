@@ -1,10 +1,32 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* SDL accelerated presentation: GLES2 on Linux and Metal on macOS. */
 #include "render/backend.h"
+#include "render/raster3d.h"
 
 #include <SDL2/SDL.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(__APPLE__) && !defined(_WIN32)
+#define SDL_USE_BUILTIN_OPENGL_DEFINITIONS
+#include <SDL2/SDL_opengles2.h>
+#define DIRECT_GL(X) \
+ X(PFNGLCREATESHADERPROC, CreateShader) X(PFNGLSHADERSOURCEPROC, ShaderSource) \
+ X(PFNGLCOMPILESHADERPROC, CompileShader) X(PFNGLGETSHADERIVPROC, GetShaderiv) \
+ X(PFNGLDELETESHADERPROC, DeleteShader) X(PFNGLCREATEPROGRAMPROC, CreateProgram) \
+ X(PFNGLATTACHSHADERPROC, AttachShader) X(PFNGLBINDATTRIBLOCATIONPROC, BindAttribLocation) \
+ X(PFNGLLINKPROGRAMPROC, LinkProgram) X(PFNGLGETPROGRAMIVPROC, GetProgramiv) \
+ X(PFNGLDELETEPROGRAMPROC, DeleteProgram) X(PFNGLGETUNIFORMLOCATIONPROC, GetUniformLocation) \
+ X(PFNGLGENBUFFERSPROC, GenBuffers) X(PFNGLBINDBUFFERPROC, BindBuffer) \
+ X(PFNGLBUFFERDATAPROC, BufferData) X(PFNGLDELETEBUFFERSPROC, DeleteBuffers) \
+ X(PFNGLVIEWPORTPROC, Viewport) X(PFNGLDISABLEPROC, Disable) \
+ X(PFNGLACTIVETEXTUREPROC, ActiveTexture) X(PFNGLBINDTEXTUREPROC, BindTexture) \
+ X(PFNGLUSEPROGRAMPROC, UseProgram) X(PFNGLUNIFORM1IPROC, Uniform1i) \
+ X(PFNGLENABLEVERTEXATTRIBARRAYPROC, EnableVertexAttribArray) \
+ X(PFNGLVERTEXATTRIBPOINTERPROC, VertexAttribPointer) X(PFNGLDRAWARRAYSPROC, DrawArrays) \
+ X(PFNGLDISABLEVERTEXATTRIBARRAYPROC, DisableVertexAttribArray) \
+ X(PFNGLBINDFRAMEBUFFERPROC, BindFramebuffer)
+#endif
 
 #if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && SDL_BYTEORDER == SDL_LIL_ENDIAN
 #include <arm_neon.h>
@@ -17,7 +39,21 @@ struct stream_state {
   unsigned w, h;
   SDL_Renderer *ren;
   SDL_Texture *stream_tex;
+  SDL_Texture *world_tex, *hud_tex;
+  unsigned world_w, world_h;
+  uint8_t *hud_strip_buf;
+  size_t hud_strip_cap;
+  uint32_t *hud_prev;
+  int hud_prev_valid;
+  const uint32_t *hud_fb;
   int streamed_frame;
+#if !defined(__APPLE__) && !defined(_WIN32)
+#define DIRECT_FIELD(type, name) type name;
+  DIRECT_GL(DIRECT_FIELD)
+#undef DIRECT_FIELD
+  GLuint direct_prog, direct_vbo;
+  GLint direct_tex_loc;
+#endif
 };
 
 static int stream_driver_index(const char *driver)
@@ -53,6 +89,203 @@ static void copy_rgba_row(uint8_t *restrict dst, const uint32_t *restrict src, u
 #endif
 }
 
+struct stream_copy_context {
+  const uint32_t *src;
+  uint8_t *dst;
+  size_t pitch;
+  unsigned width;
+};
+
+static void stream_copy_rows(unsigned y0, unsigned y1, void *opaque)
+{
+  const struct stream_copy_context *ctx = opaque;
+  for (unsigned y = y0; y < y1; y++)
+    copy_rgba_row(ctx->dst + (size_t)y * ctx->pitch,
+                  ctx->src + (size_t)y * ctx->width, ctx->width);
+}
+
+struct hud_diff_job {
+  const uint32_t *src;
+  uint32_t *prev;
+  uint8_t *dirty;
+  unsigned w, h;
+  int full_upload;
+};
+
+static void hud_diff_bands_worker(unsigned b0, unsigned b1, void *opaque)
+{
+  struct hud_diff_job *job = opaque;
+  for (unsigned b = b0; b < b1; b++) {
+    unsigned y = b * 16u;
+    unsigned rows = job->h - y < 16u ? job->h - y : 16u;
+    size_t offset = (size_t)y * job->w;
+    size_t bytes = (size_t)rows * job->w * sizeof *job->src;
+    job->dirty[b] = (uint8_t)(job->full_upload ||
+        memcmp(job->prev + offset, job->src + offset, bytes) != 0);
+    if (job->dirty[b]) memcpy(job->prev + offset, job->src + offset, bytes);
+  }
+}
+
+static int stream_hud_bands(struct stream_state *st, const uint32_t *fb, int upload)
+{
+  if (upload) {
+    unsigned nbands = st->h / 16u + (st->h % 16u != 0);
+    uint8_t *dirty = malloc(nbands ? nbands : 1u);
+    if (!dirty) return -1;
+    struct hud_diff_job job = { fb, st->hud_prev, dirty, st->w, st->h,
+                                !st->hud_prev_valid };
+    if (nbands >= 8u && !job.full_upload)
+      swat3_raster_parallel_for(nbands, hud_diff_bands_worker, &job);
+    else
+      hud_diff_bands_worker(0, nbands, &job);
+    unsigned b = 0;
+    while (b < nbands) {
+      while (b < nbands && !dirty[b]) b++;
+      if (b == nbands) break;
+      unsigned start = b * 16u;
+      while (b < nbands && dirty[b]) b++;
+      unsigned y = b == nbands ? st->h : b * 16u;
+      SDL_Rect rect = { 0, (int)start, (int)st->w, (int)(y - start) };
+      struct stream_copy_context ctx = { fb + (size_t)start * st->w,
+        st->hud_strip_buf, (size_t)st->w * 4u, st->w };
+      swat3_raster_parallel_rows(0, y - start, stream_copy_rows, &ctx);
+      if (SDL_UpdateTexture(st->hud_tex, &rect, st->hud_strip_buf, (int)(st->w * 4u)) != 0) {
+        st->hud_prev_valid = 0;
+        free(dirty);
+        return -1;
+      }
+    }
+    free(dirty);
+    st->hud_prev_valid = 1;
+  }
+  unsigned y = 0;
+  while (y < st->h) {
+    unsigned start = y, end;
+    int nonempty = 0;
+    do {
+      end = y + 16u < st->h ? y + 16u : st->h;
+      nonempty = 0;
+      for (size_t i = (size_t)y * st->w; i < (size_t)end * st->w; i++)
+        if (fb[i] & 255u) { nonempty = 1; break; }
+      if (!nonempty) { y = end; start = y; }
+    } while (!nonempty && y < st->h);
+    if (!nonempty) break;
+    y = end;
+    while (y < st->h) {
+      end = y + 16u < st->h ? y + 16u : st->h;
+      nonempty = 0;
+      for (size_t i = (size_t)y * st->w; i < (size_t)end * st->w; i++)
+        if (fb[i] & 255u) { nonempty = 1; break; }
+      if (!nonempty) break;
+      y = end;
+    }
+    SDL_Rect rect = { 0, (int)start, (int)st->w, (int)(y - start) };
+    if (SDL_RenderCopy(st->ren, st->hud_tex, &rect, &rect) != 0)
+      return -1;
+  }
+  return 0;
+}
+
+static int stream_prepare_hud(struct stream_state *st)
+{
+  if (!st->hud_tex) {
+    st->hud_tex = SDL_CreateTexture(st->ren, SDL_PIXELFORMAT_RGBA32,
+        SDL_TEXTUREACCESS_STATIC, (int)st->w, (int)st->h);
+    if (!st->hud_tex || SDL_SetTextureBlendMode(st->hud_tex, SDL_BLENDMODE_BLEND) != 0) return -1;
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+    if (SDL_SetTextureScaleMode(st->hud_tex, SDL_ScaleModeNearest) != 0) return -1;
+#endif
+  }
+  size_t cap = (size_t)st->w * st->h * 4u;
+  if (!st->hud_prev) {
+    st->hud_prev = malloc((size_t)st->w * st->h * sizeof *st->hud_prev);
+    if (!st->hud_prev) return -1;
+  }
+  if (st->hud_strip_cap < cap) {
+    uint8_t *buf = realloc(st->hud_strip_buf, cap);
+    if (!buf) return -1;
+    st->hud_strip_buf = buf; st->hud_strip_cap = cap;
+  }
+  return 0;
+}
+
+static int stream_composite(struct stream_state *st, const struct swat3_scene *s)
+{
+  if (!st->world_tex || st->world_w != s->world_w || st->world_h != s->world_h) {
+    SDL_DestroyTexture(st->world_tex);
+    st->world_tex = SDL_CreateTexture(st->ren, SDL_PIXELFORMAT_RGBA32,
+        SDL_TEXTUREACCESS_STREAMING, (int)s->world_w, (int)s->world_h);
+    if (!st->world_tex) return -1;
+    st->world_w = s->world_w; st->world_h = s->world_h;
+    if (SDL_SetTextureBlendMode(st->world_tex, SDL_BLENDMODE_NONE) != 0) return -1;
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+    if (SDL_SetTextureScaleMode(st->world_tex, SDL_ScaleModeNearest) != 0) return -1;
+#endif
+  }
+  if (stream_prepare_hud(st) != 0) return -1;
+  void *pixels; int pitch;
+  if (SDL_LockTexture(st->world_tex, NULL, &pixels, &pitch) != 0) return -1;
+  struct stream_copy_context ctx = { s->world_fb, pixels, (size_t)pitch, s->world_w };
+  swat3_raster_parallel_rows(0, s->world_h, stream_copy_rows, &ctx);
+  SDL_UnlockTexture(st->world_tex);
+  if (SDL_RenderCopy(st->ren, st->world_tex, NULL, NULL) != 0) return -1;
+  if (stream_hud_bands(st, s->fb, 1) != 0) return -1;
+  st->hud_fb = s->fb;
+  return 0;
+}
+
+#if !defined(__APPLE__) && !defined(_WIN32)
+static int stream_direct_init(struct stream_state *st)
+{
+  if (st->direct_prog) return 0;
+#define DIRECT_LOAD(type, name) do { \
+  void *p = SDL_GL_GetProcAddress("gl" #name); \
+  if (!p) return -1; \
+  memcpy(&st->name, &p, sizeof st->name); \
+} while (0);
+  DIRECT_GL(DIRECT_LOAD)
+#undef DIRECT_LOAD
+  const char *src[] = {
+    "attribute vec2 a_pos; varying vec2 v_uv; void main(){ v_uv = a_pos * 0.5 + 0.5; gl_Position = vec4(a_pos, 0.0, 1.0); }",
+    "precision mediump float; varying vec2 v_uv; uniform sampler2D u_tex; void main(){ gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 1.0); }"
+  };
+  GLuint shaders[2] = {0, 0}, prog = 0, vbo = 0;
+  GLint ok = 0;
+  for (int i = 0; i < 2; i++) {
+    shaders[i] = st->CreateShader(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+    if (!shaders[i]) goto fail;
+    st->ShaderSource(shaders[i], 1, &src[i], NULL);
+    st->CompileShader(shaders[i]);
+    st->GetShaderiv(shaders[i], GL_COMPILE_STATUS, &ok);
+    if (!ok) goto fail;
+  }
+  prog = st->CreateProgram();
+  if (!prog) goto fail;
+  st->AttachShader(prog, shaders[0]); st->AttachShader(prog, shaders[1]);
+  st->BindAttribLocation(prog, 0, "a_pos");
+  st->LinkProgram(prog);
+  st->GetProgramiv(prog, GL_LINK_STATUS, &ok);
+  if (!ok) goto fail;
+  st->direct_tex_loc = st->GetUniformLocation(prog, "u_tex");
+  if (st->direct_tex_loc < 0) goto fail;
+  const GLfloat vertices[] = {-1,-1, 1,-1, -1,1, 1,1};
+  st->GenBuffers(1, &vbo);
+  if (!vbo) goto fail;
+  st->BindBuffer(GL_ARRAY_BUFFER, vbo);
+  st->BufferData(GL_ARRAY_BUFFER, sizeof vertices, vertices, GL_STATIC_DRAW);
+  st->BindBuffer(GL_ARRAY_BUFFER, 0);
+  st->DeleteShader(shaders[0]); st->DeleteShader(shaders[1]);
+  st->direct_prog = prog; st->direct_vbo = vbo;
+  return 0;
+fail:
+  if (vbo) st->DeleteBuffers(1, &vbo);
+  if (prog) st->DeleteProgram(prog);
+  if (shaders[0]) st->DeleteShader(shaders[0]);
+  if (shaders[1]) st->DeleteShader(shaders[1]);
+  return -1;
+}
+#endif
+
 static int stream_draw(void *v, const struct swat3_scene *s)
 {
   struct stream_state *st = v;
@@ -64,6 +297,37 @@ static int stream_draw(void *v, const struct swat3_scene *s)
     return -1;
   }
   if (s->fb) {
+    st->hud_fb = NULL;
+#if !defined(__APPLE__) && !defined(_WIN32)
+    if (s->world_gl_tex) {
+      if (SDL_RenderFlush(st->ren) != 0 || stream_prepare_hud(st) != 0 ||
+          stream_direct_init(st) != 0) return -1;
+      int out_w = (int)st->w, out_h = (int)st->h;
+      if (SDL_GetRendererOutputSize(st->ren, &out_w, &out_h) != 0) {
+        out_w = (int)st->w; out_h = (int)st->h;
+      }
+      st->BindFramebuffer(GL_FRAMEBUFFER, 0);
+      st->Viewport(0, 0, out_w, out_h);
+      st->Disable(GL_BLEND); st->Disable(GL_SCISSOR_TEST); st->Disable(GL_DEPTH_TEST);
+      st->ActiveTexture(GL_TEXTURE0); st->BindTexture(GL_TEXTURE_2D, s->world_gl_tex);
+      st->UseProgram(st->direct_prog); st->Uniform1i(st->direct_tex_loc, 0);
+      st->BindBuffer(GL_ARRAY_BUFFER, st->direct_vbo);
+      st->EnableVertexAttribArray(0);
+      st->VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+      st->DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+      st->DisableVertexAttribArray(0); st->BindBuffer(GL_ARRAY_BUFFER, 0);
+      st->BindTexture(GL_TEXTURE_2D, 0); st->UseProgram(0);
+      if (stream_hud_bands(st, s->fb, 1) != 0) return -1;
+      goto frame_done;
+    }
+#endif
+    if (s->world_fb && s->world_w && s->world_h) {
+      if (stream_composite(st, s) != 0) {
+        swat3_log(SWAT3_LOG_ERROR, "render/stream", "composite: %s", SDL_GetError());
+        return -1;
+      }
+      goto frame_done;
+    }
     /* Use RGBA bytes regardless of host integer endianness. */
     if (!st->stream_tex) {
       st->stream_tex = SDL_CreateTexture(
@@ -90,17 +354,15 @@ static int stream_draw(void *v, const struct swat3_scene *s)
                 "SDL_LockTexture: %s", SDL_GetError());
       return -1;
     }
-    for (unsigned y = 0; y < st->h; y++) {
-      const uint32_t *src = s->fb + (size_t)y * st->w;
-      uint8_t *dst = (uint8_t *)dst_pixels + (size_t)y * (size_t)pitch;
-      copy_rgba_row(dst, src, st->w);
-    }
+    struct stream_copy_context ctx = { s->fb, dst_pixels, (size_t)pitch, st->w };
+    swat3_raster_parallel_rows(0, st->h, stream_copy_rows, &ctx);
     SDL_UnlockTexture(st->stream_tex);
     if (SDL_RenderCopy(st->ren, st->stream_tex, NULL, NULL) != 0) {
       swat3_log(SWAT3_LOG_ERROR, "render/stream",
                 "SDL_RenderCopy: %s", SDL_GetError());
       return -1;
     }
+frame_done:
     st->streamed_frame = 1;
     return 0;
   }
@@ -144,7 +406,8 @@ static int stream_readback(void *v, uint32_t *px, size_t n)
     capture = SDL_CreateTexture(st->ren, SDL_PIXELFORMAT_ABGR8888,
                                 SDL_TEXTUREACCESS_TARGET, rect.w, rect.h);
     if (!capture || SDL_SetRenderTarget(st->ren, capture) != 0 ||
-        SDL_RenderCopy(st->ren, st->stream_tex, NULL, NULL) != 0)
+        SDL_RenderCopy(st->ren, st->hud_fb ? st->world_tex : st->stream_tex, NULL, NULL) != 0 ||
+        (st->hud_fb && stream_hud_bands(st, st->hud_fb, 0) != 0))
       result = -1;
   }
 
@@ -173,8 +436,16 @@ static void *stream_teardown(void *v)
   struct stream_state *st = v;
   if (!st)
     return NULL;
+#if !defined(__APPLE__) && !defined(_WIN32)
+  if (st->direct_prog) st->DeleteProgram(st->direct_prog);
+  if (st->direct_vbo) st->DeleteBuffers(1, &st->direct_vbo);
+#endif
   if (st->stream_tex)
     SDL_DestroyTexture(st->stream_tex);
+  if (st->world_tex) SDL_DestroyTexture(st->world_tex);
+  if (st->hud_tex) SDL_DestroyTexture(st->hud_tex);
+  free(st->hud_strip_buf);
+  free(st->hud_prev);
   SDL_Renderer *ren = st->ren;
   free(st);
   return ren;
@@ -206,6 +477,11 @@ static void *stream_create(void *sdl_window, unsigned w, unsigned h, const char 
   if (!ren) {
     swat3_log(SWAT3_LOG_WARN, "render/stream",
               "%s renderer unavailable: %s", driver, SDL_GetError());
+    return NULL;
+  }
+  /* Activate SDL's renderer context before the GPU world probes sharing. */
+  if (SDL_RenderClear(ren) != 0) {
+    SDL_DestroyRenderer(ren);
     return NULL;
   }
   struct stream_state *st = calloc(1, sizeof *st);

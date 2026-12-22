@@ -59,6 +59,26 @@ static float dist_xz(struct swat3_vec3 a, struct swat3_vec3 b)
     return hypotf(a.x - b.x, a.z - b.z);
 }
 
+#define TAC_CANDIDATE_CAP 128u
+struct tac_candidate {
+    size_t index;
+    float distance;
+};
+
+static void sort_candidates(struct tac_candidate *candidates, size_t count, int descending)
+{
+    for (size_t i = 1; i < count; ++i) {
+        const struct tac_candidate item = candidates[i];
+        size_t j = i;
+        while (j > 0 && (descending ? candidates[j - 1].distance < item.distance
+                                     : candidates[j - 1].distance > item.distance)) {
+            candidates[j] = candidates[j - 1];
+            --j;
+        }
+        candidates[j] = item;
+    }
+}
+
 static int parse_origin(const char *text, struct swat3_vec3 *pos)
 {
     float *const axes[] = {&pos->x, &pos->y, &pos->z};
@@ -338,6 +358,9 @@ int swat3_tactical_graph_find_escape(const struct swat3_tactical_graph *tg,
     int found = 0;
     const float threat_dist = dist_xz(from, threat_pos);
     float best_dist = threat_dist + 8.0f;
+    struct tac_candidate candidates[TAC_CANDIDATE_CAP];
+    size_t count = 0;
+    int overflow = 0;
     for (size_t i = 0; i < tg->nnodes; ++i) {
         const struct swat3_tac_node *node = &tg->nodes[i];
         const float node_from_dist = dist_xz(from, node->pos);
@@ -356,6 +379,15 @@ int swat3_tactical_graph_find_escape(const struct swat3_tactical_graph *tg,
 
         const float distance = dist_xz(node->pos, threat_pos);
         if (distance > best_dist) {
+            if (!overflow && count < TAC_CANDIDATE_CAP) {
+                candidates[count++] = (struct tac_candidate){i, distance};
+                continue;
+            }
+            if (!overflow) {
+                overflow = 1;
+                i = (size_t)-1;
+                continue;
+            }
             const struct swat3_vec3 node_eye = {node->pos.x, node->pos.y + 44.0f, node->pos.z};
             if (!swat3_sa_segment_clear(&sim->sa, &sim->scn, from_eye, node_eye) ||
                 !patrol_step_clear(sim, from, node->pos))
@@ -363,6 +395,18 @@ int swat3_tactical_graph_find_escape(const struct swat3_tactical_graph *tg,
             *out_pos = node->pos;
             best_dist = distance;
             found = 1;
+        }
+    }
+    if (!overflow) {
+        sort_candidates(candidates, count, 1);
+        for (size_t i = 0; i < count; ++i) {
+            const struct swat3_tac_node *node = &tg->nodes[candidates[i].index];
+            const struct swat3_vec3 node_eye = {node->pos.x, node->pos.y + 44.0f, node->pos.z};
+            if (swat3_sa_segment_clear(&sim->sa, &sim->scn, from_eye, node_eye) &&
+                patrol_step_clear(sim, from, node->pos)) {
+                *out_pos = node->pos;
+                return 1;
+            }
         }
     }
     return found;
@@ -525,16 +569,39 @@ int swat3_tactical_graph_next_patrol(struct swat3_tactical_graph *tg,
 
     size_t best = tg->nnodes;
     float best_dist = INFINITY;
+    struct tac_candidate candidates[TAC_CANDIDATE_CAP];
+    size_t count = 0;
+    int overflow = 0;
     for (size_t i = 0; i < tg->nnodes; ++i) {
         const struct swat3_tac_node *node = &tg->nodes[i];
         if (!(node->flags & SWAT3_TAC_NODE_HAS_NEXT) || !patrol_same_floor(node, from))
             continue;
         const float distance = dist_xz(from, node->pos);
         if (!(distance <= 480.0f && distance > patrol_arrive_radius(node) &&
-              distance < best_dist) || !patrol_leg_clear(sim, from, node->pos))
+              distance < best_dist))
+            continue;
+        if (!overflow && count < TAC_CANDIDATE_CAP) {
+            candidates[count++] = (struct tac_candidate){i, distance};
+            continue;
+        }
+        if (!overflow) {
+            overflow = 1;
+            i = (size_t)-1;
+            continue;
+        }
+        if (!patrol_leg_clear(sim, from, node->pos))
             continue;
         best_dist = distance;
         best = i;
+    }
+    if (!overflow) {
+        sort_candidates(candidates, count, 0);
+        for (size_t i = 0; i < count; ++i) {
+            if (patrol_leg_clear(sim, from, tg->nodes[candidates[i].index].pos)) {
+                best = candidates[i].index;
+                break;
+            }
+        }
     }
     if (best < tg->nnodes) {
         state->patrol_node = (int16_t)best;

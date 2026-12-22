@@ -753,6 +753,9 @@ void swat3_sim_emit_npc_voice(struct swat3_sim *sim, const struct swat3_npc *n,
                               enum swat3_npc_voice_event ev);
 int swat3_sim_segment_blocked_by_wall(const struct swat3_sim *sim,
                                       struct swat3_vec3 a, struct swat3_vec3 b);
+void swat3_sim_prepare_opaque_ray_grid(const struct swat3_sim *sim);
+int swat3_sim_ray_blocked_opaque(const struct swat3_sim *sim,
+                                 struct swat3_vec3 a, struct swat3_vec3 b);
 struct swat3_obb { struct swat3_vec3 rx, ry, rz; struct swat3_vec3 he; };
 
 int swat3_sim_obb_blocked_by_world(const struct swat3_sim *sim,

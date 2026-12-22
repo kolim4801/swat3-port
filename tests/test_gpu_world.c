@@ -87,12 +87,14 @@ static int test_texture_flow(struct swat3_gpu_world *gpu, unsigned width, unsign
     const uint64_t before = swat3_gpu_world_render_count(gpu);
     const struct swat3_submodel_xfm rotated = {.hinge={20.f, 0.f, 0.f}, .yaw_deg=180.f};
     swat3_canvas_draw_scn(&canvas, &camera, &scene, &rotated, 1, textures);
-    CHECK(swat3_gpu_world_render_count(gpu) == before);
+    CHECK(swat3_gpu_world_render_count(gpu) == before + 1);
     CHECK(fabsf(canvas.zb[center] - .05f) < 1e-6f);
+    swat3_canvas_draw_scn(&canvas, &camera, &scene, &rotated, 1, textures);
+    CHECK(swat3_gpu_world_render_count(gpu) == before + 1);
     struct swat3_camera shifted = camera;
     shifted.pos.z = .125f;
     swat3_canvas_draw_scn(&canvas, &shifted, &scene, &rotated, 1, textures);
-    CHECK(swat3_gpu_world_render_count(gpu) == before + 1);
+    CHECK(swat3_gpu_world_render_count(gpu) == before + 2);
     CHECK(fabsf(canvas.zb[center] - .05f) < 1e-6f);
     CHECK((canvas.fb[center] >> 24) >= 229);
 

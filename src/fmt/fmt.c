@@ -1834,6 +1834,26 @@ static struct swat3_bone_name_index *index_bone_names(const struct swat3_bone *b
   return names;
 }
 
+static int gsm_skin_validate(const struct swat3_gsm *m)
+{
+  for(uint32_t i=0;i<m->nbones;i++)
+    if(m->bones[i].parent < -1 || m->bones[i].parent >= (int)i)return -1;
+  for(uint32_t i=0;i<m->nrigid;i++)
+    if(m->vertex_bone[i]>=m->nbones)return -1;
+  size_t checked=0;
+  for(uint32_t i=m->nrigid;i<m->npos;i++) {
+    if(!m->blend_stream||checked>m->blend_size||m->blend_size-checked<2)return -1;
+    uint16_t count=rd16(m->blend_stream+checked);checked+=2;
+    if((m->blend_size-checked)/6<count)return -1;
+    for(uint16_t k=0;k<count;k++,checked+=6) {
+      uint16_t idx=rd16(m->blend_stream+checked);
+      float w=rdf32(m->blend_stream+checked+2);
+      if(idx>=m->nrigid||!isfinite(w)||w<0||w>1)return -1;
+    }
+  }
+  return 0;
+}
+
 int swat3_fmt_load_gsm(const uint8_t *buf, size_t len, struct swat3_gsm *out)
 {
   static const uint8_t gsm_guid[16] = {
@@ -2169,6 +2189,10 @@ int swat3_fmt_load_gsm(const uint8_t *buf, size_t len, struct swat3_gsm *out)
     }
     if (o != len) goto gsm_fail;
   }
+  if (out->bones && out->local_pos && out->vertex_bone && out->nbones &&
+      out->nbones <= SWAT3_MAX_BONES && out->nrigid <= out->npos &&
+      gsm_skin_validate(out) == 0)
+    out->skin_validated = 1;
   free(vbone);
   free(bworld);
   out->bone_names = index_bone_names(out->bones, out->nbones);
@@ -2216,21 +2240,7 @@ int swat3_gsm_skin(const struct swat3_gsm *m, const struct swat3_bone_pose *pose
      m->nbones>SWAT3_MAX_BONES||m->nrigid>m->npos)return -1;
   /* Public callers need the same bounds checks as the file loader. Validate
    * everything before touching output, including parent-before-child order. */
-  for(uint32_t i=0;i<m->nbones;i++)
-    if(m->bones[i].parent < -1 || m->bones[i].parent >= (int)i)return -1;
-  for(uint32_t i=0;i<m->nrigid;i++)
-    if(m->vertex_bone[i]>=m->nbones)return -1;
-  size_t checked=0;
-  for(uint32_t i=m->nrigid;i<m->npos;i++) {
-    if(!m->blend_stream||checked>m->blend_size||m->blend_size-checked<2)return -1;
-    uint16_t count=rd16(m->blend_stream+checked);checked+=2;
-    if((m->blend_size-checked)/6<count)return -1;
-    for(uint16_t k=0;k<count;k++,checked+=6) {
-      uint16_t idx=rd16(m->blend_stream+checked);
-      float w=rdf32(m->blend_stream+checked+2);
-      if(idx>=m->nrigid||!isfinite(w)||w<0||w>1)return -1;
-    }
-  }
+  if(!m->skin_validated && gsm_skin_validate(m))return -1;
   struct mat34 world[SWAT3_MAX_BONES];
   for(uint32_t i=0;i<m->nbones;i++) {
     struct mat34 local;
