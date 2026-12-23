@@ -16,6 +16,10 @@
 #include "ui/console.h"
 #include "vfs/mods.h"
 
+struct swat3_ui;
+struct swat3_gpu_world;
+void swat3_ui_prewarm_mission(struct swat3_ui *ui, const struct swat3_sim *sim,
+                               struct swat3_tex_cache *tc, struct swat3_gpu_world *gpu_world);
 const char *swat3_ui_component(void);
 
 enum swat3_ui_screen {

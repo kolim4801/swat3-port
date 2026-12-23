@@ -84,6 +84,9 @@ struct app {
   swat3_weapon_id start_wpn;
 
   int replay;
+  unsigned fps_cap;
+  uint64_t frame_deadline, look_time;
+  float stick_preview_x, stick_preview_y;
   struct swat3_replay replay_hash;
   uint64_t replay_hashed;
   int last_rel_mouse;
@@ -570,6 +573,7 @@ static void redeploy_coop_host(struct app *a)
     result = swat3_sim_load_mission_ex(&a->sim, a->sim.missions[next].map_name, 0, 0);
   }
 
+  if (result == 0) swat3_ui_prewarm_mission(&a->ui, &a->sim, &a->tc, a->gpu_world);
   if (result != 0 && a->sim.scene_generation == previous_scene) {
     a->ui.launch_failed = 1;
     a->dirty = 1;
@@ -691,6 +695,7 @@ static void on_tick(void *ctx, uint64_t tickno)
   if (a->has_game && a->ui.screen == SWAT3_UI_LOADING_MISSION) {
     if (a->loading_scene) {
       swat3_ui_finish_deployment(&a->ui, &a->sim);
+      swat3_ui_prewarm_mission(&a->ui, &a->sim, &a->tc, a->gpu_world);
       swat3_input_clear();
       a->pending_key_actions = a->pending_pad_actions = 0;
       a->dirty = 1;
@@ -703,6 +708,7 @@ static void on_tick(void *ctx, uint64_t tickno)
   }
   if (a->loading_scene)
     return;
+  if (a->has_game) swat3_ui_prewarm_mission(&a->ui, &a->sim, &a->tc, a->gpu_world);
   if (a->replay)
     replay_script(tickno);
 
@@ -714,6 +720,10 @@ static void on_tick(void *ctx, uint64_t tickno)
   swat3_input_peek_look(&pre_mdx, &pre_mdy);
   if (swat3_input_tick(&in) != 0)
     return;
+  pre_mdx += a->stick_preview_x;
+  pre_mdy += a->stick_preview_y;
+  a->stick_preview_x = a->stick_preview_y = 0.0f;
+  a->look_time = SDL_GetPerformanceCounter();
   in.actions |= a->pending_key_actions | a->pending_pad_actions;
   a->pending_key_actions = a->pending_pad_actions = 0;
 
@@ -838,6 +848,7 @@ static void on_tick(void *ctx, uint64_t tickno)
         }
       } else {
         (void)swat3_ui_consume_menu_cmd(&a->ui, &a->sim);
+        swat3_ui_prewarm_mission(&a->ui, &a->sim, &a->tc, a->gpu_world);
         if (!a->replay && a->sim.loaded == 1)
           swat3_ui_capture_interp_prev(&a->ui, &a->sim);
         const uint32_t fire_mask = SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE);
@@ -954,6 +965,7 @@ static int on_render(void *ctx, double alpha)
     step_movie(a);
   if (a->ui.screen != SWAT3_UI_IN_GAME)
     a->profile.last_game_present = 0;
+  if (a->has_game) swat3_ui_prewarm_mission(&a->ui, &a->sim, &a->tc, a->gpu_world);
   const int new_scene = a->has_game && a->ui.screen == SWAT3_UI_IN_GAME &&
       (a->drawn_screen != SWAT3_UI_IN_GAME || a->drawn_scene != a->sim.scene_generation ||
        a->sim.tick < a->drawn_tick);
@@ -969,9 +981,21 @@ static int on_render(void *ctx, double alpha)
     if (live_game && !app_network_active(a) && a->sim.player.health > 0 &&
         swat3_ui_sniper_viewport_active(&a->ui, &a->sim) < 0) {
       float pdx, pdy;
+      const uint64_t now = SDL_GetPerformanceCounter();
+      const uint64_t freq = SDL_GetPerformanceFrequency();
+      float sx = 0.0f, sy = 0.0f;
+      if (a->look_time && freq && now >= a->look_time)
+        swat3_input_poll_stick_look((float)((double)(now - a->look_time) / freq), &sx, &sy);
+      a->look_time = now;
+      a->stick_preview_x += sx;
+      a->stick_preview_y += sy;
       swat3_input_peek_look(&pdx, &pdy);
+      pdx += a->stick_preview_x;
+      pdy += a->stick_preview_y;
       swat3_ui_set_look_preview(&a->ui, -pdx * 0.0045f, -pdy * 0.0040f);
     } else {
+      a->stick_preview_x = a->stick_preview_y = 0.0f;
+      a->look_time = 0;
       swat3_ui_set_look_preview(&a->ui, 0.0f, 0.0f);
     }
     const char *backend_name = swat3_renderer_name(a->ren);
@@ -1042,6 +1066,22 @@ static int on_render(void *ctx, double alpha)
     a->drawn_screen = a->ui.screen;
     a->drawn_tick = a->sim.tick;
     a->drawn_scene = a->sim.scene_generation;
+  }
+  if (presented && a->fps_cap && !a->replay) {
+    const uint64_t freq = SDL_GetPerformanceFrequency();
+    const uint64_t interval = freq / a->fps_cap;
+    uint64_t now = SDL_GetPerformanceCounter();
+    if (!a->frame_deadline || now > a->frame_deadline + interval)
+      a->frame_deadline = now;
+    else {
+      while (now < a->frame_deadline) {
+        const uint64_t remaining = a->frame_deadline - now;
+        if (remaining > freq / 500u)
+          SDL_Delay((Uint32)(remaining * 1000u / freq - 1u));
+        now = SDL_GetPerformanceCounter();
+      }
+    }
+    a->frame_deadline += interval;
   }
   return (presented && new_scene ? SWAT3_RENDER_SCENE_READY : 0) |
          (live_game ? SWAT3_RENDER_ACTIVE : 0);
@@ -1232,6 +1272,7 @@ int main(int argc, char **argv)
   int start_fl = 0;
   int lsan_check = 0;
   int profile = 0;
+  unsigned fps_cap = 0;
   int no_saved_mods = 0;
   int gpu_world = -1;
   int gpu_world_auto = 0;
@@ -1264,6 +1305,13 @@ int main(int argc, char **argv)
       SDL_SetHint(SDL_HINT_RENDER_VSYNC, "0");
     } else if (!strcmp(argv[i], "--vsync")) {
       SDL_SetHint(SDL_HINT_RENDER_VSYNC, "1");
+    } else if (!strcmp(argv[i], "--fps-cap")) {
+      uint64_t cap;
+      if (i + 1 >= argc || parse_u64(argv[++i], &cap) != 0 || cap > 240) {
+        fprintf(stderr, "swat3port: --fps-cap requires an integer from 0 to 240\n");
+        return 2;
+      }
+      fps_cap = (unsigned)cap;
     } else if (!strcmp(argv[i], "--gpu-world")) {
       gpu_world = 1;
     } else if (!strcmp(argv[i], "--cpu-world")) {
@@ -1481,6 +1529,7 @@ int main(int argc, char **argv)
   a.dirty = 1;
   const char *video_driver = SDL_getenv("SDL_VIDEODRIVER");
   const int headless = video_driver_is_headless(video_driver);
+  a.fps_cap = headless ? 0u : fps_cap;
   const int interactive = !headless && !replay_ticks && !max_ticks;
   swat3_settings_defaults(&a.st);
   if (swat3_settings_load_ini(&a.st, settings_path) == 0)
@@ -1837,6 +1886,7 @@ int main(int argc, char **argv)
       swat3_audio_event(a.audio, SWAT3_SA_RADIO, a.sim.player.pos, -1, a.sim.radio_log[3]);
   }
   int rc;
+  if (a.has_game) swat3_ui_prewarm_mission(&a.ui, &a.sim, &a.tc, a.gpu_world);
   if (profile)
     a.profile.started = SDL_GetPerformanceCounter();
   if (replay_ticks) {
@@ -1859,6 +1909,7 @@ int main(int argc, char **argv)
           swat3_sim_set_deployment_view(&a.sim, a.start_wpn, a.start_flashlight);
         }
       }
+      swat3_ui_prewarm_mission(&a.ui, &a.sim, &a.tc, a.gpu_world);
       swat3_replay_init(&a.replay_hash);
       a.replay_hashed = 0;
       swat3_input_init(&a.st);

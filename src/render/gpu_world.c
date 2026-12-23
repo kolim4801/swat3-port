@@ -68,7 +68,7 @@ enum {
  X(PFNGLBUFFERDATAPROC, BufferData) X(PFNGLVERTEXATTRIBPOINTERPROC, VertexAttribPointer) \
  X(PFNGLENABLEVERTEXATTRIBARRAYPROC, EnableVertexAttribArray) \
  X(gen_vertex_arrays_fn, GenVertexArrays) X(bind_vertex_array_fn, BindVertexArray) \
- X(PFNGLDEPTHMASKPROC, DepthMask) X(PFNGLBLENDFUNCPROC, BlendFunc) X(PFNGLDRAWARRAYSPROC, DrawArrays) \
+ X(PFNGLDEPTHMASKPROC, DepthMask) X(PFNGLDEPTHFUNCPROC, DepthFunc) X(PFNGLBLENDFUNCPROC, BlendFunc) X(PFNGLDRAWARRAYSPROC, DrawArrays) \
  X(PFNGLSCISSORPROC, Scissor) X(PFNGLVIEWPORTPROC, Viewport) X(PFNGLENABLEPROC, Enable) X(PFNGLDISABLEPROC, Disable) \
  X(PFNGLCULLFACEPROC, CullFace) X(PFNGLFRONTFACEPROC, FrontFace) \
  X(PFNGLFLUSHPROC, Flush) X(PFNGLCLEARCOLORPROC, ClearColor) X(PFNGLCLEARPROC, Clear) X(PFNGLDRAWELEMENTSPROC, DrawElements) \
@@ -79,6 +79,7 @@ enum {
  X(memory_barrier_fn, MemoryBarrier) X(map_buffer_range_fn, MapBufferRange) X(unmap_buffer_fn, UnmapBuffer)
 
 struct gpu_gl {
+  PFNGLGENERATEMIPMAPPROC GenerateMipmap;
 #define GL_MEMBER(type, name) type name;
   GL_FUNCTIONS(GL_MEMBER)
   GPU_PACK_FUNCTIONS(GL_MEMBER)
@@ -173,12 +174,20 @@ struct swat3_gpu_world {
   unsigned width, height;
   GLuint framebuffer, results[2], depth, positions, vertices, indices, atlas[2];
   GLuint direct_color[2], direct_fbo[2], direct_depth[2];
+  GLuint mirror_fbo, mirror_color, mirror_depth;
+  struct {
+    struct swat3_camera_basis reflected;
+    struct swat3_vec3 verts[16];
+    int nverts;
+    float alpha;
+  } mirrors[4];
+  int nmirrors;
   int direct_slot;
   GLuint dyn_bg_tex, blit_prog, blit_vao;
   GLint blit_tex;
   struct gpu_world_prog opaque_prog, opaque_clip_prog, cutout_prog;
   struct gpu_world_prog mesh_prog;
-  GLint mesh_has_tex, mesh_tex, mesh_viewmodel, mesh_blend;
+  GLint mesh_has_tex, mesh_tex, mesh_viewmodel, mesh_blend, mesh_viewport;
   GLuint mesh_vao, mesh_vbo;
   struct swat3_gpu_mesh_vtx *mesh_vertices;
   struct gpu_mesh_batch *mesh_batches;
@@ -268,6 +277,10 @@ static int load_api(struct swat3_gpu_world *g)
 #define GL_LOAD(type, name) SYMBOL(gl_lib, gl, name, "gl");
   GL_FUNCTIONS(GL_LOAD)
 #undef GL_LOAD
+  {
+    void *address = SDL_LoadFunction(g->gl_lib, "glGenerateMipmap");
+    memcpy(&g->gl.GenerateMipmap, &address, sizeof g->gl.GenerateMipmap);
+  }
 #undef EGL_LOAD
 #undef SYMBOL
   return 0;
@@ -348,20 +361,20 @@ static const char mesh_vs_source[] =
   "layout(location=0) in vec3 position; layout(location=1) in vec2 uv;\n"
   "layout(location=2) in vec4 rgba;\n"
   "uniform vec3 eye, right, up, forward; uniform vec2 scale, u_proj_offset;\n"
-  "uniform bool u_viewmodel; out vec2 v_uv; out mediump vec4 v_rgba;\n"
+  "uniform vec4 u_clip_plane; uniform bool u_viewmodel; out vec2 v_uv; out mediump vec4 v_rgba; out highp float v_clip;\n"
   "invariant gl_Position;\n"
   "void main(){vec3 at=position-eye;\n"
   "vec3 p=u_viewmodel?position:vec3(dot(at,right),dot(at,up),dot(at,forward));\n"
-  "gl_Position=vec4(p.xy*scale+p.z*u_proj_offset,p.z-5.0,p.z); v_uv=uv; v_rgba=rgba;}\n";
+  "gl_Position=vec4(p.xy*scale+p.z*u_proj_offset,p.z-5.0,p.z); v_uv=uv; v_rgba=rgba; v_clip=dot(position,u_clip_plane.xyz)-u_clip_plane.w;}\n";
 
 static const char mesh_fs_source[] =
   "#version 300 es\nprecision mediump float; precision highp int;\n"
   FOG_UNIFORMS
   "uniform bool u_viewmodel;\n"
-  "uniform bool u_has_tex; uniform sampler2D u_tex; uniform int u_blend;\n"
-  "in highp vec2 v_uv; in vec4 v_rgba;\n"
+  "uniform bool u_has_tex; uniform sampler2D u_tex; uniform int u_blend; uniform highp vec2 u_viewport;\n"
+  "in highp vec2 v_uv; in vec4 v_rgba; in highp float v_clip;\n"
   "layout(location=0) out vec4 color; layout(location=1) out vec4 inverse_depth;\n"
-  "void main(){color=v_rgba*(u_has_tex?texture(u_tex,v_uv):vec4(1.0));\n"
+  "void main(){if(v_clip<0.0) discard; color=v_rgba*(u_has_tex?texture(u_tex,u_blend==4?gl_FragCoord.xy/u_viewport:v_uv):vec4(1.0));\n"
   "if(color.a<=0.0) discard;\n"
   "if(u_fog_color.a>0.5 && !u_viewmodel){\n" FOG_BLEND "}\n"
   "if(u_blend==2) color.rgb=mix(vec3(1.0),color.rgb,color.a);\n"
@@ -468,6 +481,7 @@ static void setup_mesh(struct swat3_gpu_world *g)
   g->mesh_tex = gl->GetUniformLocation(program, "u_tex");
   g->mesh_viewmodel = gl->GetUniformLocation(program, "u_viewmodel");
   g->mesh_blend = gl->GetUniformLocation(program, "u_blend");
+  g->mesh_viewport = gl->GetUniformLocation(program, "u_viewport");
   GLint max_size = 0;
   gl->GetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
   g->mesh_tex_limit = max_size > 0 ? (unsigned)max_size : 0;
@@ -711,6 +725,9 @@ void swat3_gpu_world_destroy(struct swat3_gpu_world *g)
         gl->DeleteTextures(2, g->results);
         gl->DeleteTextures(2, g->direct_color);
         gl->DeleteFramebuffers(2, g->direct_fbo);
+        gl->DeleteFramebuffers(1, &g->mirror_fbo);
+        gl->DeleteTextures(1, &g->mirror_color);
+        gl->DeleteRenderbuffers(1, &g->mirror_depth);
         gl->DeleteTextures(2, g->sub_results);
         gl->DeleteTextures(2, g->atlas);
         for (size_t i = 0; i < GPU_MESH_TEXTURES; i++)
@@ -1588,8 +1605,13 @@ static int same_submodels(const struct swat3_gpu_world *g, const struct swat3_ca
     if (!entry->id)
       gl->GenTextures(1, &entry->id);
     entry->used = 0;
-    if (entry->id)
+    if (entry->id) {
       texture_storage(gl, entry->id, image->w, image->h, GL_RGBA, GL_LINEAR, pixels);
+      if (gl->GenerateMipmap && image->w >= 4 && image->h >= 4) {
+        gl->GenerateMipmap(GL_TEXTURE_2D);
+        gl->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+      }
+    }
     free(pixels);
     if (gl->GetError() != GL_NO_ERROR || !entry->id)
       return -1;
@@ -1864,7 +1886,7 @@ static int same_submodels(const struct swat3_gpu_world *g, const struct swat3_ca
   }
 
   static void draw_world_geometry(struct swat3_gpu_world *g, const struct swat3_camera_basis *camera,
-                                  float flow_phase, unsigned vw, unsigned vh, int cull, int clip_opaque)
+                                  float flow_phase, unsigned vw, unsigned vh, int cull, int clip_opaque, int cull_backfaces)
   {
     struct gpu_gl *gl = &g->gl;
     struct gpu_world_prog *opaque = clip_opaque ? &g->opaque_clip_prog : &g->opaque_prog;
@@ -1907,7 +1929,8 @@ static int same_submodels(const struct swat3_gpu_world *g, const struct swat3_ca
         }
       }
       /* right x up = -forward; a normal facing the eye projects CCW. */
-      gl->Enable(GL_CULL_FACE);
+      if (cull_backfaces) gl->Enable(GL_CULL_FACE);
+      else gl->Disable(GL_CULL_FACE);
       gl->CullFace(GL_BACK);
       gl->FrontFace(GL_CCW);
       for (unsigned i = 0; i < nopaque + ncutout; i++) {
@@ -1955,6 +1978,155 @@ static int same_submodels(const struct swat3_gpu_world *g, const struct swat3_ca
       if (active)
         set_brush_uniforms(gl, prog, NULL, 0);
     }
+  }
+
+void swat3_gpu_world_prewarm(struct swat3_gpu_world *g, uint64_t revision,
+                             const struct swat3_scn *scene, struct swat3_tex_cache *textures)
+{
+  if (!g || g->unavailable || !scene || (g->scene == scene && g->revision == revision)) return;
+  const struct egl_binding old = binding(&g->egl);
+  if (!g->egl.MakeCurrent(g->display, g->surface, g->surface, g->context)) return;
+  g->view_valid = 0;
+  free(g->submodels); free(g->last_sub_xfms);
+  g->submodels = NULL; g->last_sub_xfms = NULL;
+  g->nsubmodels = 0; g->last_nsub_xfms = 0; g->nindices = 0;
+  if (upload_scene(g, scene, textures, scene->nsubmodels) == 0) {
+    g->scene = scene; g->revision = revision;
+  }
+  if (!restore_binding(g, old)) g->unavailable = 1;
+}
+
+void swat3_gpu_world_prewarm_textures(struct swat3_gpu_world *g,
+                                      const struct swat3_image *const *images, size_t count)
+{
+  if (!g || g->unavailable || !g->mesh_prog.shader || !images) return;
+  const struct egl_binding old = binding(&g->egl);
+  if (!g->egl.MakeCurrent(g->display, g->surface, g->surface, g->context)) return;
+  g->gl.UseProgram(g->mesh_prog.shader);
+  for (size_t i = 0; i < count; i++)
+    if (images[i]) (void)bind_mesh_texture(g, images[i]);
+  if (!restore_binding(g, old)) g->unavailable = 1;
+}
+
+  void swat3_gpu_world_clear_mirrors(struct swat3_gpu_world *g)
+  {
+    if (g) g->nmirrors = 0;
+  }
+
+  int swat3_gpu_world_queue_mirror(struct swat3_gpu_world *g,
+                                  const struct swat3_camera_basis *reflected,
+                                  const struct swat3_vec3 *verts, int nverts, float alpha)
+  {
+    if (!g || !reflected || !verts || nverts < 3 || nverts > 16 || g->nmirrors == 4)
+      return -1;
+    int i = g->nmirrors++;
+    g->mirrors[i].reflected = *reflected;
+    memcpy(g->mirrors[i].verts, verts, (size_t)nverts * sizeof *verts);
+    g->mirrors[i].nverts = nverts;
+    g->mirrors[i].alpha = alpha;
+    return 0;
+  }
+
+  static void draw_mirrors(struct swat3_gpu_world *g, const struct swat3_camera_basis *camera,
+                           float flow_phase)
+  {
+    if (!g->nmirrors) return;
+    struct gpu_gl *gl = &g->gl;
+    const GLenum outputs[] = {GL_COLOR_ATTACHMENT0};
+    const float no_clip[4] = {0, 0, 0, -1};
+    if (!g->mirror_fbo) {
+      gl->GenFramebuffers(1, &g->mirror_fbo);
+      gl->GenTextures(1, &g->mirror_color);
+      gl->GenRenderbuffers(1, &g->mirror_depth);
+      texture_storage(gl, g->mirror_color, 128, 128, GL_RGBA, GL_LINEAR, NULL);
+      gl->BindFramebuffer(GL_FRAMEBUFFER, g->mirror_fbo);
+      gl->FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g->mirror_color, 0);
+      gl->BindRenderbuffer(GL_RENDERBUFFER, g->mirror_depth);
+      gl->RenderbufferStorage(GL_RENDERBUFFER, GPU_DEPTH24, 128, 128);
+      gl->FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g->mirror_depth);
+      if (gl->CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        gl->DeleteFramebuffers(1, &g->mirror_fbo); g->mirror_fbo = 0;
+        gl->DeleteTextures(1, &g->mirror_color); g->mirror_color = 0;
+        gl->DeleteRenderbuffers(1, &g->mirror_depth); g->mirror_depth = 0;
+        g->nmirrors = 0;
+        gl->BindFramebuffer(GL_FRAMEBUFFER, g->direct_fbo[g->direct_slot]);
+        return;
+      }
+    }
+    for (int i = 0; i < g->nmirrors; i++) {
+      gl->BindFramebuffer(GL_FRAMEBUFFER, g->mirror_fbo);
+      gl->Viewport(0, 0, 128, 128);
+      gl->DrawBuffers(1, outputs);
+      gl->ClearColor(.10f, .15f, .21f, 1.f);
+      gl->DepthMask(GL_TRUE);
+      gl->Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      gl->ActiveTexture(GL_TEXTURE0); gl->BindTexture(GL_TEXTURE_2D, g->atlas[0]);
+      gl->ActiveTexture(GL_TEXTURE1); gl->BindTexture(GL_TEXTURE_2D, g->atlas[1]);
+      const struct swat3_camera_basis *reflected = &g->mirrors[i].reflected;
+      const float clip[4] = {reflected->has_clip_plane ? reflected->clip_normal.x : 0.f,
+                             reflected->has_clip_plane ? reflected->clip_normal.y : 0.f,
+                             reflected->has_clip_plane ? reflected->clip_normal.z : 0.f,
+                             reflected->has_clip_plane ? reflected->clip_dist : 0.f};
+      gl->UseProgram(g->opaque_clip_prog.shader); gl->Uniform4fv(g->opaque_clip_prog.u_clip_plane, 1, clip);
+      gl->UseProgram(g->cutout_prog.shader); gl->Uniform4fv(g->cutout_prog.u_clip_plane, 1, clip);
+      draw_world_geometry(g, &g->mirrors[i].reflected, flow_phase, 128, 128, 1, 1, 0);
+      if (g->mesh_nbatches > 0 && g->mesh_nverts > 0) {
+        gl->BindVertexArray(g->mesh_vao);
+        gl->BindBuffer(GL_ARRAY_BUFFER, g->mesh_vbo);
+        gl->BufferData(GL_ARRAY_BUFFER, g->mesh_nverts * sizeof *g->mesh_vertices,
+                       g->mesh_vertices, GL_STREAM_DRAW);
+        set_camera_uniforms(gl, &g->mesh_prog, &g->mirrors[i].reflected, 128, 128);
+        gl->Uniform4fv(g->mesh_prog.u_clip_plane, 1, reflected->has_clip_plane ? clip : no_clip);
+        gl->Uniform1i(g->mesh_tex, 0);
+        gl->Uniform1i(g->mesh_viewmodel, 0);
+        gl->ActiveTexture(GL_TEXTURE0);
+        for (int pass = 0; pass < 2; pass++) {
+          const struct swat3_image *last_tex = (const struct swat3_image *)(uintptr_t)1;
+          int last_blend = -1, last_depth_write = -1;
+          for (size_t j = 0; j < g->mesh_nbatches; j++) {
+            const struct gpu_mesh_batch *batch = &g->mesh_batches[j];
+            if (!batch->viewmodel && (batch->blend != SWAT3_GPU_BLEND_OPAQUE) == pass)
+              (void)draw_mesh_batch(g, batch, &last_tex, &last_blend, &last_depth_write);
+          }
+        }
+        gl->Disable(GL_BLEND);
+        gl->DepthMask(GL_TRUE);
+      }
+      gl->BindFramebuffer(GL_FRAMEBUFFER, g->direct_fbo[g->direct_slot]);
+      gl->Viewport(0, 0, (GLsizei)g->width, (GLsizei)g->height);
+      struct swat3_gpu_mesh_vtx vertices[42];
+      int count = 0;
+      for (int k = 1; k + 1 < g->mirrors[i].nverts; k++) {
+        const int corners[] = {0, k, k + 1};
+        for (int j = 0; j < 3; j++) {
+          struct swat3_vec3 v = g->mirrors[i].verts[corners[j]];
+          float x = v.x-camera->pos.x, y = v.y-camera->pos.y, z = v.z-camera->pos.z;
+          float cx = x*camera->right.x+y*camera->right.y+z*camera->right.z;
+          float cy = x*camera->up.x+y*camera->up.y+z*camera->up.z;
+          float cz = fmaxf(.5f, x*camera->fwd.x+y*camera->fwd.y+z*camera->fwd.z);
+          vertices[count++] = (struct swat3_gpu_mesh_vtx){v.x,v.y,v.z,
+            (camera->half_w+cx*camera->focal_x/cz)/g->width,
+            1.f-(camera->half_h-cy*camera->focal_y/cz)/g->height,
+            1.f,1.f,1.f,g->mirrors[i].alpha};
+        }
+      }
+      set_camera_uniforms(gl, &g->mesh_prog, camera, g->width, g->height);
+      gl->Uniform4fv(g->mesh_prog.u_clip_plane, 1, no_clip);
+      gl->Uniform2f(g->mesh_viewport, (float)g->width, (float)g->height);
+      gl->Uniform1i(g->mesh_tex, 0); gl->Uniform1i(g->mesh_has_tex, 1);
+      gl->Uniform1i(g->mesh_viewmodel, 0); gl->Uniform1i(g->mesh_blend, 4);
+      gl->ActiveTexture(GL_TEXTURE0); gl->BindTexture(GL_TEXTURE_2D, g->mirror_color);
+      gl->BindVertexArray(g->mesh_vao); gl->BindBuffer(GL_ARRAY_BUFFER, g->mesh_vbo);
+      gl->BufferData(GL_ARRAY_BUFFER, (size_t)count * sizeof vertices[0], vertices, GL_STREAM_DRAW);
+      gl->Enable(GL_DEPTH_TEST); gl->DepthFunc(GL_LEQUAL); gl->Enable(GL_BLEND);
+      gl->BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); gl->DepthMask(GL_FALSE);
+      gl->DrawArrays(GL_TRIANGLES, 0, count);
+      gl->DepthMask(GL_TRUE); gl->DepthFunc(GL_LESS); gl->Disable(GL_BLEND); gl->BindVertexArray(0);
+    }
+    const float zero[4] = {0, 0, 0, 0};
+    gl->UseProgram(g->cutout_prog.shader); gl->Uniform4fv(g->cutout_prog.u_clip_plane, 1, zero);
+    gl->UseProgram(g->mesh_prog.shader); gl->Uniform4fv(g->mesh_prog.u_clip_plane, 1, no_clip);
+    g->nmirrors = 0;
   }
 
   static int render_world(struct swat3_gpu_world *g, uint64_t revision,
@@ -2013,7 +2185,7 @@ static int same_submodels(const struct swat3_gpu_world *g, const struct swat3_ca
         gl->DrawBuffers(1, outputs);
       gl->Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
       if (profiling && !direct) submit = SDL_GetPerformanceCounter();
-      draw_world_geometry(g, camera, flow_phase, g->width, g->height, 1, 0);
+      draw_world_geometry(g, camera, flow_phase, g->width, g->height, 1, 0, 1);
       if (direct) {
         gl->Flush();
         if (cpu_pass) {
@@ -2021,6 +2193,7 @@ static int same_submodels(const struct swat3_gpu_world *g, const struct swat3_ca
           cpu_pass(cpu_data);
           swat3_lsan_external_begin();
         }
+        draw_mirrors(g, camera, flow_phase);
         dynamic_nverts = g->mesh_nverts;
         has_dynamic = g->mesh_nbatches > 0;
         const int mesh_ok = !has_dynamic || draw_queued_dynamic_meshes(g, camera, 1) == 0;
@@ -2166,7 +2339,7 @@ static int same_submodels(const struct swat3_gpu_world *g, const struct swat3_ca
       gl->UseProgram(g->cutout_prog.shader); gl->Uniform4fv(g->cutout_prog.u_clip_plane, 1, clip);
       const float flow = swat3_world_flow_phase_f(scene, sub->scene_tick, sub->scene_flow_frac);
       /* The main-view frustum test assumes a centered projection. */
-      draw_world_geometry(g, camera, flow, sub->w, sub->h, 0, camera->has_clip_plane);
+      draw_world_geometry(g, camera, flow, sub->w, sub->h, 0, camera->has_clip_plane, 1);
       gl->ReadBuffer(GL_COLOR_ATTACHMENT0);
       gl->ReadPixels(0, 0, sub->w, sub->h, GL_RGBA, GL_UNSIGNED_BYTE, g->sub_rgba);
       gl->ReadBuffer(GPU_COLOR1);
@@ -2391,6 +2564,21 @@ static int same_submodels(const struct swat3_gpu_world *g, const struct swat3_ca
   }
 
 #else
+
+  void swat3_gpu_world_clear_mirrors(struct swat3_gpu_world *world) { (void)world; }
+  int swat3_gpu_world_queue_mirror(struct swat3_gpu_world *world,
+                                  const struct swat3_camera_basis *reflected,
+                                  const struct swat3_vec3 *verts, int nverts, float alpha)
+  {
+    (void)world; (void)reflected; (void)verts; (void)nverts; (void)alpha;
+    return -1;
+  }
+void swat3_gpu_world_prewarm(struct swat3_gpu_world *g, uint64_t revision,
+                             const struct swat3_scn *scene, struct swat3_tex_cache *textures)
+{ (void)g; (void)revision; (void)scene; (void)textures; }
+void swat3_gpu_world_prewarm_textures(struct swat3_gpu_world *g,
+                                      const struct swat3_image *const *images, size_t count)
+{ (void)g; (void)images; (void)count; }
 void swat3_gpu_world_set_submodels(struct swat3_gpu_world *world,
                                    const struct swat3_submodel_xfm *sub_xfms, size_t nsub_xfms)
 {

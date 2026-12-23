@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "core/log.h"
+#include "core/loop.h"
 
 _Static_assert(SWAT3_ACTION_AMMO2 == SWAT3_DIRECT_ACTION_BITS - 1,
                "direct actions must occupy only the low 16 bits");
@@ -609,6 +610,24 @@ void swat3_input_set_assist_target(const float *offset_xy)
   } else {
     g.has_target = 0;
   }
+}
+
+void swat3_input_poll_stick_look(float dt_sec, float *out_dx, float *out_dy)
+{
+  if (out_dx) *out_dx = 0.0f;
+  if (out_dy) *out_dy = 0.0f;
+  if (!out_dx || !out_dy || !g.inited || g.window_unfocused ||
+      g.active != SWAT3_DEVICE_CONTROLLER || dt_sec <= 0.0f)
+    return;
+  float x, y, dx, dy;
+  swat3_input_deadzone(g.stick[2], g.stick[3], g.cfg.deadzone_right, &x, &y);
+  const float mag = sqrtf(x * x + y * y);
+  const float scale = (0.35f + 0.65f * mag) * SWAT3_STICK_RATE *
+                      (float)SWAT3_TICK_RATE_HZ * dt_sec;
+  swat3_input_map_look(x * scale, y * scale, g.cfg.sensitivity_x,
+                       g.cfg.sensitivity_y, &dx, &dy);
+  swat3_input_assist_apply(swat3_input_assist_enabled(),
+                           g.has_target ? g.target : NULL, dx, dy, out_dx, out_dy);
 }
 
 void swat3_input_peek_look(float *out_dx, float *out_dy)

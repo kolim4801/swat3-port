@@ -6,6 +6,7 @@
 #include "sim/sim.h"
 
 const char *swat3_ai_component(void);
+void swat3_ai_prewarm(const struct swat3_sim *sim);
 
 /* Advance all Element officers, suspects, and hostages by one 30 Hz tick. */
 void swat3_ai_step(struct swat3_sim *sim);

@@ -4474,6 +4474,18 @@ static void ai_portal_geom_ensure(const struct swat3_sim *sim, int nc, int np_ma
   g_portal_route_next = 0;
 }
 
+void swat3_ai_prewarm(const struct swat3_sim *sim)
+{
+  if (!sim || sim->loaded != 1) return;
+  (void)ai_los_grid_get(sim);
+  int nc = sim->sa.ncells, np = sim->sa.nportals;
+  if (nc <= 0 || np <= 0) return;
+  if (nc > SWAT3_SA_MAX_CELLS) nc = SWAT3_SA_MAX_CELLS;
+  if (np > SWAT3_SA_MAX_PORTALS) np = SWAT3_SA_MAX_PORTALS;
+  uint64_t sig = ai_portal_doors_sig(ai_portal_static_sig(sim, nc, np), sim);
+  ai_portal_geom_ensure(sim, nc, np, sig);
+}
+
 static float ai_portal_entry_dist(const struct swat3_sim *sim, int pi, int dir);
 static int ai_collect_valid_entries(const struct swat3_sim *sim, int pi, int dir,
                                     struct swat3_vec3 out_pts[AI_ENTRY_CAND_MAX],

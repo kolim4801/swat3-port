@@ -5,6 +5,10 @@
 #include "render/raster3d.h"
 
 struct swat3_gpu_world;
+void swat3_gpu_world_prewarm(struct swat3_gpu_world *g, uint64_t revision,
+                             const struct swat3_scn *scene, struct swat3_tex_cache *textures);
+void swat3_gpu_world_prewarm_textures(struct swat3_gpu_world *g,
+                                      const struct swat3_image *const *images, size_t count);
 
 #define SWAT3_FOREGROUND_OWNER (UINT32_MAX - 1u)
 
@@ -32,6 +36,10 @@ enum swat3_gpu_blend {
 };
 
 void swat3_gpu_world_begin_dynamic(struct swat3_gpu_world *world);
+void swat3_gpu_world_clear_mirrors(struct swat3_gpu_world *world);
+int swat3_gpu_world_queue_mirror(struct swat3_gpu_world *world,
+                                 const struct swat3_camera_basis *reflected,
+                                 const struct swat3_vec3 *verts, int nverts, float alpha);
 /* Vertex data is copied. Any texture must remain valid through flush. */
 int swat3_gpu_world_queue_tris(struct swat3_gpu_world *world,
                               const struct swat3_gpu_mesh_vtx *verts, size_t nverts,

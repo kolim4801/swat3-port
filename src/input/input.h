@@ -177,6 +177,7 @@ void swat3_input_deadzone(float x, float y, float dz, float *ox, float *oy);
 void swat3_input_map_look(float raw_dx, float raw_dy, float sens_x,
                           float sens_y, float *ox, float *oy);
 void swat3_input_peek_look(float *out_dx, float *out_dy);
+void swat3_input_poll_stick_look(float dt_sec, float *out_dx, float *out_dy);
 
 /* §4.1 assist forms, applied to view deltas ONLY (never bullet origin,
  * spread, recoil, hit tests): (1) per-axis sensitivity = swat3_input_map_
