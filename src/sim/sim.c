@@ -11341,6 +11341,8 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
     }
     ti->pad0 = 0;
     ti->pad1 = 0;
+    sim->thrown_render[i].prev_pos = ti->pos;
+    sim->thrown_render[i].spawned = 0;
   }
   sim->ngas_clouds = snap->ngas_clouds <= SWAT3_MAX_GAS_CLOUDS ? snap->ngas_clouds : SWAT3_MAX_GAS_CLOUDS;
   memcpy(sim->gas_clouds, snap->gas_clouds, sizeof sim->gas_clouds);

@@ -641,6 +641,11 @@ struct swat3_sim {
   uint64_t disarmed_devices;
   size_t nthrown;
   struct swat3_thrown_item thrown[SWAT3_MAX_THROWN];
+  /* Render endpoints only. Snapshot and replay code use thrown[]. */
+  struct {
+    struct swat3_vec3 prev_pos;
+    uint8_t spawned;
+  } thrown_render[SWAT3_MAX_THROWN];
   size_t ngas_clouds;
   struct swat3_gas_cloud gas_clouds[SWAT3_MAX_GAS_CLOUDS];
   size_t nchemlites;

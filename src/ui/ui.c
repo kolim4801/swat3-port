@@ -4093,10 +4093,12 @@ static void draw_world_entities_fx(const struct swat3_sim *sim,
   }
 }
 
+static struct swat3_vec3 interp_v3(struct swat3_vec3 a, struct swat3_vec3 b, float t);
+
 static void draw_physics_fx_particles(const struct swat3_sim *sim,
                                      const struct swat3_camera *cam,
                                      struct swat3_canvas *c,
-                                     struct swat3_tex_cache *tc)
+                                     struct swat3_tex_cache *tc, float t)
 {
   if (!sim->physics_fx)
     return;
@@ -4140,6 +4142,7 @@ static void draw_physics_fx_particles(const struct swat3_sim *sim,
     if (!p->active || !p->ttl_ticks || !p->max_ticks)
       continue;
 
+    const struct swat3_vec3 pos = t < 1.f ? interp_v3(p->render_prev_pos, p->pos, t) : p->pos;
     const float life = (float)p->ttl_ticks / p->max_ticks;
     const float cs = cosf(p->rot_rad), sn = sinf(p->rot_rad);
     const struct swat3_vec3 right = {
@@ -4155,9 +4158,8 @@ static void draw_physics_fx_particles(const struct swat3_sim *sim,
     struct swat3_decal_material mat = {0};
     float opacity = p->alpha * life;
     float hx = p->size, hy = p->size;
-    float cam_dist = sqrtf((p->pos.x - cam->pos.x) * (p->pos.x - cam->pos.x) +
-                           (p->pos.y - cam->pos.y) * (p->pos.y - cam->pos.y) +
-                           (p->pos.z - cam->pos.z) * (p->pos.z - cam->pos.z));
+    const float dx = pos.x - cam->pos.x, dy = pos.y - cam->pos.y, dz = pos.z - cam->pos.z;
+    float cam_dist = sqrtf(dx * dx + dy * dy + dz * dz);
     float near_fade = cam_dist < 16.0f ? fmaxf(0.0f, (cam_dist - 4.0f) / 12.0f) : 1.0f;
     switch (p->kind) {
     case SWAT3_PARTICLE_SPARK:
@@ -4191,13 +4193,13 @@ static void draw_physics_fx_particles(const struct swat3_sim *sim,
     }
     mat.opacity = (unsigned)(255.f * fmaxf(0.f, fminf(1.f, opacity)));
     if (mat.opacity)
-      draw_quad3d(c, cam, p->pos, right, up, hx, hy,
+      draw_quad3d(c, cam, pos, right, up, hx, hy,
                   world_fx_color(p->r, p->g, p->b), &mat);
   }
 }
 
 static void draw_karma_props(const struct swat3_sim *sim, const struct swat3_camera *cam,
-                             struct swat3_canvas *c)
+                             struct swat3_canvas *c, float t)
 {
   if (!sim->physics_fx || !sim->physics_fx->props)
     return;
@@ -4207,6 +4209,7 @@ static void draw_karma_props(const struct swat3_sim *sim, const struct swat3_cam
     if (!p->active)
       continue;
 
+    const struct swat3_vec3 pos = t < 1.f ? interp_v3(p->render_prev_pos, p->pos, t) : p->pos;
     struct swat3_vec3 rx, ry, rz;
     swat3_karma_prop_basis(p, &rx, &ry, &rz);
     const struct swat3_vec3 axes[3] = {rx, ry, rz};
@@ -4231,9 +4234,9 @@ static void draw_karma_props(const struct swat3_sim *sim, const struct swat3_cam
       for (int sign = -1; sign <= 1; sign += 2) {
         float offset = sign * half[axis];
         const struct swat3_vec3 center = {
-          p->pos.x + axes[axis].x * offset,
-          p->pos.y + axes[axis].y * offset,
-          p->pos.z + axes[axis].z * offset
+          pos.x + axes[axis].x * offset,
+          pos.y + axes[axis].y * offset,
+          pos.z + axes[axis].z * offset
         };
         const struct swat3_vec3 right = {
           sign * axes[right_axis].x, sign * axes[right_axis].y, sign * axes[right_axis].z
@@ -4252,7 +4255,7 @@ static void draw_world_utility_fx(const struct swat3_sim *sim,
                                   struct swat3_canvas *c,
                                   struct swat3_tex_cache *tc,
                                   const struct swat3_submodel_xfm *sub_xfms,
-                                  size_t nsub_xfms)
+                                  size_t nsub_xfms, float t)
 {
   const char *map = sim->current_mission < sim->nmissions ? sim->missions[sim->current_mission].map_name : "";
   const int allow_blood = !settings || settings->blood;
@@ -4261,8 +4264,8 @@ static void draw_world_utility_fx(const struct swat3_sim *sim,
 
   if (sim->world_entities && (sim->world_entities->count || sim->world_entities->nbursts))
     draw_world_entities_fx(sim, cam, c, tc, map, cam_r, cam_u);
-  draw_karma_props(sim, cam, c);
-  draw_physics_fx_particles(sim, cam, c, tc);
+  draw_karma_props(sim, cam, c, t);
+  draw_physics_fx_particles(sim, cam, c, tc, t);
 
   for (size_t i = 0; i < SWAT3_MAX_DECALS; i++) {
     const struct swat3_decal *dc = &sim->decals[i];
@@ -4363,15 +4366,17 @@ static void draw_world_utility_fx(const struct swat3_sim *sim,
   for (size_t i = 0; i < SWAT3_MAX_THROWN; i++) {
     const struct swat3_thrown_item *ti = &sim->thrown[i];
     if (!ti->active) continue;
+    const struct swat3_vec3 pos = t < 1.f ? interp_v3(sim->thrown_render[i].prev_pos, ti->pos, t)
+                                         : ti->pos;
     const struct swat3_gsm *tgm = is_swat4_visual(sim, tc)
         ? swat3_tex_cache_get_swat4_gear_gsm(
             tc, (ti->kind == SWAT3_UTIL_CSGAS) ? "CSgasGrenadeThrown" : "FlashbangThrown")
         : NULL;
     if (tgm) {
-      swat3_canvas_draw_gsm_world(c, cam, tgm, ti->pos, (float)i * 1.1f, 0.65f, 0xffffffffu, tc);
+      swat3_canvas_draw_gsm_world(c, cam, tgm, pos, (float)i * 1.1f, 0.65f, 0xffffffffu, tc);
     } else {
       uint32_t col = (ti->kind == SWAT3_UTIL_CSGAS) ? 0x8fd8a0ffu : 0xd8dde4ffu;
-      draw_quad3d(c, cam, ti->pos, cam_r, cam_u, 2.0f, 2.0f, col, NULL);
+      draw_quad3d(c, cam, pos, cam_r, cam_u, 2.0f, 2.0f, col, NULL);
     }
   }
 
@@ -6759,7 +6764,7 @@ static void in_flight_world_actors(void *ud)
     ctx->trans_tris += world_profile_count(ctx) - profile_start;
     profile_start = world_profile_count(ctx);
     draw_world_utility_fx(ctx->sim, ctx->settings, ctx->cam, ctx->c, ctx->tc,
-                          ctx->draw_xfms, ctx->sim->scn.nsubmodels);
+                          ctx->draw_xfms, ctx->sim->scn.nsubmodels, ctx->t);
     if (ctx->map)
       swat3_canvas_draw_scene_sprites(ctx->c, ctx->cam, &ctx->sim->scn, ctx->map,
                                     ctx->sim->scene_generation, ctx->sim->tick,
@@ -7136,7 +7141,7 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
     actors.trans_tris += world_profile_count(&actors) - trans_start;
   }
   uint64_t fx_start = world_profile_count(&actors);
-  draw_world_utility_fx(sim, settings, &cam, c, tc, draw_xfms, sim->scn.nsubmodels);
+  draw_world_utility_fx(sim, settings, &cam, c, tc, draw_xfms, sim->scn.nsubmodels, t);
   free(xfms_heap);
   xfms_heap = NULL;
 

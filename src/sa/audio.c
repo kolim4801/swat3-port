@@ -27,6 +27,10 @@
 #define AMBIENT_CAP 64
 #define NEGATIVE_CAP 128
 #define MUSIC_ROUTE_CAP (2*(SWAT3_SA_MAX_CELLS+1))
+#define CACHE_SAMPLES (8u * 1024u * 1024u)
+#define PREWARM_SAMPLES (2u * 1024u * 1024u)
+#define PREWARM_CLIPS (CLIP_CAP * 3u / 4u)
+#define PREWARM_ATTEMPTS 384u
 
 enum clip_result { CLIP_OK, CLIP_INVALID, CLIP_RETRY };
 
@@ -93,9 +97,13 @@ struct swat3_audio {
   unsigned next_dialog_variant;
   uint64_t combat_music_until;
   int radio_actor_npc;
-  struct { char name[64]; struct swat3_pcm pcm; int pinned; } clips[CLIP_CAP];
+  struct { char name[64]; struct swat3_pcm pcm; int pinned, warmed; } clips[CLIP_CAP];
   size_t nclips;
   size_t cached_samples;
+  unsigned prewarm_attempts;
+  int prewarming, prewarm_ready;
+  size_t prewarm_mission;
+  uint64_t prewarm_generation;
   char negative[NEGATIVE_CAP][64];
   size_t nnegative, negative_next;
   enum clip_result clip_result;
@@ -197,6 +205,17 @@ static void evict(struct swat3_audio *a,size_t slot)
   a->cached_samples-=a->clips[slot].pcm.nsamples;
   swat3_fmt_free_pcm(&a->clips[slot].pcm);
   memset(&a->clips[slot],0,sizeof a->clips[slot]);
+}
+
+static size_t eviction_slot(struct swat3_audio *a)
+{
+  size_t warmed = a->nclips;
+  for (size_t i = 0; i < a->nclips; i++) {
+    if (!a->clips[i].pcm.samples || !evictable(a, i)) continue;
+    if (!a->clips[i].warmed) return i;
+    if (warmed == a->nclips) warmed = i;
+  }
+  return warmed;
 }
 
 static int s4_ieq(const char *a, const char *b)
@@ -749,11 +768,20 @@ static const struct swat3_pcm *clip(struct swat3_audio *a, const char *base)
   if(a)a->clip_result=CLIP_INVALID;
   if (!a || !base || !*base) return NULL;
   for (size_t i = 0; i < a->nclips; i++)
-    if (!strcmp(a->clips[i].name, base)) {a->clip_result=CLIP_OK;a->clips[i].pinned=1;return &a->clips[i].pcm;}
+    if (!strcmp(a->clips[i].name, base)) {a->clip_result=CLIP_OK;if(!a->prewarming)a->clips[i].pinned=1;return &a->clips[i].pcm;}
   for(size_t i=0;i<a->nnegative;i++)if(!strcmp(a->negative[i],base)) {
     a->dialog_stats.negative_hits++;return NULL;
   }
   if (!a->vfs && !a->s4_root[0]) return NULL;
+  if (a->prewarming) {
+    size_t cached_clips = 0;
+    for (size_t i = 0; i < a->nclips; i++)
+      if (a->clips[i].pcm.samples) cached_clips++;
+    if (a->prewarm_attempts >= PREWARM_ATTEMPTS ||
+        cached_clips >= PREWARM_CLIPS || a->cached_samples >= PREWARM_SAMPLES)
+      return NULL;
+  }
+  if (a->prewarming) a->prewarm_attempts++;
   a->dialog_stats.clip_load_attempts++;
   struct swat3_pcm src = {0};
   if (a->s4_root[0]) {
@@ -774,6 +802,11 @@ resamp:;
   if (!count || count > SWAT3_AUDIO_RATE * 120u) {
     swat3_fmt_free_pcm(&src);
     goto invalid;
+  }
+  if (a->prewarming && count > PREWARM_SAMPLES - a->cached_samples) {
+    swat3_fmt_free_pcm(&src);
+    a->clip_result = CLIP_RETRY;
+    return NULL;
   }
   struct swat3_pcm decoded = src;
   if (src.sample_rate != SWAT3_AUDIO_RATE) {
@@ -811,20 +844,19 @@ resamp:;
   lock(a);
   size_t slot=a->nclips;
   for(size_t i=0;i<a->nclips;i++)if(!a->clips[i].pcm.samples){slot=i;break;}
-  if(slot==CLIP_CAP) {
-    slot=0;while(slot<a->nclips&&!evictable(a,slot))slot++;
-  }
+  if(slot==CLIP_CAP) slot=eviction_slot(a);
   if(slot==a->nclips&&a->nclips==CLIP_CAP)goto full;
   if(slot==a->nclips)a->nclips++;
   else evict(a,slot);
   a->clips[slot].pinned=1;
-  while(count>8u*1024u*1024u-a->cached_samples) {
-    size_t i=0;
-    while(i<a->nclips&&(!a->clips[i].pcm.samples||!evictable(a,i)))i++;
+  while(count>CACHE_SAMPLES-a->cached_samples) {
+    size_t i=eviction_slot(a);
     if(i==a->nclips){a->clips[slot].pinned=0;goto full;}
     evict(a,i);
   }
   a->clips[slot].pcm=decoded;a->cached_samples+=(size_t)count;
+  if(a->prewarming)a->clips[slot].pinned=0;
+  a->clips[slot].warmed = a->prewarming;
   snprintf(a->clips[slot].name,sizeof a->clips[slot].name,"%s",base);
   a->clip_result=CLIP_OK;
   unlock(a);return &a->clips[slot].pcm;
@@ -2944,6 +2976,93 @@ static const struct swat3_pcm *event_clip(struct swat3_audio *a, const struct sw
 }
 
 static void reset_audio_scene(struct swat3_audio *a, const struct swat3_sim *sim,
+                              int playing, int restoring);
+
+void swat3_audio_prewarm_mission(struct swat3_audio *a, const struct swat3_sim *sim, int playing)
+{
+  if (!playing || !a || !sim || (!a->vfs && !a->s4_root[0])) return;
+  if (a->prewarm_ready && a->playing && a->prewarm_mission == sim->current_mission &&
+      a->prewarm_generation == sim->scene_generation) return;
+  if (!a->playing || a->mission != sim->current_mission ||
+      a->scene_generation != sim->scene_generation)
+    reset_audio_scene(a, sim, 1, 0);
+
+  lock(a);
+  a->prewarm_ready = 0;
+  for (size_t i = 0; i < a->nclips; i++) {
+    if (a->clips[i].pcm.samples && evictable(a, i)) evict(a, i);
+    else if (a->clips[i].pcm.samples) {
+      a->clips[i].warmed = 0;
+    }
+  }
+  while (a->nclips && !a->clips[a->nclips - 1].pcm.samples) a->nclips--;
+  unlock(a);
+
+  const struct swat3_audio_dialog_stats stats = a->dialog_stats;
+  const int sound_variant = a->next_sound_variant;
+  const unsigned dialog_variant = a->next_dialog_variant;
+  a->prewarming = 1;
+  a->prewarm_attempts = 0;
+  const struct swat3_kit *kits[SWAT3_MAX_NPCS + 1];
+  size_t nkits = 0;
+  kits[nkits++] = &sim->player.kit;
+  for (size_t i = 0; i < sim->nnpcs && i < SWAT3_MAX_NPCS; i++)
+    if (sim->npcs[i].active && sim->npcs[i].role == SWAT3_ROLE_OFFICER)
+      kits[nkits++] = &sim->npcs[i].kit;
+  for (size_t i = 0; i < nkits; i++) {
+    const swat3_weapon_id ids[] = { kits[i]->active_wpn, kits[i]->primary_wpn, kits[i]->sidearm };
+    for (size_t j = 0; j < sizeof ids / sizeof ids[0]; j++) {
+      const struct swat3_weapon *gun = swat3_weapon_get(&sim->weapons, ids[j]);
+      if (!gun) continue;
+      float gain = 1.f;
+      struct audio_event e = {0};
+      e.kind = gun->suppressed ? SWAT3_SA_GUNSHOT_SUPPRESSED : SWAT3_SA_GUNSHOT_UNSUPPRESSED;
+      e.weapon = ids[j];
+      (void)event_clip(a, sim, &e, 0, &gain);
+      for (size_t k = 0; k < 2; k++) { gain = 1.f; (void)resolve_sound_clip(a, gun->shot[k], &gain); }
+      gain = 1.f; (void)sfx_message_clip(a, gun->dry[0] ? gun->dry :
+          (gun->gun_class == SWAT3_GUN_PISTOL ? "NoAmmo_Pistol" :
+           gun->gun_class == SWAT3_GUN_LOOSE_ROUNDS ? "NoAmmo_Shotgun" : "NoAmmo_Rifle"), &gain);
+      const char *prefixes[] = {"MagOut_", "MagIn_", "Rack_"};
+      for (size_t k = 0; k < 3; k++) {
+        char key[64];
+        snprintf(key, sizeof key, "%s%.50s", prefixes[k], gun->key);
+        gain = 1.f; (void)sfx_message_clip(a, key, &gain);
+      }
+    }
+  }
+  const char *keys[] = {"shell_bounce*", "sgshell_bounce*", "Semtex", "fb_explode",
+    "bullet_glass*", "bullet_metal*", "ric*", "Gunshot_Semtex", "Gunshot_Flashbang",
+    "Structural_FrontDoorOpen_1", "Structural_FrontDoorClose_1", "Load_1187", "Magin_Benelli",
+    "SW_hits.ExploC2Charge1S", "SW_hits.ExploGrenCS1", "SW_hits.ExploGrenSting1S",
+    "SW_hits.ExploGrenFlashbang1S", "SW_objects.DoorLocked1", "SW_objects.DoorClosed_Wood1",
+    "SW_objects.DoorClosed_Wood2", "SW_objects.DoorOpening_Wood1", "SW_objects.DoorOpening_Wood2",
+    "SW_weapons.M4A1_MagOut1", "SW_weapons.M4A1_MagIn1", "SW_weapons.M4A1_BoltClosed1",
+    "SW_weapons.M4A1_EmptyFired1", "SW_feet.ft_hwo_pc3"};
+  for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+    float gain = 1.f; (void)resolve_sound_clip(a, keys[i], &gain);
+  }
+  for (int mat = SWAT3_MAT_DEFAULT; mat <= SWAT3_MAT_STEEL; mat++)
+    for (int run = 0; run < 2; run++) {
+      float gain = 1.f; (void)footstep_clip(a, (enum swat3_mat_class)mat, run, &gain);
+    }
+  const struct swat3_dialog *tables[] = {&a->mission_dialog, &a->shared_dialog, &a->dialog};
+  for (size_t t = 0; t < sizeof tables / sizeof tables[0]; t++)
+    for (size_t i = 0; i < tables[t]->count; i++) {
+      const struct swat3_dialog_cue *cue = &tables[t]->cues[i];
+      if (str_icontains_ci(cue->noun, "TOC") || str_icontains_ci(cue->noun, "ELEMENT") ||
+          str_icontains_ci(cue->verb, "COMPLY")) (void)clip(a, cue->wave);
+    }
+  a->next_sound_variant = sound_variant;
+  a->next_dialog_variant = dialog_variant;
+  a->dialog_stats = stats;
+  a->prewarming = 0;
+  a->prewarm_ready = 1;
+  a->prewarm_mission = sim->current_mission;
+  a->prewarm_generation = sim->scene_generation;
+}
+
+static void reset_audio_scene(struct swat3_audio *a, const struct swat3_sim *sim,
                               int playing, int restoring)
 {
   for(size_t i=0;i<a->dialog.count;i++)a->dialog.cues[i].failed=0;
@@ -2954,7 +3073,9 @@ static void reset_audio_scene(struct swat3_audio *a, const struct swat3_sim *sim
   swat3_sa_init(&a->mixer); a->nradio = 0; a->radio_voice = -1; a->radio_actor_npc = -1;
   a->has_completed=0;memset(&a->completed,0,sizeof a->completed);
   unlock(a);
-  for (size_t i = 0; i < a->nclips; i++) swat3_fmt_free_pcm(&a->clips[i].pcm);
+  a->prewarm_ready = 0;
+  for (size_t i = 0; i < a->nclips; i++)
+    swat3_fmt_free_pcm(&a->clips[i].pcm);
   swat3_fmt_free_pcm(&a->radio_pcm);
   a->nclips = 0; a->cached_samples = 0; a->nambient = 0;
   memset(a->npc_voice_cd, 0, sizeof a->npc_voice_cd);

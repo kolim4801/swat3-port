@@ -30,6 +30,7 @@ void swat3_audio_event(void *ctx, enum swat3_sa_event_kind kind,
                       struct swat3_vec3 pos, int weapon, const char *message);
 void swat3_audio_update(struct swat3_audio *a, const struct swat3_sim *sim,
                        int playing, int local_slot);
+void swat3_audio_prewarm_mission(struct swat3_audio *a, const struct swat3_sim *sim, int playing);
 /* Main thread only. Silence the mixer without consuming voice or music samples. */
 void swat3_audio_set_paused(struct swat3_audio *a, int paused);
 /* Scale sound effects (0..100), music (0..100), and radio/dialog (0..100). */

@@ -323,6 +323,11 @@ static void apply_pending_mods(struct app *a)
   swat3_ui_finish_mod_apply(&a->ui, NULL);
 }
 
+static int app_audio_playing(const struct app *a)
+{
+  return a->ui.screen == SWAT3_UI_IN_GAME || swat3_ui_in_mission_menu(&a->ui);
+}
+
 static int app_network_active(const struct app *a)
 {
   return a->net && swat3_net_mode(a->net) != SWAT3_NET_OFF;
@@ -573,7 +578,10 @@ static void redeploy_coop_host(struct app *a)
     result = swat3_sim_load_mission_ex(&a->sim, a->sim.missions[next].map_name, 0, 0);
   }
 
-  if (result == 0) swat3_ui_prewarm_mission(&a->ui, &a->sim, &a->tc, a->gpu_world);
+  if (result == 0) {
+    swat3_ui_prewarm_mission(&a->ui, &a->sim, &a->tc, a->gpu_world);
+    swat3_audio_prewarm_mission(a->audio, &a->sim, app_audio_playing(a));
+  }
   if (result != 0 && a->sim.scene_generation == previous_scene) {
     a->ui.launch_failed = 1;
     a->dirty = 1;
@@ -696,6 +704,7 @@ static void on_tick(void *ctx, uint64_t tickno)
     if (a->loading_scene) {
       swat3_ui_finish_deployment(&a->ui, &a->sim);
       swat3_ui_prewarm_mission(&a->ui, &a->sim, &a->tc, a->gpu_world);
+      swat3_audio_prewarm_mission(a->audio, &a->sim, app_audio_playing(a));
       swat3_input_clear();
       a->pending_key_actions = a->pending_pad_actions = 0;
       a->dirty = 1;
@@ -708,7 +717,10 @@ static void on_tick(void *ctx, uint64_t tickno)
   }
   if (a->loading_scene)
     return;
-  if (a->has_game) swat3_ui_prewarm_mission(&a->ui, &a->sim, &a->tc, a->gpu_world);
+  if (a->has_game) {
+    swat3_ui_prewarm_mission(&a->ui, &a->sim, &a->tc, a->gpu_world);
+    swat3_audio_prewarm_mission(a->audio, &a->sim, app_audio_playing(a));
+  }
   if (a->replay)
     replay_script(tickno);
 
@@ -849,6 +861,7 @@ static void on_tick(void *ctx, uint64_t tickno)
       } else {
         (void)swat3_ui_consume_menu_cmd(&a->ui, &a->sim);
         swat3_ui_prewarm_mission(&a->ui, &a->sim, &a->tc, a->gpu_world);
+        swat3_audio_prewarm_mission(a->audio, &a->sim, app_audio_playing(a));
         if (!a->replay && a->sim.loaded == 1)
           swat3_ui_capture_interp_prev(&a->ui, &a->sim);
         const uint32_t fire_mask = SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE);
@@ -902,8 +915,7 @@ static void on_tick(void *ctx, uint64_t tickno)
   if (a->has_game) {
     const int mission_menu = swat3_ui_in_mission_menu(&a->ui);
     if (!mission_menu || app_network_active(a)) {
-      swat3_audio_update(a->audio, &a->sim,
-                         a->ui.screen == SWAT3_UI_IN_GAME || mission_menu, a->ui.local_slot);
+      swat3_audio_update(a->audio, &a->sim, app_audio_playing(a), a->ui.local_slot);
       swat3_audio_set_paused(a->audio, 0);
       snprintf(a->ui.radio_caption, sizeof a->ui.radio_caption, "%s",
                swat3_audio_caption(a->audio));
@@ -965,7 +977,10 @@ static int on_render(void *ctx, double alpha)
     step_movie(a);
   if (a->ui.screen != SWAT3_UI_IN_GAME)
     a->profile.last_game_present = 0;
-  if (a->has_game) swat3_ui_prewarm_mission(&a->ui, &a->sim, &a->tc, a->gpu_world);
+  if (a->has_game) {
+    swat3_ui_prewarm_mission(&a->ui, &a->sim, &a->tc, a->gpu_world);
+    swat3_audio_prewarm_mission(a->audio, &a->sim, app_audio_playing(a));
+  }
   const int new_scene = a->has_game && a->ui.screen == SWAT3_UI_IN_GAME &&
       (a->drawn_screen != SWAT3_UI_IN_GAME || a->drawn_scene != a->sim.scene_generation ||
        a->sim.tick < a->drawn_tick);
@@ -1886,7 +1901,10 @@ int main(int argc, char **argv)
       swat3_audio_event(a.audio, SWAT3_SA_RADIO, a.sim.player.pos, -1, a.sim.radio_log[3]);
   }
   int rc;
-  if (a.has_game) swat3_ui_prewarm_mission(&a.ui, &a.sim, &a.tc, a.gpu_world);
+  if (a.has_game) {
+    swat3_ui_prewarm_mission(&a.ui, &a.sim, &a.tc, a.gpu_world);
+    swat3_audio_prewarm_mission(a.audio, &a.sim, app_audio_playing(&a));
+  }
   if (profile)
     a.profile.started = SDL_GetPerformanceCounter();
   if (replay_ticks) {
@@ -1910,6 +1928,7 @@ int main(int argc, char **argv)
         }
       }
       swat3_ui_prewarm_mission(&a.ui, &a.sim, &a.tc, a.gpu_world);
+      swat3_audio_prewarm_mission(a.audio, &a.sim, app_audio_playing(&a));
       swat3_replay_init(&a.replay_hash);
       a.replay_hashed = 0;
       swat3_input_init(&a.st);

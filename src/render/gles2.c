@@ -44,8 +44,9 @@ struct stream_state {
   uint8_t *hud_strip_buf;
   size_t hud_strip_cap;
   uint32_t *hud_prev;
+  uint8_t *hud_dirty, *hud_visible;
   int hud_prev_valid;
-  const uint32_t *hud_fb;
+  int composited_frame;
   int streamed_frame;
 #if !defined(__APPLE__) && !defined(_WIN32)
 #define DIRECT_FIELD(type, name) type name;
@@ -107,7 +108,7 @@ static void stream_copy_rows(unsigned y0, unsigned y1, void *opaque)
 struct hud_diff_job {
   const uint32_t *src;
   uint32_t *prev;
-  uint8_t *dirty;
+  uint8_t *dirty, *visible;
   unsigned w, h;
   int full_upload;
 };
@@ -122,18 +123,27 @@ static void hud_diff_bands_worker(unsigned b0, unsigned b1, void *opaque)
     size_t bytes = (size_t)rows * job->w * sizeof *job->src;
     job->dirty[b] = (uint8_t)(job->full_upload ||
         memcmp(job->prev + offset, job->src + offset, bytes) != 0);
-    if (job->dirty[b]) memcpy(job->prev + offset, job->src + offset, bytes);
+    if (!job->dirty[b]) continue;
+    memcpy(job->prev + offset, job->src + offset, bytes);
+    job->visible[b] = 0;
+    for (size_t i = offset; i < offset + (size_t)rows * job->w; i++) {
+      if (job->src[i] & 255u) {
+        job->visible[b] = 1;
+        break;
+      }
+    }
   }
 }
 
 static int stream_hud_bands(struct stream_state *st, const uint32_t *fb, int upload)
 {
-  if (upload) {
-    unsigned nbands = st->h / 16u + (st->h % 16u != 0);
-    uint8_t *dirty = malloc(nbands ? nbands : 1u);
-    if (!dirty) return -1;
-    struct hud_diff_job job = { fb, st->hud_prev, dirty, st->w, st->h,
-                                !st->hud_prev_valid };
+  const unsigned nbands = st->h / 16u + (st->h % 16u != 0);
+  const size_t bytes = (size_t)st->w * st->h * sizeof *fb;
+  /* Exact equality avoids waking raster workers or rescanning alpha on flat HUD frames. */
+  if (upload && (!st->hud_prev_valid || memcmp(st->hud_prev, fb, bytes) != 0)) {
+    uint8_t *dirty = st->hud_dirty;
+    struct hud_diff_job job = { fb, st->hud_prev, dirty, st->hud_visible,
+                                st->w, st->h, !st->hud_prev_valid };
     if (nbands >= 8u && !job.full_upload)
       swat3_raster_parallel_for(nbands, hud_diff_bands_worker, &job);
     else
@@ -151,35 +161,18 @@ static int stream_hud_bands(struct stream_state *st, const uint32_t *fb, int upl
       swat3_raster_parallel_rows(0, y - start, stream_copy_rows, &ctx);
       if (SDL_UpdateTexture(st->hud_tex, &rect, st->hud_strip_buf, (int)(st->w * 4u)) != 0) {
         st->hud_prev_valid = 0;
-        free(dirty);
         return -1;
       }
     }
-    free(dirty);
     st->hud_prev_valid = 1;
   }
-  unsigned y = 0;
-  while (y < st->h) {
-    unsigned start = y, end;
-    int nonempty = 0;
-    do {
-      end = y + 16u < st->h ? y + 16u : st->h;
-      nonempty = 0;
-      for (size_t i = (size_t)y * st->w; i < (size_t)end * st->w; i++)
-        if (fb[i] & 255u) { nonempty = 1; break; }
-      if (!nonempty) { y = end; start = y; }
-    } while (!nonempty && y < st->h);
-    if (!nonempty) break;
-    y = end;
-    while (y < st->h) {
-      end = y + 16u < st->h ? y + 16u : st->h;
-      nonempty = 0;
-      for (size_t i = (size_t)y * st->w; i < (size_t)end * st->w; i++)
-        if (fb[i] & 255u) { nonempty = 1; break; }
-      if (!nonempty) break;
-      y = end;
-    }
-    SDL_Rect rect = { 0, (int)start, (int)st->w, (int)(y - start) };
+  for (unsigned b = 0; b < nbands;) {
+    while (b < nbands && !st->hud_visible[b]) b++;
+    if (b == nbands) break;
+    unsigned start = b * 16u;
+    while (b < nbands && st->hud_visible[b]) b++;
+    unsigned end = b == nbands ? st->h : b * 16u;
+    SDL_Rect rect = { 0, (int)start, (int)st->w, (int)(end - start) };
     if (SDL_RenderCopy(st->ren, st->hud_tex, &rect, &rect) != 0)
       return -1;
   }
@@ -189,6 +182,7 @@ static int stream_hud_bands(struct stream_state *st, const uint32_t *fb, int upl
 static int stream_prepare_hud(struct stream_state *st)
 {
   if (!st->hud_tex) {
+    st->hud_prev_valid = 0;
     st->hud_tex = SDL_CreateTexture(st->ren, SDL_PIXELFORMAT_RGBA32,
         SDL_TEXTUREACCESS_STATIC, (int)st->w, (int)st->h);
     if (!st->hud_tex || SDL_SetTextureBlendMode(st->hud_tex, SDL_BLENDMODE_BLEND) != 0) return -1;
@@ -200,6 +194,12 @@ static int stream_prepare_hud(struct stream_state *st)
   if (!st->hud_prev) {
     st->hud_prev = malloc((size_t)st->w * st->h * sizeof *st->hud_prev);
     if (!st->hud_prev) return -1;
+  }
+  if (!st->hud_dirty) {
+    size_t nbands = st->h / 16u + (st->h % 16u != 0);
+    st->hud_dirty = malloc(2u * nbands);
+    if (!st->hud_dirty) return -1;
+    st->hud_visible = st->hud_dirty + nbands;
   }
   if (st->hud_strip_cap < cap) {
     uint8_t *buf = realloc(st->hud_strip_buf, cap);
@@ -230,7 +230,7 @@ static int stream_composite(struct stream_state *st, const struct swat3_scene *s
   SDL_UnlockTexture(st->world_tex);
   if (SDL_RenderCopy(st->ren, st->world_tex, NULL, NULL) != 0) return -1;
   if (stream_hud_bands(st, s->fb, 1) != 0) return -1;
-  st->hud_fb = s->fb;
+  st->composited_frame = 1;
   return 0;
 }
 
@@ -297,7 +297,7 @@ static int stream_draw(void *v, const struct swat3_scene *s)
     return -1;
   }
   if (s->fb) {
-    st->hud_fb = NULL;
+    st->composited_frame = 0;
 #if !defined(__APPLE__) && !defined(_WIN32)
     if (s->world_gl_tex) {
       if (SDL_RenderFlush(st->ren) != 0 || stream_prepare_hud(st) != 0 ||
@@ -406,8 +406,8 @@ static int stream_readback(void *v, uint32_t *px, size_t n)
     capture = SDL_CreateTexture(st->ren, SDL_PIXELFORMAT_ABGR8888,
                                 SDL_TEXTUREACCESS_TARGET, rect.w, rect.h);
     if (!capture || SDL_SetRenderTarget(st->ren, capture) != 0 ||
-        SDL_RenderCopy(st->ren, st->hud_fb ? st->world_tex : st->stream_tex, NULL, NULL) != 0 ||
-        (st->hud_fb && stream_hud_bands(st, st->hud_fb, 0) != 0))
+        SDL_RenderCopy(st->ren, st->composited_frame ? st->world_tex : st->stream_tex, NULL, NULL) != 0 ||
+        (st->composited_frame && stream_hud_bands(st, NULL, 0) != 0))
       result = -1;
   }
 
@@ -446,6 +446,7 @@ static void *stream_teardown(void *v)
   if (st->hud_tex) SDL_DestroyTexture(st->hud_tex);
   free(st->hud_strip_buf);
   free(st->hud_prev);
+  free(st->hud_dirty);
   SDL_Renderer *ren = st->ren;
   free(st);
   return ren;

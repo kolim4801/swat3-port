@@ -997,6 +997,8 @@ int swat3_items_spawn_thrown_ex(struct swat3_sim *sim, int kind, int owner_slot,
     ti->pad0 = (uint8_t)pct;
   }
   ti->pos = spawn_pos;
+  sim->thrown_render[slot].prev_pos = spawn_pos;
+  sim->thrown_render[slot].spawned = 1;
   ti->vel = (struct swat3_vec3){ dir.x * speed, dir.y * speed + 3.0f, dir.z * speed };
   ti->fuse_ticks = fuse_ticks ? fuse_ticks : 1u;
   if (sim->nthrown <= slot) sim->nthrown = slot + 1;
@@ -1616,6 +1618,8 @@ void swat3_items_step_world(struct swat3_sim *sim)
       ti->vel.z *= 0.45f;
       ti->vel.y = 0.f;
     }
+    sim->thrown_render[i].prev_pos = sim->thrown_render[i].spawned ? nxt : ti->pos;
+    sim->thrown_render[i].spawned = 0;
     ti->pos = nxt;
     if (ti->fuse_ticks > 0) ti->fuse_ticks--;
     if (ti->fuse_ticks == 0) {

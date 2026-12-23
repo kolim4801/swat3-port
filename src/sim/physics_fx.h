@@ -42,6 +42,7 @@ enum swat3_particle_kind {
 
 struct swat3_particle {
   struct swat3_vec3 pos, vel;
+  struct swat3_vec3 render_prev_pos;
   float size, grow_rate;
   float r, g, b, alpha;
   float rot_rad, rot_vel;
@@ -58,6 +59,7 @@ enum swat3_karma_kind {
 
 struct swat3_karma_prop {
   struct swat3_vec3 pos, vel, half_extents;
+  struct swat3_vec3 render_prev_pos;
   float qx, qy, qz, qw; /* Unit quaternion. */
   struct swat3_vec3 ang_vel; /* World-space radians per second. */
   float mass, hp, floor_y;

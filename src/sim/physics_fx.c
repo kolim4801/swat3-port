@@ -403,6 +403,7 @@ void swat3_physics_fx_collect_props(struct swat3_physics_fx *pfx, const struct s
     *p = defaults[kind];
     p->kind = kind;
     p->pos = pos;
+    p->render_prev_pos = pos;
     /* Match SWAT 4 KActor bWakeOnLevelStart=false: rest at authored table/bar pose until disturbed. */
     p->active = p->asleep = 1;
     vec3 prop_scale;
@@ -892,6 +893,7 @@ void swat3_physics_fx_apply_submodels(const struct swat3_physics_fx *pfx,
 static void emit_particle(struct swat3_physics_fx *pfx, struct swat3_particle particle)
 {
   particle.active = 1;
+  particle.render_prev_pos = particle.pos;
   particle.max_ticks = particle.ttl_ticks;
   particle.rot_rad = random01(pfx) * 6.2831853f;
   particle.rot_vel = (2.f * random01(pfx) - 1.f) * 4.f;
@@ -979,6 +981,7 @@ void swat3_physics_fx_emit_glass_shards(struct swat3_physics_fx *pfx, vec3 pos,
 static void step_particle(struct swat3_physics_fx *pfx, struct swat3_particle *p,
                           const struct swat3_sim *sim)
 {
+  const int first_step = p->ttl_ticks == p->max_ticks;
   if (p->ttl_ticks == 0 || --p->ttl_ticks == 0) {
     p->active = 0;
     return;
@@ -1006,6 +1009,7 @@ static void step_particle(struct swat3_physics_fx *pfx, struct swat3_particle *p
     if (p->vel.y < 0.f)
       p->vel.y *= -0.35f;
   }
+  p->render_prev_pos = first_step ? next : p->pos;
   p->pos = next;
   p->size += p->grow_rate * dt;
   p->rot_rad += p->rot_vel * dt;
@@ -1015,8 +1019,10 @@ void swat3_physics_fx_step(struct swat3_physics_fx *pfx, const struct swat3_sim 
 {
   if (!pfx)
     return;
-  for (size_t i = 0; i < pfx->nprops; ++i)
+  for (size_t i = 0; i < pfx->nprops; ++i) {
+    pfx->props[i].render_prev_pos = pfx->props[i].pos;
     step_karma_prop(pfx, &pfx->props[i], sim);
+  }
 
   for (size_t i = 0; i < SWAT3_MAX_RAGDOLLS; ++i)
     if (pfx->ragdolls[i].active)
