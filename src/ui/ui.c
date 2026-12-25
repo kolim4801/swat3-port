@@ -862,7 +862,15 @@ static const struct educ_topic_def k_education_topics[] = {
   {"Tactical Aids & Tools", "EducationTacticalAidsText", NULL,
    "Use OptiWand under closed doors, Toolkit on locks/devices, C2/Semtex on locked doors, CS gas, and chemlites to mark cleared rooms."},
   {"Communications & Orders", "EducationCommunicationText", NULL,
-   "Use the contextual command menu (1-9) to order Red, Blue, or Element teams to Stack, Mirror, Pick Lock, Breach, Cover, and Secure."}
+   "Use the contextual command menu (1-9) to order Red, Blue, or Element teams to Stack, Mirror, Pick Lock, Breach, Cover, and Secure."},
+  {"Lightsticks & Chemlites", NULL, NULL,
+   "Throw glowing green Lightsticks/Chemlites with [V] to mark cleared rooms and doorways. Carry 0-16 from the Armory or gain +2 via Ammo Bandolier."},
+  {"Close-Quarters Compliance Shove", NULL, NULL,
+   "Press [X] for a close-range LOS-checked compliance shove to stagger non-compliant suspects and trigger morale shock without violating RoE on armed threats."},
+  {"Lighting & Performance Presets", NULL, NULL,
+   "Toggle Flash Shadows (ON/OFF) and Dynamic Light Shadows (OFF/1/2) in Options. Keep Dynamic Light Shadows OFF for 30+ FPS on Khadas VIM1S; raise to 1 or 2 on desktop/handhelds."},
+  {"Quick Mission Maker & Presets", NULL, NULL,
+   "Press [Q] on Mission Select to customize suspects (1-24), civilians (0-16), and difficulty on any map. Save/load presets with [S]/[L] or --quick-mission-file."}
 };
 
 size_t swat3_ui_education_count(void)
@@ -1253,6 +1261,9 @@ enum option_button {
   OPTION_SENSITIVITY_Y,
   OPTION_DEADZONE_LEFT,
   OPTION_DEADZONE_RIGHT,
+  OPTION_FLASH_SHADOWS,
+  OPTION_DLIGHT_SHADOWS,
+  OPTION_VOIP,
   OPTION_APPLY,
   OPTION_DISCARD,
   OPTION_KEYS,
@@ -1695,6 +1706,15 @@ static void adjust_option(struct swat3_ui *ui, int id, int direction)
     break;
   case OPTION_DEADZONE_RIGHT:
     draft->deadzone_right = step_option(draft->deadzone_right, direction * .05f, 0.f, .5f);
+    break;
+  case OPTION_FLASH_SHADOWS:
+    draft->flashlight_shadows = !draft->flashlight_shadows;
+    break;
+  case OPTION_DLIGHT_SHADOWS:
+    draft->dlight_shadows = (draft->dlight_shadows + 3 + direction) % 3;
+    break;
+  case OPTION_VOIP:
+    draft->voip_enabled = !draft->voip_enabled;
     break;
   case OPTION_TAB1_SOUND_VOL:
     draft->sound_volume = step_int_opt(draft->sound_volume, direction * 5, 0, 100);
@@ -2742,7 +2762,18 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
   }
   if (ui->screen == SWAT3_UI_MISSION_SELECT && !ui->career_active && sim) {
     struct swat3_quick_mission qm = sim->quick_mission;
-    if (scancode == SDL_SCANCODE_Q) {
+    if (scancode == SDL_SCANCODE_S || scancode == SDL_SCANCODE_L) {
+      char path[SWAT3_SETTINGS_PATH_SIZE];
+      const int save = scancode == SDL_SCANCODE_S;
+      const int ok = swat3_settings_config_path(path, "quick_mission.ini") == 0 &&
+                     (save ? swat3_quick_mission_save(path, &qm)
+                           : swat3_quick_mission_load(path, &qm)) == 0;
+      if (ok && !save)
+        swat3_sim_set_quick_mission(sim, &qm);
+      ui->quick_mission_status = save ? (ok ? "SAVED" : "SAVE FAILED")
+                                     : (ok ? "LOADED" : "LOAD FAILED");
+      return 0;
+    } else if (scancode == SDL_SCANCODE_Q) {
       if (!qm.enabled && !qm.suspect_count)
         qm = (struct swat3_quick_mission){1, 6, 4, 1};
       else
@@ -2760,6 +2791,7 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
     } else {
       goto mission_select_keys_done;
     }
+    ui->quick_mission_status = NULL;
     swat3_sim_set_quick_mission(sim, &qm);
     return 0;
   }
@@ -6955,6 +6987,9 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
   struct swat3_camera cam;
   resolve_camera_from_view(sim, local.pos, local_eye_h, local.yaw_rad, local.pitch_rad,
                            local.lean, &local.kit, local.flashlight_on, &cam);
+  cam.no_flash_shadow = (uint8_t)(settings && !settings->flashlight_shadows);
+  cam.dlight_shadows = (uint8_t)(settings ? (settings->dlight_shadows < 0 ? 0 :
+                                           settings->dlight_shadows > 2 ? 2 : settings->dlight_shadows) : 0);
 
   const int reset_anim_early = !ui->anim_valid || ui->anim_mission != sim->current_mission || sim->tick < ui->anim_tick;
   const int local_dead = (sim->loaded == 1 && local.health <= 0);
@@ -7124,13 +7159,16 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
         previous_cam.pitch_rad != cam.pitch_rad || previous_cam.roll_rad != cam.roll_rad ||
         previous_cam.fov_y_deg != cam.fov_y_deg ||
         previous_cam.flashlight_on != cam.flashlight_on ||
+        previous_cam.no_flash_shadow != cam.no_flash_shadow ||
+        previous_cam.dlight_shadows != cam.dlight_shadows ||
         previous_cam.disable_lightmaps != cam.disable_lightmaps;
     previous_cam = cam;
     previous_sim = sim;
     previous_generation = sim->scene_generation;
     previous_valid = 1;
     const int overlap_actors = c->gpu_world && c->gpu_dynamic_active && !s4_vis &&
-                               (direct_gpu || view_moved || submodels_moving);
+                               (direct_gpu || view_moved || submodels_moving ||
+                                (cam.dlight_shadows && cam.ndlights));
     const uint64_t world_renders = overlap_actors ? swat3_gpu_world_render_count(c->gpu_world) : 0;
     struct actor_light_prewarm prewarm = {
       ui, sim, tc, ip_player.pos, t, have_interp, self_npc_idx,
@@ -7341,6 +7379,8 @@ world_done:
       if (pw >= 16 && ph >= 16 && swat3_canvas_init(&pip, pw, ph) == 0) {
         struct swat3_camera alt_cam;
         resolve_game_camera(sim, alt_npc, &alt_cam);
+        alt_cam.no_flash_shadow = cam.no_flash_shadow;
+        alt_cam.dlight_shadows = cam.dlight_shadows;
         alt_cam.disable_lightmaps = cam.disable_lightmaps;
         alt_cam.brightness = cam.brightness;
         render_pip_world(&pip, sim, ui, &alt_cam, map, tc, sprite_states, draw_xfms, alt_npc, alt_npc >= 0);
@@ -8571,16 +8611,22 @@ int sc = (c->w >= 640) ? 2 : 1;
     }
     if (!ui->career_active && sim) {
       static const char *const difficulty[] = {"EASY", "NORMAL", "HARD", "ELITE"};
-      char status[128];
+      char status[72];
       const struct swat3_quick_mission *qm = &sim->quick_mission;
       if (qm->enabled)
-        snprintf(status, sizeof status, "[Q] QUICK MISSION: ON  |  SUSPECTS %u  |  CIVS %u  |  %s",
-                 qm->suspect_count, qm->civilian_count, difficulty[qm->difficulty < 4 ? qm->difficulty : 3]);
+        snprintf(status, sizeof status, "[Q] QUICK MISSION  %u SUSPECTS  %u CIVS  %s",
+                 (unsigned)qm->suspect_count, (unsigned)qm->civilian_count,
+                 difficulty[qm->difficulty < 4 ? qm->difficulty : 3]);
       else
         snprintf(status, sizeof status, "[Q] QUICK MISSION: OFF");
-      swat3_canvas_fill_rect(c, pad, (int)c->h - 18, (int)c->w - pad * 2, 16, 0x081322ffu);
-      swat3_canvas_stroke_rect(c, pad, (int)c->h - 18, (int)c->w - pad * 2, 16, 0x4b79a6ffu);
-      draw_text_clipped(c, pad + 4, (int)c->h - 14, 1, 0xf2c94cffu, (int)c->w - pad * 2 - 8, status);
+      const int width = (int)c->w - pad * 2;
+      swat3_canvas_fill_rect(c, pad, (int)c->h - 28, width, 26, 0x081322ffu);
+      swat3_canvas_stroke_rect(c, pad, (int)c->h - 28, width, 26, 0x4b79a6ffu);
+      draw_text_clipped(c, pad + 4, (int)c->h - 24, 1, 0xf2c94cffu, width - 8, status);
+      snprintf(status, sizeof status, "[S] SAVE PRESET  [L] LOAD PRESET%s%s",
+               ui->quick_mission_status ? "  " : "",
+               ui->quick_mission_status ? ui->quick_mission_status : "");
+      draw_text_clipped(c, pad + 4, (int)c->h - 13, 1, 0x9ec5e8ffu, width - 8, status);
     }
     if (used_shell) return;
   } else if (ui->screen == SWAT3_UI_ARMORY) {
@@ -8976,6 +9022,13 @@ int sc = (c->w >= 640) ? 2 : 1;
       snprintf(label[OPTION_SENSITIVITY_Y], sizeof label[0], "Vertical sensitivity  %.2f", (double)options->sensitivity_y);
       snprintf(label[OPTION_DEADZONE_LEFT], sizeof label[0], "Left stick deadzone  %.2f", (double)options->deadzone_left);
       snprintf(label[OPTION_DEADZONE_RIGHT], sizeof label[0], "Right stick deadzone  %.2f", (double)options->deadzone_right);
+      snprintf(label[OPTION_FLASH_SHADOWS], sizeof label[0], "FLASH SHADOWS: %s",
+               options->flashlight_shadows ? "ON" : "OFF");
+      const char *const dlight_levels[] = {"OFF", "1", "2"};
+      snprintf(label[OPTION_DLIGHT_SHADOWS], sizeof label[0], "DLIGHT SHADOWS: %s",
+               dlight_levels[options->dlight_shadows]);
+      snprintf(label[OPTION_VOIP], sizeof label[0], "LAN VOIP: %s",
+               options->voip_enabled ? "ON" : "OFF");
       snprintf(label[OPTION_APPLY], sizeof label[0], "Apply and return");
       snprintf(label[OPTION_DISCARD], sizeof label[0], "Discard changes");
       snprintf(label[OPTION_KEYS], sizeof label[0], "Keyboard bindings");

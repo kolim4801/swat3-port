@@ -1407,6 +1407,8 @@ void swat3_camera_basis_init(const struct swat3_canvas *c,
   b->focal_y = b->half_h / tan_half;
   b->focal_x = b->focal_y;
   b->flashlight_on = cam->flashlight_on;
+  b->no_flash_shadow = cam->no_flash_shadow;
+  b->dlight_shadows = cam->dlight_shadows;
   b->disable_lightmaps = cam->disable_lightmaps;
   b->brightness = cam->brightness;
   b->fog_enabled = cam->fog_enabled;

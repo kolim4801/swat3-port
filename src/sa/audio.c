@@ -16,6 +16,8 @@
 #include "core/replay.h"
 #include "fmt/swat4_ini.h"
 #include "fmt/ue2pkg.h"
+#include "net/net.h"
+#include "net/voip.h"
 #include "sa/dialog.h"
 #include "sa/music.h"
 #include "sim/char_anim.h"
@@ -67,9 +69,24 @@ struct dialog_entry {
   struct swat3_vec3 origin;
 };
 
+#define VOICE_QUEUE_SAMPLES (4u * SWAT3_VOIP_FRAME_SAMPLES)
+
+struct voice_stream {
+  int16_t pcm[VOICE_QUEUE_SAMPLES];
+  size_t read, count;
+  unsigned phase;
+};
+
+struct voice_audio {
+  SDL_AudioDeviceID capture;
+  int capture_tried, transmitting;
+  struct voice_stream speakers[SWAT3_NET_MAX_PLAYERS];
+};
+
 struct swat3_audio {
   struct swat3_vfs *vfs;
   SDL_AudioDeviceID device;
+  struct voice_audio *voice;
   struct swat3_audio_callback_stats callback_stats;
   uint64_t last_callback_start;
   int subsystem;
@@ -1999,6 +2016,121 @@ void swat3_audio_movie_push(struct swat3_audio *a, const int16_t *pcm,
   unlock(a);
 }
 
+void swat3_audio_update_voip(struct swat3_audio *a, struct swat3_voip *v, int talk)
+{
+  if (!a)
+    return;
+  if (!v) {
+    struct voice_audio *voice = a->voice;
+    if (voice) {
+      lock(a);
+      a->voice = NULL;
+      unlock(a);
+      if (voice->capture)
+        SDL_CloseAudioDevice(voice->capture);
+      free(voice);
+    }
+    return;
+  }
+
+  if (!a->voice && a->subsystem) {
+    struct voice_audio *voice = calloc(1, sizeof *voice);
+    lock(a);
+    a->voice = voice;
+    unlock(a);
+  }
+  struct voice_audio *voice = a->voice;
+  int16_t pcm[SWAT3_VOIP_FRAME_SAMPLES];
+  uint8_t slot;
+  for (int i = 0; i < 32; i++) {
+    size_t count = swat3_voip_recv_pcm(v, pcm, SWAT3_VOIP_FRAME_SAMPLES, &slot);
+    if (!count)
+      break;
+    if (!voice || !a->device)
+      continue;
+    lock(a);
+    struct voice_stream *stream = &voice->speakers[slot];
+    if (!stream->count) {
+      /* Give later packets one frame of playout slack. */
+      memset(stream->pcm, 0, sizeof pcm);
+      stream->read = 0;
+      stream->count = SWAT3_VOIP_FRAME_SAMPLES;
+      stream->phase = 0;
+    }
+    size_t total = stream->count + count;
+    size_t overflow = total > VOICE_QUEUE_SAMPLES ? total - VOICE_QUEUE_SAMPLES : 0;
+    size_t write = (stream->read + stream->count) % VOICE_QUEUE_SAMPLES;
+    stream->read = (stream->read + overflow) % VOICE_QUEUE_SAMPLES;
+    stream->count = total - overflow;
+    for (size_t j = 0; j < count; j++)
+      stream->pcm[(write + j) % VOICE_QUEUE_SAMPLES] = pcm[j];
+    unlock(a);
+  }
+
+  if (!voice)
+    return;
+  if (talk && !voice->capture_tried) {
+    SDL_AudioSpec want = {
+      .freq = SWAT3_VOIP_RATE, .format = AUDIO_S16SYS, .channels = 1, .samples = 128
+    };
+    voice->capture_tried = 1;
+    voice->capture = SDL_OpenAudioDevice(NULL, 1, &want, NULL, 0);
+    if (!voice->capture)
+      swat3_log(SWAT3_LOG_WARN, "voip", "microphone unavailable: %s", SDL_GetError());
+  }
+  if (!voice->capture)
+    return;
+  if (talk != voice->transmitting) {
+    SDL_PauseAudioDevice(voice->capture, !talk);
+    if (!talk)
+      SDL_ClearQueuedAudio(voice->capture);
+    voice->transmitting = talk;
+  }
+  if (talk) {
+    Uint32 queued = SDL_GetQueuedAudioSize(voice->capture);
+    while (queued > VOICE_QUEUE_SAMPLES * sizeof *pcm) {
+      Uint32 drop = queued - VOICE_QUEUE_SAMPLES * sizeof *pcm;
+      if (drop > sizeof pcm)
+        drop = sizeof pcm;
+      drop -= drop % sizeof *pcm;
+      if (!drop || SDL_DequeueAudio(voice->capture, pcm, drop) < drop)
+        break;
+      queued = SDL_GetQueuedAudioSize(voice->capture);
+    }
+    for (size_t i = 0; i < VOICE_QUEUE_SAMPLES / SWAT3_VOIP_FRAME_SAMPLES &&
+         SDL_GetQueuedAudioSize(voice->capture) >= sizeof pcm; i++) {
+      if (SDL_DequeueAudio(voice->capture, pcm, sizeof pcm) != sizeof pcm)
+        break;
+      (void)swat3_voip_send_pcm(v, pcm, SWAT3_VOIP_FRAME_SAMPLES);
+    }
+  }
+}
+
+static void mix_voice(struct voice_audio *voice, int16_t *lr, size_t frames, float gain)
+{
+  for (size_t i = 0; i < frames; i++) {
+    int32_t mono = 0;
+    for (size_t slot = 0; slot < SWAT3_NET_MAX_PLAYERS; slot++) {
+      struct voice_stream *stream = &voice->speakers[slot];
+      if (!stream->count)
+        continue;
+      mono += stream->pcm[stream->read];
+      stream->phase += SWAT3_VOIP_RATE;
+      if (stream->phase >= SWAT3_AUDIO_RATE) {
+        stream->phase -= SWAT3_AUDIO_RATE;
+        stream->read = (stream->read + 1u) % VOICE_QUEUE_SAMPLES;
+        stream->count--;
+      }
+    }
+    int32_t sample = (int32_t)(mono * gain);
+    for (size_t ch = 0; ch < 2; ch++) {
+      int32_t mixed = lr[2u * i + ch] + sample;
+      lr[2u * i + ch] = (int16_t)(mixed < INT16_MIN ? INT16_MIN :
+                                   mixed > INT16_MAX ? INT16_MAX : mixed);
+    }
+  }
+}
+
 void swat3_audio_mix(struct swat3_audio *a, int16_t *lr, size_t frames)
 {
   if (!lr) return;
@@ -2028,6 +2160,8 @@ void swat3_audio_mix(struct swat3_audio *a, int16_t *lr, size_t frames)
       a->movie_ring_count -= n;
     }
   }
+  if (a && a->voice && !a->paused)
+    mix_voice(a->voice, lr, frames, a->dialog_gain);
 }
 
 void swat3_audio_enable_callback_stats(struct swat3_audio *a)
@@ -2100,6 +2234,8 @@ void swat3_audio_destroy(struct swat3_audio *a)
 {
   if (!a) return;
   swat3_audio_end_loading(a);
+  if (a->voice)
+    swat3_audio_update_voip(a, NULL, 0);
   /* Join callback before freeing any voice or PCM storage. */
   if (a->device) SDL_CloseAudioDevice(a->device);
   if (a->subsystem) SDL_QuitSubSystem(SDL_INIT_AUDIO);
@@ -3366,6 +3502,9 @@ void swat3_audio_update(struct swat3_audio *a, const struct swat3_sim *sim,
   lock(a);
   a->tick = sim->tick;
   if (playing) {
+    int listener_cell = swat3_sa_perception_cell_at(&sim->sa, ear);
+    a->mixer.eax_active_preset = listener_cell >= 0
+        ? sim->sa.cells[listener_cell].eax_preset : SWAT3_EAX_GENERIC;
     update_ambient(a, &sim->sa, ear, yaw);
     for (size_t i = 0; i < a->nevents; i++) {
       if (ready[i]) {

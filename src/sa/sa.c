@@ -72,6 +72,28 @@ static int sa_icontains(const char *hay, const char *needle)
   return 0;
 }
 
+static uint8_t classify_eax_preset(const struct swat3_sa_cell *c)
+{
+  static const char *const words[][6] = {
+    {"outdoor", "street", "porch", "yard", "roof", NULL},
+    {"bath", "tile", "restroom", "shower", "kitchen", "concrete"},
+    {"hall", "corridor", "stairs", "tunnel", "basement", NULL},
+    {"theater", "auditorium", "lobby", "convention", "atrium", NULL},
+    {"warehouse", "garage", "hangar", "factory", "bank", NULL}
+  };
+  static const uint8_t presets[] = {SWAT3_EAX_OUTDOOR, SWAT3_EAX_BATHROOM,
+    SWAT3_EAX_HALLWAY, SWAT3_EAX_AUDITORIUM, SWAT3_EAX_WAREHOUSE};
+  if (c->skybox_name && *c->skybox_name) return SWAT3_EAX_OUTDOOR;
+  for (size_t i = 0; i < sizeof presets / sizeof presets[0]; i++)
+    for (size_t j = 0; j < 6 && words[i][j]; j++)
+      if (sa_icontains(c->name, words[i][j]) ||
+          sa_icontains(c->sound_environment, words[i][j])) return presets[i];
+  double volume = (double)(c->bmax.x - c->bmin.x) *
+                  (c->bmax.y - c->bmin.y) * (c->bmax.z - c->bmin.z);
+  return volume < 2e6 ? SWAT3_EAX_SMALL_ROOM : volume < 12e6 ? SWAT3_EAX_GENERIC :
+         volume < 40e6 ? SWAT3_EAX_WAREHOUSE : SWAT3_EAX_AUDITORIUM;
+}
+
 static int is_nonblocking_poly(const struct swat3_scn_poly *p)
 {
   if (p->alpha < 40u)
@@ -152,6 +174,7 @@ int swat3_sa_add_cell(struct swat3_sa_world *sa, const char *name,
   c->light_level = light_level;
   c->noise_db = noise_db;
   c->reverb = reverb;
+  c->eax_preset = classify_eax_preset(c);
   return id;
 }
 
@@ -706,6 +729,7 @@ void swat3_sa_build_from_scn(struct swat3_sa_world *sa, const struct swat3_scn *
       has_origin[cid] = (uint8_t)got_org;
       sa->cells[cid].sound_environment = swat3_scn_ent_get(ent, "SoundEnvironment");
       sa->cells[cid].skybox_name = swat3_scn_ent_get(ent, "SkyboxName");
+      sa->cells[cid].eax_preset = classify_eax_preset(&sa->cells[cid]);
       sa->cells[cid].cell_index = -1;
       const char *ci_trim = ci_s;
       while (ci_trim && (*ci_trim == ' ' || *ci_trim == '\t' ||
@@ -920,6 +944,7 @@ void swat3_sa_build_from_scn(struct swat3_sa_world *sa, const struct swat3_scn *
       if (pmax[i].y > sa->cells[i].bmax.y) sa->cells[i].bmax.y = pmax[i].y;
       if (pmax[i].z > sa->cells[i].bmax.z) sa->cells[i].bmax.z = pmax[i].z;
     }
+    sa->cells[i].eax_preset = classify_eax_preset(&sa->cells[i]);
   }
 
   /* Link cells connected by Door entities (door_idx aligned with sim->doors) */
@@ -1081,6 +1106,9 @@ void swat3_sa_propagate_adjusted(const struct swat3_sa_world *sa,
   memset(out, 0, sizeof *out);
   out->arrival_cell = -1;
 
+  int lc = swat3_sa_perception_cell_at(sa, listener_pos);
+  if (lc >= 0) out->eax_preset = sa->cells[lc].eax_preset;
+
   if (kind == SWAT3_SA_RADIO && same_squad_radio) {
     out->heard = 1;
     out->perceived_db = 75.0f;
@@ -1094,7 +1122,6 @@ void swat3_sa_propagate_adjusted(const struct swat3_sa_world *sa,
 
   float base_db = event_base_db(kind) + source_db_offset;
   int sc = swat3_sa_perception_cell_at(sa, src_pos);
-  int lc = swat3_sa_perception_cell_at(sa, listener_pos);
   float noise_floor = 24.0f;
   float rev = 0.25f;
   if (lc >= 0) {
@@ -2065,6 +2092,7 @@ int swat3_sa_trigger_voice_in_world(struct swat3_sa_world *sa,
   struct swat3_sa_hearing h;
   swat3_sa_propagate(acoustics, kind, src_pos, listener_pos,
                      kind == SWAT3_SA_RADIO, &h);
+  sa->eax_active_preset = h.eax_preset;
   if (!h.heard)
     return -1;
 
@@ -2128,13 +2156,38 @@ static int16_t soft_limit_s16(float x)
   return (int16_t)iv;
 }
 
+static float reverb_tap(const struct swat3_sa_world *sa, float delay)
+{
+  unsigned whole = (unsigned)delay;
+  float fraction = delay - (float)whole;
+  float a = sa->rev_buf[(sa->rev_pos - whole) & 4095u];
+  float b = sa->rev_buf[(sa->rev_pos - whole - 1u) & 4095u];
+  return a + fraction * (b - a);
+}
+
 void swat3_sa_mix_stereo(struct swat3_sa_world *sa, int16_t *out_lr,
                          size_t frames)
 {
   if (!sa || !out_lr)
     return;
+  /* Delay in samples at the fixed 22050 Hz mixer rate; damping is the
+   * low-pass coefficient (smaller values absorb more high frequencies). */
+  static const float preset[][5] = {
+    {180.f, .48f, .38f, .30f, .65f}, {90.f, .22f, .15f, .22f, .24f},
+    {70.f, .32f, .22f, .32f, .40f}, {130.f, .53f, .72f, .48f, .65f},
+    {250.f, .48f, .48f, .50f, .55f}, {480.f, .65f, .62f, .40f, .78f},
+    {650.f, .64f, .43f, .32f, .85f}
+  };
+  unsigned preset_id = sa->eax_active_preset;
+  if (preset_id >= sizeof preset / sizeof preset[0]) preset_id = 0;
+  const float *target = preset[preset_id];
   const size_t rev_mask = (sizeof(sa->rev_buf) / sizeof(sa->rev_buf[0])) - 1u;
   for (size_t f = 0; f < frames; f++) {
+    sa->eax_pre_delay_samples += .002f * (target[0] - sa->eax_pre_delay_samples);
+    sa->eax_feedback += .002f * (target[1] - sa->eax_feedback);
+    sa->eax_damp += .002f * (target[2] - sa->eax_damp);
+    sa->eax_er_gain += .002f * (target[3] - sa->eax_er_gain);
+    sa->eax_tail_gain += .002f * (target[4] - sa->eax_tail_gain);
     float ml = 0.0f, mr = 0.0f, rsend = 0.0f;
     float room_sum = 0.0f, room_weight = 0.0f;
     for (int i = 0; i < SWAT3_SA_MAX_VOICES; i++) {
@@ -2177,14 +2230,17 @@ void swat3_sa_mix_stereo(struct swat3_sa_world *sa, int16_t *out_lr,
     if (!isfinite(mix) || mix < 0.0f) mix = 0.0f;
     if (mix > 1.0f) mix = 1.0f;
     sa->rev_wet_mix = mix;
-    float wet_l = 0.5f * (sa->rev_buf[(sa->rev_pos - 613u) & rev_mask] +
-                           sa->rev_buf[(sa->rev_pos - 1741u) & rev_mask]);
-    float wet_r = 0.5f * (sa->rev_buf[(sa->rev_pos - 1087u) & rev_mask] +
-                           sa->rev_buf[(sa->rev_pos - 2677u) & rev_mask]);
-    float damping = 0.18f + 0.22f * mix;
+    float pre = sa->eax_pre_delay_samples;
+    float wet_l = 0.5f * (reverb_tap(sa, pre + 613.f) + reverb_tap(sa, pre + 1741.f));
+    float wet_r = 0.5f * (reverb_tap(sa, pre + 1087.f) + reverb_tap(sa, pre + 2677.f));
+    float damping = sa->eax_damp;
     sa->rev_damp_l += damping * (wet_l - sa->rev_damp_l);
     sa->rev_damp_r += damping * (wet_r - sa->rev_damp_r);
-    sa->rev_buf[sa->rev_pos] = rsend + (0.25f + 0.33f * mix) *
+    float early_l = (reverb_tap(sa, pre + 149.f) + .7f * reverb_tap(sa, pre + 337.f) +
+                     .5f * reverb_tap(sa, pre + 557.f)) * (1.f / 2.2f);
+    float early_r = (reverb_tap(sa, pre + 211.f) + .7f * reverb_tap(sa, pre + 419.f) +
+                     .5f * reverb_tap(sa, pre + 653.f)) * (1.f / 2.2f);
+    sa->rev_buf[sa->rev_pos] = rsend + sa->eax_feedback *
                               0.5f * (sa->rev_damp_l + sa->rev_damp_r);
     sa->rev_pos = (sa->rev_pos + 1u) & rev_mask;
 
@@ -2205,7 +2261,7 @@ void swat3_sa_mix_stereo(struct swat3_sa_world *sa, int16_t *out_lr,
     sa->echo_buf[sa->echo_pos] = 0.0f;
     if (++sa->echo_pos == SWAT3_SA_ECHO_BUFFER) sa->echo_pos = 0;
 
-    out_lr[f * 2u + 0] = soft_limit_s16(ml + tail + wet[0]);
-    out_lr[f * 2u + 1] = soft_limit_s16(mr + tail + wet[1]);
+    out_lr[f * 2u + 0] = soft_limit_s16(ml + tail + sa->eax_tail_gain * wet[0] + sa->eax_er_gain * early_l);
+    out_lr[f * 2u + 1] = soft_limit_s16(mr + tail + sa->eax_tail_gain * wet[1] + sa->eax_er_gain * early_r);
   }
 }

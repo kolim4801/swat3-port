@@ -7,6 +7,7 @@
 
 #define SWAT3_AUDIO_RATE SWAT3_SA_SAMPLE_RATE
 struct swat3_audio;
+struct swat3_voip;
 struct swat3_scene_sprite_state;
 struct swat3_scene_checkpoint;
 
@@ -80,6 +81,8 @@ const char *swat3_audio_caption(const struct swat3_audio *a);
 void swat3_audio_movie_push(struct swat3_audio *a, const int16_t *pcm,
                             size_t frames, unsigned rate, unsigned channels);
 void swat3_audio_movie_clear(struct swat3_audio *a);
+/* Main-thread voice pump. A NULL transport releases the capture and queues. */
+void swat3_audio_update_voip(struct swat3_audio *a, struct swat3_voip *v, int talk);
 /* Device callback/offline renderer. Do not call concurrently with an open device. */
 void swat3_audio_mix(struct swat3_audio *a, int16_t *lr, size_t frames);
 

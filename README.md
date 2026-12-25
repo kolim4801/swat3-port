@@ -1,4 +1,4 @@
-# swat3-port — SWAT 3 + 4 Native 64-Bit Port (v0.5.0 Unified Release)
+# swat3-port — SWAT 3 + 4 Native 64-Bit Port (v0.6.0 Unified Release)
 
 A clean-room ISO C11 & SDL2 (`GPL-3.0-or-later`) 64-bit engine for *SWAT 3: Close Quarters Battle* (Tactical GOTY / Elite Edition) and *SWAT 4: Gold Edition* (Base Game + *The Stetchkov Syndicate*), targeting Linux `x86_64`, Linux `ARM64`, handhelds (**MSI Claw**), and **Khadas VIM1S**.
 
@@ -11,10 +11,10 @@ A clean-room ISO C11 & SDL2 (`GPL-3.0-or-later`) 64-bit engine for *SWAT 3: Clos
 
 This is an independent non-commercial preservation project by **Hedgehog Studios**, unaffiliated with Sierra, Sierra Northwest, Irrational Games, Activision, or GOG.com. See [LEGAL.md](LEGAL.md).
 
-## Official Links (v0.5.0 Unified Release)
+## Official Links (v0.6.0 Unified Release)
 
 - Website, Screenshots & Downloads: [English](https://goodoldgames.dev/en/page/swat-3) · [Deutsch](https://goodoldgames.dev/de/page/swat-3-4-nativer-64-bit-taktik-cqb-port-in-entwicklung)
-- [YouTube Deep-Dive](https://youtu.be/SesUoES5QSw) · [YouTube Short](https://youtube.com/shorts/RPu5Bd3odqk) · [GitHub Releases](https://github.com/kolim4801/swat3-port/releases/tag/v0.5.0)
+- [YouTube Deep-Dive](https://youtu.be/SesUoES5QSw) · [YouTube Short](https://youtube.com/shorts/RPu5Bd3odqk) · [GitHub Releases](https://github.com/kolim4801/swat3-port/releases/tag/v0.6.0)
 - [Good Old Games Dev Portal](https://goodoldgames.dev)
 - Minimum Hardware Target Guide: [Khadas VIM1S](https://goodoldgames.dev/en/page/khadas-vim1s)
 - Bug Forum & Community Hub: [Bug Forum (`#bugreport`)](https://goodoldgames.dev/en/social/hashtag/bugreport?content_type=thread) · [Port Forum Hub](https://goodoldgames.dev/en/social)
@@ -25,9 +25,17 @@ This is an independent non-commercial preservation project by **Hedgehog Studios
 
 1. **Authentic SWAT 3 Menu Shell, Squad Tactics, 1:1 Lethality & Cell Acoustics** — 1:1 SWAT 3 GOTY menu screens (*Main Menu*, *TOC Mission Briefing*, *D-Platoon Armory*, *After-Action Debrief*, *Roster*, *Options*, *Education*, *Credits*) at `800×600` and widescreen/handheld scales; 4-officer D-Platoon Element AI & contextual command tree (*Fall In*, *Move & Clear*, *Open & Clear*, *Bang & Clear*, *Gas & Clear*, *Breach & Clear*, *Restrain & Secure*) + strict LAPD RoE scoring; cell-and-portal Spatial Awareness (`SA-P01`..`SA-P10`) where gunfire/footsteps route through open doors/portals, suppressed MP5SD shots keep adjacent rooms calm, closed doors attenuate with live low-pass filtering, dark rooms require your flashlight, and original `@NPC3`/`@S4VO` voices play per speaker/posture; authentic lethal Suspect & Civilian AI with tactical waypoint graphs, doorway guarding/flanking, disciplined bursts with spread/reloads, morale shock, surrender/fake surrender, re-arming, hostage shields, and 1:1 SWAT 4 DeathCam.
 2. **Full SWAT 4 Gold + The Stetchkov Syndicate Graphics, Mocap, 49-Mission Career & Collision Hardening** — Mounting SWAT 4 Gold alongside SWAT 3 GOTY upgrades 100% of in-game visuals (even inside classic SWAT 3 maps like *3743 Major Drive* / `MissionA`) to SWAT 4 UE2 textures, 3D `.ukx` characters/weapons, skeletal mocap animations, 3D `SWATgear_sm.usx` gear, and `SwatFXtex` decals (`MODULATE2X`) rotating with hinged doors; loads all 21 SWAT 4 & Stetchkov SP `.s4m` missions (+ 24 MP `.s4m` maps) alongside all 28 SWAT 3 GOTY missions into one unified **49-mission** career with baked 10" ray-cast BSP lightmaps, `StaticMeshInstance` vertex colors, radial-Gaussian floor contact shadows, UE2 `Shader`/`ColorModifier`/`Combiner` materials, Karma small-prop physics, shootable explosive `.s4m` props, and security cameras; full **49-mission collision audit** enforcing solid open doors, props, and low walls/planters (>14") with `16"/22"/44"` height checks and `0.25` sloped retaining-wall threshold.
-3. **Unlocked 60–120+ FPS VRR, Hor+ Widescreen, 1080p/1440p GPU Readback & Self-Hosted Cross-Platform Co-op** — Surfaceless OpenGL ES 3 (`--gpu-world`) with packed 1080p/1440p compute readback and 4-pixel `x86_64` SSSE3 SIMD blit, unlocked 60–120+ Hz sub-tick render interpolation keeping the deterministic `30 Hz` simulation tick intact, Hor+ widescreen support, **`107–119 FPS`** on **MSI Claw** and **`30–55 FPS`** on **[Khadas VIM1S](https://goodoldgames.dev/en/page/khadas-vim1s)**; SDL2 GameController with mapping-layer Aim Assist (`off | on | auto`) and Menus-Only Touch; self-hosted `1–5` / `10`-player Co-op, Team Co-op, Deathmatch, Team DM & LMS via TCP lockstep `v15` (`--host 27960`, `--join IP:27960`, `--host-players 10` with field packs mounted for 10-player sessions, `--input-buffer 0..6`) and UDP LAN discovery (`:27963`) with zero master servers; use the same build on all peers; bit-identical `x86_64` / `ARM64` deterministic replays.
+3. **Unlocked 60–120+ FPS VRR, Hor+ Widescreen, 1080p/1440p GPU Readback & Self-Hosted Cross-Platform Co-op** — Surfaceless OpenGL ES 3 (`--gpu-world`) with packed 1080p/1440p compute readback and 4-pixel `x86_64` SSSE3 SIMD blit, unlocked 60–120+ Hz sub-tick render interpolation keeping the deterministic `30 Hz` simulation tick intact, Hor+ widescreen support, **`107–119 FPS`** on **MSI Claw** and **`30–55 FPS`** on **[Khadas VIM1S](https://goodoldgames.dev/en/page/khadas-vim1s)**; SDL2 GameController with mapping-layer Aim Assist (`off | on | auto`) and Menus-Only Touch; self-hosted `1–5` / `10`-player Co-op, Team Co-op, Deathmatch, Team DM & LMS via TCP lockstep `v16` (`--host 27960`, `--join IP:27960`, `--host-players 10` with field packs mounted for 10-player sessions, `--input-buffer 0..6`) and UDP LAN discovery (`:27963`) with zero master servers; use the same build on all peers; bit-identical `x86_64` / `ARM64` deterministic replays.
 
 Version 0.4.1 includes a shadow-casting 3D flashlight cone in `--gpu-world` and a matching 3D view-space CPU fallback cone (without a CPU shadow map), throwable Lightsticks/Chemlites, native SWAT 4 `.bik` playback, and Quick Mission Maker. Press `Q` on Mission Select or launch with `--quick-mission suspects=6,civs=4,diff=normal`.
+
+Version 0.6.0 adds:
+
+- Choosable `flashlight_shadows` (ON/OFF, `--no-flash-shadows`), `dlight_shadows` (OFF/1/2, default `0` keeps VIM1S at 30+ FPS, `--dlight-shadows`), and `voip_enabled` (OFF/ON, default `0`, `--voip`).
+- EAX 2.0-style room-preset stereo reverb with seven acoustic environments, six early-reflection taps, smooth room crossfade, and HF damping.
+- SWAT 4 `.s4m` objective binding into simulation objectives and Quick Mission preset save/load (`[S]`/`[L]`, `--quick-mission-file`).
+- Pure-C11 G.711 μ-law self-hosted LAN/Co-op push-to-talk VOIP ([`src/net/voip.c`](src/net/voip.c)), using UDP port+1 and defaulting to OFF.
+- Expanded native Education/Tactics lessons.
 
 Version 0.5.0 adds:
 
@@ -42,7 +50,7 @@ Version 0.5.0 adds:
 | --- | --- |
 | Clean-Room VFS & SWAT 3/UE2 Container Loaders | Hardened UE2 package bounds and Windows-1252/UTF-16LE decoding. |
 | 1:1 GOTY Shell / UE2 Combiner / Karma Physics / UKX Mocap / 49-Mission Collision Audit | Unified shell, materials, physics, mocap and collision coverage across the 49-mission career. |
-| Authentic Enemy AI / Spatial Awareness / Lockstep `v15` | Tactical AI, cell-and-portal awareness and deterministic self-hosted multiplayer. |
+| Authentic Enemy AI / Spatial Awareness / Lockstep `v16` | Tactical AI, cell-and-portal awareness and deterministic self-hosted multiplayer. |
 | ES3 `--gpu-world` (1080p/1440p + SSSE3) & Multi-Arch Verification | `78/78` Host Release; full-port ASan+UBSan+LSan audit with 11 memory/bounds/overflow fixes; ARM64 `qemu-aarch64`; MSI Claw & Khadas VIM1S hardware verified. |
 | Minimum-target baseline | Khadas VIM1S: 4× Cortex-A35, Mali-G31 Panfrost GLES2/ES3, KMSDRM; frame, memory, and binary-size budgets enforced via `perf-check`. |
 

@@ -26,10 +26,13 @@ struct swat3_settings {
   int detail_level;    /* 0=low, 1=med, 2=high */
   int lightmaps;       /* 0..1 */
   int brightness;      /* -50..50 */
+  int flashlight_shadows; /* 0=off, 1=on */
+  int dlight_shadows;   /* Maximum shadow-casting dynamic lights, 0..2 */
   /* [audio] */
   int sound_volume;    /* 0..100 */
   int music_volume;    /* 0..100 */
   int dialog_volume;   /* 0..100 */
+  int voip_enabled;    /* 0=off, 1=on */
   /* [gameplay] */
   int blood;           /* 0..1 */
   int shoot_good_guys; /* 0..1 (friendly fire) */

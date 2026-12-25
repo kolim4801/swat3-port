@@ -1964,7 +1964,7 @@ static int test_options_flow(void)
   swat3_ui_key_nav(&ui, NULL, &settings, SDL_SCANCODE_RETURN);
   uint32_t actions;
   CHECK(swat3_ui_pad_nav(&ui, NULL, &settings, SDL_CONTROLLER_BUTTON_A, &actions));
-  for (int i = 0; i < 6; i++)
+  for (int i = 0; i < 9; i++)
     swat3_ui_key_nav(&ui, NULL, &settings, SDL_SCANCODE_DOWN);
   swat3_ui_key_nav(&ui, NULL, &settings, SDL_SCANCODE_RETURN);
   const struct swat3_settings *draft = swat3_ui_pending_options(&ui);

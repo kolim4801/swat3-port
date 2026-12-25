@@ -9,12 +9,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <SDL2/SDL_timer.h>
 
 #include "ai/ai.h"
 #include "core/grid_ray.h"
 #include "core/loop.h"
 #include "core/log.h"
+#include "core/settings.h"
 #include "fmt/mission.h"
 #include "fmt/shell.h"
 #include "fmt/swat4_ini.h"
@@ -4584,17 +4586,82 @@ static swat3_weapon_id find_default_s4_sidearm(const struct swat3_sim *sim)
   return sim->weapons.sidearm;
 }
 
+static void clamp_quick_mission(struct swat3_quick_mission *qm)
+{
+  if (qm->suspect_count < 1u) qm->suspect_count = 1u;
+  if (qm->suspect_count > 24u) qm->suspect_count = 24u;
+  if (qm->civilian_count > 16u) qm->civilian_count = 16u;
+  if (qm->difficulty > 3u) qm->difficulty = 3u;
+}
+
 void swat3_sim_set_quick_mission(struct swat3_sim *sim, const struct swat3_quick_mission *qm)
 {
   if (!sim)
     return;
   sim->quick_mission = qm ? *qm : (struct swat3_quick_mission){0};
-  if (!sim->quick_mission.enabled)
-    return;
-  if (sim->quick_mission.suspect_count < 1u) sim->quick_mission.suspect_count = 1u;
-  if (sim->quick_mission.suspect_count > 24u) sim->quick_mission.suspect_count = 24u;
-  if (sim->quick_mission.civilian_count > 16u) sim->quick_mission.civilian_count = 16u;
-  if (sim->quick_mission.difficulty > 3u) sim->quick_mission.difficulty = 3u;
+  if (sim->quick_mission.enabled)
+    clamp_quick_mission(&sim->quick_mission);
+}
+
+static int write_quick_mission(FILE *f, const void *data)
+{
+  const struct swat3_quick_mission *qm = data;
+  return fprintf(f, "[quick_mission]\nenabled=%d\nsuspects=%u\ncivs=%u\ndifficulty=%u\n",
+                 !!qm->enabled, (unsigned)qm->suspect_count, (unsigned)qm->civilian_count,
+                 (unsigned)qm->difficulty) < 0 ? -1 : 0;
+}
+
+int swat3_quick_mission_save(const char *path, const struct swat3_quick_mission *qm)
+{
+  if (!qm)
+    return -1;
+  struct swat3_quick_mission preset = *qm;
+  clamp_quick_mission(&preset);
+  return swat3_settings_write_atomic(path, write_quick_mission, &preset);
+}
+
+static int read_quick_mission_number(const char *value, uint8_t *out)
+{
+  if (!value)
+    return -1;
+  char *end;
+  const long n = strtol(value, &end, 10);
+  if (end == value || *end)
+    return -1;
+  *out = n < 0 ? 0u : n > UINT8_MAX ? UINT8_MAX : (uint8_t)n;
+  return 0;
+}
+
+int swat3_quick_mission_load(const char *path, struct swat3_quick_mission *qm)
+{
+  if (!path || !qm)
+    return -1;
+  FILE *f = fopen(path, "rb");
+  if (!f)
+    return -1;
+  char buf[4096];
+  const size_t len = fread(buf, 1, sizeof buf, f);
+  const int read_ok = !ferror(f) && len < sizeof buf && !memchr(buf, '\0', len);
+  if (fclose(f) != 0 || !read_ok)
+    return -1;
+
+  struct swat4_ini ini;
+  if (swat4_ini_parse(buf, len, &ini) != 0)
+    return -1;
+  const struct swat4_ini_section *sec = swat4_ini_find_section(&ini, "quick_mission");
+  struct swat3_quick_mission preset = {.enabled = 1u};
+  const char *enabled = swat4_ini_get(sec, "enabled");
+  const int valid = (!enabled || read_quick_mission_number(enabled, &preset.enabled) == 0) &&
+      read_quick_mission_number(swat4_ini_get(sec, "suspects"), &preset.suspect_count) == 0 &&
+      read_quick_mission_number(swat4_ini_get(sec, "civs"), &preset.civilian_count) == 0 &&
+      read_quick_mission_number(swat4_ini_get(sec, "difficulty"), &preset.difficulty) == 0;
+  swat4_ini_free(&ini);
+  if (!valid)
+    return -1;
+  preset.enabled = !!preset.enabled;
+  clamp_quick_mission(&preset);
+  *qm = preset;
+  return 0;
 }
 
 static void apply_quick_mission_difficulty(struct swat3_sim *sim)
@@ -4767,6 +4834,110 @@ static void populate_quick_mission(struct swat3_sim *sim)
     else if (npc->role == SWAT3_ROLE_CIVILIAN)
       sim->score.civilians_total++;
   }
+}
+
+enum s4m_objective_kind {
+  S4M_OBJECTIVE_UNKNOWN,
+  S4M_OBJECTIVE_ARREST,
+  S4M_OBJECTIVE_RESCUE,
+  S4M_OBJECTIVE_NEUTRALIZE,
+  S4M_OBJECTIVE_DEVICE,
+  S4M_OBJECTIVE_EVIDENCE
+};
+
+static enum s4m_objective_kind classify_s4m_objective(const char *value)
+{
+  static const struct {
+    const char *prefix;
+    enum s4m_objective_kind kind;
+  } kinds[] = {
+    {"Arrest", S4M_OBJECTIVE_ARREST},
+    {"Rescue", S4M_OBJECTIVE_RESCUE},
+    {"Neutralize", S4M_OBJECTIVE_NEUTRALIZE},
+    {"Incapacitate", S4M_OBJECTIVE_NEUTRALIZE},
+    {"AllSuspects", S4M_OBJECTIVE_ARREST},
+    {"AllHostages", S4M_OBJECTIVE_RESCUE},
+    {"AllCivilians", S4M_OBJECTIVE_RESCUE},
+    {"AllEnemies", S4M_OBJECTIVE_NEUTRALIZE},
+    {"Disable", S4M_OBJECTIVE_DEVICE},
+    {"Bomb", S4M_OBJECTIVE_DEVICE},
+    {"Device", S4M_OBJECTIVE_DEVICE},
+    {"Secure", S4M_OBJECTIVE_EVIDENCE},
+    {"Evidence", S4M_OBJECTIVE_EVIDENCE},
+  };
+  const char *separator = strrchr(value, '.');
+  if (separator)
+    value = separator + 1;
+  if (strlen(value) >= 3u && sim_span_ieq(value, 3, "Do_"))
+    value += 3;
+  const size_t len = strlen(value);
+  for (size_t i = 0; i < sizeof kinds / sizeof kinds[0]; i++) {
+    const size_t prefix_len = strlen(kinds[i].prefix);
+    if (len >= prefix_len && sim_span_ieq(value, prefix_len, kinds[i].prefix))
+      return kinds[i].kind;
+  }
+  return S4M_OBJECTIVE_UNKNOWN;
+}
+
+static int s4m_objective_has_all(const char *value)
+{
+  for (; *value; value++) {
+    if (strlen(value) >= 3u && sim_span_ieq(value, 3, "all"))
+      return 1;
+  }
+  return 0;
+}
+
+static int sim_contains_ieq(const char *haystack, const char *needle)
+{
+  size_t len = strlen(needle);
+  for (; *haystack; haystack++) {
+    if (strlen(haystack) >= len && sim_span_ieq(haystack, len, needle))
+      return 1;
+  }
+  return 0;
+}
+
+static void s4m_add_selector(struct swat3_arrest_selector *selectors, unsigned *count,
+                             const char *subject, unsigned required)
+{
+  for (unsigned i = 0; i < *count; i++) {
+    if (!strcasecmp(selectors[i].subject, subject)) {
+      if (selectors[i].required < required)
+        selectors[i].required = required;
+      return;
+    }
+  }
+  if (*count < SWAT3_MAX_ARREST_OBJECTIVES) {
+    snprintf(selectors[*count].subject, sizeof selectors[*count].subject, "%.31s", subject);
+    selectors[*count].required = required;
+    ++*count;
+  }
+}
+
+static void bind_evidence_requirement(struct swat3_sim *sim, unsigned required)
+{
+  if (sim->evidence_required || !required)
+    return;
+  unsigned available = 0;
+  for (size_t di = 0; di < sim->ndrops; di++) {
+    if (sim->drops[di].active)
+      available++;
+  }
+  for (size_t ni = 0; ni < sim->nnpcs; ni++) {
+    const struct swat3_npc *n = &sim->npcs[ni];
+    if (!n->active || n->role == SWAT3_ROLE_OFFICER ||
+        swat3_role_is_noncombatant(n->role) || n->friendly)
+      continue;
+    const int primary = swat3_weapon_get(&sim->weapons, n->primary_wpn) != NULL;
+    const int secondary = swat3_weapon_get(&sim->weapons, n->secondary_wpn) != NULL;
+    available += (unsigned)(primary + secondary);
+    if (!primary && !secondary && n->armed && swat3_weapon_get(&sim->weapons, sim->weapons.suspect))
+      available++;
+  }
+  if (available > SWAT3_MAX_DROPS)
+    available = SWAT3_MAX_DROPS;
+  sim->evidence_required = (int)(required < available ? required : available);
 }
 
 static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
@@ -5238,9 +5409,65 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
     }
   }
 
-  const struct swat3_objective_spec objectives = {0};
+  struct swat3_objective_spec objectives = {0};
+  for (size_t i = 0; i < s4m.nobjectives; i++) {
+    const struct swat4_objective_spec *parsed = &s4m.objectives[i];
+    enum s4m_objective_kind kind = classify_s4m_objective(parsed->obj_class);
+    if (kind == S4M_OBJECTIVE_UNKNOWN)
+      kind = classify_s4m_objective(parsed->name);
+    const int all = s4m_objective_has_all(parsed->obj_class) || s4m_objective_has_all(parsed->name);
+    if (kind >= S4M_OBJECTIVE_ARREST && kind <= S4M_OBJECTIVE_NEUTRALIZE && !all) {
+      const char *token = strrchr(parsed->name, '_');
+      token = token ? token + 1 : parsed->name;
+      struct swat3_arrest_selector *selectors = kind == S4M_OBJECTIVE_ARREST ? objectives.arrests :
+          kind == S4M_OBJECTIVE_RESCUE ? objectives.rescues : objectives.neutralizes;
+      unsigned *count = kind == S4M_OBJECTIVE_ARREST ? &objectives.narrests :
+          kind == S4M_OBJECTIVE_RESCUE ? &objectives.nrescues : &objectives.nneutralizes;
+      for (size_t ni = 0; *token && ni < sim->nnpcs; ni++) {
+        const struct swat3_npc *npc = &sim->npcs[ni];
+        if ((kind == S4M_OBJECTIVE_RESCUE ?
+             (npc->role == SWAT3_ROLE_HOSTAGE || npc->role == SWAT3_ROLE_CIVILIAN) :
+             npc->role == SWAT3_ROLE_SUSPECT) &&
+            (sim_contains_ieq(npc->name, token) || sim_contains_ieq(npc->char_id, token)))
+          s4m_add_selector(selectors, count, npc->name[0] ? npc->name : npc->char_id, 1u);
+      }
+      continue;
+    }
+    /* The selector binder clamps these all-actor goals to the deployed roster. */
+    switch (kind) {
+    case S4M_OBJECTIVE_ARREST:
+      s4m_add_selector(objectives.arrests, &objectives.narrests, "Suspect", SWAT3_MAX_NPCS);
+      break;
+    case S4M_OBJECTIVE_RESCUE:
+      s4m_add_selector(objectives.rescues, &objectives.nrescues, "Hostage", SWAT3_MAX_NPCS);
+      s4m_add_selector(objectives.rescues, &objectives.nrescues, "Civilian", SWAT3_MAX_NPCS);
+      break;
+    case S4M_OBJECTIVE_NEUTRALIZE:
+      s4m_add_selector(objectives.neutralizes, &objectives.nneutralizes, "Suspect", SWAT3_MAX_NPCS);
+      break;
+    case S4M_OBJECTIVE_DEVICE:
+      objectives.device_required = 1u;
+      break;
+    case S4M_OBJECTIVE_EVIDENCE:
+      if (s4m_objective_has_all(parsed->obj_class) || s4m_objective_has_all(parsed->name))
+        objectives.evidence_objective_required = SWAT3_MAX_DROPS;
+      else if (objectives.evidence_objective_required < SWAT3_MAX_DROPS)
+        objectives.evidence_objective_required++;
+      break;
+    case S4M_OBJECTIVE_UNKNOWN:
+      break;
+    }
+  }
+  if (objectives.device_required) {
+    uint32_t devices[64];
+    const unsigned count = swat3_items_list_toolkit_devices(&sim->scn, devices, 64);
+    objectives.device_mask = count == 64u ? UINT64_MAX : (UINT64_C(1) << count) - 1u;
+    sim->device_objective_mask = objectives.device_mask;
+    sim->device_objective_required = count ? objectives.device_required : 0u;
+  }
   populate_quick_mission(sim);
   swat3_objectives_bind_arrests(sim, &objectives);
+  bind_evidence_requirement(sim, objectives.evidence_objective_required);
   if (sim->tac_graph) {
     swat3_tactical_graph_collect(sim->tac_graph, &sim->scn, &sim->sa);
     swat3_tactical_graph_assign_npcs(sim->tac_graph, sim);
@@ -5874,28 +6101,7 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
     }
     sim->squad_waypoints[i] = (struct swat3_squad_waypoint){pos, distance};
   }
-  if (!sim->evidence_required && staged_objectives.evidence_objective_required > 0u) {
-    unsigned avail = 0u;
-    for (size_t di = 0; di < sim->ndrops; di++) {
-      if (sim->drops[di].active)
-        avail++;
-    }
-    for (size_t ni = 0; ni < sim->nnpcs; ni++) {
-      const struct swat3_npc *n = &sim->npcs[ni];
-      if (!n->active || n->role == SWAT3_ROLE_OFFICER ||
-          swat3_role_is_noncombatant(n->role) || n->friendly)
-        continue;
-      int had = 0;
-      if (swat3_weapon_get(&sim->weapons, n->primary_wpn)) { avail++; had = 1; }
-      if (swat3_weapon_get(&sim->weapons, n->secondary_wpn)) { avail++; had = 1; }
-      if (!had && n->armed && swat3_weapon_get(&sim->weapons, sim->weapons.suspect))
-        avail++;
-    }
-    if (avail > SWAT3_MAX_DROPS)
-      avail = SWAT3_MAX_DROPS;
-    sim->evidence_required = (int)(staged_objectives.evidence_objective_required < avail
-                                   ? staged_objectives.evidence_objective_required : avail);
-  }
+  bind_evidence_requirement(sim, staged_objectives.evidence_objective_required);
   reset_ai_runtime_state(sim);
   swat3_sim_push_radio(sim, entry_radio && *entry_radio ? entry_radio :
                        "TOC to 10-David: High-Risk Warrant active. Proceed.");

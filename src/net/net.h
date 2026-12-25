@@ -90,6 +90,9 @@ int swat3_net_connected_peers(const struct swat3_net *n);
 int swat3_net_host_capacity(const struct swat3_net *n);
 void swat3_net_set_host_map(struct swat3_net *n, const char *map);
 enum swat3_net_mode swat3_net_mode(const struct swat3_net *n);
+/* Opt-in transport owned by the TCP session. The client waits for its slot. */
+struct swat3_voip;
+struct swat3_voip *swat3_net_voice(struct swat3_net *n, int enabled);
 enum swat3_mp_gamemode swat3_net_gamemode(const struct swat3_net *n);
 int swat3_net_assigned_slot(const struct swat3_net *n);
 

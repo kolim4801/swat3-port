@@ -170,7 +170,7 @@ static int test_movie_unit_and_ui_queue(void)
 
 static int test_education_parity(void)
 {
-  CHECK(swat3_ui_education_count() == 18u);
+  CHECK(swat3_ui_education_count() == 22u);
   size_t movies = 0;
   int found_hallways = 0;
   for (size_t i = 0; i < swat3_ui_education_count(); i++) {
@@ -178,10 +178,12 @@ static int test_education_parity(void)
     const char *key = swat3_ui_education_text_key(i);
     const char *mov = swat3_ui_education_movie(i);
     CHECK(title && *title);
-    CHECK(key && *key);
-    CHECK(strcmp(key, "EducationStealthHallwaysText") != 0);
-    if (strcmp(key, "EducationHallwaysText") == 0)
-      found_hallways = 1;
+    if (key) {
+      CHECK(*key);
+      CHECK(strcmp(key, "EducationStealthHallwaysText") != 0);
+      if (strcmp(key, "EducationHallwaysText") == 0)
+        found_hallways = 1;
+    }
     if (mov) {
       CHECK(strncmp(mov, "Educ_Movie_", 11) == 0);
       movies++;
@@ -477,6 +479,8 @@ static int test_owner_retail_wave11(void)
   CHECK(sim->text != NULL);
   for (size_t i = 0; i < swat3_ui_education_count(); i++) {
     const char *key = swat3_ui_education_text_key(i);
+    if (!key)
+      continue;
     const char *val = swat3_text_find(sim->text, key);
     if (!val || !*val) {
       fprintf(stderr, "Missing retail MenuStrings key %s\n", key);

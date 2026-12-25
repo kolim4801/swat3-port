@@ -388,7 +388,8 @@ static int matches_arrest_subject(const struct swat3_npc *actor, const char *sub
     return actor->role == SWAT3_ROLE_HOSTAGE;
   if (!strcasecmp(subject, "Civilian"))
     return actor->role == SWAT3_ROLE_CIVILIAN;
-  return !strcasecmp(actor->char_id, subject);
+  return (actor->char_id[0] && !strcasecmp(actor->char_id, subject)) ||
+         (actor->name[0] && !strcasecmp(actor->name, subject));
 }
 
 static int can_be_rescued(const struct swat3_npc *actor)
@@ -416,7 +417,8 @@ static int matches_rescue_subject(const struct swat3_npc *actor, const char *sub
     return actor->role == SWAT3_ROLE_HOSTAGE;
   if (!strcasecmp(subject, "Civilian"))
     return actor->role == SWAT3_ROLE_CIVILIAN;
-  return actor->char_id[0] && !strcasecmp(actor->char_id, subject);
+  return (actor->char_id[0] && !strcasecmp(actor->char_id, subject)) ||
+         (actor->name[0] && !strcasecmp(actor->name, subject));
 }
 
 static void bind_selector_group(const struct swat3_sim *sim,

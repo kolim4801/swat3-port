@@ -32,6 +32,7 @@
 #include "fmt/fmt.h"
 #include "net/coop_snapshot.h"
 #include "net/net.h"
+#include "net/voip.h"
 #include "render/raster3d.h"
 #include "sa/audio.h"
 #include "sim/ballistics.h"
@@ -873,10 +874,131 @@ static int test_owner_data(void)
   return 0;
 }
 
+static int test_voip_mulaw_and_loopback(void)
+{
+  const int16_t values[] = {-30000, -8000, -500, 0, 500, 8000, 30000};
+  int decoded[sizeof values / sizeof values[0]];
+  for (size_t i = 0; i < sizeof values / sizeof values[0]; i++) {
+    decoded[i] = swat3_voip_mulaw_decode(swat3_voip_mulaw_encode(values[i]));
+    if (values[i] < 0) CHECK(decoded[i] < 0);
+    else if (values[i] > 0) CHECK(decoded[i] > 0);
+    else CHECK(abs(decoded[i]) <= 8);
+    if (i > 0) CHECK(decoded[i] >= decoded[i - 1]);
+  }
+
+  struct swat3_voip *host = swat3_voip_open(29761, 0, NULL, 1);
+  if (!host) return 0;
+  struct swat3_voip *client = swat3_voip_open(29761, 1, "127.0.0.1", 0);
+  if (!client) {
+    swat3_voip_close(host);
+    return 0;
+  }
+  int16_t frame[160] = {0}, received[160];
+  uint8_t slot = 0;
+  int sent_unregistered = swat3_voip_send_pcm(client, frame, 160);
+  swat3_voip_allow_slot(host, 1, htonl(INADDR_LOOPBACK), 0x12345678u);
+  swat3_voip_set_token(client, 0xdeadbeefu);
+  CHECK(swat3_voip_send_pcm(client, frame, 160) == 0);
+  size_t unregistered_count = swat3_voip_recv_pcm(host, received, 160, &slot);
+  swat3_voip_set_token(client, 0x12345678u);
+  int sent = swat3_voip_send_pcm(client, frame, 160);
+  size_t count = 0;
+  const struct timespec delay = {0, 10000000};
+  for (int i = 0; i < 10 && !count; i++) {
+    count = swat3_voip_recv_pcm(host, received, 160, &slot);
+    if (!count) nanosleep(&delay, NULL);
+  }
+  CHECK(count == 160 && slot == 1);
+  /* Keep the old socket open until the replacement has acquired its port. */
+  struct swat3_voip *client2 = swat3_voip_open(29761, 1, "127.0.0.1", 0);
+  CHECK(client2 != NULL);
+  swat3_voip_set_token(client2, 0x12345678u);
+  swat3_voip_close(client);
+  client = client2;
+  CHECK(swat3_voip_send_pcm(client, frame, 160) == 0);
+  count = 0;
+  for (int i = 0; i < 10 && !count; i++) {
+    count = swat3_voip_recv_pcm(host, received, 160, &slot);
+    if (!count) nanosleep(&delay, NULL);
+  }
+  CHECK(count == 160 && slot == 1);
+  int raw = socket(AF_INET, SOCK_DGRAM, 0);
+  CHECK(raw >= 0);
+  struct sockaddr_in dst = {.sin_family = AF_INET, .sin_port = htons(29761),
+                            .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  uint8_t packet[13] = {'S', 'V', 'P', '1', 1, 1, 0, 0, 0x12, 0x34, 0x56, 0x78, 0xff};
+  CHECK(sendto(raw, packet, 12, 0, (struct sockaddr *)&dst, sizeof dst) == 12);
+  CHECK(swat3_voip_recv_pcm(host, received, 160, NULL) == 0);
+  packet[5] = 0;
+  const uint8_t sequences[] = {10, 10, 9, 11};
+  for (size_t i = 0; i < sizeof sequences; i++) {
+    packet[7] = sequences[i];
+    CHECK(sendto(raw, packet, sizeof packet, 0, (struct sockaddr *)&dst, sizeof dst) == (ssize_t)sizeof packet);
+    count = 0;
+    for (int attempt = 0; attempt < 10 && !count; attempt++) {
+      count = swat3_voip_recv_pcm(host, received, 160, NULL);
+      if (!count) nanosleep(&delay, NULL);
+    }
+    CHECK(count == (i == 0 || i == 3 ? 1u : 0u));
+  }
+  close(raw);
+  count = 160;
+  struct swat3_voip *spoof = swat3_voip_open(29761, 1, "127.0.0.1", 0);
+  CHECK(spoof != NULL);
+  swat3_voip_set_token(spoof, 0xbadc0de0u);
+  CHECK(swat3_voip_send_pcm(spoof, frame, 160) == 0);
+  CHECK(swat3_voip_recv_pcm(host, received, 160, NULL) == 0);
+  swat3_voip_close(spoof);
+  swat3_voip_allow_slot(host, 1, 0, 0);
+  int sent_revoked = swat3_voip_send_pcm(client, frame, 160);
+  size_t revoked_count = swat3_voip_recv_pcm(host, received, 160, NULL);
+  swat3_voip_close(client);
+  swat3_voip_close(host);
+  CHECK(sent_unregistered == -1);
+  CHECK(unregistered_count == 0);
+  CHECK(sent == 0);
+  CHECK(count == 160);
+  CHECK(slot == 1);
+  CHECK(sent_revoked == 0);
+  CHECK(revoked_count == 0);
+
+  /* A raw host supplies stream IDs over the real client UDP path. */
+  raw = socket(AF_INET, SOCK_DGRAM, 0);
+  CHECK(raw >= 0);
+  struct sockaddr_in mock = {.sin_family = AF_INET,
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  CHECK(bind(raw, (struct sockaddr *)&mock, sizeof mock) == 0);
+  socklen_t addrlen = sizeof mock;
+  CHECK(getsockname(raw, (struct sockaddr *)&mock, &addrlen) == 0);
+  client = swat3_voip_open(ntohs(mock.sin_port), 1, "127.0.0.1", 0);
+  CHECK(client != NULL);
+  swat3_voip_set_token(client, 1);
+  struct sockaddr_in client_addr;
+  socklen_t client_len = sizeof client_addr;
+  CHECK(recvfrom(raw, packet, sizeof packet, 0, (struct sockaddr *)&client_addr,
+                 &client_len) == 12);
+  uint8_t audio[] = {'S', 'V', 'P', '1', 0, 0, 0, 10, 0, 0, 0, 1, 0xff};
+  for (int i = 0; i < 3; i++) {
+    if (i == 2) { audio[7] = 0; audio[11] = 2; }
+    CHECK(sendto(raw, audio, sizeof audio, 0, (struct sockaddr *)&client_addr,
+                 client_len) == (ssize_t)sizeof audio);
+    count = 0;
+    for (int attempt = 0; attempt < 10 && !count; attempt++) {
+      count = swat3_voip_recv_pcm(client, received, 160, NULL);
+      if (!count) nanosleep(&delay, NULL);
+    }
+    CHECK(count == (i == 1 ? 0u : 1u));
+  }
+  swat3_voip_close(client);
+  close(raw);
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
   if (argc >= 2 && !strcmp(argv[1], "--owner"))
     return test_owner_data();
+  if (test_voip_mulaw_and_loopback() != 0) return 1;
   if (test_mp_models_armor_and_speed() != 0) return 1;
   if (test_custom_chat_persistence_and_trigger() != 0) return 1;
   if (test_mp_dm_scoring_evac_steal_and_respawn() != 0) return 1;

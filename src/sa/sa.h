@@ -24,6 +24,12 @@ enum swat3_sa_event_kind {
   SWAT3_SA_RADIO
 };
 
+enum swat3_sa_eax_preset {
+  SWAT3_EAX_GENERIC = 0, SWAT3_EAX_OUTDOOR, SWAT3_EAX_SMALL_ROOM,
+  SWAT3_EAX_BATHROOM, SWAT3_EAX_HALLWAY, SWAT3_EAX_WAREHOUSE,
+  SWAT3_EAX_AUDITORIUM
+};
+
 #define SWAT3_SA_MAX_CELLS   96
 #define SWAT3_SA_MAX_PORTALS 192
 #define SWAT3_SA_ROUTE_STATES (2 * SWAT3_SA_MAX_PORTALS + 1)
@@ -57,6 +63,7 @@ struct swat3_sa_cell {
   const char *sound_environment; /* Borrowed from the scene. */
   const char *skybox_name; /* Borrowed from the scene. */
   uint8_t has_reverb_preset;
+  uint8_t eax_preset;
   struct swat3_sa_echo echo;
 };
 
@@ -72,6 +79,7 @@ struct swat3_sa_hearing {
   float perceived_db;
   float lowpass_cutoff; /* 1.0 clear .. 0.12 heavily muffled */
   float reverb_mix;
+  uint8_t eax_preset;
   struct swat3_sa_echo echo;
   int hops;
   struct swat3_vec3 arrival_dir; /* unit vector toward portal/source (SA-P07) */
@@ -135,6 +143,8 @@ struct swat3_sa_world {
   float rev_ap1[2][256], rev_ap2[2][128];
   uint16_t rev_ap1_pos, rev_ap2_pos;
   float rev_damp_l, rev_damp_r, rev_wet_mix;
+  uint8_t eax_active_preset;
+  float eax_pre_delay_samples, eax_feedback, eax_damp, eax_er_gain, eax_tail_gain;
   float echo_buf[SWAT3_SA_ECHO_BUFFER];
   size_t echo_pos;
   int16_t index_to_slot[256];

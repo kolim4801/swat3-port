@@ -112,9 +112,12 @@ void swat3_settings_defaults(struct swat3_settings *s)
   s->detail_level = 2;
   s->lightmaps = 1;
   s->brightness = 0;
+  s->flashlight_shadows = 1;
+  s->dlight_shadows = 0;
   s->sound_volume = 100;
   s->music_volume = 100;
   s->dialog_volume = 100;
+  s->voip_enabled = 0;
   s->blood = 1;
   s->shoot_good_guys = 1;
   s->difficulty = 1;
@@ -184,6 +187,10 @@ static void apply_kv(struct swat3_settings *s, const char *section,
         swat3_log(SWAT3_LOG_WARN, "settings", "lightmaps='%s' invalid — kept %d", val, s->lightmaps);
     } else if (!strcasecmp(key, "brightness")) {
       (void)parse_int_clamped(val, -50, 50, &s->brightness, "brightness");
+    } else if (!strcasecmp(key, "flashlight_shadows")) {
+      (void)parse_int_clamped(val, 0, 1, &s->flashlight_shadows, "flashlight_shadows");
+    } else if (!strcasecmp(key, "dlight_shadows")) {
+      (void)parse_int_clamped(val, 0, 2, &s->dlight_shadows, "dlight_shadows");
     } else {
       swat3_log(SWAT3_LOG_DEBUG, "settings", "ignored [video] %s", key);
     }
@@ -196,6 +203,8 @@ static void apply_kv(struct swat3_settings *s, const char *section,
       (void)parse_int_clamped(val, 0, 100, &s->music_volume, "music_volume");
     else if (!strcasecmp(key, "dialog_volume"))
       (void)parse_int_clamped(val, 0, 100, &s->dialog_volume, "dialog_volume");
+    else if (!strcasecmp(key, "voip_enabled"))
+      (void)parse_int_clamped(val, 0, 1, &s->voip_enabled, "voip_enabled");
     else
       swat3_log(SWAT3_LOG_DEBUG, "settings", "ignored [audio] %s", key);
     return;
@@ -328,7 +337,8 @@ static int load_ini(struct swat3_settings *s, const char *path, int preferences)
         !strcasecmp(section, "audio") || !strcasecmp(section, "gameplay") ||
         (!strcasecmp(section, "video") &&
          (!strcasecmp(key, "fullscreen") || !strcasecmp(key, "detail_level") ||
-          !strcasecmp(key, "lightmaps") || !strcasecmp(key, "brightness")))))
+          !strcasecmp(key, "lightmaps") || !strcasecmp(key, "brightness") ||
+          !strcasecmp(key, "flashlight_shadows") || !strcasecmp(key, "dlight_shadows")))))
       apply_kv(&loaded, section, key, val);
   }
   const int read_ok = !ferror(f);
@@ -420,14 +430,16 @@ static int write_preferences(FILE *f, const void *data)
 {
   const struct swat3_settings *s = data;
   int ok = fprintf(f, "[video]\nfullscreen=%d\ndetail_level=%d\nlightmaps=%d\nbrightness=%d\n"
-                   "\n[audio]\nsound_volume=%d\nmusic_volume=%d\ndialog_volume=%d\n"
+                   "flashlight_shadows=%d\ndlight_shadows=%d\n"
+                   "\n[audio]\nsound_volume=%d\nmusic_volume=%d\ndialog_volume=%d\nvoip_enabled=%d\n"
                    "\n[gameplay]\nblood=%d\nshoot_good_guys=%d\ndifficulty=%d\n"
                    "officer_ai=%d\nsuspect_ai=%d\n"
                    "\n[input]\ninvert_mouse=%d\naim_assist=%s\n"
                    "sensitivity_x=%.9g\nsensitivity_y=%.9g\n"
                    "deadzone_left=%.9g\ndeadzone_right=%.9g\n",
                 !!s->fullscreen, s->detail_level, !!s->lightmaps, s->brightness,
-                s->sound_volume, s->music_volume, s->dialog_volume,
+                s->flashlight_shadows, s->dlight_shadows,
+                s->sound_volume, s->music_volume, s->dialog_volume, s->voip_enabled,
                 !!s->blood, !!s->shoot_good_guys, s->difficulty,
                 s->officer_ai, s->suspect_ai,
                 !!s->invert_mouse, swat3_aim_assist_name(s->aim_assist),

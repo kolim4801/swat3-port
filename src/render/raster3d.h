@@ -56,6 +56,7 @@ struct swat3_camera {
   float roll_rad;    /* lean roll */
   float fov_y_deg;   /* default 65 deg */
   int flashlight_on; /* dynamic tactical flashlight cone */
+  uint8_t no_flash_shadow, dlight_shadows; /* zero keeps flashlight shadows only */
   float flash_blind; /* 0..1 flashbang screen bloom */
   int disable_lightmaps;
   int brightness;    /* -50..50 gamma/brightness adjustment */
@@ -77,6 +78,7 @@ struct swat3_camera_basis {
   float half_w, half_h;
   float viewport_half_h;
   int flashlight_on;
+  uint8_t no_flash_shadow, dlight_shadows;
   int disable_lightmaps;
   int brightness;
   unsigned ndlights;

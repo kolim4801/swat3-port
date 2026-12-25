@@ -823,6 +823,8 @@ enum {
 void swat3_sim_read_sound_tables(struct swat3_vfs *vfs, const char *map,
                                   struct swat3_dat_table tables[SWAT3_SOUND_TABLE_COUNT]);
 void swat3_sim_set_quick_mission(struct swat3_sim *sim, const struct swat3_quick_mission *qm);
+int swat3_quick_mission_save(const char *path, const struct swat3_quick_mission *qm);
+int swat3_quick_mission_load(const char *path, struct swat3_quick_mission *qm);
 int swat3_sim_load_mission(struct swat3_sim *sim, const char *map_or_idx);
 int swat3_sim_load_mission_ex(struct swat3_sim *sim, const char *map_or_idx,
                               int entry_idx, uint32_t spawn_seed);

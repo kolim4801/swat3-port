@@ -1024,6 +1024,12 @@ static void profile_game_present(struct app *a, uint64_t when)
 static int on_render(void *ctx, double alpha)
 {
   struct app *a = ctx;
+  if (a->audio) {
+    const int voice_enabled = a->st.voip_enabled && app_network_active(a);
+    const int ptt = voice_enabled && swat3_input_has_focus() &&
+        !swat3_ui_accepts_text(&a->ui) && SDL_GetKeyboardState(NULL)[SDL_SCANCODE_P];
+    swat3_audio_update_voip(a->audio, swat3_net_voice(a->net, voice_enabled), ptt);
+  }
   if (a->has_game && a->ui.screen == SWAT3_UI_MOVIE_PLAYING &&
       (a->ui.movie_pending_open || a->ui.movie_skip_requested))
     step_movie(a);
@@ -1365,6 +1371,7 @@ int main(int argc, char **argv)
   uint8_t mp_career_10 = 0;
   const char *mp_model_id = NULL;
   int start_fl = 0;
+  int flashlight_shadows = -1, dlight_shadows = -1, voip_enabled = -1;
   int lsan_check = 0;
   int profile = 0;
   unsigned fps_cap = 0;
@@ -1397,6 +1404,15 @@ int main(int argc, char **argv)
     } else if (!strcmp(argv[i], "--quick-mission")) {
       if (i + 1 >= argc || parse_quick_mission(argv[++i], &quick_mission) != 0) {
         fprintf(stderr, "swat3port: --quick-mission requires suspects=N,civs=M,diff=0..3|easy|normal|hard|elite\n");
+        return 2;
+      }
+    } else if (!strcmp(argv[i], "--quick-mission-file")) {
+      if (i + 1 >= argc) {
+        fprintf(stderr, "swat3port: --quick-mission-file requires a preset path\n");
+        return 2;
+      }
+      if (swat3_quick_mission_load(argv[++i], &quick_mission) != 0) {
+        fprintf(stderr, "swat3port: could not load Quick Mission preset '%s'\n", argv[i]);
         return 2;
       }
     } else if (!strcmp(argv[i], "--profile")) {
@@ -1510,6 +1526,28 @@ int main(int argc, char **argv)
       lsan_check = 1;
     } else if (!strcmp(argv[i], "--flashlight")) {
       start_fl = 1;
+    } else if (!strcmp(argv[i], "--no-flash-shadows")) {
+      flashlight_shadows = 0;
+    } else if (!strcmp(argv[i], "--flash-shadows")) {
+      flashlight_shadows = 1;
+    } else if (!strcmp(argv[i], "--dlight-shadows")) {
+      if (i + 1 >= argc) {
+        fprintf(stderr, "swat3port: --dlight-shadows requires an integer\n");
+        return 2;
+      }
+      const char *arg = argv[++i];
+      char *end;
+      errno = 0;
+      long value = strtol(arg, &end, 10);
+      if (end == arg || *end || errno == ERANGE) {
+        fprintf(stderr, "swat3port: invalid --dlight-shadows value '%s'\n", arg);
+        return 2;
+      }
+      dlight_shadows = value < 0 ? 0 : (value > 2 ? 2 : (int)value);
+    } else if (!strcmp(argv[i], "--voip")) {
+      voip_enabled = 1;
+    } else if (!strcmp(argv[i], "--no-voip")) {
+      voip_enabled = 0;
     } else if (!strcmp(argv[i], "--script") && i + 1 < argc) {
       script_spec = argv[++i];
     } else if (!strcmp(argv[i], "--screenshot") && i + 1 < argc) {
@@ -1642,6 +1680,12 @@ int main(int argc, char **argv)
       swat3_settings_preferences_path(a.preferences_path) == 0 &&
       swat3_settings_load_preferences(&a.st, a.preferences_path) != 0)
     swat3_log(SWAT3_LOG_WARN, "settings", "using base settings after preferences read failure");
+  if (flashlight_shadows >= 0)
+    a.st.flashlight_shadows = flashlight_shadows;
+  if (dlight_shadows >= 0)
+    a.st.dlight_shadows = dlight_shadows;
+  if (voip_enabled >= 0)
+    a.st.voip_enabled = voip_enabled;
   if (gpu_world < 0) {
     gpu_world = (interactive && path != SWAT3_RENDER_SOFT) ? 1 : 0;
     if (gpu_world)
@@ -1710,8 +1754,7 @@ int main(int argc, char **argv)
     }
     if (game_ok) {
       swat3_sim_set_difficulty(&a.sim, a.st.difficulty);
-      if (quick_mission.enabled)
-        swat3_sim_set_quick_mission(&a.sim, &quick_mission);
+      swat3_sim_set_quick_mission(&a.sim, &quick_mission);
       if (career_prelude) {
         if (swat3_sim_prepend_campaign(&a.sim, career_prelude) != 0) {
           fprintf(stderr, "swat3port: --career-prelude requires unlisted missions, an explicit campaign, and a valid title\n");
@@ -1851,7 +1894,7 @@ int main(int argc, char **argv)
     return 2;
   }
   if (quick_mission.enabled && (!a.has_game || (mission_name && !a.sim.loaded))) {
-    fprintf(stderr, "swat3port: --quick-mission could not load its mission or game data\n");
+    fprintf(stderr, "swat3port: Quick Mission could not load its mission or game data\n");
     if (a.has_game) {
       swat3_sim_shutdown(&a.sim);
       swat3_tex_cache_free(&a.tc);
