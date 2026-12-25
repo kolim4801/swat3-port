@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Streaming AVI (Indeo 5 + PCM/ADPCM) movie decoder via runtime dlopen of libav*. */
+/* Streaming AVI (Indeo 5) and Bink (.bik) decoding via runtime dlopen of libav*. */
 #ifndef SWAT3_MOVIE_H
 #define SWAT3_MOVIE_H
 
@@ -22,7 +22,7 @@ typedef void (*swat3_movie_audio_fn)(void *ctx, const int16_t *pcm,
 /* Returns 1 when runtime libavformat/libavcodec/libavutil with avi+indeo5 exist. */
 int swat3_movie_available(void);
 
-/* Opens a loose AVI movie file for sequential frame/audio streaming. */
+/* Opens a loose AVI or Bink movie file for sequential frame/audio streaming. */
 struct swat3_movie *swat3_movie_open(const char *path);
 
 /* Decodes the next video frame (and any interleaved audio via audio_cb).

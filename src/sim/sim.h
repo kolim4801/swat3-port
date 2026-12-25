@@ -531,6 +531,13 @@ struct swat3_tactical_graph;
 struct swat3_poly_tri_span { uint32_t first_idx, ntris; };
 struct swat3_obb_sweep { float q0[4], q1[4]; struct swat3_vec3 he; };
 
+struct swat3_quick_mission {
+  uint8_t enabled;
+  uint8_t suspect_count;   /* 1..24 */
+  uint8_t civilian_count;  /* 0..16 */
+  uint8_t difficulty;      /* 0=Easy, 1=Normal, 2=Hard, 3=Elite */
+};
+
 struct swat3_sim {
   /* One-way presentation events: excluded from world snapshots and replay hashes.
    * The sink must never modify simulation state. */
@@ -739,6 +746,8 @@ struct swat3_sim {
   struct swat3_anim_catalog *anim_cat;
   struct swat3_credits credits;
   int has_credits;
+  struct swat3_quick_mission quick_mission;
+  uint8_t quick_mission_saved_difficulty; /* 0 or pre-mission difficulty flags + 1 */
 };
 
 enum swat3_npc_voice_event {
@@ -813,6 +822,7 @@ enum {
 };
 void swat3_sim_read_sound_tables(struct swat3_vfs *vfs, const char *map,
                                   struct swat3_dat_table tables[SWAT3_SOUND_TABLE_COUNT]);
+void swat3_sim_set_quick_mission(struct swat3_sim *sim, const struct swat3_quick_mission *qm);
 int swat3_sim_load_mission(struct swat3_sim *sim, const char *map_or_idx);
 int swat3_sim_load_mission_ex(struct swat3_sim *sim, const char *map_or_idx,
                               int entry_idx, uint32_t spawn_seed);

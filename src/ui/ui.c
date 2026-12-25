@@ -1017,6 +1017,8 @@ static int load_selected_mission(const struct swat3_ui *ui, struct swat3_sim *si
 {
   if (!sim)
     return 0;
+  if (ui->career_active)
+    swat3_sim_set_quick_mission(sim, NULL);
   if (ui->scenario_cursor > 0 && (size_t)(ui->scenario_cursor - 1) < sim->nscenario_defs)
     return swat3_sim_load_scenario(sim, sim->scenario_defs[ui->scenario_cursor - 1].vpath,
                                   ui->entry_cursor, ui->launch_seed);
@@ -1591,6 +1593,8 @@ static int can_restart_debrief(const struct swat3_ui *ui, const struct swat3_sim
 
 static void restart_mission(struct swat3_ui *ui, struct swat3_sim *sim, uint32_t seed)
 {
+  if (ui->career_active)
+    swat3_sim_set_quick_mission(sim, NULL);
   if (swat3_sim_restart_mission(sim, seed) != 0) {
     ui->launch_failed = 1;
     return;
@@ -1964,8 +1968,11 @@ static void activate_btn(struct swat3_ui *ui, struct swat3_sim *sim,
         ui->scenario_cursor = 0;
       }
       ui->career_active = btn_id == 1;
-      if (ui->career_active)
+      if (ui->career_active) {
+        if (sim)
+          swat3_sim_set_quick_mission(sim, NULL);
         select_career_assignment(ui);
+      }
       ui->screen = btn_id == 2 ? SWAT3_UI_MULTIPLAYER : SWAT3_UI_MISSION_SELECT;
     }
     else if (btn_id == 3) {
@@ -2411,6 +2418,8 @@ static void activate_btn(struct swat3_ui *ui, struct swat3_sim *sim,
       }
       if (!found && sim->nmissions > 0)
         train = sim->missions[0].map_name;
+      if (ui->career_active)
+        swat3_sim_set_quick_mission(sim, NULL);
       if (swat3_sim_load_mission(sim, found || sim->nmissions ? train : "synthetic") == 0) {
         ui->cmd_menu_open = 0;
         ui->screen = SWAT3_UI_IN_GAME;
@@ -2726,6 +2735,30 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
       return 0;
     }
   }
+  if (ui->screen == SWAT3_UI_MISSION_SELECT && !ui->career_active && sim) {
+    struct swat3_quick_mission qm = sim->quick_mission;
+    if (scancode == SDL_SCANCODE_Q) {
+      if (!qm.enabled && !qm.suspect_count)
+        qm = (struct swat3_quick_mission){1, 6, 4, 1};
+      else
+        qm.enabled = !qm.enabled;
+    } else if (qm.enabled && (scancode == SDL_SCANCODE_LEFTBRACKET || scancode == SDL_SCANCODE_MINUS)) {
+      if (qm.suspect_count > 1) qm.suspect_count--;
+    } else if (qm.enabled && (scancode == SDL_SCANCODE_RIGHTBRACKET || scancode == SDL_SCANCODE_EQUALS)) {
+      if (qm.suspect_count < 24) qm.suspect_count++;
+    } else if (qm.enabled && scancode == SDL_SCANCODE_COMMA) {
+      if (qm.civilian_count > 0) qm.civilian_count--;
+    } else if (qm.enabled && scancode == SDL_SCANCODE_PERIOD) {
+      if (qm.civilian_count < 16) qm.civilian_count++;
+    } else if (qm.enabled && scancode == SDL_SCANCODE_K) {
+      qm.difficulty = (qm.difficulty + 1u) % 4u;
+    } else {
+      goto mission_select_keys_done;
+    }
+    swat3_sim_set_quick_mission(sim, &qm);
+    return 0;
+  }
+mission_select_keys_done:
   if (ui->screen == SWAT3_UI_MISSION_SELECT && scancode == SDL_SCANCODE_TAB) {
     ui->briefing_tab = (ui->briefing_tab + 1) & 3;
     ui->briefing_scroll = 0;
@@ -3744,6 +3777,11 @@ static void collect_world_dlights(const struct swat3_sim *sim,
     push_dlight(cam, (struct swat3_vec3){ cl->pos.x, cl->pos.y + 8.f, cl->pos.z },
                 110.f, 0.22f, 0.95f, 0.35f);
   }
+  for (size_t i = 0; i < SWAT3_MAX_THROWN; i++) {
+    const struct swat3_thrown_item *ti = &sim->thrown[i];
+    if (ti->active && ti->kind == SWAT3_UTIL_CHEMLITE)
+      push_dlight(cam, ti->pos, 110.f, 0.22f, 0.95f, 0.35f);
+  }
   /* Teammate tactical weapon flashlights illuminate walls, floors & suspects */
   if (sim->loaded == 1 && cam->ndlights < SWAT3_MAX_DLIGHTS) {
     for (size_t i = 0; i < sim->nnpcs && cam->ndlights < SWAT3_MAX_DLIGHTS; i++) {
@@ -4370,6 +4408,10 @@ static void draw_world_utility_fx(const struct swat3_sim *sim,
     if (!ti->active) continue;
     const struct swat3_vec3 pos = t < 1.f ? interp_v3(sim->thrown_render[i].prev_pos, ti->pos, t)
                                          : ti->pos;
+    if (ti->kind == SWAT3_UTIL_CHEMLITE) {
+      draw_quad3d(c, cam, pos, cam_r, cam_u, 3.5f, 0.8f, 0x38ff70ffu, NULL);
+      continue;
+    }
     const struct swat3_gsm *tgm = is_swat4_visual(sim, tc)
         ? swat3_tex_cache_get_swat4_gear_gsm(
             tc, (ti->kind == SWAT3_UTIL_CSGAS) ? "CSgasGrenadeThrown" : "FlashbangThrown")
@@ -8515,6 +8557,19 @@ int sc = (c->w >= 640) ? 2 : 1;
       int first_tab = ui->nbtns;
       add_btn(ui, 9, (int)c->w - pad - tab_w - 10, top_pad + 6, tab_w, 20, k_tab_lbls[ti]);
       draw_btn_range(ui, c, 1, first_tab);
+    }
+    if (!ui->career_active && sim) {
+      static const char *const difficulty[] = {"EASY", "NORMAL", "HARD", "ELITE"};
+      char status[128];
+      const struct swat3_quick_mission *qm = &sim->quick_mission;
+      if (qm->enabled)
+        snprintf(status, sizeof status, "[Q] QUICK MISSION: ON  |  SUSPECTS %u  |  CIVS %u  |  %s",
+                 qm->suspect_count, qm->civilian_count, difficulty[qm->difficulty < 4 ? qm->difficulty : 3]);
+      else
+        snprintf(status, sizeof status, "[Q] QUICK MISSION: OFF");
+      swat3_canvas_fill_rect(c, pad, (int)c->h - 18, (int)c->w - pad * 2, 16, 0x081322ffu);
+      swat3_canvas_stroke_rect(c, pad, (int)c->h - 18, (int)c->w - pad * 2, 16, 0x4b79a6ffu);
+      draw_text_clipped(c, pad + 4, (int)c->h - 14, 1, 0xf2c94cffu, (int)c->w - pad * 2 - 8, status);
     }
     if (used_shell) return;
   } else if (ui->screen == SWAT3_UI_ARMORY) {

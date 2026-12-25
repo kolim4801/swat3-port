@@ -4584,6 +4584,191 @@ static swat3_weapon_id find_default_s4_sidearm(const struct swat3_sim *sim)
   return sim->weapons.sidearm;
 }
 
+void swat3_sim_set_quick_mission(struct swat3_sim *sim, const struct swat3_quick_mission *qm)
+{
+  if (!sim)
+    return;
+  sim->quick_mission = qm ? *qm : (struct swat3_quick_mission){0};
+  if (!sim->quick_mission.enabled)
+    return;
+  if (sim->quick_mission.suspect_count < 1u) sim->quick_mission.suspect_count = 1u;
+  if (sim->quick_mission.suspect_count > 24u) sim->quick_mission.suspect_count = 24u;
+  if (sim->quick_mission.civilian_count > 16u) sim->quick_mission.civilian_count = 16u;
+  if (sim->quick_mission.difficulty > 3u) sim->quick_mission.difficulty = 3u;
+}
+
+static void apply_quick_mission_difficulty(struct swat3_sim *sim)
+{
+  uint8_t saved = sim->quick_mission_saved_difficulty;
+  if (saved)
+    sim->swat4.flags = (uint8_t)((sim->swat4.flags & ~0x0Bu) | (saved - 1u));
+  if (sim->quick_mission.enabled) {
+    saved = (uint8_t)((sim->swat4.flags & 0x0Bu) + 1u);
+    swat3_sim_set_difficulty(sim, sim->quick_mission.difficulty);
+  } else {
+    saved = 0u;
+  }
+  sim->quick_mission_saved_difficulty = saved;
+}
+
+static int quick_mission_spawn_overlap(struct swat3_vec3 a, struct swat3_vec3 b)
+{
+  const float dx = a.x - b.x, dz = a.z - b.z;
+  return fabsf(a.y - b.y) < 54.f && dx * dx + dz * dz < 24.f * 24.f;
+}
+
+static int quick_mission_spawn_valid(const struct swat3_sim *sim, struct swat3_vec3 pos)
+{
+  if (quick_mission_spawn_overlap(pos, sim->player.pos))
+    return 0;
+  for (size_t i = 0; i < sim->nnpcs; i++)
+    if (sim->npcs[i].active && quick_mission_spawn_overlap(pos, sim->npcs[i].pos))
+      return 0;
+
+  const struct swat3_obb body = {{1.f, 0.f, 0.f}, {0.f, 1.f, 0.f},
+                                 {0.f, 0.f, 1.f}, {12.f, 26.f, 12.f}};
+  pos.y += 28.f;
+  return !swat3_sim_obb_blocked_by_world(sim, pos, pos, body);
+}
+
+static size_t quick_mission_clone_npcs(struct swat3_sim *sim, const size_t *templates,
+                                       size_t count, size_t target)
+{
+  if (!count || count >= target)
+    return count;
+
+  const size_t ntemplates = count;
+  size_t slot = 0;
+  /* Search nearby square rings in fixed order around original spawns. */
+  for (int ring = 1; ring <= 4 && count < target; ring++) {
+    for (size_t t = 0; t < ntemplates && count < target; t++) {
+      const struct swat3_npc *src = &sim->npcs[templates[t]];
+      float floor_y;
+      if (!ai_pos_finite(src->pos) ||
+          (sim->loaded == 1 &&
+           (!swat3_sim_find_floor_y(sim, src->pos.x, src->pos.y, src->pos.z, &floor_y) ||
+            fabsf(src->pos.y - floor_y) > 22.f)))
+        continue;
+      for (int z = -ring; z <= ring && count < target; z++) {
+        for (int x = -ring; x <= ring && count < target; x++) {
+          if (abs(x) != ring && abs(z) != ring)
+            continue;
+          struct swat3_vec3 pos = src->pos;
+          if (!swat3_sim_walk(sim, &pos, 28.f * x, 28.f * z) ||
+              fabsf(pos.y - src->pos.y) > 22.f ||
+              !quick_mission_spawn_valid(sim, pos))
+            continue;
+          while (slot < sim->nnpcs && sim->npcs[slot].active)
+            slot++;
+          if (slot == SWAT3_MAX_NPCS)
+            return count;
+          sim->npcs[slot] = *src;
+          sim->npcs[slot++].pos = pos;
+          if (slot > sim->nnpcs)
+            sim->nnpcs = slot;
+          count++;
+        }
+      }
+    }
+  }
+  return count;
+}
+
+/* More specific goals win when the requested population cannot fit them all. */
+static unsigned quick_mission_objective_priority(const struct swat3_sim *sim, size_t actor)
+{
+  const struct swat3_arrest_objective *groups[] = {
+    sim->arrest_objectives, sim->rescue_objectives, sim->neutralize_objectives
+  };
+  const unsigned counts[] = {
+    sim->narrest_objectives, sim->nrescue_objectives, sim->nneutralize_objectives
+  };
+  unsigned best = SWAT3_MAX_NPCS + 1u;
+  for (size_t g = 0; g < 3; g++) {
+    for (unsigned j = 0; j < counts[g]; j++) {
+      uint64_t targets = groups[g][j].targets;
+      if (!(targets & (UINT64_C(1) << actor)))
+        continue;
+      unsigned n = 0;
+      while (targets) {
+        targets &= targets - 1;
+        n++;
+      }
+      if (n < best)
+        best = n;
+    }
+  }
+  return best;
+}
+
+static void quick_mission_sort_npcs(const struct swat3_sim *sim, size_t *actors, size_t count)
+{
+  for (size_t i = 1; i < count; i++) {
+    const size_t actor = actors[i];
+    const unsigned priority = quick_mission_objective_priority(sim, actor);
+    size_t j = i;
+    while (j && quick_mission_objective_priority(sim, actors[j - 1]) > priority) {
+      actors[j] = actors[j - 1];
+      j--;
+    }
+    actors[j] = actor;
+  }
+}
+
+static void populate_quick_mission(struct swat3_sim *sim)
+{
+  const struct swat3_quick_mission *qm = &sim->quick_mission;
+  if (!qm->enabled)
+    return;
+
+  static const float morale[] = {0.35f, 0.60f, 0.80f, 0.95f};
+  size_t suspects[SWAT3_MAX_NPCS], civilians[SWAT3_MAX_NPCS];
+  size_t nsuspects = 0, ncivilians = 0;
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    struct swat3_npc *npc = &sim->npcs[i];
+    if (!npc->active)
+      continue;
+    if (npc->role == SWAT3_ROLE_SUSPECT)
+      suspects[nsuspects++] = i;
+    else if (swat3_role_is_noncombatant(npc->role))
+      civilians[ncivilians++] = i;
+  }
+  quick_mission_sort_npcs(sim, suspects, nsuspects);
+  quick_mission_sort_npcs(sim, civilians, ncivilians);
+  for (size_t i = 0; i < nsuspects; i++) {
+    if (i < qm->suspect_count)
+      sim->npcs[suspects[i]].morale = morale[qm->difficulty];
+    else
+      sim->npcs[suspects[i]].active = 0;
+  }
+  for (size_t i = qm->civilian_count; i < ncivilians; i++)
+    sim->npcs[civilians[i]].active = 0;
+  if (nsuspects > qm->suspect_count)
+    nsuspects = qm->suspect_count;
+  if (ncivilians > qm->civilian_count)
+    ncivilians = qm->civilian_count;
+  nsuspects = quick_mission_clone_npcs(sim, suspects, nsuspects, qm->suspect_count);
+  ncivilians = quick_mission_clone_npcs(sim, civilians, ncivilians, qm->civilian_count);
+  if (nsuspects != qm->suspect_count || ncivilians != qm->civilian_count)
+    swat3_log(SWAT3_LOG_WARN, "sim", "quick mission placed %zu/%u suspects and %zu/%u civilians",
+              nsuspects, (unsigned)qm->suspect_count, ncivilians, (unsigned)qm->civilian_count);
+
+  sim->score.suspects_total = 0;
+  sim->score.hostages_total = 0;
+  sim->score.civilians_total = 0;
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    const struct swat3_npc *npc = &sim->npcs[i];
+    if (!npc->active)
+      continue;
+    if (npc->role == SWAT3_ROLE_SUSPECT && !npc->friendly)
+      sim->score.suspects_total++;
+    else if (npc->role == SWAT3_ROLE_HOSTAGE)
+      sim->score.hostages_total++;
+    else if (npc->role == SWAT3_ROLE_CIVILIAN)
+      sim->score.civilians_total++;
+  }
+}
+
 static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
                                    const struct swat4_mission_info *s4_info,
                                    size_t midx, int entry_idx, uint32_t eff_seed,
@@ -4703,6 +4888,7 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
     sim->swat4.flags = (uint8_t)(SWAT4_SIM_ACTIVE | diff);
     sim->sniper_sighted_idx = -1;
   }
+  apply_quick_mission_difficulty(sim);
   sim->scene_generation++;
 
   ensure_valid_squad_and_camo(sim);
@@ -5052,6 +5238,9 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
     }
   }
 
+  const struct swat3_objective_spec objectives = {0};
+  populate_quick_mission(sim);
+  swat3_objectives_bind_arrests(sim, &objectives);
   if (sim->tac_graph) {
     swat3_tactical_graph_collect(sim->tac_graph, &sim->scn, &sim->sa);
     swat3_tactical_graph_assign_npcs(sim->tac_graph, sim);
@@ -5410,6 +5599,7 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
     memset(sim->snipers, 0, sizeof sim->snipers);
     sim->active_sniper_slot = 0;
   }
+  apply_quick_mission_difficulty(sim);
   sim->scene_generation++;
 
   ensure_valid_squad_and_camo(sim);
@@ -5483,6 +5673,7 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
 
     snprintf(sim->loaded_map, sizeof sim->loaded_map, "synthetic");
     sim->loaded = 2;
+    populate_quick_mission(sim);
     swat3_sim_push_radio(sim, "TOC to 10-David: Entry authorized. Maintain RoE.");
     reset_ai_runtime_state(sim);
     return 0;
@@ -5633,6 +5824,8 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
     place_swat_entry_standard(sim, want_port);
     spawn_standard_chars(sim, &spawn_rng);
   }
+  swat3_objectives_bind_arrests(sim, &staged_objectives);
+  populate_quick_mission(sim);
   swat3_objectives_bind_arrests(sim, &staged_objectives);
   collect_sim_triggers(sim);
   if (sim->world_entities) {
@@ -6761,6 +6954,7 @@ void swat3_sim_set_difficulty(struct swat3_sim *sim, int difficulty)
     return;
   if (difficulty < 0) difficulty = 0;
   else if (difficulty > 3) difficulty = 3;
+  sim->quick_mission_saved_difficulty = 0u;
   sim->swat4.flags = (uint8_t)((sim->swat4.flags & ~0x0Bu) | SWAT3_SIM_DIFF_SET |
                                (uint8_t)difficulty);
 }

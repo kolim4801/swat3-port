@@ -1605,10 +1605,6 @@ static void raster_tri_projected_band(struct swat3_canvas *c,
   const unsigned opacity = overlay & 255u;
   const unsigned min_alpha = opacity && !(overlay & BSP_BLEND_TEXELS) ? 1u : 16u;
 
-  const float fl_rad = 0.44f * (cb->viewport_half_h > 0.f ? cb->viewport_half_h : cb->half_h);
-  const float fl_rad2 = fl_rad * fl_rad;
-  const float inv_fl_rad2 = fl_rad2 > 0.f ? 1.0f / fl_rad2 : 0.f;
-  const float inv_650 = 1.0f / 650.0f;
   const float inv_255 = 1.0f / 255.0f;
   const int has_overlay = (overlay != 0u);
   unsigned tw = tex && tex->w <= INT_MAX ? tex->w : 0;
@@ -1684,8 +1680,6 @@ static void raster_tri_projected_band(struct swat3_canvas *c,
     uint32_t *fb_row = c->fb + (size_t)y * c->w;
     float *zb_row = c->zb + (size_t)y * c->w;
     uint32_t *priority = c->face_priority ? c->face_priority + (size_t)y * c->w : NULL;
-    float dy_c = py - cb->half_h;
-    float dy2 = dy_c * dy_c;
 
     /* Counted spans: progress never depends on the inner pixel loop. */
     for (int base = x_start; base <= x_end;) {
@@ -1790,15 +1784,20 @@ static void raster_tri_projected_band(struct swat3_canvas *c,
             lg += dlg;
             lb += dlb;
           }
-          if (cb->flashlight_on) {
-            float dx_c = ((float)x + 0.5f) - cb->half_w;
-            float r2 = dx_c * dx_c + dy2;
-            if (r2 < fl_rad2 && cur_iz > inv_650) {
-              float dist = 1.0f / cur_iz;
-              float spot = (1.0f - r2 * inv_fl_rad2) * (1.0f - dist * inv_650);
-              lr += 190.0f * spot;
-              lg += 182.0f * spot;
-              lb += 155.0f * spot;
+          if (cb->flashlight_on && cur_iz > 1.0f / 760.0f) {
+            float rx = ((float)x + 0.5f - cb->half_w) / cb->focal_x;
+            float ry = (cb->half_h - ((float)y + 0.5f)) / cb->focal_y;
+            float ray_len = sqrtf(rx * rx + ry * ry + 1.0f);
+            float cos_a = 1.0f / ray_len;
+            if (cos_a > 0.84f && cur_iz > ray_len / 760.0f) {
+              float t = fminf(1.0f, fmaxf(0.0f, (cos_a - 0.84f) / (0.965f - 0.84f)));
+              float cone = t * t * (3.0f - 2.0f * t);
+              float dist = ray_len / cur_iz;
+              float d_att = fminf(1.0f, fmaxf(0.0f, 1.0f - dist / 760.0f));
+              float spot = cone * d_att * d_att;
+              lr += 210.0f * spot;
+              lg += 200.0f * spot;
+              lb += 170.0f * spot;
             }
           }
 

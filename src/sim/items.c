@@ -1284,7 +1284,11 @@ void swat3_items_step_actor(struct swat3_sim *sim, int owner_slot,
   case SWAT3_UTIL_CHEMLITE:
     if (kit->util_counts[SWAT3_UTIL_CHEMLITE] > 0) {
       kit->util_counts[SWAT3_UTIL_CHEMLITE]--;
-      drop_chemlite(sim, pos);
+      float cp = cosf(pitch);
+      struct swat3_vec3 dir = { cosf(yaw) * cp, sinf(pitch), sinf(yaw) * cp };
+      if (swat3_items_spawn_thrown_ex(sim, SWAT3_UTIL_CHEMLITE, owner_slot,
+                                      eye, dir, 8.5f, 1.f, 24u) < 0)
+        drop_chemlite(sim, pos);
     }
     break;
   case SWAT3_UTIL_SEMTEX: {
@@ -1622,11 +1626,14 @@ void swat3_items_step_world(struct swat3_sim *sim)
     sim->thrown_render[i].spawned = 0;
     ti->pos = nxt;
     if (ti->fuse_ticks > 0) ti->fuse_ticks--;
-    if (ti->fuse_ticks == 0) {
+    if (ti->fuse_ticks == 0 ||
+        (ti->kind == SWAT3_UTIL_CHEMLITE && ti->vel.y == 0.f &&
+         fabsf(ti->vel.x) + fabsf(ti->vel.z) < 4.f)) {
       struct swat3_vec3 bpos = ti->pos;
       unsigned k = (unsigned)ti->kind;
       ti->active = 0;
-      if (k == SWAT3_UTIL_CSGAS) swat3_items_spawn_gas(sim, bpos);
+      if (k == SWAT3_UTIL_CHEMLITE) drop_chemlite(sim, bpos);
+      else if (k == SWAT3_UTIL_CSGAS) swat3_items_spawn_gas(sim, bpos);
       else if (k == SWAT3_EXT_UTIL_STINGER) swat3_items_detonate_stinger(sim, bpos);
       else swat3_items_detonate_flashbang(sim, bpos);
     }

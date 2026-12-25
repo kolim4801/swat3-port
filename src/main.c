@@ -6,11 +6,13 @@
 #endif
 #include <SDL2/SDL.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/resource.h>
 #include <time.h>
 
@@ -254,6 +256,7 @@ static void apply_pending_mods(struct app *a)
     swat3_ui_finish_mod_apply(&a->ui, "Saved. Restart to apply.");
     return;
   }
+  const struct swat3_quick_mission quick_mission = a->sim.quick_mission;
   swat3_audio_destroy(a->audio);
   a->audio = NULL;
   swat3_tex_cache_free(&a->tc);
@@ -274,8 +277,10 @@ static void apply_pending_mods(struct app *a)
     a->vfs = NULL;
     ok = (mount_base_game(a, a->gamedata_dir, a->pack_paths, a->pack_count) == 0 &&
           swat3_sim_init(&a->sim, a->vfs) == 0);
-    if (ok)
+    if (ok) {
       swat3_sim_set_difficulty(&a->sim, a->st.difficulty);
+      swat3_sim_set_quick_mission(&a->sim, &quick_mission);
+    }
     if (ok && a->swat4_dir && a->swat4_dir[0])
       (void)swat3_sim_mount_swat4(&a->sim, a->swat4_dir);
     if (ok && a->career_prelude && a->career_prelude[0])
@@ -304,6 +309,7 @@ static void apply_pending_mods(struct app *a)
   if (a->swat4_dir && a->swat4_dir[0])
     (void)swat3_sim_mount_swat4(&a->sim, a->swat4_dir);
   swat3_sim_set_difficulty(&a->sim, a->st.difficulty);
+  swat3_sim_set_quick_mission(&a->sim, &quick_mission);
   if (a->career_prelude && a->career_prelude[0])
     (void)swat3_sim_prepend_campaign(&a->sim, a->career_prelude);
   swat3_tex_cache_init(&a->tc, a->vfs);
@@ -634,6 +640,32 @@ static void movie_audio_push_cb(void *ctx, const int16_t *pcm, size_t frames,
   swat3_audio_movie_push(audio, pcm, frames, sample_rate, channels);
 }
 
+static int resolve_swat4_movie(const char *root, const char *name, char *out, size_t cap)
+{
+  static const char *dirs[] = { "Content/Movies", "ContentExpansion/Movies" };
+  if (!root || !*root || !name || !*name || strchr(name, '/') || strchr(name, '\\'))
+    return -1;
+  for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+    char dir[1024];
+    int n = snprintf(dir, sizeof dir, "%s/%s", root, dirs[i]);
+    if (n < 0 || (size_t)n >= sizeof dir)
+      continue;
+    DIR *d = opendir(dir);
+    if (!d)
+      continue;
+    struct dirent *entry;
+    while ((entry = readdir(d)) != NULL) {
+      if (strcasecmp(entry->d_name, name) == 0) {
+        n = snprintf(out, cap, "%s/%s", dir, entry->d_name);
+        closedir(d);
+        return n >= 0 && (size_t)n < cap ? 0 : -1;
+      }
+    }
+    closedir(d);
+  }
+  return -1;
+}
+
 static void step_movie(struct app *a)
 {
   if (!a || !a->has_game)
@@ -670,9 +702,11 @@ static void step_movie(struct app *a)
     swat3_audio_movie_clear(a->audio);
     a->ui.movie_pending_open = 0u;
     char movie_path[1024];
-    if (!swat3_movie_available() || !a->vfs ||
-        swat3_vfs_resolve_loose_basename(a->vfs, a->ui.movie_name,
-                                         movie_path, sizeof movie_path) != 0) {
+    if (!swat3_movie_available() ||
+        ((!a->vfs || swat3_vfs_resolve_loose_basename(a->vfs, a->ui.movie_name,
+                                                       movie_path, sizeof movie_path) != 0) &&
+         resolve_swat4_movie(a->swat4_dir, a->ui.movie_name,
+                             movie_path, sizeof movie_path) != 0)) {
       swat3_ui_movie_unavailable(&a->ui, a->ui.movie_name, a->ui.movie_return);
       a->dirty = 1;
       return;
@@ -1198,6 +1232,33 @@ static int parse_u64(const char *s, uint64_t *out)
   return 0;
 }
 
+static int parse_quick_mission(const char *arg, struct swat3_quick_mission *qm)
+{
+  static const char *const difficulties[] = {"easy", "normal", "hard", "elite"};
+  if (strncmp(arg, "suspects=", 9) != 0 || arg[9] < '0' || arg[9] > '9')
+    return -1;
+  char *end;
+  unsigned long suspects = strtoul(arg + 9, &end, 10);
+  if (strncmp(end, ",civs=", 6) != 0 || end[6] < '0' || end[6] > '9')
+    return -1;
+  unsigned long civilians = strtoul(end + 6, &end, 10);
+  if (strncmp(end, ",diff=", 6) != 0)
+    return -1;
+  const char *diff = end + 6;
+  for (uint8_t i = 0; i < 4u; i++) {
+    if (strcasecmp(diff, difficulties[i]) == 0 || (diff[0] == '0' + i && diff[1] == '\0')) {
+      *qm = (struct swat3_quick_mission){
+        .enabled = 1u,
+        .suspect_count = suspects > UINT8_MAX ? UINT8_MAX : (uint8_t)suspects,
+        .civilian_count = civilians > UINT8_MAX ? UINT8_MAX : (uint8_t)civilians,
+        .difficulty = i,
+      };
+      return 0;
+    }
+  }
+  return -1;
+}
+
 static enum swat3_ui_screen parse_screen_name(const char *s)
 {
   if (!strcmp(s, "briefing"))    return SWAT3_UI_MISSION_SELECT;
@@ -1289,6 +1350,7 @@ int main(int argc, char **argv)
   const char *script_spec = NULL;
   const char *join_spec = NULL;
   int cli_entry = 0;
+  struct swat3_quick_mission quick_mission = {0};
   uint32_t cli_seed = 0;
   int has_seed = 0;
   uint16_t host_port = 0;
@@ -1330,6 +1392,11 @@ int main(int argc, char **argv)
       }
       if (parse_u64(argv[++i], &replay_ticks) != 0 || replay_ticks == 0) {
         fprintf(stderr, "swat3port: invalid --replay value '%s'\n", argv[i]);
+        return 2;
+      }
+    } else if (!strcmp(argv[i], "--quick-mission")) {
+      if (i + 1 >= argc || parse_quick_mission(argv[++i], &quick_mission) != 0) {
+        fprintf(stderr, "swat3port: --quick-mission requires suspects=N,civs=M,diff=0..3|easy|normal|hard|elite\n");
         return 2;
       }
     } else if (!strcmp(argv[i], "--profile")) {
@@ -1616,7 +1683,11 @@ int main(int argc, char **argv)
   }
 
   int game_ok = 0;
-  if ((gamedata_dir && *gamedata_dir) || (swat4_dir && *swat4_dir)) {
+  const int quick_synthetic = quick_mission.enabled && !gamedata_dir && !swat4_dir &&
+                              (!mission_name || strcmp(mission_name, "synthetic") == 0);
+  if (quick_synthetic)
+    mission_name = "synthetic";
+  if ((gamedata_dir && *gamedata_dir) || (swat4_dir && *swat4_dir) || quick_synthetic) {
     const int skip_saved = no_saved_mods || replay_ticks || max_ticks;
     if (swat3_canvas_init(&a.canvas, (unsigned)a.st.window_w, (unsigned)a.st.window_h) == 0) {
       if (gamedata_dir && *gamedata_dir) {
@@ -1639,6 +1710,8 @@ int main(int argc, char **argv)
     }
     if (game_ok) {
       swat3_sim_set_difficulty(&a.sim, a.st.difficulty);
+      if (quick_mission.enabled)
+        swat3_sim_set_quick_mission(&a.sim, &quick_mission);
       if (career_prelude) {
         if (swat3_sim_prepend_campaign(&a.sim, career_prelude) != 0) {
           fprintf(stderr, "swat3port: --career-prelude requires unlisted missions, an explicit campaign, and a valid title\n");
@@ -1762,7 +1835,8 @@ int main(int argc, char **argv)
           swat3_ui_open_mods(&a.ui, SWAT3_UI_MAIN_MENU);
       }
       swat3_log(SWAT3_LOG_INFO, "vfs", "mounted gamedata '%s' (%zu missions)",
-                gamedata_dir ? gamedata_dir : swat4_dir, a.sim.nmissions);
+                quick_synthetic ? "synthetic" : gamedata_dir ? gamedata_dir : swat4_dir,
+                a.sim.nmissions);
     } else {
       swat3_canvas_free(&a.canvas);
       swat3_vfs_destroy(a.vfs);
@@ -1773,6 +1847,18 @@ int main(int argc, char **argv)
 
   if (!a.has_game && (pack_count || mod_count || weapon_key || scenario_name || career_prelude)) {
     fprintf(stderr, "swat3port: mission pack, weapon, scenario, mod, and career prelude options require loadable game data\n");
+    swat3_net_destroy(a.net);
+    return 2;
+  }
+  if (quick_mission.enabled && (!a.has_game || (mission_name && !a.sim.loaded))) {
+    fprintf(stderr, "swat3port: --quick-mission could not load its mission or game data\n");
+    if (a.has_game) {
+      swat3_sim_shutdown(&a.sim);
+      swat3_tex_cache_free(&a.tc);
+      swat3_canvas_free(&a.canvas);
+      swat3_vfs_destroy(a.vfs);
+      swat3_mods_free(&a.mods);
+    }
     swat3_net_destroy(a.net);
     return 2;
   }

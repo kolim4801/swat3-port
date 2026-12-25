@@ -156,6 +156,25 @@ static void test_melee_shove(struct swat3_sim *sim)
 }
 
 
+static void test_quick_mission(struct swat3_sim *sim)
+{
+  struct swat3_quick_mission qm = {1, 0, 255, 255};
+  swat3_sim_set_quick_mission(sim, &qm);
+  assert(sim->quick_mission.suspect_count == 1 && sim->quick_mission.civilian_count == 16 &&
+         sim->quick_mission.difficulty == 3);
+  qm.suspect_count = 255;
+  qm.civilian_count = 0;
+  swat3_sim_set_quick_mission(sim, &qm);
+  assert(sim->quick_mission.suspect_count == 24 && sim->quick_mission.civilian_count == 0);
+  swat3_sim_set_quick_mission(sim, NULL);
+  assert(swat3_sim_load_mission(sim, "synthetic") == 0);
+  size_t count = sim->nnpcs;
+  qm.enabled = 0;
+  swat3_sim_set_quick_mission(sim, &qm);
+  assert(swat3_sim_load_mission(sim, "synthetic") == 0);
+  assert(sim->nnpcs == count);
+}
+
 int main(void)
 {
   struct swat3_sim *sim = malloc(sizeof *sim);
@@ -164,6 +183,7 @@ int main(void)
   test_helmetcam(sim);
   test_lightstick(sim);
   test_melee_shove(sim);
+  test_quick_mission(sim);
   swat3_sim_shutdown(sim);
   free(sim);
   return 0;

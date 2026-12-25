@@ -4,6 +4,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #ifndef SWAT3_HAVE_LIBAV_HEADERS
 
@@ -49,6 +50,12 @@ void swat3_movie_close(struct swat3_movie *m)
 #define MOVIE_MAX_DIM 1280u
 #define MOVIE_AUDIO_CAP 65536u
 #define MOVIE_STREAM_CAP 8u
+
+static int is_bik_path(const char *path)
+{
+  size_t len = strlen(path);
+  return len >= 4u && strcasecmp(path + len - 4u, ".bik") == 0;
+}
 
 #define FORMAT_API(X) \
   X(unsigned, avformat_version, (void)) \
@@ -190,7 +197,8 @@ static int convert_video_frame(struct swat3_movie *m, const AVFrame *f)
     return -1;
   const unsigned w = m->w;
   const unsigned h = m->h;
-  if (f->format == AV_PIX_FMT_YUV410P || f->format == AV_PIX_FMT_YUV420P) {
+  if (f->format == AV_PIX_FMT_YUV410P || f->format == AV_PIX_FMT_YUV420P ||
+      f->format == AV_PIX_FMT_YUVA420P) {
     if (!f->data[1] || !f->data[2])
       return -1;
     const unsigned shift = (f->format == AV_PIX_FMT_YUV410P) ? 2u : 1u;
@@ -338,8 +346,10 @@ struct swat3_movie *swat3_movie_open(const char *path)
   if (m->a->av_dict_set(&opts, "protocol_whitelist", "file", 0) < 0)
     goto fail;
 
-  int rc = m->a->avformat_open_input(&m->format, path,
-                                     m->a->av_find_input_format("avi"), &opts);
+  const AVInputFormat *fmt = m->a->av_find_input_format(is_bik_path(path) ? "bink" : "avi");
+  if (!fmt)
+    goto fail;
+  int rc = m->a->avformat_open_input(&m->format, path, fmt, &opts);
   m->a->av_dict_free(&opts);
   opts = NULL;
   if (rc < 0)

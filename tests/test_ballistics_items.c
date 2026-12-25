@@ -495,11 +495,19 @@ static int test_utilities_and_ui_keys(void)
 
   struct swat3_input_state in = {0};
 
-  /* 1. Chemlite drop */
+  /* 1. Chemlite throw */
+  struct swat3_vec3 throw_origin = sim->player.pos;
+  float throw_yaw = sim->player.yaw_rad;
   in.actions = SWAT3_ACT_EXT_UTIL_SELECT(SWAT3_UTIL_CHEMLITE) | SWAT3_ACT_EXT_UTIL_USE;
   swat3_sim_step(sim, &in);
-  CHECK(sim->nchemlites == 1 && sim->chemlites[0].active == 1);
+  CHECK(sim->thrown[0].active && sim->thrown[0].kind == SWAT3_UTIL_CHEMLITE);
+  CHECK(sim->nchemlites == 0);
   CHECK(sim->player.kit.util_counts[SWAT3_UTIL_CHEMLITE] == 5);
+  for (int t = 0; t < 24 && sim->thrown[0].active; t++)
+    swat3_items_step_world(sim);
+  CHECK(!sim->thrown[0].active && sim->nchemlites == 1 && sim->chemlites[0].active);
+  CHECK((sim->chemlites[0].pos.x - throw_origin.x) * cosf(throw_yaw) +
+        (sim->chemlites[0].pos.z - throw_origin.z) * sinf(throw_yaw) > 0.f);
   in.actions = 0;
   swat3_sim_step(sim, &in);
 
