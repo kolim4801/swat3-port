@@ -132,6 +132,9 @@ struct swat3_sa_world {
   struct swat3_sa_voice voices[SWAT3_SA_MAX_VOICES];
   float rev_buf[4096];
   size_t rev_pos;
+  float rev_ap1[2][256], rev_ap2[2][128];
+  uint16_t rev_ap1_pos, rev_ap2_pos;
+  float rev_damp_l, rev_damp_r, rev_wet_mix;
   float echo_buf[SWAT3_SA_ECHO_BUFFER];
   size_t echo_pos;
   int16_t index_to_slot[256];

@@ -1210,6 +1210,9 @@ static void insert_light(struct swat3_dlight *out, unsigned *count, unsigned fir
 {
   vec3 delta = sub(light.pos, cam_pos);
   float distance_sq = dot(delta, delta);
+  float range = light.radius + 420.f;
+  if (distance_sq > range * range)
+    return;
   unsigned i = *count;
   while (i > first) {
     delta = sub(out[i - 1].pos, cam_pos);

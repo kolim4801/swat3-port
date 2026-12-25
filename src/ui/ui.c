@@ -122,6 +122,7 @@ void swat3_ui_init(struct swat3_ui *ui)
   ui->launch_seed = 0x51a70003u;
   ui->chosen_primary = SWAT3_NO_WEAPON;
   ui->chosen_sidearm = SWAT3_NO_WEAPON;
+  ui->chosen_chemlites = -1;
   ui->chosen_roe = SWAT3_ROE_STEALTH;
   ui->cmd_menu_open = 0;
   ui->cmd_menu_id = 1u;
@@ -1196,6 +1197,8 @@ static void deploy_selected_mission(struct swat3_ui *ui, struct swat3_sim *sim)
       ui->launch_failed = 1;
       return;
     }
+    if (ui->chosen_chemlites >= 0)
+      sim->player.kit.util_counts[SWAT3_UTIL_CHEMLITE] = (uint8_t)ui->chosen_chemlites;
     if (ui->career_active)
       store_deployment_loadout(ui, sim, camo);
     swat3_sim_set_subordinate_mode(sim, ui->hud_force_subordinate != 0);
@@ -2058,6 +2061,8 @@ static void activate_btn(struct swat3_ui *ui, struct swat3_sim *sim,
       }
       ui->entry_cursor = (ui->entry_cursor + 1) % nent;
     }
+    else if (btn_id == 6)
+      ui->chosen_chemlites = ((ui->chosen_chemlites < 0 ? 6 : ui->chosen_chemlites) + 2) % 18;
     else if (btn_id == 1)
       ui->chosen_roe = (ui->chosen_roe == SWAT3_ROE_STEALTH) ? SWAT3_ROE_DYNAMIC : SWAT3_ROE_STEALTH;
     else if (btn_id == 2) {
@@ -3716,10 +3721,16 @@ static void draw_placeholder_actor(struct swat3_canvas *c, const struct swat3_ca
 }
 
 static void push_dlight(struct swat3_camera *cam, struct swat3_vec3 pos,
-                        float radius, float r, float g, float b)
+                        float radius, float r, float g, float b, int cull)
 {
   if (!cam || cam->ndlights >= SWAT3_MAX_DLIGHTS || radius <= 0.f)
     return;
+  if (cull) {
+    float dx = pos.x - cam->pos.x, dy = pos.y - cam->pos.y;
+    float dz = pos.z - cam->pos.z, range = radius + 420.f;
+    if (dx * dx + dy * dy + dz * dz > range * range)
+      return;
+  }
   cam->dlights[cam->ndlights++] = (struct swat3_dlight){
     .pos = pos, .radius = radius, .r = r, .g = g, .b = b
   };
@@ -3744,11 +3755,11 @@ static void collect_world_dlights(const struct swat3_sim *sim,
     float frac = 1.0f - (float)(sim->tick - vb->start_tick) / (float)vb->duration_ticks;
     struct swat3_vec3 lp = { vb->pos.x, vb->pos.y + 18.f, vb->pos.z };
     if (vb->kind == SWAT3_VFX_FLASHBANG)
-      push_dlight(cam, lp, 260.f, 0.95f * frac, 0.90f * frac, 0.65f * frac);
+      push_dlight(cam, lp, 260.f, 0.95f * frac, 0.90f * frac, 0.65f * frac, sim->loaded == 1);
     else if (vb->kind == SWAT3_VFX_SEMTEX)
-      push_dlight(cam, lp, 240.f, 1.0f * frac, 0.68f * frac, 0.30f * frac);
+      push_dlight(cam, lp, 240.f, 1.0f * frac, 0.68f * frac, 0.30f * frac, sim->loaded == 1);
     else if (sim->tick - vb->start_tick < 10u)
-      push_dlight(cam, lp, 140.f, 0.45f * frac, 0.55f * frac, 0.40f * frac);
+      push_dlight(cam, lp, 140.f, 0.45f * frac, 0.55f * frac, 0.40f * frac, sim->loaded == 1);
   }
   if (local && local->kit.muzzle_flash_ticks > 0 && gun && gun->flash_mul > 0.f) {
     struct swat3_vec3 mp = {
@@ -3757,7 +3768,7 @@ static void collect_world_dlights(const struct swat3_sim *sim,
       cam->pos.z + sinf(cam->yaw_rad) * 28.f
     };
     float scale = fminf(1.2f, 0.7f * gun->flash_mul);
-    push_dlight(cam, mp, 160.f, scale, 0.78f * scale, 0.40f * scale);
+    push_dlight(cam, mp, 160.f, scale, 0.78f * scale, 0.40f * scale, 0);
   }
   for (size_t i = 0; i < sim->nnpcs; i++) {
     const struct swat3_npc *n = &sim->npcs[i];
@@ -3768,19 +3779,19 @@ static void collect_world_dlights(const struct swat3_sim *sim,
       n->pos.y + (n->crouched ? 34.f : 48.f),
       n->pos.z + sinf(n->yaw_rad) * 24.f
     };
-    push_dlight(cam, mp, 140.f, 0.85f, 0.65f, 0.32f);
+    push_dlight(cam, mp, 140.f, 0.85f, 0.65f, 0.32f, sim->loaded == 1);
   }
   for (size_t i = 0; i < sim->nchemlites && i < SWAT3_MAX_CHEMLITES; i++) {
     const struct swat3_chemlite *cl = &sim->chemlites[i];
     if (!cl->active)
       continue;
     push_dlight(cam, (struct swat3_vec3){ cl->pos.x, cl->pos.y + 8.f, cl->pos.z },
-                110.f, 0.22f, 0.95f, 0.35f);
+                110.f, 0.22f, 0.95f, 0.35f, sim->loaded == 1);
   }
   for (size_t i = 0; i < SWAT3_MAX_THROWN; i++) {
     const struct swat3_thrown_item *ti = &sim->thrown[i];
     if (ti->active && ti->kind == SWAT3_UTIL_CHEMLITE)
-      push_dlight(cam, ti->pos, 110.f, 0.22f, 0.95f, 0.35f);
+      push_dlight(cam, ti->pos, 110.f, 0.22f, 0.95f, 0.35f, sim->loaded == 1);
   }
   /* Teammate tactical weapon flashlights illuminate walls, floors & suspects */
   if (sim->loaded == 1 && cam->ndlights < SWAT3_MAX_DLIGHTS) {
@@ -3814,7 +3825,7 @@ static void collect_world_dlights(const struct swat3_sim *sim,
       struct swat3_vec3 spot = {
         hit.x - fx * 8.0f, hit.y + 4.0f, hit.z - fz * 8.0f
       };
-      push_dlight(cam, spot, 155.0f, 0.56f, 0.53f, 0.44f);
+      push_dlight(cam, spot, 155.0f, 0.56f, 0.53f, 0.44f, 1);
     }
   }
   if (sim->loaded == 1 && sim->world_entities && cam->ndlights < SWAT3_MAX_DLIGHTS)
@@ -8706,19 +8717,29 @@ int sc = (c->w >= 640) ? 2 : 1;
       if (fit > 0 && bh > fit)
         bh = fit;
     }
-    add_btn(ui, 0, pad + 14, y0, bw + 60, bh, wlbl);
-    add_btn(ui, 1, pad + 14, y0 + bh + 8, bw + 60, bh, rlbl);
-    add_btn(ui, 4, pad + 14, y0 + (bh + 8) * 2, bw + 60, bh, slbl);
+    int ew = (int)c->w - pad * 2 - bw - 82;
+    if (ew < 120) ew = 120;
+    int left_w = (int)c->w - 2 * (pad + 14) - ew - 8;
+    if (left_w > bw + 60) left_w = bw + 60;
+    add_btn(ui, 0, pad + 14, y0, left_w, bh, wlbl);
+    add_btn(ui, 1, pad + 14, y0 + bh + 8, left_w, bh, rlbl);
+    add_btn(ui, 4, pad + 14, y0 + (bh + 8) * 2, left_w, bh, slbl);
     static const struct shell_button gear_buttons[]={
       {2,364,515,"SWATDATA/Shellart/Metro/AD.BMP"},
       {3,39,515,"SWATDATA/Shellart/Metro/MAP.BMP"}};
     draw_btns(ui,c,1);
     int used_shell = shell_buttons(ui,c,tc,gear_buttons,2);
     if (!used_shell) {
-      add_btn(ui, 2, pad + 14, y0 + (bh + 8) * 3, bw + 60, bh, "LAUNCH MISSION >>");
-      add_btn(ui, 3, pad + 14, y0 + (bh + 8) * 4, bw + 60, bh, "BACK TO BRIEFING");
+      add_btn(ui, 2, pad + 14, y0 + (bh + 8) * 3, left_w, bh, "LAUNCH MISSION >>");
+      add_btn(ui, 3, pad + 14, y0 + (bh + 8) * 4, left_w, bh, "BACK TO BRIEFING");
       draw_btn_range(ui, c, 1, ui->nbtns - 2);
     }
+    int first_chemlite = ui->nbtns;
+    char clbl[32];
+    snprintf(clbl, sizeof clbl, "%s: %d", s4_vis ? "LIGHTSTICKS" : "CHEMLITES",
+             ui->chosen_chemlites < 0 ? 6 : ui->chosen_chemlites);
+    add_btn(ui, 6, (int)c->w - pad - 14 - ew, y0, ew, bh, clbl);
+    draw_btn_range(ui, c, 1, first_chemlite);
     if (sim && sim->vfs) {
       int first_extra = ui->nbtns;
       char elbl[96];
@@ -8738,8 +8759,6 @@ int sc = (c->w >= 640) ? 2 : 1;
       } else {
         snprintf(elbl, sizeof elbl, "ENTRY %d", ui->entry_cursor + 1);
       }
-      int ew = (int)c->w - pad * 2 - bw - 82;
-      if (ew < 120) ew = 120;
       add_btn(ui, 5, (int)c->w - pad - 14 - ew, y0 + bh + 8, ew, bh, elbl);
       draw_btn_range(ui, c, 1, first_extra);
       if (sim->text && !used_shell && (int)c->w >= 640 && (int)c->h >= 420) {

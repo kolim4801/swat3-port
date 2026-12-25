@@ -105,6 +105,29 @@ static void test_lightstick(struct swat3_sim *sim)
   assert(state.available && state.active && state.count == 4);
 }
 
+static void test_armory_chemlites(struct swat3_sim *sim)
+{
+  struct swat3_ui ui;
+  struct swat3_canvas canvas;
+  assert(swat3_canvas_init(&canvas, 640, 480) == 0);
+  swat3_ui_init(&ui);
+  ui.screen = SWAT3_UI_ARMORY;
+  assert(ui.chosen_chemlites == -1);
+  for (int i = 0; i < 9; ++i) {
+    swat3_ui_render(&ui, sim, NULL, &canvas, NULL);
+    int button = -1;
+    for (int j = 0; j < ui.nbtns; ++j)
+      if (ui.btns[j].id == 6) button = j;
+    assert(button >= 0);
+    const struct swat3_ui_btn *b = &ui.btns[button];
+    assert(swat3_ui_pointer_tap(&ui, sim, NULL,
+           (b->x + b->w * 0.5f) / canvas.w,
+           (b->y + b->h * 0.5f) / canvas.h));
+    assert(ui.chosen_chemlites == (8 + 2 * i) % 18);
+  }
+  swat3_canvas_free(&canvas);
+}
+
 static void test_melee_shove(struct swat3_sim *sim)
 {
   assert(swat3_sim_load_mission(sim, "synthetic") == 0);
@@ -182,6 +205,7 @@ int main(void)
   test_sniper(sim);
   test_helmetcam(sim);
   test_lightstick(sim);
+  test_armory_chemlites(sim);
   test_melee_shove(sim);
   test_quick_mission(sim);
   swat3_sim_shutdown(sim);

@@ -394,7 +394,15 @@ static const char flash_mesh_vs_source[] =
   "highp float biased_z=max(flash_near,z-0.004*(flash_far-flash_near));\n" \
   "highp float depth=0.5*(flash_clip_z(biased_z)/biased_z)+0.5;\n" \
   "if(depth>texture(u_flash_shadow,uv).r) cone=0.0;}}\n" \
-  "dist_att*=dist_att; illumination+=(cone*dist_att)*vec3(210.0,200.0,170.0)/255.0;}\n" \
+  "dist_att*=dist_att; float relief=0.0;\n" \
+  "if(!mirror && v_tex.z>=0.0 && width>1.0 && v_tex.w>1.0 && dist<420.0 && cone*dist_att>0.005){\n" \
+  "float l0=dot(albedo.rgb,vec3(0.299,0.587,0.114));\n" \
+  "ivec2 tx=ivec2(tile)+ivec2(min(t.x+1,int(width)-1),t.y);\n" \
+  "ivec2 ty=ivec2(tile)+ivec2(t.x,min(t.y+1,int(v_tex.w)-1));\n" \
+  "float lx=dot(texelFetch(diffuse,tx,0).rgb,vec3(0.299,0.587,0.114));\n" \
+  "float ly=dot(texelFetch(diffuse,ty,0).rgb,vec3(0.299,0.587,0.114));\n" \
+  "relief=clamp(((l0-lx)+(l0-ly))*0.65,-0.18,0.18);}\n" \
+  "illumination+=(cone*dist_att)*(1.0+relief)*vec3(210.0,200.0,170.0)/255.0;}\n" \
   "color=vec4(albedo.rgb*illumination,((v_tex.z<0.0?127.0:255.0)-float(v_brush))/255.0);\n" \
   "if(u_fog_color.a>0.5){\n" FOG_BLEND "}\n" \
   "uint d=floatBitsToUint(gl_FragCoord.w);\n" \

@@ -462,7 +462,7 @@ static int test_shell_assets(void)
      e->img.px[y*72+x]=x<24?0xf01020ff:x<48?0x10f020ff:0x1020f0ff;
  }
  const enum swat3_ui_screen screens[]={SWAT3_UI_MISSION_SELECT,SWAT3_UI_ARMORY,SWAT3_UI_DEBRIEF};
- const int counts[]={5,5,2},selected[]={2,3,0},ids[]={2,2,0};
+ const int counts[]={5,6,2},selected[]={2,3,0},ids[]={2,2,0};
  const unsigned widths[]={320,800,1280};
  struct swat3_ui ui;
  for(unsigned r=0;r<3;r++) {

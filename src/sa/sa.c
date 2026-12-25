@@ -2136,6 +2136,7 @@ void swat3_sa_mix_stereo(struct swat3_sa_world *sa, int16_t *out_lr,
   const size_t rev_mask = (sizeof(sa->rev_buf) / sizeof(sa->rev_buf[0])) - 1u;
   for (size_t f = 0; f < frames; f++) {
     float ml = 0.0f, mr = 0.0f, rsend = 0.0f;
+    float room_sum = 0.0f, room_weight = 0.0f;
     for (int i = 0; i < SWAT3_SA_MAX_VOICES; i++) {
       struct swat3_sa_voice *v = &sa->voices[i];
       if (!v->active)
@@ -2150,6 +2151,13 @@ void swat3_sa_mix_stereo(struct swat3_sa_world *sa, int16_t *out_lr,
       v->lp_state_r += a * (s * v->gain_r - v->lp_state_r);
       ml += v->lp_state_l;
       mr += v->lp_state_r;
+      float weight = fabsf(v->gain_l) + fabsf(v->gain_r);
+      float room = v->reverb_send / 0.18f;
+      if (!isfinite(weight)) weight = 0.0f;
+      if (!isfinite(room) || room < 0.0f) room = 0.0f;
+      if (room > 1.0f) room = 1.0f;
+      room_sum += room * weight;
+      room_weight += weight;
       float send = 0.5f * (v->lp_state_l + v->lp_state_r) * v->reverb_send;
       if (v->echo.count) {
         size_t tap = sa->echo_pos;
@@ -2163,18 +2171,41 @@ void swat3_sa_mix_stereo(struct swat3_sa_world *sa, int16_t *out_lr,
         rsend += send;
       }
     }
-    float rev_tap = 0.35f * sa->rev_buf[(sa->rev_pos - 613u) & rev_mask] +
-                    0.25f * sa->rev_buf[(sa->rev_pos - 1087u) & rev_mask] +
-                    0.20f * sa->rev_buf[(sa->rev_pos - 1741u) & rev_mask] +
-                    0.12f * sa->rev_buf[(sa->rev_pos - 2677u) & rev_mask];
-    sa->rev_buf[sa->rev_pos] = rsend + rev_tap * 0.28f;
+    if (room_weight > 0.0f && isfinite(room_sum) && isfinite(room_weight))
+      sa->rev_wet_mix += 0.001f * (room_sum / room_weight - sa->rev_wet_mix);
+    float mix = sa->rev_wet_mix;
+    if (!isfinite(mix) || mix < 0.0f) mix = 0.0f;
+    if (mix > 1.0f) mix = 1.0f;
+    sa->rev_wet_mix = mix;
+    float wet_l = 0.5f * (sa->rev_buf[(sa->rev_pos - 613u) & rev_mask] +
+                           sa->rev_buf[(sa->rev_pos - 1741u) & rev_mask]);
+    float wet_r = 0.5f * (sa->rev_buf[(sa->rev_pos - 1087u) & rev_mask] +
+                           sa->rev_buf[(sa->rev_pos - 2677u) & rev_mask]);
+    float damping = 0.18f + 0.22f * mix;
+    sa->rev_damp_l += damping * (wet_l - sa->rev_damp_l);
+    sa->rev_damp_r += damping * (wet_r - sa->rev_damp_r);
+    sa->rev_buf[sa->rev_pos] = rsend + (0.25f + 0.33f * mix) *
+                              0.5f * (sa->rev_damp_l + sa->rev_damp_r);
     sa->rev_pos = (sa->rev_pos + 1u) & rev_mask;
 
-    float tail = rev_tap + sa->echo_buf[sa->echo_pos];
+    /* Two cascaded allpasses per channel, with unequal delays for width. */
+    float wet[2] = {sa->rev_damp_l, sa->rev_damp_r};
+    for (unsigned ch = 0; ch < 2; ch++) {
+      unsigned p1 = sa->rev_ap1_pos, p2 = sa->rev_ap2_pos;
+      float delayed = sa->rev_ap1[ch][(p1 + (ch ? 31u : 0u)) & 255u];
+      float y = delayed - 0.5f * wet[ch];
+      sa->rev_ap1[ch][p1] = wet[ch] + 0.5f * y;
+      delayed = sa->rev_ap2[ch][(p2 + (ch ? 23u : 0u)) & 127u];
+      wet[ch] = delayed - 0.5f * y;
+      sa->rev_ap2[ch][p2] = y + 0.5f * wet[ch];
+    }
+    sa->rev_ap1_pos = (uint16_t)((sa->rev_ap1_pos + 1u) & 255u);
+    sa->rev_ap2_pos = (uint16_t)((sa->rev_ap2_pos + 1u) & 127u);
+    float tail = sa->echo_buf[sa->echo_pos];
     sa->echo_buf[sa->echo_pos] = 0.0f;
     if (++sa->echo_pos == SWAT3_SA_ECHO_BUFFER) sa->echo_pos = 0;
 
-    out_lr[f * 2u + 0] = soft_limit_s16(ml + tail);
-    out_lr[f * 2u + 1] = soft_limit_s16(mr + tail);
+    out_lr[f * 2u + 0] = soft_limit_s16(ml + tail + wet[0]);
+    out_lr[f * 2u + 1] = soft_limit_s16(mr + tail + wet[1]);
   }
 }
