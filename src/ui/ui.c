@@ -1774,7 +1774,8 @@ static const char *key_con_btn_token(enum swat3_key_binding b)
     [SWAT3_KEY_UTIL_HANDCUFFS] = "btn_handcuffs",
     [SWAT3_KEY_UTIL_OPTIWAND] = "btn_optiwand",
     [SWAT3_KEY_GUN1] = "btn_gun1",
-    [SWAT3_KEY_GUN2] = "btn_gun2"
+    [SWAT3_KEY_GUN2] = "btn_gun2",
+    [SWAT3_KEY_MELEE] = NULL /* Use the binding's built-in label. */
   };
   return (unsigned)b < SWAT3_KEY_COUNT ? map[b] : NULL;
 }
@@ -2696,6 +2697,7 @@ uint32_t swat3_ui_key_nav(struct swat3_ui *ui, struct swat3_sim *sim,
       {SWAT3_KEY_CROUCH, SWAT3_ACT_EXT_CROUCH},
       {SWAT3_KEY_FLASHBANG, SWAT3_ACT_EXT_FLASHBANG},
       {SWAT3_KEY_SHOUT, SWAT3_ACT_EXT_SHOUT},
+      {SWAT3_KEY_MELEE, SWAT3_ACT_EXT_MELEE},
       {SWAT3_KEY_UTIL_NEXT, SWAT3_ACT_EXT_UTIL_NEXT},
       {SWAT3_KEY_UTIL_USE, SWAT3_ACT_EXT_UTIL_USE},
       {SWAT3_KEY_UTIL_FLASHBANG, SWAT3_ACT_EXT_UTIL_SELECT(SWAT3_UTIL_FLASHBANG)},

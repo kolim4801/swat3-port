@@ -22,7 +22,7 @@
 #include "vfs/vfs.h"
 
 _Static_assert(sizeof(struct swat3_sim_snapshot) ==
-               99920u + sizeof(struct swat3_world_entities_snap) +
+               99936u + sizeof(struct swat3_world_entities_snap) +
                    sizeof(struct swat3_tac_snap),
                "snapshot size with MP, AI, world entities, and tactical graph state");
 _Static_assert(sizeof(struct swat3_npc) == 1252u, "npc size unchanged");

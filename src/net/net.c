@@ -503,6 +503,7 @@ int swat3_net_take_join_snapshot(struct swat3_net *n, void *out_snap, size_t cap
 }
 
 /* Co-op protocol v13 adds world_snap to the snapshot.
+ * v15 adds slot_melee_cooldown[10] to the snapshot.
  * Both peers must identify their version before
  * exchanging gameplay input. A neutral hello uses the existing packet size
  * so even a legacy host never interprets new action bits.
@@ -510,8 +511,8 @@ int swat3_net_take_join_snapshot(struct swat3_net *n, void *out_snap, size_t cap
  * Welcome hdr:   16 bytes [u32 version, u32 slot, u32 snap_len, u32 input buffer] + snapshot
  * Frame packet:  220 bytes [u64 tickno, u32 mask, u64 hash, 10 * 20B slots]
  */
-#define WIRE_CLIENT_HELLO  UINT64_C(0x535741543343000e)
-#define WIRE_MAGIC_WELCOME UINT32_C(0x5357333e)
+#define WIRE_CLIENT_HELLO  UINT64_C(0x535741543343000f)
+#define WIRE_MAGIC_WELCOME UINT32_C(0x5357333f)
 #define WIRE_CLIENT_LEN    28u
 #define WIRE_WELCOME_LEN   16u
 #define WIRE_FRAME_LEN     (20u + SWAT3_NET_MAX_PLAYERS * 20u)

@@ -274,7 +274,7 @@ static int button_util_id(const char *item)
 {
   if (hud_ieq(item, "Flashbang")) return SWAT3_UTIL_FLASHBANG;
   if (hud_ieq(item, "CSGas"))     return SWAT3_UTIL_CSGAS;
-  if (hud_ieq(item, "Chemlite"))  return SWAT3_UTIL_CHEMLITE;
+  if (hud_ieq(item, "Chemlite") || hud_ieq(item, "Lightstick")) return SWAT3_UTIL_CHEMLITE;
   if (hud_ieq(item, "Semtex"))    return SWAT3_UTIL_SEMTEX;
   if (hud_ieq(item, "Toolkit"))   return SWAT3_UTIL_TOOLKIT;
   if (hud_ieq(item, "Handcuffs")) return SWAT3_UTIL_HANDCUFFS;

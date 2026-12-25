@@ -291,7 +291,7 @@ static const char vs_source[] =
   "layout(location=0) in vec3 position; layout(location=1) in vec2 uv;\n"
   "layout(location=2) in vec3 shade; layout(location=3) in vec4 tex_rect;\n"
   "layout(location=4) in vec4 lm_rect; layout(location=5) in vec4 lm_transform;\n"
-  "uniform vec3 eye, right, up, forward, size; uniform vec2 scale, u_proj_offset;\n"
+  "uniform highp vec3 eye, forward; uniform vec3 right, up, size; uniform vec2 scale, u_proj_offset;\n"
   "uniform vec4 u_brush_hinge, u_brush_offset, u_brush_axis, u_brush_pitch;\n"
   "uniform int u_brush_mode;\n"
   "out vec2 v_uv; out mediump vec3 v_shade; out vec3 v_world_pos; flat out vec4 v_tex, v_lm, v_lm_transform;\n"
@@ -325,6 +325,7 @@ static const char vs_source[] =
   "#version 300 es\nprecision mediump float; precision highp int; precision highp sampler2D;\n" \
   FOG_UNIFORMS \
   "uniform sampler2D diffuse, lightmap; uniform highp vec3 size; uniform bool flashlight; uniform highp vec4 u_clip_plane;\n" \
+  "uniform highp vec3 eye, forward;\n" \
   "uniform int use_lightmaps, ndlights; uniform vec4 dlight_pos[8], dlight_col[8];\n" \
   "in highp vec2 v_uv; in highp vec3 v_world_pos; in vec3 v_shade; flat in highp vec4 v_tex, v_lm, v_lm_transform;\n" \
   "flat in highp float v_flow_u; flat in int v_brush;\n" \
@@ -341,9 +342,10 @@ static const char vs_source[] =
   "if(ndlights>0){for(int i=0;i<8;i++){if(i>=ndlights) break; float rad=dlight_pos[i].w;\n" \
   "if(rad>0.0){float d=length(v_world_pos-dlight_pos[i].xyz);\n" \
   "if(d<rad){float att=1.0-d/rad; illumination+=dlight_col[i].rgb*(att*att);}}}}\n" \
-  "if(flashlight){vec2 delta=gl_FragCoord.xy-size.xy*0.5; float radius=size.y*0.22;\n" \
-  "float spot=max(0.0,1.0-dot(delta,delta)/(radius*radius))*max(0.0,1.0-1.0/(650.0*gl_FragCoord.w));\n" \
-  "illumination+=spot*vec3(190.0,182.0,155.0)/255.0;}\n" \
+  "if(flashlight){highp vec3 to_p=v_world_pos-eye; highp float dist=length(to_p);\n" \
+  "highp float cos_a=dot(to_p/max(dist,0.001),normalize(forward));\n" \
+  "float cone=smoothstep(0.84,0.965,cos_a); float dist_att=clamp(1.0-dist/760.0,0.0,1.0);\n" \
+  "dist_att*=dist_att; illumination+=(cone*dist_att)*vec3(210.0,200.0,170.0)/255.0;}\n" \
   "color=vec4(albedo.rgb*illumination,((v_tex.z<0.0?127.0:255.0)-float(v_brush))/255.0);\n" \
   "if(u_fog_color.a>0.5){\n" FOG_BLEND "}\n" \
   "uint d=floatBitsToUint(gl_FragCoord.w);\n" \

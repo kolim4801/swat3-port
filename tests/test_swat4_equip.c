@@ -417,11 +417,15 @@ static int test_synthetic_swat4_equip(void)
   uint16_t base_res = sim->player.kit.reserve_ammo[0][id_m4];
   int base_fb = sim->player.kit.flashbangs;
   uint8_t base_sting = sim->player.kit.stingers;
+  sim->player.kit.util_counts[SWAT3_UTIL_CHEMLITE] = 15;
   swat4_equip_apply_bandolier(&sim->player.kit, &sim->weapons, 1);
   CHECK((sim->player.kit.wedges & 0x80u) != 0u);
   CHECK(sim->player.kit.reserve_ammo[0][id_m4] > base_res);
   CHECK(sim->player.kit.flashbangs == base_fb + 1);
   CHECK(sim->player.kit.stingers == base_sting + 1);
+  CHECK(sim->player.kit.util_counts[SWAT3_UTIL_CHEMLITE] == 16);
+  swat4_equip_apply_bandolier(&sim->player.kit, &sim->weapons, 1);
+  CHECK(sim->player.kit.util_counts[SWAT3_UTIL_CHEMLITE] == 16);
 
   /* 6. Incapacitated non-officer TOC reporting + Leadership scoring + Snapshot roundtrip */
   sim->npcs[sus_idx].state = SWAT3_NPC_INCAPACITATED;

@@ -900,6 +900,7 @@ static void respawn_mp_slot(struct swat3_sim *sim, int slot)
     sim->player.lean = 0.f;
     sim->player.kit.reload_ticks = 0;
     sim->player.kit.fire_cooldown = 0;
+    sim->player.melee_cooldown = 0;
     refill_kit_ammo(&sim->player.kit, &sim->weapons);
     return;
   }
@@ -918,6 +919,7 @@ static void respawn_mp_slot(struct swat3_sim *sim, int slot)
   o->reported_toc = 0;
   o->kit.reload_ticks = 0;
   o->kit.fire_cooldown = 0;
+  sim->slot_melee_cooldown[slot] = 0;
   refill_kit_ammo(&o->kit, &sim->weapons);
 }
 

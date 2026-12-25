@@ -74,6 +74,7 @@ struct app {
   uint64_t drawn_tick, drawn_scene;
 
   uint32_t pending_key_actions, pending_pad_actions;
+  int pending_key_melee, pending_pad_melee;
   int prev_sniper_fire;
   const char *start_mission;
   const char *start_scenario;
@@ -340,8 +341,10 @@ static void on_sdl_event(void *ctx, const void *sdl_ev)
   if (e->type == SDL_WINDOWEVENT &&
       (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST || e->window.event == SDL_WINDOWEVENT_FOCUS_GAINED)) {
     swat3_input_sdl_event(NULL, sdl_ev);
-    if (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST)
+    if (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
       a->pending_key_actions = a->pending_pad_actions = 0;
+      a->pending_key_melee = a->pending_pad_melee = 0;
+    }
     a->dirty = 1;
     return;
   }
@@ -351,8 +354,10 @@ static void on_sdl_event(void *ctx, const void *sdl_ev)
   }
 
   if (e->type == SDL_CONTROLLERDEVICEREMOVED &&
-      swat3_input_accepts_controller(e->cdevice.which))
+      swat3_input_accepts_controller(e->cdevice.which)) {
     a->pending_pad_actions = 0;
+    a->pending_pad_melee = 0;
+  }
 
   int shell = swat3_ui_in_shell(&a->ui);
   enum swat3_ui_screen before = a->ui.screen;
@@ -374,8 +379,11 @@ static void on_sdl_event(void *ctx, const void *sdl_ev)
         (swat3_ui_accepts_text(&a->ui) &&
          (e->key.keysym.scancode == SDL_SCANCODE_BACKSPACE ||
           e->key.keysym.scancode == SDL_SCANCODE_DELETE))) {
-      a->pending_key_actions |=
+      uint32_t actions =
           swat3_ui_key_nav(&a->ui, &a->sim, &a->st, (int)e->key.keysym.scancode);
+      a->pending_key_actions |= actions;
+      if (actions == SWAT3_ACT_EXT_MELEE)
+        a->pending_key_melee = 1;
       if (a->ui.console.open)
         consumed = 1;
       activate = e->key.keysym.scancode == SDL_SCANCODE_RETURN && !a->ui.console.open;
@@ -395,6 +403,8 @@ static void on_sdl_event(void *ctx, const void *sdl_ev)
     uint32_t actions = 0;
     consumed = swat3_ui_pad_nav(&a->ui, &a->sim, &a->st, e->cbutton.button, &actions);
     a->pending_pad_actions |= actions;
+    if (actions == SWAT3_ACT_EXT_MELEE)
+      a->pending_pad_melee = 1;
     activate = e->cbutton.button == SDL_CONTROLLER_BUTTON_A ||
                e->cbutton.button == SDL_CONTROLLER_BUTTON_START;
     a->dirty = 1;
@@ -432,6 +442,7 @@ static void on_sdl_event(void *ctx, const void *sdl_ev)
   if (shell != swat3_ui_in_shell(&a->ui)) {
     swat3_input_clear();
     a->pending_key_actions = a->pending_pad_actions = 0;
+    a->pending_key_melee = a->pending_pad_melee = 0;
   }
   swat3_input_set_settings(&a->st);
   sync_text_input(a);
@@ -550,6 +561,7 @@ static void show_coop_mission(struct app *a)
   a->ui.anim_valid = 0;
   a->profile.last_game_present = 0;
   a->pending_key_actions = a->pending_pad_actions = 0;
+  a->pending_key_melee = a->pending_pad_melee = 0;
   swat3_input_clear();
   a->dirty = 1;
 }
@@ -707,6 +719,7 @@ static void on_tick(void *ctx, uint64_t tickno)
       swat3_audio_prewarm_mission(a->audio, &a->sim, app_audio_playing(a));
       swat3_input_clear();
       a->pending_key_actions = a->pending_pad_actions = 0;
+      a->pending_key_melee = a->pending_pad_melee = 0;
       a->dirty = 1;
       if (a->ui.screen != SWAT3_UI_IN_GAME) {
         swat3_audio_end_loading(a->audio);
@@ -736,8 +749,13 @@ static void on_tick(void *ctx, uint64_t tickno)
   pre_mdy += a->stick_preview_y;
   a->stick_preview_x = a->stick_preview_y = 0.0f;
   a->look_time = SDL_GetPerformanceCounter();
+  const int explicit_melee = a->pending_key_melee || a->pending_pad_melee;
   in.actions |= a->pending_key_actions | a->pending_pad_actions;
   a->pending_key_actions = a->pending_pad_actions = 0;
+  a->pending_key_melee = a->pending_pad_melee = 0;
+  /* Only the explicit melee shortcut should send both ammo bits in the same tick. */
+  if (!explicit_melee && (in.actions & SWAT3_ACT_EXT_MELEE) == SWAT3_ACT_EXT_MELEE)
+    in.actions &= ~SWAT3_ACTION_BIT(SWAT3_ACTION_AMMO1);
 
   if (a->has_game) {
     int want_rel = (a->ui.screen == SWAT3_UI_IN_GAME && !a->replay);
@@ -1914,6 +1932,7 @@ int main(int argc, char **argv)
     for (int run = 0; run < 2; run++) {
       a.profile.last_game_present = 0;
       a.pending_key_actions = a.pending_pad_actions = 0;
+      a.pending_key_melee = a.pending_pad_melee = 0;
       if (a.has_game && a.start_scenario) {
         if (swat3_sim_load_scenario(&a.sim, a.start_scenario,
                                     a.start_entry, a.start_seed) == 0) {

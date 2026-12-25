@@ -48,6 +48,9 @@ struct swat3_anim_catalog;
 #define SWAT3_ACT_EXT_UTIL_SEL_SHIFT 29
 #define SWAT3_ACT_EXT_UTIL_SELECT(u) ((((uint32_t)(u) + 1u) & 7u) << SWAT3_ACT_EXT_UTIL_SEL_SHIFT)
 #define SWAT3_ACT_EXT_UTIL_DECODE(a) ((int)(((a) >> SWAT3_ACT_EXT_UTIL_SEL_SHIFT) & 7u) - 1)
+/* The otherwise unused chord keeps the v14 action word unchanged. */
+#define SWAT3_ACT_EXT_MELEE (SWAT3_ACTION_BIT(SWAT3_ACTION_AMMO1) | SWAT3_ACTION_BIT(SWAT3_ACTION_AMMO2))
+#define SWAT3_MELEE_COOLDOWN_TICKS 15u
 
 struct swat3_kit {
   swat3_weapon_id active_wpn, primary_wpn, sidearm;
@@ -355,7 +358,7 @@ struct swat3_player {
   float walk_phase;
   struct swat3_injury_state inj;
   uint8_t officer_id;
-  uint8_t off_pad;
+  uint8_t melee_cooldown; /* Uses the former reserved byte in v14 snapshots. */
   int16_t skin_idx;
 };
 
@@ -410,6 +413,7 @@ struct swat3_sim_snapshot {
   uint32_t rng_state;
   uint32_t prev_actions;
   uint32_t slot_prev_actions[10];
+  uint8_t slot_melee_cooldown[10];
   struct swat3_player player;
   int32_t roe_mode;
   int32_t active_cmd;
@@ -661,6 +665,7 @@ struct swat3_sim {
   uint32_t rng_state;
   uint32_t prev_actions;
   uint32_t slot_prev_actions[10];
+  uint8_t slot_melee_cooldown[10];
   uint16_t officer_injured_mask;
   uint16_t officer_down_mask;
   uint16_t officer_evac_mask;

@@ -4662,6 +4662,7 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
   sim->squad_waypoint_count = 0;
   sim->prev_actions = 0;
   memset(sim->slot_prev_actions, 0, sizeof sim->slot_prev_actions);
+  memset(sim->slot_melee_cooldown, 0, sizeof sim->slot_melee_cooldown);
   sim->officer_injured_mask = 0;
   sim->officer_down_mask = 0;
   sim->officer_evac_mask = 0;
@@ -5363,6 +5364,7 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
   sim->squad_waypoint_count = 0;
   sim->prev_actions = 0;
   memset(sim->slot_prev_actions, 0, sizeof sim->slot_prev_actions);
+  memset(sim->slot_melee_cooldown, 0, sizeof sim->slot_melee_cooldown);
   sim->officer_injured_mask = 0;
   sim->officer_down_mask = 0;
   sim->officer_evac_mask = 0;
@@ -7144,7 +7146,7 @@ static int parse_util_name(const char *s, enum swat3_util_id *out)
   if (sm_ieq(s, "semtex") || sm_ieq(s, "c2")) { *out = SWAT3_UTIL_SEMTEX; return 1; }
   if (sm_ieq(s, "flashbang")) { *out = SWAT3_UTIL_FLASHBANG; return 1; }
   if (sm_ieq(s, "csgas")) { *out = SWAT3_UTIL_CSGAS; return 1; }
-  if (sm_ieq(s, "chemlite")) { *out = SWAT3_UTIL_CHEMLITE; return 1; }
+  if (sm_ieq(s, "chemlite") || sm_ieq(s, "lightstick")) { *out = SWAT3_UTIL_CHEMLITE; return 1; }
   if (sm_ieq(s, "toolkit")) { *out = SWAT3_UTIL_TOOLKIT; return 1; }
   if (sm_ieq(s, "cuffs") || sm_ieq(s, "handcuffs")) { *out = SWAT3_UTIL_HANDCUFFS; return 1; }
   if (sm_ieq(s, "optiwand")) { *out = SWAT3_UTIL_OPTIWAND; return 1; }
@@ -9588,6 +9590,90 @@ static int any_officer_blocks_player(const struct swat3_sim *sim, struct swat3_v
   return 0;
 }
 
+static int take_melee_press(uint32_t actions, uint32_t previous, uint32_t *pressed)
+{
+  if ((actions & SWAT3_ACT_EXT_MELEE) != SWAT3_ACT_EXT_MELEE)
+    return 0;
+  *pressed &= ~SWAT3_ACT_EXT_MELEE;
+  return (previous & SWAT3_ACT_EXT_MELEE) != SWAT3_ACT_EXT_MELEE;
+}
+
+static void melee_shove(struct swat3_sim *sim, struct swat3_kit *kit,
+                        struct swat3_vec3 eye, float yaw, float pitch, int actor_idx)
+{
+  const struct swat3_weapon *gun = swat3_weapon_get(&sim->weapons, kit->active_wpn);
+  const float recoil_max = gun ? fmaxf(0.35f, gun->recoil_deg * 2.0f) : 0.35f;
+  kit->recoil = fminf(kit->recoil + 0.35f, recoil_max);
+
+  const float cp = cosf(pitch);
+  const struct swat3_vec3 forward = {cosf(yaw) * cp, sinf(pitch), sinf(yaw) * cp};
+  struct swat3_npc *target = NULL;
+  float nearest = 76.0f;
+  for (size_t i = 0; i < sim->nnpcs; i++) {
+    struct swat3_npc *n = &sim->npcs[i];
+    if ((int)i == actor_idx || !n->active || n->health <= 0 ||
+        n->state == SWAT3_NPC_INCAPACITATED ||
+        (n->state == SWAT3_NPC_CUFFED && !swat3_role_is_noncombatant(n->role)))
+      continue;
+    const float height = n->state == SWAT3_NPC_CUFFED ? 28.0f :
+                         n->crouched ? 34.0f : 50.0f;
+    struct swat3_vec3 dir = {n->pos.x - eye.x, n->pos.y + height - eye.y, n->pos.z - eye.z};
+    const float dist = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+    if (dist <= 0.01f || dist > nearest || (target && dist == nearest))
+      continue;
+    dir.x /= dist;
+    dir.y /= dist;
+    dir.z /= dist;
+    if (dir.x * forward.x + dir.y * forward.y + dir.z * forward.z < 0.72f ||
+        ray_world_and_doors(sim, eye, dir, dist, 1) >= 0.0f)
+      continue;
+    target = n;
+    nearest = dist;
+  }
+  if (actor_idx >= 0 && sim->player.health > 0) {
+    struct swat3_player *player = &sim->player;
+    const float height = player->crouched ? 34.0f : 50.0f;
+    struct swat3_vec3 dir = {player->pos.x - eye.x, player->pos.y + height - eye.y,
+                             player->pos.z - eye.z};
+    const float dist = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+    if (dist > 0.01f && dist <= nearest && (!target || dist < nearest)) {
+      dir.x /= dist;
+      dir.y /= dist;
+      dir.z /= dist;
+      if (dir.x * forward.x + dir.y * forward.y + dir.z * forward.z >= 0.72f &&
+          ray_world_and_doors(sim, eye, dir, dist, 1) < 0.0f) {
+        const struct swat3_weapon *player_gun =
+            swat3_weapon_get(&sim->weapons, player->kit.active_wpn);
+        const float player_recoil_max = player_gun ?
+            fmaxf(0.35f, player_gun->recoil_deg * 2.0f) : 0.35f;
+        swat3_sim_emit_sound(sim, SWAT3_SA_FOOTSTEP_STEALTH, player->pos, -1, "Bodyfall_*");
+        player->kit.recoil = fminf(player->kit.recoil + 0.35f, player_recoil_max);
+        const float dx = player->pos.x - eye.x, dz = player->pos.z - eye.z;
+        const float horizontal = hypotf(dx, dz);
+        if (horizontal > 0.01f)
+          (void)swat3_sim_walk(sim, &player->pos, dx * 6.0f / horizontal, dz * 6.0f / horizontal);
+        return;
+      }
+    }
+  }
+  if (!target)
+    return;
+
+  const int civilian = swat3_role_is_noncombatant(target->role);
+  if (civilian && (target->state == SWAT3_NPC_SURRENDERING || target->state == SWAT3_NPC_CUFFED))
+    sim->score.roe_penalties += 5;
+  swat3_sim_emit_sound(sim, SWAT3_SA_FOOTSTEP_STEALTH, target->pos, -1, "Bodyfall_*");
+  if (target->state == SWAT3_NPC_CUFFED)
+    return;
+
+  target->stun_sec = fmaxf(target->stun_sec, 20.0f / SWAT3_TICK_RATE_HZ);
+  target->morale = fmaxf(0.0f, target->morale - 0.25f);
+  const float dx = target->pos.x - eye.x, dz = target->pos.z - eye.z;
+  const float horizontal = hypotf(dx, dz);
+  if (horizontal > 0.01f)
+    (void)swat3_sim_walk(sim, &target->pos, dx * 6.0f / horizontal, dz * 6.0f / horizontal);
+}
+
 void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
 {
   if (!sim || !in)
@@ -9597,6 +9683,9 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
   uint32_t prev_actions = sim->prev_actions;
   uint32_t pressed = in->actions & ~prev_actions;
   sim->prev_actions = in->actions;
+  if (sim->player.melee_cooldown > 0u)
+    sim->player.melee_cooldown--;
+  const int shove = take_melee_press(in->actions, prev_actions, &pressed);
   float fx = cosf(sim->player.yaw_rad), fz = sinf(sim->player.yaw_rad);
   float rx = fz, rz = -fx;
   if (sim->player.health <= 0)
@@ -9709,23 +9798,26 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
   int kit_sfx = 0;
   const struct swat3_weapon *gun = step_kit(&sim->weapons, kit, pressed, &pitch_kick, &kit_sfx);
   emit_kit_sfx(sim, kit, sim->player.pos, kit_sfx);
+  const struct swat3_vec3 eye = {
+    sim->player.pos.x + rx * sim->player.lean * 12.0f,
+    sim->player.pos.y + (sim->player.crouched ? 38.0f : 60.0f),
+    sim->player.pos.z + rz * sim->player.lean * 12.0f
+  };
   if (gun) {
     if (sim->player.inj.arm_injury > 0)
       kit->recoil *= 1.0f + 0.6f * ((float)sim->player.inj.arm_injury * 0.01f);
     swat3_ai_notify_gunshot(sim, kit, sim->player.pos);
 
-    float eye_h = sim->player.crouched ? 38.0f : 60.0f;
-    struct swat3_vec3 eye = {
-      sim->player.pos.x + rx * sim->player.lean * 12.0f,
-      sim->player.pos.y + eye_h,
-      sim->player.pos.z + rz * sim->player.lean * 12.0f
-    };
     float hit_dist = (gun->zoom >= 2.0f || sm_ieq(gun->key, "win70"))
                    ? 3200.f : 2400.f;
     float shot_pitch = sim->player.pitch_rad + pitch_kick;
     swat3_ballistics_fire(sim, -1, eye, sim->player.yaw_rad, shot_pitch,
                           gun, kit->ammo_slot, &hit_dist);
     notify_trigger_ray(sim, eye, sim->player.yaw_rad, shot_pitch, hit_dist + 2.0f, 8);
+  }
+  if (shove && sim->player.melee_cooldown == 0u) {
+    sim->player.melee_cooldown = SWAT3_MELEE_COOLDOWN_TICKS;
+    melee_shove(sim, kit, eye, sim->player.yaw_rad, sim->player.pitch_rad, -1);
   }
 
 step_world:
@@ -10071,6 +10163,12 @@ void swat3_sim_mix_replay(const struct swat3_sim *sim, struct swat3_replay *r)
   swat3_replay_mix_u8(r, 0x65, sim->active_camo);
   swat3_replay_mix_u8(r, 0x66, sim->player.officer_id);
   swat3_replay_mix_i32(r, 0x67, (int32_t)sim->player.skin_idx);
+  if (sim->player.melee_cooldown)
+    swat3_replay_mix_u8(r, 0xab, sim->player.melee_cooldown);
+  for (size_t s = 0; s < 10; s++) {
+    if (sim->slot_melee_cooldown[s])
+      swat3_replay_mix_u32(r, 0xac, ((uint32_t)s << 8) | sim->slot_melee_cooldown[s]);
+  }
   mix_kit(r, &sim->player.kit, sim->weapons.count);
   mix_inj(r, &sim->player.inj);
   for (size_t i = 0; i < sim->nnpcs; i++) {
@@ -10508,6 +10606,10 @@ void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
   if (!sim || !slots || nslots == 0)
     return;
 
+  for (size_t s = 1; s < sizeof sim->mp.slots / sizeof sim->mp.slots[0]; s++) {
+    if (sim->slot_melee_cooldown[s] > 0u)
+      sim->slot_melee_cooldown[s]--;
+  }
   size_t off_seen = 0;
   for (size_t i = 0; i < sim->nnpcs; i++) {
     struct swat3_npc *o = &sim->npcs[i];
@@ -10521,6 +10623,7 @@ void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
       uint32_t prev_coop = sim->slot_prev_actions[slot_id];
       uint32_t pressed = ci->actions & ~prev_coop;
       sim->slot_prev_actions[slot_id] = ci->actions;
+      const int shove = take_melee_press(ci->actions, prev_coop, &pressed);
       if (o->health <= 0 || o->state == SWAT3_NPC_INCAPACITATED) {
         o->human_controlled = 1;
         o->flashlight_on = 0;
@@ -10612,6 +10715,10 @@ void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
         swat3_ballistics_fire(sim, (int)i, o_eye, o->yaw_rad, shot_pitch,
                               ogun, o->kit.ammo_slot, &hd);
         notify_trigger_ray(sim, o_eye, o->yaw_rad, shot_pitch, hd + 2.0f, 8);
+      }
+      if (shove && sim->slot_melee_cooldown[slot_id] == 0u) {
+        sim->slot_melee_cooldown[slot_id] = SWAT3_MELEE_COOLDOWN_TICKS;
+        melee_shove(sim, &o->kit, swat3_sim_officer_eye(o), o->yaw_rad, o->pitch_rad, (int)i);
       }
     } else {
       if (o->human_controlled) {
@@ -10735,6 +10842,7 @@ void swat3_sim_export_snapshot(const struct swat3_sim *sim,
   out->rng_state = sim->rng_state;
   out->prev_actions = sim->prev_actions;
   memcpy(out->slot_prev_actions, sim->slot_prev_actions, sizeof out->slot_prev_actions);
+  memcpy(out->slot_melee_cooldown, sim->slot_melee_cooldown, sizeof out->slot_melee_cooldown);
   out->officer_injured_mask = sim->officer_injured_mask;
   out->officer_down_mask = sim->officer_down_mask;
   out->officer_evac_mask = sim->officer_evac_mask;
@@ -10859,7 +10967,8 @@ static void sanitize_kit(struct swat3_kit *kit, const struct swat3_weapon_catalo
     kit->fire_cooldown = 0;
   if (kit->reload_ticks < 0 || kit->reload_ticks >= 28) kit->reload_ticks = 0;
   if (kit->muzzle_flash_ticks != 1) kit->muzzle_flash_ticks = 0;
-  if (!isfinite(kit->recoil) || kit->recoil < 0.f || kit->recoil > gun->recoil_deg * 2.f)
+  if (!isfinite(kit->recoil) || kit->recoil < 0.f ||
+      kit->recoil > fmaxf(0.35f, gun->recoil_deg * 2.f))
     kit->recoil = 0.f;
   for (int a = 0; a < 2; a++) {
     for (size_t w = 0; w < SWAT3_MAX_WEAPONS; w++) {
@@ -11084,6 +11193,11 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
   sim->rng_state = snap->rng_state;
   sim->prev_actions = snap->prev_actions;
   memcpy(sim->slot_prev_actions, snap->slot_prev_actions, sizeof sim->slot_prev_actions);
+  memcpy(sim->slot_melee_cooldown, snap->slot_melee_cooldown, sizeof sim->slot_melee_cooldown);
+  for (size_t s = 0; s < 10; s++) {
+    if (sim->slot_melee_cooldown[s] > SWAT3_MELEE_COOLDOWN_TICKS)
+      sim->slot_melee_cooldown[s] = 0;
+  }
   sim->officer_injured_mask = snap->officer_injured_mask & 0x03ffu;
   sim->officer_down_mask = snap->officer_down_mask & 0x03ffu;
   sim->officer_evac_mask = snap->officer_evac_mask & 0x03ffu;
@@ -11150,7 +11264,8 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
   sim->active_camo = sanitize_swat_camo(&sim->roster, snap->active_camo);
   sim->roster_pad = 0;
   sim->player.officer_id = sim->squad_slots[0];
-  sim->player.off_pad = 0;
+  if (sim->player.melee_cooldown > SWAT3_MELEE_COOLDOWN_TICKS)
+    sim->player.melee_cooldown = 0;
   if (sim->player.skin_idx < -1 || (int32_t)sim->player.skin_idx >= (int32_t)sim->roster.nskins)
     sim->player.skin_idx = -1;
   cache_skin_for_idx(sim, (int)sim->player.skin_idx);

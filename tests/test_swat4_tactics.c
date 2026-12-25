@@ -8,6 +8,7 @@
 #include "core/settings.h"
 #include "render/raster3d.h"
 #include "sim/sim.h"
+#include "sim/tactical_hud.h"
 #include "ui/ui.h"
 
 static void test_sniper(struct swat3_sim *sim)
@@ -94,12 +95,75 @@ static void test_helmetcam(struct swat3_sim *sim)
   swat3_tex_cache_free(&cache);
 }
 
+static void test_lightstick(struct swat3_sim *sim)
+{
+  struct swat3_hud_button_def button = {.item = "Lightstick", .btn_type = 1};
+  struct swat3_hud_button_state state;
+  sim->player.kit.util_counts[SWAT3_UTIL_CHEMLITE] = 4;
+  sim->player.kit.active_util = SWAT3_UTIL_CHEMLITE;
+  swat3_hud_eval_button(sim, &sim->player, &button, &state);
+  assert(state.available && state.active && state.count == 4);
+}
+
+static void test_melee_shove(struct swat3_sim *sim)
+{
+  assert(swat3_sim_load_mission(sim, "synthetic") == 0);
+  sim->player.pos = (struct swat3_vec3){0.f, 0.f, 0.f};
+  sim->player.yaw_rad = sim->player.pitch_rad = 0.f;
+  sim->player.health = 100;
+  sim->player.melee_cooldown = 0;
+  sim->prev_actions = 0;
+  sim->weapons.count = 1;
+  sim->weapons.defs[0] = (struct swat3_weapon){.ammo = {{.capacity = 10}, {.capacity = 10}}};
+  sim->player.kit.active_wpn = 0;
+  sim->player.kit.ammo_slot = 0;
+  sim->player.kit.mag_ammo[1][0] = 10;
+  sim->nnpcs = 2;
+  sim->npcs[0] = (struct swat3_npc){
+    .active = 1, .role = SWAT3_ROLE_SUSPECT, .state = SWAT3_NPC_ENGAGING,
+    .pos = {40.f, 0.f, 0.f}, .health = 100, .morale = 0.8f,
+  };
+  sim->npcs[1] = sim->npcs[0];
+  sim->npcs[1].pos.x = -40.f;
+  const struct swat3_input_state shove = {.actions = SWAT3_ACT_EXT_MELEE};
+  const struct swat3_input_state idle = {0};
+  swat3_sim_step(sim, &shove);
+  assert(sim->player.kit.ammo_slot == 0);
+  assert(sim->player.melee_cooldown == SWAT3_MELEE_COOLDOWN_TICKS);
+  assert(sim->npcs[0].stun_sec > 0.f && sim->npcs[0].morale < 0.8f);
+  assert(sim->npcs[1].stun_sec == 0.f);
+  swat3_sim_step(sim, &shove);
+  assert(sim->player.melee_cooldown < SWAT3_MELEE_COOLDOWN_TICKS);
+
+  swat3_sim_step(sim, &idle);
+  sim->player.melee_cooldown = 0;
+  sim->npcs[0] = (struct swat3_npc){
+    .active = 1, .role = SWAT3_ROLE_CIVILIAN, .state = SWAT3_NPC_CUFFED,
+    .pos = {40.f, 0.f, 0.f}, .health = 100,
+  };
+  sim->npcs[1] = (struct swat3_npc){
+    .active = 1, .role = SWAT3_ROLE_SUSPECT, .state = SWAT3_NPC_ENGAGING,
+    .pos = {120.f, 0.f, 0.f}, .health = 100, .morale = 0.8f,
+  };
+  const int penalties = sim->score.roe_penalties;
+  swat3_sim_step(sim, &shove);
+  assert(sim->score.roe_penalties == penalties + 5);
+  sim->npcs[0].active = 0;
+  swat3_sim_step(sim, &idle);
+  sim->player.melee_cooldown = 0;
+  swat3_sim_step(sim, &shove);
+  assert(sim->npcs[1].stun_sec == 0.f && sim->npcs[1].morale == 0.8f);
+}
+
+
 int main(void)
 {
   struct swat3_sim *sim = malloc(sizeof *sim);
   assert(sim && swat3_sim_init(sim, NULL) == 0);
   test_sniper(sim);
   test_helmetcam(sim);
+  test_lightstick(sim);
+  test_melee_shove(sim);
   swat3_sim_shutdown(sim);
   free(sim);
   return 0;

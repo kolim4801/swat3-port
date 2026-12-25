@@ -721,6 +721,11 @@ void swat4_equip_apply_bandolier(struct swat3_kit *kit,
       kit->util_counts[SWAT3_UTIL_CSGAS]++;
     if (kit->stingers < 16)
       kit->stingers++;
+    if (kit->util_counts[SWAT3_UTIL_CHEMLITE] > 0 &&
+        kit->util_counts[SWAT3_UTIL_CHEMLITE] < 16) {
+      unsigned count = kit->util_counts[SWAT3_UTIL_CHEMLITE] + 2u;
+      kit->util_counts[SWAT3_UTIL_CHEMLITE] = (uint8_t)(count > 16u ? 16u : count);
+    }
   } else {
     kit->wedges &= 0x7fu;
     for (int a = 0; a < 2; a++) {
