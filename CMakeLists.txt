@@ -2,7 +2,7 @@
 # swat3port build: C11, CMake + Ninja, family warn level.
 # The src/ tree mirrors ARCHITECTURE.md 1:1 — one static lib per component.
 cmake_minimum_required(VERSION 3.20)
-project(swat3port VERSION 0.7.0 LANGUAGES C)
+project(swat3port VERSION 1.0.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
