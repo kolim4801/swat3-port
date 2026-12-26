@@ -4,6 +4,45 @@
 
 #include <float.h>
 #include <math.h>
+#include <stddef.h>
+
+static inline void swat3_grid_focus_range(double *samples, size_t n,
+                                          double raw_min, double raw_max,
+                                          double *out_origin, double *out_span)
+{
+  *out_origin = raw_min;
+  *out_span = raw_max - raw_min;
+  if (n < 64u || !(raw_max > raw_min))
+    return;
+
+  for (size_t gap = n / 2u; gap > 0u; gap /= 2u) {
+    for (size_t i = gap; i < n; i++) {
+      const double sample = samples[i];
+      size_t j = i;
+      while (j >= gap && samples[j - gap] > sample) {
+        samples[j] = samples[j - gap];
+        j -= gap;
+      }
+      samples[j] = sample;
+    }
+  }
+
+  const double p2 = samples[(n * 2u) / 100u];
+  const double p98 = samples[(n * 98u) / 100u];
+  const double core = p98 - p2;
+  if (core > 1.0 && (raw_max - raw_min) > 2.5 * core) {
+    double pad = core * 0.10;
+    if (pad < 64.0) pad = 64.0;
+    double lo = p2 - pad;
+    if (lo < raw_min) lo = raw_min;
+    double hi = p98 + pad;
+    if (hi > raw_max) hi = raw_max;
+    if (hi > lo) {
+      *out_origin = lo;
+      *out_span = hi - lo;
+    }
+  }
+}
 
 struct swat3_grid_rect {
   int x0, x1, z0, z1;

@@ -1,12 +1,18 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* swat4_s4m: clean-room SWAT 4 / Stetchkov .s4m & .usx scene, door & spawner loader. */
 #include "fmt/swat4_s4m.h"
+#include "core/grid_ray.h"
 
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if !defined(_WIN32)
+#include <pthread.h>
+#include <unistd.h>
+#endif
 
 #define SWAT4_PI 3.14159265358979323846f
 #define SWAT4_SA_MAX_CELLS 96u
@@ -318,6 +324,8 @@ int swat4_usx_load_mesh(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
       for (int32_t i = 0; i < nuvs; i++) {
         out->uv[i].u = rdf32(b + pos + (size_t)i * 8u);
         out->uv[i].v = rdf32(b + pos + (size_t)i * 8u + 4u);
+        if (!isfinite(out->uv[i].u)) out->uv[i].u = 0.0f;
+        if (!isfinite(out->uv[i].v)) out->uv[i].v = 0.0f;
       }
     }
     pos += (size_t)nuvs * 8u + 8u;
@@ -420,6 +428,10 @@ static int geom_add_poly_vcol(struct geom_builder *g, const struct swat3_vec3 *v
 {
   if (nv < 3 || g->npolys >= SWAT4_MAX_WORLD_POLYS)
     return 0;
+  for (uint16_t k = 0; k < nv; k++) {
+    if (!isfinite(v[k].x) || !isfinite(v[k].y) || !isfinite(v[k].z))
+      return 0;
+  }
   if (g->npolys == g->cap_polys) {
     size_t nc = g->cap_polys ? g->cap_polys * 2u : 1024u;
     struct swat3_scn_poly *np = realloc(g->polys, nc * sizeof *np);
@@ -461,7 +473,7 @@ static int geom_add_poly_vcol(struct geom_builder *g, const struct swat3_vec3 *v
     n.z += (a.x - b.x) * (a.y + b.y);
   }
   float len = sqrtf(n.x * n.x + n.y * n.y + n.z * n.z);
-  if (len < 1e-5f)
+  if (!isfinite(len) || len < 1e-5f)
     return 0;
   n.x /= len; n.y /= len; n.z /= len;
 
@@ -717,6 +729,23 @@ static void utx_dim_lookup(struct utx_dim_cache *uc, const struct swat4_ue2_pkg 
   *out_h = h;
 }
 
+struct s4_cell_bounds {
+  struct swat3_vec3 cell_bmin[SWAT4_SA_MAX_CELLS];
+  struct swat3_vec3 cell_bmax[SWAT4_SA_MAX_CELLS];
+  uint8_t cell_has_bounds[SWAT4_SA_MAX_CELLS];
+};
+
+static void expand_bounds(struct swat3_vec3 *min, struct swat3_vec3 *max,
+                          struct swat3_vec3 p)
+{
+  if (p.x < min->x) min->x = p.x;
+  if (p.y < min->y) min->y = p.y;
+  if (p.z < min->z) min->z = p.z;
+  if (p.x > max->x) max->x = p.x;
+  if (p.y > max->y) max->y = p.y;
+  if (p.z > max->z) max->z = p.z;
+}
+
 static int load_world_bsp(const char *install_root,
                           const struct swat4_ue2_pkg *pkg, size_t model_idx,
                           struct geom_builder *gb,
@@ -724,7 +753,7 @@ static int load_world_bsp(const char *install_root,
                           size_t *out_nportals,
                           struct swat3_vec3 zone_centers[SWAT4_SA_MAX_CELLS],
                           uint32_t zone_counts[SWAT4_SA_MAX_CELLS],
-                          uint32_t *out_ncells)
+                          uint32_t *out_ncells, struct s4_cell_bounds *bounds)
 {
   size_t mp = 0, me = 0;
   if (swat4_ue2_export_body(pkg, model_idx, &mp, &me) != 0 ||
@@ -882,6 +911,7 @@ static int load_world_bsp(const char *install_root,
   }
   memset(zone_centers, 0, sizeof(struct swat3_vec3) * SWAT4_SA_MAX_CELLS);
   memset(zone_counts, 0, sizeof(uint32_t) * SWAT4_SA_MAX_CELLS);
+  memset(bounds->cell_has_bounds, 0, sizeof bounds->cell_has_bounds);
 
   struct swat3_scn_portal *portals = calloc(SWAT4_SA_MAX_PORTALS, sizeof *portals);
   size_t nportals = 0;
@@ -893,7 +923,7 @@ static int load_world_bsp(const char *install_root,
   struct swat3_vec2 poly_uv[64];
   for (int32_t i = 0; i < nnodes; i++) {
     const struct bsp_node_rec *nd = &nodes[i];
-    if (nd->num_verts < 3u || nd->num_verts > 64u ||
+    if (npts == 0 || nd->num_verts < 3u || nd->num_verts > 64u ||
         nd->surf >= (uint16_t)nsurfs || nd->vert_pool == UINT32_MAX ||
         nd->vert_pool + nd->num_verts > (uint32_t)nverts)
       continue;
@@ -901,6 +931,7 @@ static int load_world_bsp(const char *install_root,
     uint8_t zfront = nd->zone1 ? nd->zone1 : nd->zone0;
     int16_t cid = zmap[zfront];
     uint32_t cell_id = (cid >= 0) ? (uint32_t)cid : 0u;
+    int invisible = (sf->poly_flags & 0x00000001u) != 0u; /* PF_Invisible */
 
     struct swat3_vec3 base = (sf->p_base < (uint32_t)npts) ? pts[sf->p_base] : (struct swat3_vec3){0,0,0};
     struct swat3_vec3 vu = (sf->v_u < (uint32_t)nvec) ? vecs[sf->v_u] : (struct swat3_vec3){1,0,0};
@@ -915,12 +946,17 @@ static int load_world_bsp(const char *install_root,
       float dx = up.x - base.x, dy = up.y - base.y, dz = up.z - base.z;
       poly_uv[k].u = (dx * vu.x + dy * vu.y + dz * vu.z) * sf->inv_u;
       poly_uv[k].v = (dx * vv.x + dy * vv.y + dz * vv.z) * sf->inv_v;
-      if (sp.x < pmin.x) pmin.x = sp.x;
-      if (sp.y < pmin.y) pmin.y = sp.y;
-      if (sp.z < pmin.z) pmin.z = sp.z;
-      if (sp.x > pmax.x) pmax.x = sp.x;
-      if (sp.y > pmax.y) pmax.y = sp.y;
-      if (sp.z > pmax.z) pmax.z = sp.z;
+      if (!isfinite(poly_uv[k].u)) poly_uv[k].u = 0.0f;
+      if (!isfinite(poly_uv[k].v)) poly_uv[k].v = 0.0f;
+      expand_bounds(&pmin, &pmax, sp);
+      if (!invisible && cid >= 0 && isfinite(sp.x) && isfinite(sp.y) && isfinite(sp.z)) {
+        if (!bounds->cell_has_bounds[cell_id]) {
+          bounds->cell_bmin[cell_id] = bounds->cell_bmax[cell_id] = sp;
+          bounds->cell_has_bounds[cell_id] = 1u;
+        } else {
+          expand_bounds(&bounds->cell_bmin[cell_id], &bounds->cell_bmax[cell_id], sp);
+        }
+      }
       zone_centers[cell_id].x += sp.x;
       zone_centers[cell_id].y += sp.y;
       zone_centers[cell_id].z += sp.z;
@@ -962,7 +998,7 @@ static int load_world_bsp(const char *install_root,
       continue;
     }
 
-    if (sf->poly_flags & 0x00000001u) /* PF_Invisible */
+    if (invisible)
       continue;
 
     uint8_t alpha = (sf->poly_flags & 0x00000004u) ? 180u : 255u;
@@ -2256,16 +2292,21 @@ static void collect_lights_and_zones(const struct swat4_ue2_pkg *pkg,
            is_day ? "Sky.sky_cityblue01" : "Sky.sky_arms_darksky01");
 }
 
-/* ---- Fast 32x32 XZ Spatial Occluder Grid & Shadowed Lightmap Baker ------- */
+/* ---- Fast 64x64 XZ Spatial Occluder Grid & Shadowed Lightmap Baker ------- */
 
-enum { S4_OCC_GRID_N = 32, S4_OCC_CELLS = S4_OCC_GRID_N * S4_OCC_GRID_N };
+enum { S4_OCC_GRID_N = 64, S4_OCC_CELLS = S4_OCC_GRID_N * S4_OCC_GRID_N };
 
 struct s4_occ_tri {
   struct swat3_vec3 a, e1, e2;
   float ymin, ymax;
   float cx, cy, cz;
   uint32_t src_poly;
-  uint8_t gx0, gx1, gz0, gz1;
+  union {
+    uint32_t fan_corner;
+    struct {
+      uint8_t gx0, gx1, gz0, gz1;
+    };
+  };
   uint8_t is_prop;
 };
 
@@ -2285,8 +2326,6 @@ struct s4_occ_grid {
   uint32_t *cell_tris;
   uint32_t cell_head[S4_OCC_CELLS];
   uint32_t cell_count[S4_OCC_CELLS];
-  uint32_t *stamp;
-  uint32_t cur_ray;
   float min_x, min_z, inv_cw, inv_cd, scene_diag;
 };
 
@@ -2295,7 +2334,6 @@ static void s4_occ_grid_free(struct s4_occ_grid *og)
   if (!og) return;
   free(og->tris);
   free(og->cell_tris);
-  free(og->stamp);
   memset(og, 0, sizeof *og);
 }
 
@@ -2317,16 +2355,11 @@ static int s4_occ_grid_build(const struct geom_builder *gb, size_t nbsp_polys,
     if (gb->verts[i].z < min_z) min_z = gb->verts[i].z;
     if (gb->verts[i].z > max_z) max_z = gb->verts[i].z;
   }
-  float span_x = fmaxf(64.0f, (max_x - min_x) + 4.0f);
-  float span_y = fmaxf(64.0f, (max_y - min_y) + 4.0f);
-  float span_z = fmaxf(64.0f, (max_z - min_z) + 4.0f);
-  og->min_x = min_x - 2.0f;
-  og->min_z = min_z - 2.0f;
-  float cw = span_x / (float)S4_OCC_GRID_N;
-  float cd = span_z / (float)S4_OCC_GRID_N;
-  og->inv_cw = 1.0f / cw;
-  og->inv_cd = 1.0f / cd;
-  og->scene_diag = sqrtf(span_x * span_x + span_y * span_y + span_z * span_z) + 128.0f;
+  const float raw_span_x = fmaxf(64.0f, (max_x - min_x) + 4.0f);
+  const float raw_span_y = fmaxf(64.0f, (max_y - min_y) + 4.0f);
+  const float raw_span_z = fmaxf(64.0f, (max_z - min_z) + 4.0f);
+  og->scene_diag = sqrtf(raw_span_x * raw_span_x + raw_span_y * raw_span_y +
+                         raw_span_z * raw_span_z) + 128.0f;
 
   size_t max_tris = 0;
   for (size_t pi = 0; pi < gb->npolys; pi++) {
@@ -2379,23 +2412,46 @@ static int s4_occ_grid_build(const struct geom_builder *gb, size_t nbsp_polys,
       ot->cz = (v0.z + v1.z + v2.z) * (1.0f / 3.0f);
       ot->src_poly = (uint32_t)pi;
       ot->is_prop = (uint8_t)(pi >= nbsp_polys);
-
-      float tx0 = fminf(v0.x, fminf(v1.x, v2.x));
-      float tx1 = fmaxf(v0.x, fmaxf(v1.x, v2.x));
-      float tz0 = fminf(v0.z, fminf(v1.z, v2.z));
-      float tz1 = fmaxf(v0.z, fmaxf(v1.z, v2.z));
-      int gx0 = s4_grid_idx(tx0, og->min_x, og->inv_cw);
-      int gx1 = s4_grid_idx(tx1, og->min_x, og->inv_cw);
-      int gz0 = s4_grid_idx(tz0, og->min_z, og->inv_cd);
-      int gz1 = s4_grid_idx(tz1, og->min_z, og->inv_cd);
-      ot->gx0 = (uint8_t)gx0;
-      ot->gx1 = (uint8_t)gx1;
-      ot->gz0 = (uint8_t)gz0;
-      ot->gz1 = (uint8_t)gz1;
-      for (int gz = gz0; gz <= gz1; gz++)
-        for (int gx = gx0; gx <= gx1; gx++)
-          og->cell_count[gz * S4_OCC_GRID_N + gx]++;
+      ot->fan_corner = c0 + k;
     }
+  }
+
+  double sx[2048], sz[2048];
+  size_t ns = 0;
+  const size_t stride = og->ntris > 2048u ? og->ntris / 2048u : 1u;
+  for (size_t ti = 0; ti < og->ntris && ns < 2048u; ti += stride) {
+    sx[ns] = og->tris[ti].cx;
+    sz[ns] = og->tris[ti].cz;
+    ns++;
+  }
+  double ox, oz, span_x, span_z;
+  swat3_grid_focus_range(sx, ns, min_x, max_x, &ox, &span_x);
+  swat3_grid_focus_range(sz, ns, min_z, max_z, &oz, &span_z);
+  og->min_x = (float)ox;
+  og->min_z = (float)oz;
+  og->inv_cw = (float)S4_OCC_GRID_N / fmaxf(64.0f, (float)span_x);
+  og->inv_cd = (float)S4_OCC_GRID_N / fmaxf(64.0f, (float)span_z);
+
+  for (size_t ti = 0; ti < og->ntris; ti++) {
+    struct s4_occ_tri *ot = &og->tris[ti];
+    /* Use the original vertices to keep the triangle bounds exact. */
+    const struct swat3_vec3 v1 = gb->verts[gb->indices[ot->fan_corner]];
+    const struct swat3_vec3 v2 = gb->verts[gb->indices[ot->fan_corner + 1u]];
+    float tx0 = fminf(ot->a.x, fminf(v1.x, v2.x));
+    float tx1 = fmaxf(ot->a.x, fmaxf(v1.x, v2.x));
+    float tz0 = fminf(ot->a.z, fminf(v1.z, v2.z));
+    float tz1 = fmaxf(ot->a.z, fmaxf(v1.z, v2.z));
+    int gx0 = s4_grid_idx(tx0, og->min_x, og->inv_cw);
+    int gx1 = s4_grid_idx(tx1, og->min_x, og->inv_cw);
+    int gz0 = s4_grid_idx(tz0, og->min_z, og->inv_cd);
+    int gz1 = s4_grid_idx(tz1, og->min_z, og->inv_cd);
+    ot->gx0 = (uint8_t)gx0;
+    ot->gx1 = (uint8_t)gx1;
+    ot->gz0 = (uint8_t)gz0;
+    ot->gz1 = (uint8_t)gz1;
+    for (int gz = gz0; gz <= gz1; gz++)
+      for (int gx = gx0; gx <= gx1; gx++)
+        og->cell_count[gz * S4_OCC_GRID_N + gx]++;
   }
 
   uint32_t total_refs = 0;
@@ -2412,8 +2468,7 @@ static int s4_occ_grid_build(const struct geom_builder *gb, size_t nbsp_polys,
     return 0;
 
   og->cell_tris = malloc((size_t)total_refs * sizeof *og->cell_tris);
-  og->stamp = calloc(og->ntris, sizeof *og->stamp);
-  if (!og->cell_tris || !og->stamp) {
+  if (!og->cell_tris) {
     s4_occ_grid_free(og);
     return -1;
   }
@@ -2430,11 +2485,11 @@ static int s4_occ_grid_build(const struct geom_builder *gb, size_t nbsp_polys,
   return 0;
 }
 
-static int s4_segment_occluded(struct s4_occ_grid *og, struct swat3_vec3 p0,
+static int s4_segment_occluded(const struct s4_occ_grid *og, struct swat3_vec3 p0,
                                struct swat3_vec3 p1, uint32_t ignore_poly,
-                               int is_point_light)
+                               int is_point_light, uint32_t *stamp, uint32_t *cur_ray)
 {
-  if (!og || !og->ntris || !og->cell_tris)
+  if (!og || !og->ntris || !og->cell_tris || !stamp || !cur_ray)
     return 0;
   struct swat3_vec3 d = { p1.x - p0.x, p1.y - p0.y, p1.z - p0.z };
   float ray_len2 = d.x * d.x + d.y * d.y + d.z * d.z;
@@ -2444,12 +2499,12 @@ static int s4_segment_occluded(struct s4_occ_grid *og, struct swat3_vec3 p0,
   float inv_ray_len = 1.0f / ray_len;
   float t_min = 1.0f * inv_ray_len;
 
-  og->cur_ray++;
-  if (og->cur_ray == 0u) {
-    memset(og->stamp, 0, og->ntris * sizeof *og->stamp);
-    og->cur_ray = 1u;
+  ++*cur_ray;
+  if (*cur_ray == 0u) {
+    memset(stamp, 0, og->ntris * sizeof *stamp);
+    *cur_ray = 1u;
   }
-  uint32_t tag = og->cur_ray;
+  uint32_t tag = *cur_ray;
   float seg_ymin = fminf(p0.y, p1.y) - 0.5f;
   float seg_ymax = fmaxf(p0.y, p1.y) + 0.5f;
   float len_xz = hypotf(d.x, d.z);
@@ -2465,7 +2520,9 @@ static int s4_segment_occluded(struct s4_occ_grid *og, struct swat3_vec3 p0,
   for (int gz = gz0; gz <= gz1; gz++) {
     float cell_cz = og->min_z + ((float)gz + 0.5f) * cd - p0.z;
     for (int gx = gx0; gx <= gx1; gx++) {
-      if (len_xz > 1.0f) {
+      /* Clamped triangles can extend beyond the nominal border cell box. */
+      if (len_xz > 1.0f && gx > 0 && gx < S4_OCC_GRID_N - 1 &&
+          gz > 0 && gz < S4_OCC_GRID_N - 1) {
         float cell_cx = og->min_x + ((float)gx + 0.5f) * cw - p0.x;
         if (fabsf(cell_cx * d.z - cell_cz * d.x) > band)
           continue;
@@ -2474,9 +2531,9 @@ static int s4_segment_occluded(struct s4_occ_grid *og, struct swat3_vec3 p0,
       uint32_t head = og->cell_head[c], cnt = og->cell_count[c];
       for (uint32_t k = 0; k < cnt; k++) {
         uint32_t ti = og->cell_tris[head + k];
-        if (og->stamp[ti] == tag)
+        if (stamp[ti] == tag)
           continue;
-        og->stamp[ti] = tag;
+        stamp[ti] = tag;
         const struct s4_occ_tri *ot = &og->tris[ti];
         if (ot->src_poly == ignore_poly || ot->ymax < seg_ymin || ot->ymin > seg_ymax)
           continue;
@@ -2523,9 +2580,9 @@ static int s4_segment_occluded(struct s4_occ_grid *og, struct swat3_vec3 p0,
 }
 
 static void eval_s4_surface_light(const struct s4_lighting_info *li,
-                                  struct s4_occ_grid *og,
+                                  const struct s4_occ_grid *og,
                                   struct swat3_vec3 v, struct swat3_vec3 n,
-                                  uint32_t ignore_poly,
+                                  uint32_t ignore_poly, uint32_t *stamp, uint32_t *cur_ray,
                                   uint8_t *out_r, uint8_t *out_g, uint8_t *out_b)
 {
   float hemi = 0.76f + 0.24f * (0.5f + 0.5f * (n.x * 0.30f + n.y * 0.84f + n.z * 0.38f));
@@ -2547,7 +2604,7 @@ static void eval_s4_surface_light(const struct s4_lighting_info *li,
         orig.y - l->dir.y * sun_reach,
         orig.z - l->dir.z * sun_reach
       };
-      if (s4_segment_occluded(og, orig, sun_pt, ignore_poly, 0))
+      if (s4_segment_occluded(og, orig, sun_pt, ignore_poly, 0, stamp, cur_ray))
         continue;
       float c = l->intensity * nd * 0.65f;
       lr += c * l->r;
@@ -2584,7 +2641,7 @@ static void eval_s4_surface_light(const struct s4_lighting_info *li,
     float c = l->intensity * att * nd * spot * near_damp * 1.18f;
     if (c <= 0.012f)
       continue;
-    if (s4_segment_occluded(og, orig, l->pos, ignore_poly, 1))
+    if (s4_segment_occluded(og, orig, l->pos, ignore_poly, 1, stamp, cur_ray))
       continue;
     lr += c * l->r;
     lg += c * l->g;
@@ -2733,6 +2790,153 @@ static void filter_lightmap_3x3(uint8_t *rgb, int w, int h)
   }
 }
 
+static void bake_s4_poly(struct geom_builder *gb, size_t nbsp_polys,
+                         const struct s4_lighting_info *li, const struct s4_occ_grid *og,
+                         const size_t *lm_off, uint8_t *lm_buf, size_t pi,
+                         uint32_t *stamp, uint32_t *cur_ray)
+{
+  struct swat3_scn_poly *p = &gb->polys[pi];
+  struct swat3_vec3 n = (p->plane_idx < gb->nplanes)
+      ? (struct swat3_vec3){ gb->planes[p->plane_idx].nx,
+                             gb->planes[p->plane_idx].ny,
+                             gb->planes[p->plane_idx].nz }
+      : (struct swat3_vec3){ 0.0f, 1.0f, 0.0f };
+
+  if (lm_buf && lm_off && pi < nbsp_polys && p->lmap_w >= 2u && p->lmap_h >= 2u) {
+    uint32_t c0 = p->first_corner;
+    struct swat3_vec3 p0 = gb->verts[gb->indices[c0]];
+    float su0 = gb->uvs[c0].u * (float)p->tex_w, sv0 = gb->uvs[c0].v * (float)p->tex_h;
+    float best_det = 0.0f;
+    uint16_t bk = 1u;
+    for (uint16_t k = 1u; k + 1u < p->num_verts; k++) {
+      float dsu1 = gb->uvs[c0 + k].u * (float)p->tex_w - su0;
+      float dsv1 = gb->uvs[c0 + k].v * (float)p->tex_h - sv0;
+      float dsu2 = gb->uvs[c0 + k + 1u].u * (float)p->tex_w - su0;
+      float dsv2 = gb->uvs[c0 + k + 1u].v * (float)p->tex_h - sv0;
+      float det = dsu1 * dsv2 - dsu2 * dsv1;
+      if (fabsf(det) > fabsf(best_det)) {
+        best_det = det;
+        bk = k;
+      }
+    }
+    struct swat3_vec3 p1 = gb->verts[gb->indices[c0 + bk]];
+    struct swat3_vec3 p2 = gb->verts[gb->indices[c0 + bk + 1u]];
+    float dsu1 = gb->uvs[c0 + bk].u * (float)p->tex_w - su0;
+    float dsv1 = gb->uvs[c0 + bk].v * (float)p->tex_h - sv0;
+    float dsu2 = gb->uvs[c0 + bk + 1u].u * (float)p->tex_w - su0;
+    float dsv2 = gb->uvs[c0 + bk + 1u].v * (float)p->tex_h - sv0;
+    float inv_det = 1.0f / best_det;
+    struct swat3_vec3 dp_u = {
+      ((p1.x - p0.x) * dsv2 - (p2.x - p0.x) * dsv1) * inv_det,
+      ((p1.y - p0.y) * dsv2 - (p2.y - p0.y) * dsv1) * inv_det,
+      ((p1.z - p0.z) * dsv2 - (p2.z - p0.z) * dsv1) * inv_det
+    };
+    struct swat3_vec3 dp_v = {
+      ((p2.x - p0.x) * dsu1 - (p1.x - p0.x) * dsu2) * inv_det,
+      ((p2.y - p0.y) * dsu1 - (p1.y - p0.y) * dsu2) * inv_det,
+      ((p2.z - p0.z) * dsu1 - (p1.z - p0.z) * dsu2) * inv_det
+    };
+
+    uint8_t *patch = lm_buf + lm_off[pi];
+    int lw = (int)p->lmap_w, lh = (int)p->lmap_h;
+    for (int iy = 0; iy < lh; iy++) {
+      float sv = p->v_off + ((float)iy + 0.5f) * 16.0f - sv0;
+      for (int ix = 0; ix < lw; ix++) {
+        float su = p->u_off + ((float)ix + 0.5f) * 16.0f - su0;
+        struct swat3_vec3 wp = {
+          p0.x + dp_u.x * su + dp_v.x * sv,
+          p0.y + dp_u.y * su + dp_v.y * sv,
+          p0.z + dp_u.z * su + dp_v.z * sv
+        };
+        wp = clamp_pt_to_convex_poly(wp, gb, p, n);
+        uint8_t *tx = patch + (iy * lw + ix) * 3;
+        eval_s4_surface_light(li, og, wp, n, (uint32_t)pi, stamp, cur_ray, &tx[0], &tx[1], &tx[2]);
+      }
+    }
+    filter_lightmap_3x3(patch, lw, lh);
+    p->lightmap_rgb = patch;
+  } else {
+    p->lmap_w = p->lmap_h = 0u;
+    p->lightmap_rgb = NULL;
+  }
+
+  uint32_t avg_r = 0, avg_g = 0, avg_b = 0;
+  for (uint16_t k = 0; k < p->num_verts; k++) {
+    uint32_t ci = p->first_corner + (uint32_t)k;
+    if (ci >= gb->ncorners)
+      break;
+    if (gb->has_smi && gb->has_smi[ci]) {
+      uint32_t ck = gb->crgba[ci];
+      avg_r += (ck >> 24) & 0xffu;
+      avg_g += (ck >> 16) & 0xffu;
+      avg_b += (ck >> 8)  & 0xffu;
+      continue;
+    }
+    uint32_t vi = gb->indices[ci];
+    if (vi >= gb->nverts)
+      continue;
+    uint8_t ir = 48u, ig = 48u, ib = 52u;
+    eval_s4_surface_light(li, og, gb->verts[vi], n, (uint32_t)pi, stamp, cur_ray, &ir, &ig, &ib);
+    /* Scale down slightly for corner_rgba's 1.25x shader boost */
+    ir = (uint8_t)((unsigned)ir * 204u / 255u);
+    ig = (uint8_t)((unsigned)ig * 204u / 255u);
+    ib = (uint8_t)((unsigned)ib * 204u / 255u);
+    gb->crgba[ci] = ((uint32_t)ir << 24) | ((uint32_t)ig << 16) |
+                    ((uint32_t)ib << 8) | (uint32_t)p->alpha;
+    avg_r += ir;
+    avg_g += ig;
+    avg_b += ib;
+  }
+  if (p->num_verts > 0) {
+    p->vcolor_rgba[0] = (uint8_t)(avg_r / p->num_verts);
+    p->vcolor_rgba[1] = (uint8_t)(avg_g / p->num_verts);
+    p->vcolor_rgba[2] = (uint8_t)(avg_b / p->num_verts);
+    p->vcolor_rgba[3] = p->alpha;
+  }
+}
+
+#if !defined(_WIN32)
+struct s4_bake_queue {
+  struct geom_builder *gb;
+  size_t nbsp_polys;
+  const struct s4_lighting_info *li;
+  const struct s4_occ_grid *og;
+  const size_t *lm_off;
+  uint8_t *lm_buf;
+  pthread_mutex_t mutex;
+  size_t next_pi;
+};
+
+struct s4_bake_worker {
+  struct s4_bake_queue *queue;
+  uint32_t *stamp;
+  uint32_t cur_ray;
+};
+
+static void *bake_s4_worker(void *arg)
+{
+  struct s4_bake_worker *worker = arg;
+  struct s4_bake_queue *queue = worker->queue;
+  size_t npolys = queue->gb->npolys;
+  for (;;) {
+    pthread_mutex_lock(&queue->mutex);
+    size_t start = queue->next_pi;
+    queue->next_pi += 64u;
+    pthread_mutex_unlock(&queue->mutex);
+    if (start >= npolys)
+      break;
+    size_t end = start + 64u;
+    if (end > npolys)
+      end = npolys;
+    for (size_t pi = start; pi < end; pi++) {
+      bake_s4_poly(queue->gb, queue->nbsp_polys, queue->li, queue->og,
+                   queue->lm_off, queue->lm_buf, pi, worker->stamp, &worker->cur_ray);
+    }
+  }
+  return NULL;
+}
+#endif
+
 static void bake_s4_lighting(struct geom_builder *gb, size_t nbsp_polys,
                              struct swat3_scn_submodel *doors, uint32_t ndoors,
                              const struct s4_lighting_info *li,
@@ -2741,9 +2945,27 @@ static void bake_s4_lighting(struct geom_builder *gb, size_t nbsp_polys,
   if (!gb || !li || gb->npolys == 0u || gb->ncorners == 0u)
     return;
 
+  for (size_t ci = 0; ci < gb->ncorners; ci++) {
+    if (!isfinite(gb->uvs[ci].u)) gb->uvs[ci].u = 0.0f;
+    if (!isfinite(gb->uvs[ci].v)) gb->uvs[ci].v = 0.0f;
+  }
+  for (size_t pi = 0; pi < gb->npolys; pi++) {
+    if (!isfinite(gb->polys[pi].u_off)) gb->polys[pi].u_off = 0.0f;
+    if (!isfinite(gb->polys[pi].v_off)) gb->polys[pi].v_off = 0.0f;
+  }
+
   struct s4_occ_grid og;
   if (s4_occ_grid_build(gb, nbsp_polys, &og) != 0)
     memset(&og, 0, sizeof og);
+
+  enum { MAX_BAKE_THREADS = 4 };
+  uint32_t *stamps[MAX_BAKE_THREADS] = { NULL };
+  uint32_t cur_ray = 0u;
+  if (og.ntris) {
+    stamps[0] = calloc(og.ntris, sizeof *stamps[0]);
+    if (!stamps[0])
+      s4_occ_grid_free(&og);
+  }
 
   /* 1) Size and allocate 2D lightmaps for BSP world surfaces (0 .. nbsp_polys-1). */
   size_t *lm_off = nbsp_polys ? calloc(nbsp_polys, sizeof *lm_off) : NULL;
@@ -2849,106 +3071,49 @@ static void bake_s4_lighting(struct geom_builder *gb, size_t nbsp_polys,
     *out_lm_data = lm_buf;
 
   /* 2) Bake 2D ray-shadowed lightmaps + fallback corner colors across world & meshes. */
-  for (size_t pi = 0; pi < gb->npolys; pi++) {
-    struct swat3_scn_poly *p = &gb->polys[pi];
-    struct swat3_vec3 n = (p->plane_idx < gb->nplanes)
-        ? (struct swat3_vec3){ gb->planes[p->plane_idx].nx,
-                               gb->planes[p->plane_idx].ny,
-                               gb->planes[p->plane_idx].nz }
-        : (struct swat3_vec3){ 0.0f, 1.0f, 0.0f };
-
-    if (lm_buf && lm_off && pi < nbsp_polys && p->lmap_w >= 2u && p->lmap_h >= 2u) {
-      uint32_t c0 = p->first_corner;
-      struct swat3_vec3 p0 = gb->verts[gb->indices[c0]];
-      float su0 = gb->uvs[c0].u * (float)p->tex_w, sv0 = gb->uvs[c0].v * (float)p->tex_h;
-      float best_det = 0.0f;
-      uint16_t bk = 1u;
-      for (uint16_t k = 1u; k + 1u < p->num_verts; k++) {
-        float dsu1 = gb->uvs[c0 + k].u * (float)p->tex_w - su0;
-        float dsv1 = gb->uvs[c0 + k].v * (float)p->tex_h - sv0;
-        float dsu2 = gb->uvs[c0 + k + 1u].u * (float)p->tex_w - su0;
-        float dsv2 = gb->uvs[c0 + k + 1u].v * (float)p->tex_h - sv0;
-        float det = dsu1 * dsv2 - dsu2 * dsv1;
-        if (fabsf(det) > fabsf(best_det)) {
-          best_det = det;
-          bk = k;
-        }
-      }
-      struct swat3_vec3 p1 = gb->verts[gb->indices[c0 + bk]];
-      struct swat3_vec3 p2 = gb->verts[gb->indices[c0 + bk + 1u]];
-      float dsu1 = gb->uvs[c0 + bk].u * (float)p->tex_w - su0;
-      float dsv1 = gb->uvs[c0 + bk].v * (float)p->tex_h - sv0;
-      float dsu2 = gb->uvs[c0 + bk + 1u].u * (float)p->tex_w - su0;
-      float dsv2 = gb->uvs[c0 + bk + 1u].v * (float)p->tex_h - sv0;
-      float inv_det = 1.0f / best_det;
-      struct swat3_vec3 dp_u = {
-        ((p1.x - p0.x) * dsv2 - (p2.x - p0.x) * dsv1) * inv_det,
-        ((p1.y - p0.y) * dsv2 - (p2.y - p0.y) * dsv1) * inv_det,
-        ((p1.z - p0.z) * dsv2 - (p2.z - p0.z) * dsv1) * inv_det
-      };
-      struct swat3_vec3 dp_v = {
-        ((p2.x - p0.x) * dsu1 - (p1.x - p0.x) * dsu2) * inv_det,
-        ((p2.y - p0.y) * dsu1 - (p1.y - p0.y) * dsu2) * inv_det,
-        ((p2.z - p0.z) * dsu1 - (p1.z - p0.z) * dsu2) * inv_det
-      };
-
-      uint8_t *patch = lm_buf + lm_off[pi];
-      int lw = (int)p->lmap_w, lh = (int)p->lmap_h;
-      for (int iy = 0; iy < lh; iy++) {
-        float sv = p->v_off + ((float)iy + 0.5f) * 16.0f - sv0;
-        for (int ix = 0; ix < lw; ix++) {
-          float su = p->u_off + ((float)ix + 0.5f) * 16.0f - su0;
-          struct swat3_vec3 wp = {
-            p0.x + dp_u.x * su + dp_v.x * sv,
-            p0.y + dp_u.y * su + dp_v.y * sv,
-            p0.z + dp_u.z * su + dp_v.z * sv
-          };
-          wp = clamp_pt_to_convex_poly(wp, gb, p, n);
-          uint8_t *tx = patch + (iy * lw + ix) * 3;
-          eval_s4_surface_light(li, &og, wp, n, (uint32_t)pi, &tx[0], &tx[1], &tx[2]);
-        }
-      }
-      filter_lightmap_3x3(patch, lw, lh);
-      p->lightmap_rgb = patch;
-    } else {
-      p->lmap_w = p->lmap_h = 0u;
-      p->lightmap_rgb = NULL;
-    }
-
-    uint32_t avg_r = 0, avg_g = 0, avg_b = 0;
-    for (uint16_t k = 0; k < p->num_verts; k++) {
-      uint32_t ci = p->first_corner + (uint32_t)k;
-      if (ci >= gb->ncorners)
+  size_t next_pi = 0u;
+#if !defined(_WIN32)
+  long ncpu = gb->npolys >= 2048u ? sysconf(_SC_NPROCESSORS_ONLN) : 1;
+  if (ncpu > 1) {
+    size_t nthreads = ncpu < MAX_BAKE_THREADS ? (size_t)ncpu : MAX_BAKE_THREADS;
+    size_t i = 1u;
+    for (; i < nthreads && og.ntris; i++) {
+      stamps[i] = calloc(og.ntris, sizeof *stamps[i]);
+      if (!stamps[i])
         break;
-      if (gb->has_smi && gb->has_smi[ci]) {
-        uint32_t ck = gb->crgba[ci];
-        avg_r += (ck >> 24) & 0xffu;
-        avg_g += (ck >> 16) & 0xffu;
-        avg_b += (ck >> 8)  & 0xffu;
-        continue;
-      }
-      uint32_t vi = gb->indices[ci];
-      if (vi >= gb->nverts)
-        continue;
-      uint8_t ir = 48u, ig = 48u, ib = 52u;
-      eval_s4_surface_light(li, &og, gb->verts[vi], n, (uint32_t)pi, &ir, &ig, &ib);
-      /* Scale down slightly for corner_rgba's 1.25x shader boost */
-      ir = (uint8_t)((unsigned)ir * 204u / 255u);
-      ig = (uint8_t)((unsigned)ig * 204u / 255u);
-      ib = (uint8_t)((unsigned)ib * 204u / 255u);
-      gb->crgba[ci] = ((uint32_t)ir << 24) | ((uint32_t)ig << 16) |
-                      ((uint32_t)ib << 8) | (uint32_t)p->alpha;
-      avg_r += ir;
-      avg_g += ig;
-      avg_b += ib;
     }
-    if (p->num_verts > 0) {
-      p->vcolor_rgba[0] = (uint8_t)(avg_r / p->num_verts);
-      p->vcolor_rgba[1] = (uint8_t)(avg_g / p->num_verts);
-      p->vcolor_rgba[2] = (uint8_t)(avg_b / p->num_verts);
-      p->vcolor_rgba[3] = p->alpha;
+
+    struct s4_bake_queue queue = {
+      .gb = gb, .nbsp_polys = nbsp_polys, .li = li, .og = &og,
+      .lm_off = lm_off, .lm_buf = lm_buf
+    };
+    if ((!og.ntris || i == nthreads) && pthread_mutex_init(&queue.mutex, NULL) == 0) {
+      pthread_t threads[MAX_BAKE_THREADS - 1];
+      struct s4_bake_worker workers[MAX_BAKE_THREADS] = { 0 };
+      size_t started = 0u;
+      for (i = 1u; i < nthreads; i++) {
+        workers[i] = (struct s4_bake_worker){ .queue = &queue, .stamp = stamps[i] };
+        if (pthread_create(&threads[started], NULL, bake_s4_worker, &workers[i]) != 0)
+          break;
+        started++;
+      }
+      workers[0] = (struct s4_bake_worker){ .queue = &queue, .stamp = stamps[0] };
+      bake_s4_worker(&workers[0]);
+      cur_ray = workers[0].cur_ray;
+      for (i = 0u; i < started; i++)
+        pthread_join(threads[i], NULL);
+      pthread_mutex_destroy(&queue.mutex);
+      next_pi = gb->npolys;
+    } else {
+      for (i = 1u; i < nthreads; i++) {
+        free(stamps[i]);
+        stamps[i] = NULL;
+      }
     }
   }
+#endif
+  for (size_t pi = next_pi; pi < gb->npolys; pi++)
+    bake_s4_poly(gb, nbsp_polys, li, &og, lm_off, lm_buf, pi, stamps[0], &cur_ray);
 
   /* 3) Shade interactive door submodels so doors sit naturally in doorway light. */
   for (uint32_t d = 0; d < ndoors && doors; d++) {
@@ -2967,7 +3132,7 @@ static void bake_s4_lighting(struct geom_builder *gb, size_t nbsp_polys,
           continue;
         uint8_t ir = 64u, ig = 64u, ib = 68u;
         eval_s4_surface_light(li, &og, sm->verts[sm->indices[ci]], dn, UINT32_MAX,
-                              &ir, &ig, &ib);
+                              stamps[0], &cur_ray, &ir, &ig, &ib);
         ir = (uint8_t)((unsigned)ir * 204u / 255u);
         ig = (uint8_t)((unsigned)ig * 204u / 255u);
         ib = (uint8_t)((unsigned)ib * 204u / 255u);
@@ -2983,6 +3148,8 @@ static void bake_s4_lighting(struct geom_builder *gb, size_t nbsp_polys,
     }
   }
 
+  for (size_t i = 0u; i < MAX_BAKE_THREADS; i++)
+    free(stamps[i]);
   free(lm_off);
   s4_occ_grid_free(&og);
 }
@@ -3075,11 +3242,47 @@ static void emit_s4_static_mesh_actor(const struct swat4_ue2_pkg *pkg,
                                       const struct actor_props *ap,
                                       const struct swat4_usx_mesh *sm,
                                       const char *mname,
-                                      struct geom_builder *gb)
+                                      struct geom_builder *gb,
+                                      const struct s4_cell_bounds *bounds,
+                                      uint32_t ncells)
 {
   if (!sm || sm->nverts == 0 || sm->nindices < 3u || sm->nindices / 3u > 25000u ||
       gb->npolys + sm->nindices / 3u > SWAT4_MAX_WORLD_POLYS)
     return;
+
+  uint32_t sm_cell = UINT32_MAX;
+  struct swat3_vec3 *world_pos = malloc(sm->nverts * sizeof *world_pos);
+  if (world_pos) {
+    struct swat3_vec3 sm_min = { INFINITY, INFINITY, INFINITY };
+    struct swat3_vec3 sm_max = { -INFINITY, -INFINITY, -INFINITY };
+    int finite_bounds = 1;
+    for (size_t i = 0; i < sm->nverts; i++) {
+      struct swat3_vec3 p =
+          apply_ue2_xfm(sm->pos[i], ap->rot, ap->draw_scale, ap->scale3d, ap->loc);
+      world_pos[i] = p;
+      if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z))
+        finite_bounds = 0;
+      expand_bounds(&sm_min, &sm_max, p);
+    }
+
+    double best_volume = INFINITY;
+    for (uint32_t c = 0; finite_bounds && c < ncells; c++) {
+      if (!bounds->cell_has_bounds[c])
+        continue;
+      struct swat3_vec3 min = bounds->cell_bmin[c], max = bounds->cell_bmax[c];
+      if (sm_min.x >= min.x - 12.0f && sm_max.x <= max.x + 12.0f &&
+          sm_min.y >= min.y - 12.0f && sm_max.y <= max.y + 12.0f &&
+          sm_min.z >= min.z - 12.0f && sm_max.z <= max.z + 12.0f) {
+        double volume = ((double)max.x - min.x) * ((double)max.y - min.y) *
+                        ((double)max.z - min.z);
+        if (volume < best_volume) {
+          best_volume = volume;
+          sm_cell = c;
+        }
+      }
+    }
+  }
+
   const size_t n_akw = sizeof(k_s4_arch_kw) / sizeof(k_s4_arch_kw[0]);
   const size_t n_nkw = sizeof(k_s4_noclip_kw) / sizeof(k_s4_noclip_kw[0]);
   const size_t n_fkw = sizeof(k_s4_frame_kw) / sizeof(k_s4_frame_kw[0]);
@@ -3148,7 +3351,8 @@ static void emit_s4_static_mesh_actor(const struct swat4_ue2_pkg *pkg,
       struct swat3_vec2 tuv[3];
       uint32_t tcol[3];
       for (int k = 0; k < 3; k++) {
-        tv[k] = apply_ue2_xfm(sm->pos[ord[k]], ap->rot, ap->draw_scale, ap->scale3d, ap->loc);
+        tv[k] = world_pos ? world_pos[ord[k]]
+                          : apply_ue2_xfm(sm->pos[ord[k]], ap->rot, ap->draw_scale, ap->scale3d, ap->loc);
         tuv[k] = sm->uv[ord[k]];
         if (smi_cols) tcol[k] = smi_cols[ord[k]];
         if ((sm_flags & SWAT3_SCN_SURFACE_PROP) && !(sm_flags & SWAT3_SCN_SURFACE_NOCLIP)) {
@@ -3162,7 +3366,7 @@ static void emit_s4_static_mesh_actor(const struct swat4_ue2_pkg *pkg,
         }
       }
       (void)geom_add_poly_vcol(gb, tv, tuv, smi_cols ? tcol : NULL,
-                               3u, mtex, UINT32_MAX, sm_alpha, sm_flags);
+                               3u, mtex, sm_cell, sm_alpha, sm_flags);
     }
   }
   if (has_solid_prop) {
@@ -3179,6 +3383,7 @@ static void emit_s4_static_mesh_actor(const struct swat4_ue2_pkg *pkg,
     }
   }
   free(smi_cols);
+  free(world_pos);
 }
 
 int swat4_s4m_load_mission(const char *install_root,
@@ -3221,10 +3426,11 @@ int swat4_s4m_load_mission(const char *install_root,
   size_t nportals = 0;
   struct swat3_vec3 zone_centers[SWAT4_SA_MAX_CELLS];
   uint32_t zone_counts[SWAT4_SA_MAX_CELLS];
+  struct s4_cell_bounds bounds;
   uint32_t ncells = 0;
 
   if (load_world_bsp(install_root, &pkg, best_m, &gb, &portals, &nportals,
-                     zone_centers, zone_counts, &ncells) != 0) {
+                     zone_centers, zone_counts, &ncells, &bounds) != 0) {
     geom_free(&gb);
     swat4_ue2_close(&pkg);
     return -1;
@@ -3490,7 +3696,7 @@ int swat4_s4m_load_mission(const char *install_root,
       const struct swat4_usx_mesh *sm = mname ? cache_get_mesh(smc, mpkg, mname) : NULL;
       if (sm && sm->nverts > 0 && sm->nindices >= 3u && sm->nindices / 3u <= 25000u) {
         if (s4_sm_is_arch(&ap, mname, sm)) {
-          emit_s4_static_mesh_actor(&pkg, &ap, sm, mname, &gb);
+          emit_s4_static_mesh_actor(&pkg, &ap, sm, mname, &gb, &bounds, ncells);
         } else if (deferred_sm && ndef_sm < pkg.nexports) {
           deferred_sm[ndef_sm++] = i;
         }
@@ -3655,7 +3861,7 @@ actor_fail_alloc:
     const char *mpkg = swat4_ue2_obj_package(&pkg, ap.sm_ref);
     const struct swat4_usx_mesh *sm = mname ? cache_get_mesh(smc, mpkg, mname) : NULL;
     if (sm)
-      emit_s4_static_mesh_actor(&pkg, &ap, sm, mname, &gb);
+      emit_s4_static_mesh_actor(&pkg, &ap, sm, mname, &gb, &bounds, ncells);
   }
   free(deferred_sm);
   deferred_sm = NULL;

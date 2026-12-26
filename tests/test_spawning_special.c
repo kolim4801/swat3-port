@@ -681,14 +681,15 @@ static int test_asset_free_spawning_and_specials(void)
 
   /* Triangular floor polygon vs AABB + unmapped upper polygon & explicit cell_index check */
   {
-    struct swat3_sa_world t_sa;
-    swat3_sa_init(&t_sa);
-    swat3_sa_add_cell(&t_sa, "tri", (struct swat3_vec3){ -100, -10, -100 },
+    struct swat3_sa_world *t_sa = calloc(1, sizeof *t_sa);
+    CHECK(t_sa);
+    swat3_sa_init(t_sa);
+    swat3_sa_add_cell(t_sa, "tri", (struct swat3_vec3){ -100, -10, -100 },
                       (struct swat3_vec3){ 20, 80, 20 }, 0.8f, 20.f, 0.2f);
-    swat3_sa_add_cell(&t_sa, "other", (struct swat3_vec3){ 40, -10, 40 },
+    swat3_sa_add_cell(t_sa, "other", (struct swat3_vec3){ 40, -10, 40 },
                       (struct swat3_vec3){ 120, 80, 120 }, 0.8f, 20.f, 0.2f);
-    t_sa.cells[0].cell_index = 11;
-    t_sa.cells[1].cell_index = 22;
+    t_sa->cells[0].cell_index = 11;
+    t_sa->cells[1].cell_index = 22;
     struct swat3_vec3 verts[6] = {
       { -100.f, 0.f, -100.f }, { 100.f, 0.f, -100.f }, { -100.f, 0.f, 100.f },
       { -100.f, 12.f, -100.f }, { 100.f, 12.f, -100.f }, { -100.f, 12.f, 100.f }
@@ -715,12 +716,12 @@ static int test_asset_free_spawning_and_specials(void)
     t_scn.nplanes = 2u; t_scn.planes = planes;
     t_scn.nverts = 6u; t_scn.verts = verts;
     t_scn.ncorners = 6u; t_scn.indices = idx;
-    CHECK(swat3_sa_floor_cell_at(&t_sa, &t_scn, -60.f, 16.f, -60.f) == 0);
-    CHECK(swat3_sa_floor_cell_at(&t_sa, &t_scn, 80.f, 0.f, 80.f) == 1);
+    CHECK(swat3_sa_floor_cell_at(t_sa, &t_scn, -60.f, 16.f, -60.f) == 0);
+    CHECK(swat3_sa_floor_cell_at(t_sa, &t_scn, 80.f, 0.f, 80.f) == 1);
     /* Stacked mapped floor (cell 22 at y=12 above cell 11 at y=0): y_ref=0 stays on cell 0 */
     polys[1].cell_id = 22u;
-    CHECK(swat3_sa_floor_cell_at(&t_sa, &t_scn, -60.f, 0.f, -60.f) == 0);
-    CHECK(swat3_sa_floor_cell_at(&t_sa, &t_scn, -60.f, 12.f, -60.f) == 1);
+    CHECK(swat3_sa_floor_cell_at(t_sa, &t_scn, -60.f, 0.f, -60.f) == 0);
+    CHECK(swat3_sa_floor_cell_at(t_sa, &t_scn, -60.f, 12.f, -60.f) == 1);
     /* Deep basement floor (-200) must NOT beat step-up floor (+6) when y_ref = 0 */
     planes[0].dist = -200.f;
     planes[1].dist = 6.f;
@@ -728,7 +729,7 @@ static int test_asset_free_spawning_and_specials(void)
       verts[i].y = -200.f;
       verts[i + 3].y = 6.f;
     }
-    CHECK(swat3_sa_floor_cell_at(&t_sa, &t_scn, -60.f, 0.f, -60.f) == 1);
+    CHECK(swat3_sa_floor_cell_at(t_sa, &t_scn, -60.f, 0.f, -60.f) == 1);
 
     /* Implicit cell entity before explicit cell_index="0" entity must not collide */
     struct swat3_scn_kv kv_explicit[] = {
@@ -746,14 +747,16 @@ static int test_asset_free_spawning_and_specials(void)
     struct swat3_scn c_scn = {0};
     c_scn.nentities = 2;
     c_scn.entities = c_ents;
-    struct swat3_sa_world c_sa;
-    swat3_sa_build_from_scn(&c_sa, &c_scn);
-    CHECK(c_sa.ncells == 2 && c_sa.cells[1].cell_index == 0 && c_sa.cells[0].cell_index == -1);
+    struct swat3_sa_world *c_sa = calloc(1, sizeof *c_sa);
+    CHECK(c_sa);
+    swat3_sa_build_from_scn(c_sa, &c_scn);
+    CHECK(c_sa->ncells == 2 && c_sa->cells[1].cell_index == 0 && c_sa->cells[0].cell_index == -1);
+    free(c_sa);
 
     /* Unmapped upper-story floor (y=95) above lower-story floor (y=0) blocks lower match */
-    swat3_sa_add_cell(&t_sa, "upper", (struct swat3_vec3){ -100, 85, -100 },
+    swat3_sa_add_cell(t_sa, "upper", (struct swat3_vec3){ -100, 85, -100 },
                       (struct swat3_vec3){ 20, 180, 20 }, 0.8f, 20.f, 0.2f);
-    t_sa.cells[2].cell_index = 33;
+    t_sa->cells[2].cell_index = 33;
     planes[0].dist = 0.f;
     planes[1].dist = 95.f;
     for (size_t i = 0; i < 3; i++) {
@@ -761,7 +764,7 @@ static int test_asset_free_spawning_and_specials(void)
       verts[i + 3].y = 95.f;
     }
     polys[1].cell_id = 999u; /* unmapped on upper floor */
-    CHECK(swat3_sa_floor_cell_at(&t_sa, &t_scn, -60.f, 95.f, -60.f) == 2);
+    CHECK(swat3_sa_floor_cell_at(t_sa, &t_scn, -60.f, 95.f, -60.f) == 2);
 
     /* Unmapped floor underfoot (y=0) prevents mapped step above (+8) from winning */
     planes[0].dist = 0.f;
@@ -770,7 +773,8 @@ static int test_asset_free_spawning_and_specials(void)
     for (size_t i = 3; i < 6; i++)
       verts[i].y = 8.f;
     polys[1].cell_id = 22u;  /* mapped overhead/step */
-    CHECK(swat3_sa_floor_cell_at(&t_sa, &t_scn, -60.f, 0.f, -60.f) == 0);
+    CHECK(swat3_sa_floor_cell_at(t_sa, &t_scn, -60.f, 0.f, -60.f) == 0);
+    free(t_sa);
 
     /* Thin vertical wall + OOB first_corner/num_verts span must not collapse or crash */
     struct swat3_vec3 w_verts[4] = {
@@ -793,16 +797,17 @@ static int test_asset_free_spawning_and_specials(void)
     w_scn.npolys = 2; w_scn.polys = w_polys;
     w_scn.nverts = 4; w_scn.verts = w_verts;
     w_scn.ncorners = 4; w_scn.indices = w_idx;
-    struct swat3_sa_world w_sa;
-    swat3_sa_build_from_scn(&w_sa, &w_scn);
-    CHECK(w_sa.ncells == 1 &&
-          w_sa.cells[0].bmax.x - w_sa.cells[0].bmin.x >= 63.9f &&
-          w_sa.cells[0].bmax.y - w_sa.cells[0].bmin.y >= 95.9f &&
-          w_sa.cells[0].bmax.z - w_sa.cells[0].bmin.z >= 99.9f);
-    CHECK(swat3_sa_cell_at(&w_sa, (struct swat3_vec3){ 40.f, 40.f, 50.f }) == 0);
+    struct swat3_sa_world *w_sa = calloc(1, sizeof *w_sa);
+    CHECK(w_sa);
+    swat3_sa_build_from_scn(w_sa, &w_scn);
+    CHECK(w_sa->ncells == 1 &&
+          w_sa->cells[0].bmax.x - w_sa->cells[0].bmin.x >= 63.9f &&
+          w_sa->cells[0].bmax.y - w_sa->cells[0].bmin.y >= 95.9f &&
+          w_sa->cells[0].bmax.z - w_sa->cells[0].bmin.z >= 99.9f);
+    CHECK(swat3_sa_cell_at(w_sa, (struct swat3_vec3){ 40.f, 40.f, 50.f }) == 0);
     /* Non-shrinking room bounds preserve original [org-140..org+140] fallback coverage */
-    CHECK(swat3_sa_cell_at(&w_sa, (struct swat3_vec3){ -80.f, 40.f, 50.f }) == 0);
-    CHECK(w_sa.cells[0].bmin.x <= -90.f + 1e-3f && w_sa.cells[0].bmax.x >= 190.f - 1e-3f);
+    CHECK(swat3_sa_cell_at(w_sa, (struct swat3_vec3){ -80.f, 40.f, 50.f }) == 0);
+    CHECK(w_sa->cells[0].bmin.x <= -90.f + 1e-3f && w_sa->cells[0].bmax.x >= 190.f - 1e-3f);
 
     /* Origin-less cell centered at (2000,0,2000) via polys replaces dummy origin box instead of claiming 0 */
     struct swat3_scn_kv no_org_kv[2] = {
@@ -824,18 +829,20 @@ static int test_asset_free_spawning_and_specials(void)
     far_scn.nplanes = 1u; far_scn.planes = &far_p;
     far_scn.nverts = 4u; far_scn.verts = far_verts;
     far_scn.ncorners = 4u; far_scn.indices = w_idx;
-    swat3_sa_build_from_scn(&w_sa, &far_scn);
-    CHECK(w_sa.ncells == 1 && w_sa.cells[0].bmin.x >= 1949.f);
+    swat3_sa_build_from_scn(w_sa, &far_scn);
+    CHECK(w_sa->ncells == 1 && w_sa->cells[0].bmin.x >= 1949.f);
     far_verts[0].x = NAN;
-    swat3_sa_build_from_scn(&w_sa, &far_scn);
-    CHECK(!w_sa.floor_grid_valid);
-    CHECK(swat3_sa_floor_cell_at(&w_sa, &far_scn, 2000.f, 0.f, 2000.f) == 0);
+    swat3_sa_build_from_scn(w_sa, &far_scn);
+    CHECK(!w_sa->floor_grid_valid);
+    CHECK(swat3_sa_floor_cell_at(w_sa, &far_scn, 2000.f, 0.f, 2000.f) == 0);
+    free(w_sa);
 
     /* Adjacent equal or slightly raised neighbor (y=+1): interior polygon beats 2" edge tolerance */
-    struct swat3_sa_world adj_sa;
-    swat3_sa_init(&adj_sa);
-    swat3_sa_add_cell(&adj_sa, "a", (struct swat3_vec3){ 0, -10, 0 }, (struct swat3_vec3){ 100, 80, 100 }, 0.8f, 20.f, 0.2f);
-    swat3_sa_add_cell(&adj_sa, "b", (struct swat3_vec3){ 100, -10, 0 }, (struct swat3_vec3){ 200, 80, 100 }, 0.8f, 20.f, 0.2f);
+    struct swat3_sa_world *adj_sa = calloc(1, sizeof *adj_sa);
+    CHECK(adj_sa);
+    swat3_sa_init(adj_sa);
+    swat3_sa_add_cell(adj_sa, "a", (struct swat3_vec3){ 0, -10, 0 }, (struct swat3_vec3){ 100, 80, 100 }, 0.8f, 20.f, 0.2f);
+    swat3_sa_add_cell(adj_sa, "b", (struct swat3_vec3){ 100, -10, 0 }, (struct swat3_vec3){ 200, 80, 100 }, 0.8f, 20.f, 0.2f);
     struct swat3_vec3 av[8] = {
       { 0.f, 1.f, 0.f }, { 100.f, 1.f, 0.f }, { 100.f, 1.f, 100.f }, { 0.f, 1.f, 100.f },
       { 100.f, 0.f, 0.f }, { 200.f, 0.f, 0.f }, { 200.f, 0.f, 100.f }, { 100.f, 0.f, 100.f }
@@ -854,13 +861,15 @@ static int test_asset_free_spawning_and_specials(void)
     ascn.nplanes = 2u; ascn.planes = ap;
     ascn.nverts = 8u; ascn.verts = av;
     ascn.ncorners = 8u; ascn.indices = ai;
-    CHECK(swat3_sa_floor_cell_at(&adj_sa, &ascn, 101.f, 1.f, 50.f) == 1);
+    CHECK(swat3_sa_floor_cell_at(adj_sa, &ascn, 101.f, 1.f, 50.f) == 1);
+    free(adj_sa);
 
     /* Unmapped adjacent edge-tolerance floor (y=60, 1" outside) must NOT override interior mapped floor (y=0) */
-    struct swat3_sa_world u_sa;
-    swat3_sa_init(&u_sa);
-    swat3_sa_add_cell(&u_sa, "lower", (struct swat3_vec3){ 0, -10, 0 }, (struct swat3_vec3){ 100, 40, 100 }, 0.8f, 20.f, 0.2f);
-    swat3_sa_add_cell(&u_sa, "upper", (struct swat3_vec3){ 0, 50, 0 }, (struct swat3_vec3){ 100, 120, 100 }, 0.8f, 20.f, 0.2f);
+    struct swat3_sa_world *u_sa = calloc(1, sizeof *u_sa);
+    CHECK(u_sa);
+    swat3_sa_init(u_sa);
+    swat3_sa_add_cell(u_sa, "lower", (struct swat3_vec3){ 0, -10, 0 }, (struct swat3_vec3){ 100, 40, 100 }, 0.8f, 20.f, 0.2f);
+    swat3_sa_add_cell(u_sa, "upper", (struct swat3_vec3){ 0, 50, 0 }, (struct swat3_vec3){ 100, 120, 100 }, 0.8f, 20.f, 0.2f);
     struct swat3_vec3 uv[8] = {
       { 0.f, 0.f, 0.f }, { 100.f, 0.f, 0.f }, { 100.f, 0.f, 100.f }, { 0.f, 0.f, 100.f },
       { 51.f, 60.f, 0.f }, { 150.f, 60.f, 0.f }, { 150.f, 60.f, 100.f }, { 51.f, 60.f, 100.f }
@@ -878,23 +887,24 @@ static int test_asset_free_spawning_and_specials(void)
     uscn.nplanes = 2u; uscn.planes = up;
     uscn.nverts = 8u; uscn.verts = uv;
     uscn.ncorners = 8u; uscn.indices = ai;
-    CHECK(swat3_sa_floor_cell_at(&u_sa, &uscn, 50.f, 61.f, 50.f) == 0);
-    CHECK(swat3_sa_floor_cell_at(&u_sa, &uscn, 60.f, 61.f, 50.f) == 1);
+    CHECK(swat3_sa_floor_cell_at(u_sa, &uscn, 50.f, 61.f, 50.f) == 0);
+    CHECK(swat3_sa_floor_cell_at(u_sa, &uscn, 60.f, 61.f, 50.f) == 1);
 
     /* Unmapped floor 32 units above lower mapped floor still occludes lower storey cleanly */
     uv[4].y = 32.f; uv[5].y = 32.f; uv[6].y = 32.f; uv[7].y = 32.f;
     up[1].dist = 32.f;
-    u_sa.cells[0].bmax.y = 25.f;
-    u_sa.cells[0].center.y = 7.5f;
-    u_sa.cells[1].bmin.y = 20.f; u_sa.cells[1].bmax.y = 80.f;
-    u_sa.cells[1].center.y = 50.f;
-    CHECK(swat3_sa_floor_cell_at(&u_sa, &uscn, 60.f, 33.f, 50.f) == 1);
+    u_sa->cells[0].bmax.y = 25.f;
+    u_sa->cells[0].center.y = 7.5f;
+    u_sa->cells[1].bmin.y = 20.f; u_sa->cells[1].bmax.y = 80.f;
+    u_sa->cells[1].center.y = 50.f;
+    CHECK(swat3_sa_floor_cell_at(u_sa, &uscn, 60.f, 33.f, 50.f) == 1);
 
     /* Lower exact unmapped floor (y=0) must NOT hide higher edge unmapped floor (y=95) against near edge (y=40) */
-    struct swat3_sa_world u2_sa;
-    swat3_sa_init(&u2_sa);
-    swat3_sa_add_cell(&u2_sa, "lower_mapped", (struct swat3_vec3){ 0, 20, 0 }, (struct swat3_vec3){ 100, 60, 100 }, 0.8f, 20.f, 0.2f);
-    swat3_sa_add_cell(&u2_sa, "upper_unm", (struct swat3_vec3){ 0, 80, 0 }, (struct swat3_vec3){ 100, 140, 100 }, 0.8f, 20.f, 0.2f);
+    struct swat3_sa_world *u2_sa = calloc(1, sizeof *u2_sa);
+    CHECK(u2_sa);
+    swat3_sa_init(u2_sa);
+    swat3_sa_add_cell(u2_sa, "lower_mapped", (struct swat3_vec3){ 0, 20, 0 }, (struct swat3_vec3){ 100, 60, 100 }, 0.8f, 20.f, 0.2f);
+    swat3_sa_add_cell(u2_sa, "upper_unm", (struct swat3_vec3){ 0, 80, 0 }, (struct swat3_vec3){ 100, 140, 100 }, 0.8f, 20.f, 0.2f);
     struct swat3_vec3 u2v[12] = {
       { 0.f, 0.f, 0.f }, { 100.f, 0.f, 0.f }, { 100.f, 0.f, 100.f }, { 0.f, 0.f, 100.f },
       { 0.f, 40.f, 0.f }, { 49.f, 40.f, 0.f }, { 49.f, 40.f, 100.f }, { 0.f, 40.f, 100.f },
@@ -916,7 +926,7 @@ static int test_asset_free_spawning_and_specials(void)
     u2scn.nplanes = 3u; u2scn.planes = u2p;
     u2scn.nverts = 12u; u2scn.verts = u2v;
     u2scn.ncorners = 12u; u2scn.indices = u2i;
-    CHECK(swat3_sa_floor_cell_at(&u2_sa, &u2scn, 50.f, 100.f, 50.f) == 1);
+    CHECK(swat3_sa_floor_cell_at(u2_sa, &u2scn, 50.f, 100.f, 50.f) == 1);
 
     /* Reserved cell_index="65535" (SWAT3_BSP_NO_INDEX) falls back to positional slot ID cleanly */
     struct swat3_scn_kv rkv[4] = {
@@ -928,8 +938,9 @@ static int test_asset_free_spawning_and_specials(void)
     struct swat3_scn_entity rent = { .model_idx = -1, .nkv = 4u, .kv = rkv };
     struct swat3_scn rscn = {0};
     rscn.nentities = 1u; rscn.entities = &rent;
-    swat3_sa_build_from_scn(&u2_sa, &rscn);
-    CHECK(u2_sa.ncells == 1 && u2_sa.cells[0].cell_index == 0);
+    swat3_sa_build_from_scn(u2_sa, &rscn);
+    CHECK(u2_sa->ncells == 1 && u2_sa->cells[0].cell_index == 0);
+    free(u2_sa);
 
     /* Explicit cell_index on one room must not disable positional IDs on unindexed rooms,
      * nor collide when an explicit cell_index claims another room's positional slot;
@@ -978,17 +989,18 @@ static int test_asset_free_spawning_and_specials(void)
     bscn.nplanes = 3u; bscn.planes = bp;
     bscn.nverts = 12u; bscn.verts = bv;
     bscn.ncorners = 12u; bscn.indices = bi;
-    struct swat3_sa_world b_sa;
-    swat3_sa_build_from_scn(&b_sa, &bscn);
-    CHECK(b_sa.ncells == 3 && b_sa.cells[0].cell_index == 0 &&
-          b_sa.cells[1].cell_index == 1 && b_sa.cells[2].cell_index == 2);
-    CHECK(swat3_sa_floor_cell_at(&b_sa, &bscn, 500.f, 40.f, 0.f) == 1);
+    struct swat3_sa_world *b_sa = calloc(1, sizeof *b_sa);
+    CHECK(b_sa);
+    swat3_sa_build_from_scn(b_sa, &bscn);
+    CHECK(b_sa->ncells == 3 && b_sa->cells[0].cell_index == 0 &&
+          b_sa->cells[1].cell_index == 1 && b_sa->cells[2].cell_index == 2);
+    CHECK(swat3_sa_floor_cell_at(b_sa, &bscn, 500.f, 40.f, 0.f) == 1);
     /* Boundary edge x=100 (upper y=10, poly 1) must beat lower overlapping floor (y=0, poly 2) */
-    CHECK(swat3_sa_floor_cell_at(&b_sa, &bscn, 100.f, 10.f, 50.f) == 2);
-    CHECK(swat3_sa_floor_cell_at(&b_sa, &bscn, 0.f, 10.f, 50.f) == 2);
-    CHECK(swat3_sa_floor_cell_at(&b_sa, &bscn, 50.f, 10.f, 100.f) == 2);
+    CHECK(swat3_sa_floor_cell_at(b_sa, &bscn, 100.f, 10.f, 50.f) == 2);
+    CHECK(swat3_sa_floor_cell_at(b_sa, &bscn, 0.f, 10.f, 50.f) == 2);
+    CHECK(swat3_sa_floor_cell_at(b_sa, &bscn, 50.f, 10.f, 100.f) == 2);
     /* Post-build add_cell avoids aliasing claimed explicit cell_index yet assigns free cell_index */
-    CHECK(swat3_sa_floor_cell_at(&b_sa, &bscn, NAN, 10.f, 50.f) == -1);
+    CHECK(swat3_sa_floor_cell_at(b_sa, &bscn, NAN, 10.f, 50.f) == -1);
     struct swat3_scn_kv ckv[4] = {
       { .key = "classname", .val = "cell", .key_len = 9u, .val_len = 4u },
       { .key = "targetname", .val = "claim3", .key_len = 10u, .val_len = 6u },
@@ -1002,25 +1014,29 @@ static int test_asset_free_spawning_and_specials(void)
     };
     struct swat3_scn cscn = {0};
     cscn.nentities = 3u; cscn.entities = cents;
-    struct swat3_sa_world c_add_sa;
-    swat3_sa_build_from_scn(&c_add_sa, &cscn);
-    int col_slot = swat3_sa_add_cell(&c_add_sa, "clash3",
+    struct swat3_sa_world *c_add_sa = calloc(1, sizeof *c_add_sa);
+    CHECK(c_add_sa);
+    swat3_sa_build_from_scn(c_add_sa, &cscn);
+    int col_slot = swat3_sa_add_cell(c_add_sa, "clash3",
                                      (struct swat3_vec3){ 2000, 0, 2000 },
                                      (struct swat3_vec3){ 2100, 100, 2100 },
                                      0.5f, 20.f, 0.2f);
-    CHECK(col_slot == 3 && c_add_sa.cells[col_slot].cell_index == -1);
-    int free_slot = swat3_sa_add_cell(&c_add_sa, "free4",
+    CHECK(col_slot == 3 && c_add_sa->cells[col_slot].cell_index == -1);
+    int free_slot = swat3_sa_add_cell(c_add_sa, "free4",
                                       (struct swat3_vec3){ 2200, 0, 2200 },
                                       (struct swat3_vec3){ 2300, 100, 2300 },
                                       0.5f, 20.f, 0.2f);
-    CHECK(free_slot == 4 && c_add_sa.cells[free_slot].cell_index == 4);
-    CHECK(swat3_sa_floor_cell_at(&b_sa, &bscn, 500.f, 40.f, 0.f) == 1);
+    CHECK(free_slot == 4 && c_add_sa->cells[free_slot].cell_index == 4);
+    free(c_add_sa);
+    CHECK(swat3_sa_floor_cell_at(b_sa, &bscn, 500.f, 40.f, 0.f) == 1);
+    free(b_sa);
 
     /* Unmapped step floor at y=5 blocks higher mapped step at y=12 (y_ref=0) */
-    struct swat3_sa_world stepu_sa;
-    swat3_sa_init(&stepu_sa);
-    swat3_sa_add_cell(&stepu_sa, "unm_cell", (struct swat3_vec3){ 0, -10, 0 }, (struct swat3_vec3){ 100, 80, 100 }, 0.8f, 20.f, 0.2f);
-    swat3_sa_add_cell(&stepu_sa, "map_step", (struct swat3_vec3){ 0, 90, 0 }, (struct swat3_vec3){ 100, 180, 100 }, 0.8f, 20.f, 0.2f);
+    struct swat3_sa_world *stepu_sa = calloc(1, sizeof *stepu_sa);
+    CHECK(stepu_sa);
+    swat3_sa_init(stepu_sa);
+    swat3_sa_add_cell(stepu_sa, "unm_cell", (struct swat3_vec3){ 0, -10, 0 }, (struct swat3_vec3){ 100, 80, 100 }, 0.8f, 20.f, 0.2f);
+    swat3_sa_add_cell(stepu_sa, "map_step", (struct swat3_vec3){ 0, 90, 0 }, (struct swat3_vec3){ 100, 180, 100 }, 0.8f, 20.f, 0.2f);
     struct swat3_vec3 su_v[8] = {
       { 0.f, 5.f, 0.f }, { 100.f, 5.f, 0.f }, { 100.f, 5.f, 100.f }, { 0.f, 5.f, 100.f },
       { 0.f, 12.f, 0.f }, { 100.f, 12.f, 0.f }, { 100.f, 12.f, 100.f }, { 0.f, 12.f, 100.f }
@@ -1038,7 +1054,9 @@ static int test_asset_free_spawning_and_specials(void)
     su_scn.nplanes = 2u; su_scn.planes = su_p;
     su_scn.nverts = 8u; su_scn.verts = su_v;
     su_scn.ncorners = 8u; su_scn.indices = ai;
-    CHECK(swat3_sa_floor_cell_at(&stepu_sa, &su_scn, 50.f, 0.f, 50.f) == 0);
+    CHECK(swat3_sa_floor_cell_at(stepu_sa, &su_scn, 50.f, 0.f, 50.f) == 0);
+    free(stepu_sa);
+    free(u_sa);
 
     /* Mixed map where cell 1 claims cell_index="0" must leave cell 0 unmapped (-1) not steal 0,
      * while cell 2 still gets its positional slot 2 */

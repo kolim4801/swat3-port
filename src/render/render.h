@@ -29,6 +29,7 @@ struct swat3_scene {
    * backends draw clear + quads[] (preserving L0 test-pattern parity). */
   const uint32_t *fb;
   const uint32_t *world_fb;
+  int hud_unchanged;
   unsigned world_gl_tex;
   unsigned world_w, world_h;
 };

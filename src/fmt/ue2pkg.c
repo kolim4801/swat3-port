@@ -1098,9 +1098,10 @@ static int decode_tex_export(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
     return -1;
   const int uses_alpha = tp.masked || tp.alpha_tex;
   const int opaque = !uses_alpha && (force_opaque || (world_mode && !force_masked && !has_opacity));
+  const int masked = force_masked || (tp.masked && !tp.alpha_tex && !has_opacity);
   /* Resolve wrapper alpha per source pixel before either downsampling path. */
   const enum tex_alpha_mode alpha_mode = opaque ? TEX_ALPHA_OPAQUE :
-                                        force_masked ? TEX_ALPHA_MASKED : TEX_ALPHA_KEEP;
+                                         masked ? TEX_ALPHA_MASKED : TEX_ALPHA_KEEP;
 
   int32_t mip_count = 0;
   if (swat4_ue2_read_compact_index(pkg->buf, end, &pos, &mip_count) != 0 || mip_count <= 0)
@@ -1262,7 +1263,13 @@ static int decode_tex_export(const struct swat4_ue2_pkg *pkg, size_t exp_idx,
     free(dst.sums64);
     return -1;
   }
-  return tex_output_finish(&dst, out);
+  int finish_rc = tex_output_finish(&dst, out);
+  if (finish_rc == 0 && alpha_mode == TEX_ALPHA_MASKED && (dst.sx || dst.sy) && out->px) {
+    const size_t n = (size_t)out->w * out->h;
+    for (size_t i = 0; i < n; i++)
+      out->px[i] = (out->px[i] & 0xffffff00u) | (((out->px[i] & 0xffu) >= 128u) ? 255u : 0u);
+  }
+  return finish_rc;
 }
 
 static int downsample_box_2x(struct swat3_image *img)
@@ -2182,19 +2189,6 @@ static int load_texture_resolved_dfs(const char *s4_root,
   if (world_mode && !force_masked && !has_opacity)
     force_opaque = 1;
 
-  if (rc == 0 && !alpha_applied && out->px && out->w && out->h) {
-    const size_t n = (size_t)out->w * out->h;
-    if (force_opaque) {
-      for (size_t i = 0; i < n; i++)
-        out->px[i] |= 0xffu;
-    } else if (force_masked) {
-      for (size_t i = 0; i < n; i++) {
-        uint32_t a = ((out->px[i] & 0xffu) >= 128u) ? 255u : 0u;
-        out->px[i] = (out->px[i] & 0xffffff00u) | a;
-      }
-    }
-  }
-
   if (rc == 0 && max_dim > 0u) {
     while (out->w > max_dim || out->h > max_dim) {
       if (downsample_box_2x(out) != 0) {
@@ -2202,6 +2196,19 @@ static int load_texture_resolved_dfs(const char *s4_root,
         memset(out, 0, sizeof *out);
         rc = -1;
         break;
+      }
+    }
+  }
+  if (rc == 0 && out->px && out->w && out->h) {
+    const size_t n = (size_t)out->w * out->h;
+    if (!alpha_applied && force_opaque) {
+      for (size_t i = 0; i < n; i++)
+        out->px[i] |= 0xffu;
+    } else if (force_masked) {
+      /* Re-binarize even if alpha_applied, because downsample_box_2x averages alpha. */
+      for (size_t i = 0; i < n; i++) {
+        uint32_t a = ((out->px[i] & 0xffu) >= 128u) ? 255u : 0u;
+        out->px[i] = (out->px[i] & 0xffffff00u) | a;
       }
     }
   }

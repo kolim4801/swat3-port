@@ -28,7 +28,7 @@
  X(PFNGLBINDFRAMEBUFFERPROC, BindFramebuffer)
 #endif
 
-#if (defined(__ARM_NEON) || defined(__ARM_NEON__)) && SDL_BYTEORDER == SDL_LIL_ENDIAN
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #endif
 
@@ -126,21 +126,24 @@ static void hud_diff_bands_worker(unsigned b0, unsigned b1, void *opaque)
     if (!job->dirty[b]) continue;
     memcpy(job->prev + offset, job->src + offset, bytes);
     job->visible[b] = 0;
-    for (size_t i = offset; i < offset + (size_t)rows * job->w; i++) {
-      if (job->src[i] & 255u) {
-        job->visible[b] = 1;
-        break;
-      }
-    }
+    size_t i = offset, end = offset + (size_t)rows * job->w;
+#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
+    uint32x4_t alpha = vdupq_n_u32(0);
+    for (; end - i >= 4u; i += 4u)
+      alpha = vorrq_u32(alpha, vld1q_u32(job->src + i));
+    if (vmaxvq_u32(vandq_u32(alpha, vdupq_n_u32(255u))))
+      job->visible[b] = 1;
+#endif
+    for (; !job->visible[b] && i < end; i++)
+      if (job->src[i] & 255u) job->visible[b] = 1;
   }
 }
 
 static int stream_hud_bands(struct stream_state *st, const uint32_t *fb, int upload)
 {
   const unsigned nbands = st->h / 16u + (st->h % 16u != 0);
-  const size_t bytes = (size_t)st->w * st->h * sizeof *fb;
-  /* Exact equality avoids waking raster workers or rescanning alpha on flat HUD frames. */
-  if (upload && (!st->hud_prev_valid || memcmp(st->hud_prev, fb, bytes) != 0)) {
+  if (!st->hud_prev_valid && !fb) return -1;
+  if (upload || !st->hud_prev_valid) {
     uint8_t *dirty = st->hud_dirty;
     struct hud_diff_job job = { fb, st->hud_prev, dirty, st->hud_visible,
                                 st->w, st->h, !st->hud_prev_valid };
@@ -317,7 +320,7 @@ static int stream_draw(void *v, const struct swat3_scene *s)
       st->DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
       st->DisableVertexAttribArray(0); st->BindBuffer(GL_ARRAY_BUFFER, 0);
       st->BindTexture(GL_TEXTURE_2D, 0); st->UseProgram(0);
-      if (stream_hud_bands(st, s->fb, 1) != 0) return -1;
+      if (stream_hud_bands(st, s->fb, !s->hud_unchanged) != 0) return -1;
       goto frame_done;
     }
 #endif

@@ -226,12 +226,18 @@ int swat3_door_sliding_segment_hit(const struct swat3_sim *sim,
   struct swat3_vec3 ofs = swat3_door_offset(d);
   struct swat3_vec3 ra = { a.x - ofs.x, a.y - ofs.y, a.z - ofs.z };
   struct swat3_vec3 rb = { b.x - ofs.x, b.y - ofs.y, b.z - ofs.z };
+  if (sm->bmax.x >= sm->bmin.x && sm->bmax.y >= sm->bmin.y && sm->bmax.z >= sm->bmin.z) {
+    if (fmaxf(ra.x, rb.x) < sm->bmin.x - 1.0f || fminf(ra.x, rb.x) > sm->bmax.x + 1.0f ||
+        fmaxf(ra.y, rb.y) < sm->bmin.y - 1.0f || fminf(ra.y, rb.y) > sm->bmax.y + 1.0f ||
+        fmaxf(ra.z, rb.z) < sm->bmin.z - 1.0f || fminf(ra.z, rb.z) > sm->bmax.z + 1.0f)
+      return 0;
+  }
   float best_t = 2.0f;
   struct swat3_vec3 best_nrm = {0};
   int hit = 0;
   for (uint32_t i = 0; i < sm->npolys; i++) {
     const struct swat3_scn_poly *p = &sm->polys[i];
-    if (p->num_verts < 3 || p->plane_idx >= sm->nplanes || sm_nonblocking_poly(p, 1))
+    if (p->num_verts < 3 || p->plane_idx >= sm->nplanes || p->alpha < 40u)
       continue;
     const struct swat3_plane *pl = &sm->planes[p->plane_idx];
     float d0 = pl->nx * ra.x + pl->ny * ra.y + pl->nz * ra.z - pl->dist;
@@ -242,8 +248,9 @@ int swat3_door_sliding_segment_hit(const struct swat3_sim *sim,
     if (!((d0 >= 0.f && d1 <= 0.f) || (d0 <= 0.f && d1 >= 0.f)))
       continue;
     float t = d0 / denom;
-    if (t <= 0.001f || t >= best_t)
+    if (!(t > 0.001f && t < best_t))
       continue;
+    if (sm_nonblocking_poly(p, 1)) continue;
     struct swat3_vec3 hp = {
       ra.x + (rb.x - ra.x) * t, ra.y + (rb.y - ra.y) * t, ra.z + (rb.z - ra.z) * t
     };
@@ -1703,14 +1710,15 @@ struct swat3_wall_surface {
 };
 
 enum {
-  MOVE_GRID_SIDE = 32,
+  MOVE_GRID_SIDE = 128,
   MOVE_GRID_CELLS = MOVE_GRID_SIDE * MOVE_GRID_SIDE,
   MOVE_GRID_MIN_SURFACES = 128,
-  MOVE_GRID_MAX_REFS = 128 * 1024
+  MOVE_GRID_MAX_REFS = 16 * 1024 * 1024
 };
 
 struct swat3_move_grid {
   struct move_bounds bounds;
+  double origin_x, origin_z;
   double x_scale, z_scale;
   uint32_t offsets[MOVE_GRID_CELLS + 1];
   uint32_t surfaces[];
@@ -2796,9 +2804,9 @@ static int point_in_poly_xz(const struct swat3_scn *scn, uint32_t poly_idx, floa
   return inside || min_d2 <= (1.5f * 1.5f);
 }
 
-static unsigned move_grid_axis(float value, float minimum, double scale)
+static unsigned move_grid_axis(double value, double minimum, double scale)
 {
-  const double cell = ((double)value - minimum) * scale;
+  const double cell = (value - minimum) * scale;
   if (cell >= MOVE_GRID_SIDE)
     return MOVE_GRID_SIDE - 1;
   return cell <= 0.0 ? 0u : (unsigned)cell;
@@ -2814,6 +2822,9 @@ static struct swat3_move_grid *build_move_grid(const void *surfaces, size_t stri
 
   const unsigned char *bytes = surfaces;
   struct move_bounds extent = *(const struct move_bounds *)bytes;
+  double sx[2048], sz[2048];
+  size_t ns = 0;
+  const uint32_t sample_stride = count > 2048u ? count / 2048u : 1u;
   for (uint32_t i = 0; i < count; i++) {
     const struct move_bounds *b = (const struct move_bounds *)(bytes + i * stride);
     if (!isfinite(b->x0) || !isfinite(b->x1) || !isfinite(b->z0) || !isfinite(b->z1) ||
@@ -2823,27 +2834,39 @@ static struct swat3_move_grid *build_move_grid(const void *surfaces, size_t stri
     if (b->x1 > extent.x1) extent.x1 = b->x1;
     if (b->z0 < extent.z0) extent.z0 = b->z0;
     if (b->z1 > extent.z1) extent.z1 = b->z1;
+    if (ns < 2048u && i % sample_stride == 0u) {
+      sx[ns] = 0.5 * ((double)b->x0 + b->x1);
+      sz[ns] = 0.5 * ((double)b->z0 + b->z1);
+      ns++;
+    }
   }
   if (extent.x0 == extent.x1 || extent.z0 == extent.z1)
     return NULL;
 
-  const double x_scale = MOVE_GRID_SIDE / ((double)extent.x1 - extent.x0);
-  const double z_scale = MOVE_GRID_SIDE / ((double)extent.z1 - extent.z0);
-  uint32_t offsets[MOVE_GRID_CELLS + 1] = {0};
+  double origin_x, origin_z, span_x, span_z;
+  swat3_grid_focus_range(sx, ns, extent.x0, extent.x1, &origin_x, &span_x);
+  swat3_grid_focus_range(sz, ns, extent.z0, extent.z1, &origin_z, &span_z);
+  const double x_scale = span_x > 0.0 ? MOVE_GRID_SIDE / span_x : 0.0;
+  const double z_scale = span_z > 0.0 ? MOVE_GRID_SIDE / span_z : 0.0;
+  uint32_t *offsets = calloc(MOVE_GRID_CELLS + 1, sizeof *offsets);
+  if (!offsets)
+    return NULL;
   uint32_t refs = 0;
   struct swat3_move_grid *grid = NULL;
   /* First count references per cell, then fill those ranges in scene order. */
   for (int pass = 0; pass < 2; pass++) {
     for (uint32_t i = 0; i < count; i++) {
       const struct move_bounds *b = (const struct move_bounds *)(bytes + i * stride);
-      const unsigned x0 = move_grid_axis(b->x0, extent.x0, x_scale);
-      const unsigned x1 = move_grid_axis(b->x1, extent.x0, x_scale);
-      const unsigned z0 = move_grid_axis(b->z0, extent.z0, z_scale);
-      const unsigned z1 = move_grid_axis(b->z1, extent.z0, z_scale);
+      const unsigned x0 = move_grid_axis(b->x0, origin_x, x_scale);
+      const unsigned x1 = move_grid_axis(b->x1, origin_x, x_scale);
+      const unsigned z0 = move_grid_axis(b->z0, origin_z, z_scale);
+      const unsigned z1 = move_grid_axis(b->z1, origin_z, z_scale);
       if (!grid) {
         const unsigned copies = (x1 - x0 + 1) * (z1 - z0 + 1);
-        if (copies > MOVE_GRID_MAX_REFS - refs)
+        if (copies > MOVE_GRID_MAX_REFS - refs) {
+          free(offsets);
           return NULL;
+        }
         refs += copies;
       }
       for (unsigned z = z0; z <= z1; z++)
@@ -2860,13 +2883,18 @@ static struct swat3_move_grid *build_move_grid(const void *surfaces, size_t stri
     for (unsigned i = 1; i <= MOVE_GRID_CELLS; i++)
       offsets[i] += offsets[i - 1];
     grid = malloc(sizeof *grid + refs * sizeof *grid->surfaces);
-    if (!grid)
+    if (!grid) {
+      free(offsets);
       return NULL;
+    }
     grid->bounds = extent;
+    grid->origin_x = origin_x;
+    grid->origin_z = origin_z;
     grid->x_scale = x_scale;
     grid->z_scale = z_scale;
-    memcpy(grid->offsets, offsets, sizeof offsets);
+    memcpy(grid->offsets, offsets, (MOVE_GRID_CELLS + 1) * sizeof *offsets);
   }
+  free(offsets);
   return grid;
 }
 
@@ -2878,8 +2906,8 @@ static const uint32_t *move_grid_surfaces(const struct swat3_move_grid *grid, fl
     *count = 0;
     return NULL;
   }
-  const unsigned cell = move_grid_axis(z, grid->bounds.z0, grid->z_scale) * MOVE_GRID_SIDE +
-                        move_grid_axis(x, grid->bounds.x0, grid->x_scale);
+  const unsigned cell = move_grid_axis(z, grid->origin_z, grid->z_scale) * MOVE_GRID_SIDE +
+                        move_grid_axis(x, grid->origin_x, grid->x_scale);
   const uint32_t first = grid->offsets[cell];
   *count = grid->offsets[cell + 1] - first;
   return grid->surfaces + first;
@@ -6179,7 +6207,7 @@ static float ray_world_and_doors(const struct swat3_sim *sim,
       }
       for (; i < end; i++) {
         const struct swat3_scn_poly *p = &sim->scn.polys[i];
-        if (p->num_verts < 3 || p->plane_idx >= sim->scn.nplanes || sm_nonblocking_poly(p, 1))
+        if (p->num_verts < 3 || p->plane_idx >= sim->scn.nplanes || p->alpha < 40u)
           continue;
         const struct swat3_plane *pl = &sim->scn.planes[p->plane_idx];
         float denom = pl->nx * dir.x + pl->ny * dir.y + pl->nz * dir.z;
@@ -6189,6 +6217,7 @@ static float ray_world_and_doors(const struct swat3_sim *sim,
         float t = num / denom;
         if (t <= 0.01f || (any_closer ? t > limit : t >= wall_t))
           continue;
+        if (sm_nonblocking_poly(p, 1)) continue;
         struct swat3_vec3 hp = {
           eye.x + dir.x * t, eye.y + dir.y * t, eye.z + dir.z * t
         };
@@ -6238,7 +6267,7 @@ static float ray_world_and_doors(const struct swat3_sim *sim,
       struct swat3_vec3 rel_eye = { eye.x - ofs.x, eye.y - ofs.y, eye.z - ofs.z };
       for (uint32_t i = 0; i < sm->npolys; i++) {
         const struct swat3_scn_poly *p = &sm->polys[i];
-        if (p->num_verts < 3 || p->plane_idx >= sm->nplanes || sm_nonblocking_poly(p, 1))
+        if (p->num_verts < 3 || p->plane_idx >= sm->nplanes || p->alpha < 40u)
           continue;
         const struct swat3_plane *pl = &sm->planes[p->plane_idx];
         float denom = pl->nx * dir.x + pl->ny * dir.y + pl->nz * dir.z;
@@ -6248,6 +6277,7 @@ static float ray_world_and_doors(const struct swat3_sim *sim,
         float t = num / denom;
         if (t <= 0.01f || (any_closer ? t > limit : t >= wall_t))
           continue;
+        if (sm_nonblocking_poly(p, 1)) continue;
         struct swat3_vec3 hp = {
           rel_eye.x + dir.x * t, rel_eye.y + dir.y * t, rel_eye.z + dir.z * t
         };
@@ -7363,8 +7393,38 @@ int swat4_sim_sniper_fire_manual(struct swat3_sim *sim, int slot)
   return hit;
 }
 
-static int sniper_overwatch_target(const struct swat3_sim *sim, struct swat3_vec3 pos)
+static int sniper_overwatch_target(const struct swat3_sim *sim, int slot,
+                                   struct swat3_vec3 pos)
 {
+  static struct sniper_los_entry {
+    uintptr_t sim, polys;
+    uint64_t generation, door_sig;
+    uint32_t npolys, pos[3], tgt[3];
+    uint32_t blocker_poly;
+    int ndoors, clear;
+    uint8_t doors[SWAT3_SA_MAX_DOORS];
+  } cache[2][SWAT3_MAX_NPCS];
+  const int ndoors = sim->sa.nscene_doors;
+  const int cacheable = sim->loaded == 1 && slot >= 0 && slot < 2 &&
+      ndoors >= 0 && ndoors <= SWAT3_SA_MAX_DOORS &&
+      (!sim->scn.submodels || sim->sa.scene == &sim->scn);
+  uint64_t door_sig = UINT64_C(14695981039346656037);
+  uint8_t doors[SWAT3_SA_MAX_DOORS] = {0};
+  uint32_t pos_bits[3];
+  if (cacheable) {
+    for (unsigned shift = 0; shift < 32; shift += 8)
+      door_sig = sim_mix_u32(door_sig, ((uint32_t)ndoors >> shift) & UINT32_C(0xff));
+    for (int d = 0; d < ndoors; d++) {
+      const uint8_t tracked = sim->sa.door_tracked[d];
+      const uint8_t closed = sim->sa.door_open[d] < 0.25f;
+      door_sig = sim_mix_u32(door_sig, tracked);
+      door_sig = sim_mix_u32(door_sig, closed);
+      doors[d] = (uint8_t)((tracked != 0) * 2 + closed);
+    }
+    memcpy(&pos_bits[0], &pos.x, sizeof pos_bits[0]);
+    memcpy(&pos_bits[1], &pos.y, sizeof pos_bits[1]);
+    memcpy(&pos_bits[2], &pos.z, sizeof pos_bits[2]);
+  }
   int best = -1;
   float best_d2 = 1e12f;
   for (size_t i = 0; i < sim->nnpcs; i++) {
@@ -7374,16 +7434,50 @@ static int sniper_overwatch_target(const struct swat3_sim *sim, struct swat3_vec
         n->state == SWAT3_NPC_SURRENDERING)
       continue;
     struct swat3_vec3 tgt = { n->pos.x, n->pos.y + 50.0f, n->pos.z };
-    if (sim->loaded == 1 && !swat3_sa_segment_clear(&sim->sa, &sim->scn, pos, tgt))
-      continue;
     float dx = tgt.x - pos.x;
     float dy = tgt.y - pos.y;
     float dz = tgt.z - pos.z;
     float d2 = dx * dx + dy * dy + dz * dz;
-    if (d2 < best_d2) {
-      best_d2 = d2;
-      best = (int)i;
+    if (d2 >= best_d2) continue;
+    if (sim->loaded == 1) {
+      int clear;
+      if (cacheable && i < SWAT3_MAX_NPCS) {
+        struct sniper_los_entry *entry = &cache[slot][i];
+        const int same_scene =
+            entry->sim == (uintptr_t)sim && entry->generation == sim->scene_generation &&
+            entry->polys == (uintptr_t)sim->scn.polys && entry->npolys == sim->scn.npolys;
+        uint32_t tgt_bits[3];
+        memcpy(&tgt_bits[0], &tgt.x, sizeof tgt_bits[0]);
+        memcpy(&tgt_bits[1], &tgt.y, sizeof tgt_bits[1]);
+        memcpy(&tgt_bits[2], &tgt.z, sizeof tgt_bits[2]);
+        if (same_scene && entry->door_sig == door_sig && entry->ndoors == ndoors &&
+            memcmp(entry->doors, doors, (size_t)ndoors) == 0 &&
+            memcmp(entry->pos, pos_bits, sizeof pos_bits) == 0 &&
+            memcmp(entry->tgt, tgt_bits, sizeof tgt_bits) == 0) {
+          clear = entry->clear;
+        } else {
+          uint32_t hint = same_scene ? entry->blocker_poly : UINT32_MAX;
+          clear = swat3_sa_segment_clear_hint(&sim->sa, &sim->scn, pos, tgt, &hint);
+          entry->blocker_poly = hint;
+          entry->sim = (uintptr_t)sim;
+          entry->generation = sim->scene_generation;
+          entry->polys = (uintptr_t)sim->scn.polys;
+          entry->npolys = sim->scn.npolys;
+          entry->door_sig = door_sig;
+          entry->ndoors = ndoors;
+          entry->clear = clear;
+          memcpy(entry->doors, doors, (size_t)ndoors);
+          memcpy(entry->pos, pos_bits, sizeof pos_bits);
+          memcpy(entry->tgt, tgt_bits, sizeof tgt_bits);
+        }
+      } else {
+        clear = swat3_sa_segment_clear(&sim->sa, &sim->scn, pos, tgt);
+      }
+      if (!clear)
+        continue;
     }
+    best_d2 = d2;
+    best = (int)i;
   }
   return best;
 }
@@ -7398,7 +7492,7 @@ static void step_sniper_overwatch(struct swat3_sim *sim)
       continue;
     int was_sighted = slot == 0 ? (sim->swat4.sniper_state & 2u) != 0u
                                 : sniper->sighted_idx >= 0;
-    sniper->sighted_idx = sniper_overwatch_target(sim, sniper->pos);
+    sniper->sighted_idx = sniper_overwatch_target(sim, slot, sniper->pos);
     if (slot == 0) {
       sim->sniper_sighted_idx = sniper->sighted_idx;
       sim->swat4.sniper_state = sniper->sighted_idx >= 0 ? 3u : 1u;
@@ -7948,6 +8042,8 @@ static int blocked_by_door_or_wall(const struct swat3_sim *sim,
   if (sim->loaded != 1)
     return 0;
 
+  const float sx0 = fminf(cur.x, nxt.x), sx1 = fmaxf(cur.x, nxt.x);
+  const float sz0 = fminf(cur.z, nxt.z), sz1 = fmaxf(cur.z, nxt.z);
   static const float k_h[3] = { 16.0f, 22.0f, 44.0f };
   for (int hi = 0; hi < 3; hi++) {
     const float h = k_h[hi];
@@ -7959,6 +8055,12 @@ static int blocked_by_door_or_wall(const struct swat3_sim *sim,
           move_grid_surfaces(sim->wall_grid, b.x, b.z, &count) : NULL;
       for (uint32_t i = 0; i < count; i++) {
         const struct swat3_wall_surface *wall = &sim->wall_surfaces[surfaces ? surfaces[i] : i];
+        /* Strict crossings test the intersection height along the segment. */
+        if (sx1 < wall->bounds.x0 || sx0 > wall->bounds.x1 ||
+            (b.y < wall->y0 && (!strict_core || a.y < wall->y0)) ||
+            (b.y > wall->y1 && (!strict_core || a.y > wall->y1)) ||
+            sz1 < wall->bounds.z0 || sz0 > wall->bounds.z1)
+          continue;
         const struct swat3_plane *pl = &sim->scn.planes[wall->plane_idx];
         if ((wall_contains(wall, b) && crosses_wall(pl, a, b)) || (strict_core && crosses_wall_core(sim, pl, wall, a, b, strict_core)))
           return 1;
@@ -7981,6 +8083,92 @@ static int blocked_by_door_or_wall(const struct swat3_sim *sim,
   return 0;
 }
 
+static float camera_wall_hit(const struct swat3_sim *sim, uint32_t i,
+                             struct swat3_vec3 from, float dx, float dy, float dz,
+                             float min_t)
+{
+  const struct swat3_wall_surface *wall = &sim->wall_surfaces[i];
+  if (wall->plane_idx >= sim->scn.nplanes)
+    return min_t;
+  const struct swat3_plane *pl = &sim->scn.planes[wall->plane_idx];
+  float denom = pl->nx * dx + pl->ny * dy + pl->nz * dz;
+  if (fabsf(denom) < 1e-6f)
+    return min_t;
+  float t = (pl->dist - (pl->nx * from.x + pl->ny * from.y + pl->nz * from.z)) / denom;
+  if (t >= 0.0f && t < min_t) {
+    struct swat3_vec3 pt = { from.x + t * dx, from.y + t * dy, from.z + t * dz };
+    if (wall_contains(wall, pt))
+      return t;
+  }
+  return min_t;
+}
+
+static float camera_wall_grid_hit(const struct swat3_sim *sim, struct swat3_vec3 from,
+                                  struct swat3_vec3 to, float dx, float dy, float dz)
+{
+  if (!isfinite(dx) || !isfinite(dy) || !isfinite(dz))
+    return 1.0f;
+  const struct swat3_move_grid *grid = sim->wall_grid;
+  /* Cover float interpolation error even at the ends of the segment. */
+  const double x_pad = 4.0 * FLT_EPSILON * (fabs(from.x) + fabs(to.x)) + FLT_TRUE_MIN;
+  const double z_pad = 4.0 * FLT_EPSILON * (fabs(from.z) + fabs(to.z)) + FLT_TRUE_MIN;
+  const double x0 = fminf(from.x, to.x) - x_pad, x1 = fmaxf(from.x, to.x) + x_pad;
+  const double z0 = fminf(from.z, to.z) - z_pad, z1 = fmaxf(from.z, to.z) + z_pad;
+  if (x1 < grid->bounds.x0 || x0 > grid->bounds.x1 ||
+      z1 < grid->bounds.z0 || z0 > grid->bounds.z1)
+    return 1.0f;
+  struct swat3_grid_rect rect = {
+    move_grid_axis(x0, grid->origin_x, grid->x_scale),
+    move_grid_axis(x1, grid->origin_x, grid->x_scale),
+    move_grid_axis(z0, grid->origin_z, grid->z_scale),
+    move_grid_axis(z1, grid->origin_z, grid->z_scale)
+  };
+  const int cells = (rect.x1 - rect.x0 + 1) * (rect.z1 - rect.z0 + 1);
+  const int use_ray = cells > 9;
+  const int dedup = cells > 1 && sim->nwall_surfaces <= 524288u;
+  const uint32_t words = dedup ? (sim->nwall_surfaces + 63u) >> 6 : 0u;
+  uint64_t seen[words ? words : 1u];
+  if (words)
+    memset(seen, 0, sizeof seen);
+  struct swat3_grid_ray ray = {0};
+  if (use_ray) {
+    ray.x = grid_ray_axis(((double)from.x - grid->origin_x) * grid->x_scale,
+                          ((double)to.x - grid->origin_x) * grid->x_scale,
+                          x_pad * grid->x_scale, MOVE_GRID_SIDE, rect.x0, rect.x1);
+    ray.z = grid_ray_axis(((double)from.z - grid->origin_z) * grid->z_scale,
+                          ((double)to.z - grid->origin_z) * grid->z_scale,
+                          z_pad * grid->z_scale, MOVE_GRID_SIDE, rect.z0, rect.z1);
+    rect = grid_ray_first(&ray);
+  }
+  float min_t = 1.0f;
+  uint32_t first_hit = UINT32_MAX;
+  do {
+    for (int z = rect.z0; z <= rect.z1; z++) {
+      const uint32_t row_first = grid->offsets[z * MOVE_GRID_SIDE + rect.x0];
+      const uint32_t row_end = grid->offsets[z * MOVE_GRID_SIDE + rect.x1 + 1];
+      for (uint32_t k = row_first; k < row_end; k++) {
+        const uint32_t i = grid->surfaces[k];
+        if (i >= sim->nwall_surfaces)
+          continue;
+        if (dedup) {
+          const uint64_t bit = UINT64_C(1) << (i & 63u);
+          if (seen[i >> 6] & bit)
+            continue;
+          seen[i >> 6] |= bit;
+        }
+        /* Preserve the original sign of zero when two walls hit at t = 0. */
+        const float limit = min_t == 0.0f && i < first_hit ? FLT_TRUE_MIN : min_t;
+        const float t = camera_wall_hit(sim, i, from, dx, dy, dz, limit);
+        if (t < limit) {
+          min_t = t;
+          first_hit = i;
+        }
+      }
+    }
+  } while (use_ray && grid_ray_next(&ray, &rect));
+  return min_t;
+}
+
 struct swat3_vec3 swat3_sim_trace_camera(const struct swat3_sim *sim,
                                          struct swat3_vec3 from,
                                          struct swat3_vec3 to, float pad)
@@ -7997,23 +8185,13 @@ struct swat3_vec3 swat3_sim_trace_camera(const struct swat3_sim *sim,
   int hit = 0;
 
   if (sim->wall_surfaces) {
-    for (uint32_t i = 0; i < sim->nwall_surfaces; i++) {
-      const struct swat3_wall_surface *wall = &sim->wall_surfaces[i];
-      if (wall->plane_idx >= sim->scn.nplanes)
-        continue;
-      const struct swat3_plane *pl = &sim->scn.planes[wall->plane_idx];
-      float denom = pl->nx * dx + pl->ny * dy + pl->nz * dz;
-      if (fabsf(denom) < 1e-6f)
-        continue;
-      float t = (pl->dist - (pl->nx * from.x + pl->ny * from.y + pl->nz * from.z)) / denom;
-      if (t >= 0.0f && t < min_t) {
-        struct swat3_vec3 pt = { from.x + t * dx, from.y + t * dy, from.z + t * dz };
-        if (wall_contains(wall, pt)) {
-          min_t = t;
-          hit = 1;
-        }
-      }
+    if (sim->wall_grid) {
+      min_t = camera_wall_grid_hit(sim, from, to, dx, dy, dz);
+    } else {
+      for (uint32_t i = 0; i < sim->nwall_surfaces; i++)
+        min_t = camera_wall_hit(sim, i, from, dx, dy, dz, min_t);
     }
+    hit = min_t < 1.0f;
   } else {
     const struct swat3_scn *scn = &sim->scn;
     for (uint32_t i = 0; i < scn->npolys; i++) {
@@ -8110,6 +8288,10 @@ int swat3_sim_wall_clearance_ok(const struct swat3_sim *sim, struct swat3_vec3 c
           move_grid_surfaces(sim->wall_grid, b.x, b.z, &count) : NULL;
       for (uint32_t i = 0; i < count; i++) {
         const struct swat3_wall_surface *wall = &sim->wall_surfaces[surfaces ? surfaces[i] : i];
+        if (b.x < wall->bounds.x0 || b.x > wall->bounds.x1 ||
+            b.y < wall->y0 || b.y > wall->y1 ||
+            b.z < wall->bounds.z0 || b.z > wall->bounds.z1)
+          continue;
         if (wall->plane_idx >= sim->scn.nplanes)
           continue;
         const struct swat3_plane *pl = &sim->scn.planes[wall->plane_idx];
@@ -8755,29 +8937,29 @@ int swat3_sim_segment_blocked_by_wall(const struct swat3_sim *sim,
             sz1 >= grid->bounds.z0 && sz0 <= grid->bounds.z1))
         return 0;
       struct swat3_grid_rect rect = {
-        move_grid_axis(sx0, grid->bounds.x0, grid->x_scale),
-        move_grid_axis(sx1, grid->bounds.x0, grid->x_scale),
-        move_grid_axis(sz0, grid->bounds.z0, grid->z_scale),
-        move_grid_axis(sz1, grid->bounds.z0, grid->z_scale)
+        move_grid_axis(sx0, grid->origin_x, grid->x_scale),
+        move_grid_axis(sx1, grid->origin_x, grid->x_scale),
+        move_grid_axis(sz0, grid->origin_z, grid->z_scale),
+        move_grid_axis(sz1, grid->origin_z, grid->z_scale)
       };
       const int cells = (rect.x1 - rect.x0 + 1) * (rect.z1 - rect.z0 + 1);
       const int use_ray = cells > 9;
-      const int dedup = cells > 1 && sim->nwall_surfaces <= 32768u;
-      uint64_t seen[512];
-      if (dedup) {
-        const uint32_t words = (sim->nwall_surfaces + 63u) >> 6;
-        memset(seen, 0, (size_t)words * sizeof seen[0]);
-      }
+      const int dedup = cells > 1 && sim->nwall_surfaces <= 524288u;
+      const uint32_t words = dedup ? (sim->nwall_surfaces + 63u) >> 6 : 0u;
+      /* Per-query scratch sized to the map, bounded at 64 KiB. */
+      uint64_t seen[words ? words : 1u];
+      if (words)
+        memset(seen, 0, sizeof seen);
       struct swat3_grid_ray ray = {0};
       if (use_ray) {
         /* Enclose the float interpolation used by the wall hit test. */
         const double x_pad = 4.0 * FLT_EPSILON * (fabs(ca.x) + fabs(cb.x));
         const double z_pad = 4.0 * FLT_EPSILON * (fabs(ca.z) + fabs(cb.z));
-        ray.x = grid_ray_axis(((double)ca.x - grid->bounds.x0) * grid->x_scale,
-                              ((double)cb.x - grid->bounds.x0) * grid->x_scale,
+        ray.x = grid_ray_axis(((double)ca.x - grid->origin_x) * grid->x_scale,
+                              ((double)cb.x - grid->origin_x) * grid->x_scale,
                               x_pad * grid->x_scale, MOVE_GRID_SIDE, rect.x0, rect.x1);
-        ray.z = grid_ray_axis(((double)ca.z - grid->bounds.z0) * grid->z_scale,
-                              ((double)cb.z - grid->bounds.z0) * grid->z_scale,
+        ray.z = grid_ray_axis(((double)ca.z - grid->origin_z) * grid->z_scale,
+                              ((double)cb.z - grid->origin_z) * grid->z_scale,
                               z_pad * grid->z_scale, MOVE_GRID_SIDE, rect.z0, rect.z1);
         rect = grid_ray_first(&ray);
       }
@@ -8842,6 +9024,7 @@ struct opaque_poly {
   struct move_bounds bounds;
   float y0, y1;
   uint32_t poly_idx;
+  float plane_dist;
 };
 
 struct opaque_world_grid {
@@ -8857,37 +9040,61 @@ static struct swat3_move_grid *build_opaque_grid(const struct opaque_poly *polys
 {
   if (!count) return NULL;
   struct move_bounds bounds = polys[0].bounds;
+  double sx[2048], sz[2048];
+  size_t ns = 0;
+  const uint32_t sample_stride = count > 2048u ? count / 2048u : 1u;
   for (uint32_t i = 1; i < count; ++i) {
     bounds.x0 = fminf(bounds.x0, polys[i].bounds.x0);
     bounds.x1 = fmaxf(bounds.x1, polys[i].bounds.x1);
     bounds.z0 = fminf(bounds.z0, polys[i].bounds.z0);
     bounds.z1 = fmaxf(bounds.z1, polys[i].bounds.z1);
   }
-  const double xs = bounds.x1 > bounds.x0 ? MOVE_GRID_SIDE / ((double)bounds.x1-bounds.x0) : 0.0;
-  const double zs = bounds.z1 > bounds.z0 ? MOVE_GRID_SIDE / ((double)bounds.z1-bounds.z0) : 0.0;
-  uint32_t offsets[MOVE_GRID_CELLS + 1] = {0};
+  for (uint32_t i = 0; i < count && ns < 2048u; i += sample_stride) {
+    const struct move_bounds *b = &polys[i].bounds;
+    sx[ns] = 0.5 * ((double)b->x0 + b->x1);
+    sz[ns] = 0.5 * ((double)b->z0 + b->z1);
+    ns++;
+  }
+  double origin_x, origin_z, span_x, span_z;
+  swat3_grid_focus_range(sx, ns, bounds.x0, bounds.x1, &origin_x, &span_x);
+  swat3_grid_focus_range(sz, ns, bounds.z0, bounds.z1, &origin_z, &span_z);
+  const double xs = span_x > 0.0 ? MOVE_GRID_SIDE / span_x : 0.0;
+  const double zs = span_z > 0.0 ? MOVE_GRID_SIDE / span_z : 0.0;
+  uint32_t *offsets = calloc(MOVE_GRID_CELLS + 1, sizeof *offsets);
+  if (!offsets) return NULL;
   uint64_t refs = 0;
   for (uint32_t i = 0; i < count; ++i) {
     const struct move_bounds *b = &polys[i].bounds;
-    const unsigned x0 = move_grid_axis(b->x0, bounds.x0, xs), x1 = move_grid_axis(b->x1, bounds.x0, xs);
-    const unsigned z0 = move_grid_axis(b->z0, bounds.z0, zs), z1 = move_grid_axis(b->z1, bounds.z0, zs);
+    const unsigned x0 = move_grid_axis(b->x0, origin_x, xs), x1 = move_grid_axis(b->x1, origin_x, xs);
+    const unsigned z0 = move_grid_axis(b->z0, origin_z, zs), z1 = move_grid_axis(b->z1, origin_z, zs);
     refs += (x1-x0+1u)*(z1-z0+1u);
-    if (refs > UINT32_MAX || refs > (SIZE_MAX-sizeof(struct swat3_move_grid))/sizeof(uint32_t)) return NULL;
+    if (refs > UINT32_MAX || refs > (SIZE_MAX-sizeof(struct swat3_move_grid))/sizeof(uint32_t)) {
+      free(offsets);
+      return NULL;
+    }
     for (unsigned z = z0; z <= z1; ++z)
       for (unsigned x = x0; x <= x1; ++x) ++offsets[z*MOVE_GRID_SIDE+x+1];
   }
   for (unsigned i = 1; i <= MOVE_GRID_CELLS; ++i) offsets[i] += offsets[i-1];
   struct swat3_move_grid *grid = malloc(sizeof *grid + (size_t)refs * sizeof *grid->surfaces);
-  if (!grid) return NULL;
-  grid->bounds = bounds; grid->x_scale = xs; grid->z_scale = zs;
-  memcpy(grid->offsets, offsets, sizeof offsets);
+  if (!grid) {
+    free(offsets);
+    return NULL;
+  }
+  grid->bounds = bounds;
+  grid->origin_x = origin_x;
+  grid->origin_z = origin_z;
+  grid->x_scale = xs;
+  grid->z_scale = zs;
+  memcpy(grid->offsets, offsets, (MOVE_GRID_CELLS + 1) * sizeof *offsets);
   for (uint32_t i = 0; i < count; ++i) {
     const struct move_bounds *b = &polys[i].bounds;
-    const unsigned x0 = move_grid_axis(b->x0, bounds.x0, xs), x1 = move_grid_axis(b->x1, bounds.x0, xs);
-    const unsigned z0 = move_grid_axis(b->z0, bounds.z0, zs), z1 = move_grid_axis(b->z1, bounds.z0, zs);
+    const unsigned x0 = move_grid_axis(b->x0, origin_x, xs), x1 = move_grid_axis(b->x1, origin_x, xs);
+    const unsigned z0 = move_grid_axis(b->z0, origin_z, zs), z1 = move_grid_axis(b->z1, origin_z, zs);
     for (unsigned z = z0; z <= z1; ++z)
       for (unsigned x = x0; x <= x1; ++x) grid->surfaces[offsets[z*MOVE_GRID_SIDE+x]++] = i;
   }
+  free(offsets);
   return grid;
 }
 
@@ -8913,8 +9120,15 @@ static int opaque_poly_box(const struct swat3_scn *scn, uint32_t i, struct opaqu
       !opaque_tex_name(p->tex_name) || p->first_corner > scn->ncorners ||
       p->num_verts > scn->ncorners - p->first_corner)
     return 0;
+  const uint32_t vi0 = scn->indices[p->first_corner];
+  if (vi0 >= scn->nverts) return 0;
+  const struct swat3_vec3 v0 = scn->verts[vi0];
+  const struct swat3_plane *pl = &scn->planes[p->plane_idx];
+  if (!isfinite(v0.x) || !isfinite(v0.y) || !isfinite(v0.z)) return 0;
   struct opaque_poly box = {{INFINITY, -INFINITY, INFINITY, -INFINITY},
-                            INFINITY, -INFINITY, i};
+                            INFINITY, -INFINITY, i, 0.0f};
+  box.plane_dist = pl->nx * v0.x + pl->ny * v0.y + pl->nz * v0.z;
+  if (!isfinite(box.plane_dist)) return 0;
   for (uint32_t k = 0; k < p->num_verts; ++k) {
     const uint32_t vi = scn->indices[p->first_corner + k];
     if (vi >= scn->nverts) return 0;
@@ -8936,8 +9150,8 @@ static int opaque_poly_hit(const struct swat3_scn *scn, const struct opaque_poly
       op->bounds.z1 < sz0 || op->bounds.z0 > sz1) return 0;
   const struct swat3_scn_poly *p = &scn->polys[op->poly_idx];
   const struct swat3_plane *pl = &scn->planes[p->plane_idx];
-  const float d0 = pl->nx*a.x + pl->ny*a.y + pl->nz*a.z - pl->dist;
-  const float d1 = pl->nx*b.x + pl->ny*b.y + pl->nz*b.z - pl->dist;
+  const float d0 = pl->nx*a.x + pl->ny*a.y + pl->nz*a.z - op->plane_dist;
+  const float d1 = pl->nx*b.x + pl->ny*b.y + pl->nz*b.z - op->plane_dist;
   if (!((d0 > 0.01f && d1 < -0.01f) || (d0 < -0.01f && d1 > 0.01f))) return 0;
   const float t = d0 / (d0 - d1);
   if (t <= 0.01f || t >= 0.99f) return 0;
@@ -9009,25 +9223,25 @@ int swat3_sim_ray_blocked_opaque(const struct swat3_sim *sim,
   const struct swat3_move_grid *grid = cache.grid;
   if (sx1 < grid->bounds.x0 || sx0 > grid->bounds.x1 ||
       sz1 < grid->bounds.z0 || sz0 > grid->bounds.z1) return 0;
-  uint64_t seen[512];
-  if (cache.count <= 32768u)
+  uint64_t seen[8192];
+  if (cache.count <= 524288u)
     memset(seen, 0, ((cache.count + 63u) >> 6) * sizeof *seen);
   struct swat3_grid_rect rect = {
-    move_grid_axis(sx0, grid->bounds.x0, grid->x_scale),
-    move_grid_axis(sx1, grid->bounds.x0, grid->x_scale),
-    move_grid_axis(sz0, grid->bounds.z0, grid->z_scale),
-    move_grid_axis(sz1, grid->bounds.z0, grid->z_scale)
+    move_grid_axis(sx0, grid->origin_x, grid->x_scale),
+    move_grid_axis(sx1, grid->origin_x, grid->x_scale),
+    move_grid_axis(sz0, grid->origin_z, grid->z_scale),
+    move_grid_axis(sz1, grid->origin_z, grid->z_scale)
   };
   const int use_ray = (rect.x1-rect.x0+1)*(rect.z1-rect.z0+1) > 9;
   struct swat3_grid_ray ray = {0};
   if (use_ray) {
     const double xp = 4.0 * FLT_EPSILON * (fabs(a.x) + fabs(b.x));
     const double zp = 4.0 * FLT_EPSILON * (fabs(a.z) + fabs(b.z));
-    ray.x = grid_ray_axis(((double)a.x-grid->bounds.x0)*grid->x_scale,
-                          ((double)b.x-grid->bounds.x0)*grid->x_scale,
+    ray.x = grid_ray_axis(((double)a.x-grid->origin_x)*grid->x_scale,
+                          ((double)b.x-grid->origin_x)*grid->x_scale,
                           xp*grid->x_scale, MOVE_GRID_SIDE, rect.x0, rect.x1);
-    ray.z = grid_ray_axis(((double)a.z-grid->bounds.z0)*grid->z_scale,
-                          ((double)b.z-grid->bounds.z0)*grid->z_scale,
+    ray.z = grid_ray_axis(((double)a.z-grid->origin_z)*grid->z_scale,
+                          ((double)b.z-grid->origin_z)*grid->z_scale,
                           zp*grid->z_scale, MOVE_GRID_SIDE, rect.z0, rect.z1);
     rect = grid_ray_first(&ray);
   }
@@ -9036,7 +9250,7 @@ int swat3_sim_ray_blocked_opaque(const struct swat3_sim *sim,
       for (uint32_t k = grid->offsets[z*MOVE_GRID_SIDE+rect.x0];
            k < grid->offsets[z*MOVE_GRID_SIDE+rect.x1+1]; ++k) {
         const uint32_t id = grid->surfaces[k];
-        if (cache.count <= 32768u) {
+        if (cache.count <= 524288u) {
           const uint64_t bit = UINT64_C(1) << (id & 63u);
           if (seen[id >> 6] & bit) continue;
           seen[id >> 6] |= bit;
@@ -9087,7 +9301,33 @@ int swat3_sim_obb_blocked_by_world(const struct swat3_sim *sim,
   const struct swat3_vec3 dp = { b.x - a.x, b.y - a.y, b.z - a.z };
   const float move2 = dp.x * dp.x + dp.y * dp.y + dp.z * dp.z;
   const struct swat3_scn *scn = &sim->scn;
-  if (sim->ceil_surfaces) {
+  if (sim->ceil_surfaces && sim->ceil_grid) {
+    const struct swat3_move_grid *grid = sim->ceil_grid;
+    if (hi.x >= grid->bounds.x0 && lo.x <= grid->bounds.x1 &&
+        hi.z >= grid->bounds.z0 && lo.z <= grid->bounds.z1) {
+      const unsigned gx0 = move_grid_axis(lo.x, grid->origin_x, grid->x_scale);
+      const unsigned gx1 = move_grid_axis(hi.x, grid->origin_x, grid->x_scale);
+      const unsigned gz0 = move_grid_axis(lo.z, grid->origin_z, grid->z_scale);
+      const unsigned gz1 = move_grid_axis(hi.z, grid->origin_z, grid->z_scale);
+      for (unsigned gz = gz0; gz <= gz1; gz++) {
+        for (unsigned gx = gx0; gx <= gx1; gx++) {
+          const unsigned cell = gz * MOVE_GRID_SIDE + gx;
+          for (uint32_t k = grid->offsets[cell]; k < grid->offsets[cell + 1]; k++) {
+            const uint32_t idx = grid->surfaces[k];
+            if (idx >= sim->nceil_surfaces)
+              continue;
+            const struct swat3_floor_surface *ceil = &sim->ceil_surfaces[idx];
+            /* Test each surface in its first cell inside the query rectangle. */
+            if ((gz > gz0 && move_grid_axis(ceil->bounds.z0, grid->origin_z, grid->z_scale) != gz) ||
+                (gx > gx0 && move_grid_axis(ceil->bounds.x0, grid->origin_x, grid->x_scale) != gx))
+              continue;
+            if (obb_hits_ceil_surface(sim, ceil, a, b, dp, move2, obb, ext))
+              return 1;
+          }
+        }
+      }
+    }
+  } else if (sim->ceil_surfaces) {
     for (uint32_t i = 0; i < sim->nceil_surfaces; i++) {
       if (obb_hits_ceil_surface(sim, &sim->ceil_surfaces[i], a, b, dp, move2, obb, ext))
         return 1;
@@ -9167,10 +9407,10 @@ int swat3_sim_obb_blocked_by_world(const struct swat3_sim *sim,
     if (!(hi.x >= grid->bounds.x0 && lo.x <= grid->bounds.x1 &&
           hi.z >= grid->bounds.z0 && lo.z <= grid->bounds.z1))
       return 0;
-    const unsigned gx0 = move_grid_axis(lo.x, grid->bounds.x0, grid->x_scale);
-    const unsigned gx1 = move_grid_axis(hi.x, grid->bounds.x0, grid->x_scale);
-    const unsigned gz0 = move_grid_axis(lo.z, grid->bounds.z0, grid->z_scale);
-    const unsigned gz1 = move_grid_axis(hi.z, grid->bounds.z0, grid->z_scale);
+    const unsigned gx0 = move_grid_axis(lo.x, grid->origin_x, grid->x_scale);
+    const unsigned gx1 = move_grid_axis(hi.x, grid->origin_x, grid->x_scale);
+    const unsigned gz0 = move_grid_axis(lo.z, grid->origin_z, grid->z_scale);
+    const unsigned gz1 = move_grid_axis(hi.z, grid->origin_z, grid->z_scale);
     for (unsigned gz = gz0; gz <= gz1; gz++) {
       const uint32_t first = grid->offsets[gz * MOVE_GRID_SIDE + gx0];
       const uint32_t end = grid->offsets[gz * MOVE_GRID_SIDE + gx1 + 1];
@@ -9516,10 +9756,10 @@ int swat3_sim_obb_find_floor_y(const struct swat3_sim *sim,
     if (bx1 < grid->bounds.x0 || bx0 > grid->bounds.x1 ||
         bz1 < grid->bounds.z0 || bz0 > grid->bounds.z1)
       return 0;
-    gx0 = move_grid_axis(bx0, grid->bounds.x0, grid->x_scale);
-    gx1 = move_grid_axis(bx1, grid->bounds.x0, grid->x_scale);
-    gz0 = move_grid_axis(bz0, grid->bounds.z0, grid->z_scale);
-    gz1 = move_grid_axis(bz1, grid->bounds.z0, grid->z_scale);
+    gx0 = move_grid_axis(bx0, grid->origin_x, grid->x_scale);
+    gx1 = move_grid_axis(bx1, grid->origin_x, grid->x_scale);
+    gz0 = move_grid_axis(bz0, grid->origin_z, grid->z_scale);
+    gz1 = move_grid_axis(bz1, grid->origin_z, grid->z_scale);
   }
 
   int found = 0;

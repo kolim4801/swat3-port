@@ -1279,23 +1279,23 @@ static int test_radio_reuse(const char *dir,struct swat3_vfs *vfs)
   FILE *f=fopen(path,"w");CHECK(f);
   fputs("ELEMENT ALL\n  FALL_IN\n   TESTCUE1.001\n",f);CHECK(!fclose(f));
   struct swat3_audio *a=swat3_audio_create(vfs),*control=swat3_audio_create(vfs);CHECK(a&&control);
-  struct swat3_sim sim;CHECK(!swat3_sim_init(&sim,NULL)&&!swat3_sim_load_mission(&sim,"synthetic"));
-  sim.sa.cells[0].reverb=0;
-  swat3_audio_event(a,SWAT3_SA_RADIO,sim.player.pos,0,"Element: fall in");
-  swat3_audio_update(a,&sim,1,0);
+  struct swat3_sim *sim = calloc(1, sizeof *sim);CHECK(sim);CHECK(!swat3_sim_init(sim,NULL)&&!swat3_sim_load_mission(sim,"synthetic"));
+  sim->sa.cells[0].reverb=0;
+  swat3_audio_event(a,SWAT3_SA_RADIO,sim->player.pos,0,"Element: fall in");
+  swat3_audio_update(a,sim,1,0);
   int16_t lr[130],expected[130];swat3_audio_mix(a,lr,65);CHECK(lr[0]!=0&&lr[128]==0);
-  uint64_t before=digest(&sim);
+  uint64_t before=digest(sim);
   struct swat3_audio *outputs[]={a,control};
   for(int i=0;i<2;i++) {
-    swat3_audio_event(outputs[i],SWAT3_SA_GUNSHOT_UNSUPPRESSED,sim.player.pos,0,NULL);
-    swat3_audio_event(outputs[i],SWAT3_SA_RADIO,sim.player.pos,0,"Element: fall in");
-    swat3_audio_update(outputs[i],&sim,1,0);
+    swat3_audio_event(outputs[i],SWAT3_SA_GUNSHOT_UNSUPPRESSED,sim->player.pos,0,NULL);
+    swat3_audio_event(outputs[i],SWAT3_SA_RADIO,sim->player.pos,0,"Element: fall in");
+    swat3_audio_update(outputs[i],sim,1,0);
   }
   /* The shot reuses the finished radio's slot. The next radio cue must start
    * immediately, just as it does in the control with no stale radio handle. */
   swat3_audio_mix(a,lr,65);swat3_audio_mix(control,expected,65);
-  CHECK(!memcmp(lr,expected,sizeof lr)&&digest(&sim)==before);
-  swat3_audio_destroy(a);swat3_audio_destroy(control);swat3_sim_shutdown(&sim);
+  CHECK(!memcmp(lr,expected,sizeof lr)&&digest(sim)==before);
+  swat3_audio_destroy(a);swat3_audio_destroy(control);swat3_sim_shutdown(sim);free(sim);
   CHECK(!unlink(path));for(int i=2;i>=0;i--){snprintf(path,sizeof path,"%s/%s",dir,parts[i]);CHECK(!rmdir(path));}
   return 0;
 }
@@ -1891,38 +1891,39 @@ int main(int argc, char **argv)
   CHECK(lr[0] != 0 && lr[0] == lr[1]); /* Nonspatial menu channel. */
   CHECK(lr[127 * 2] != 0 && lr[128 * 2] == 0); /* 64 frames @ 11025 -> 128 @ 22050. */
   for (int i = 0; i < 160; i++) CHECK(lr[2 * i] == lr[2 * i + 1]);
-  struct swat3_sim sim, control;
-  CHECK(swat3_sim_init(&sim, NULL) == 0 && swat3_sim_init(&control, NULL) == 0);
-  CHECK(swat3_sim_load_mission(&sim, "synthetic") == 0);
-  CHECK(swat3_sim_load_mission(&control, "synthetic") == 0);
-  sim.sa.cells[0].reverb = 0.0f;
-  swat3_audio_update(a, &sim, 1, 0);
-  uint64_t before = digest(&sim);
-  swat3_audio_event(a, SWAT3_SA_GUNSHOT_SUPPRESSED, sim.player.pos, swat3_weapon_find(&sim.weapons,"mp5s"), NULL);
-  swat3_audio_update(a, &sim, 1, 0);
+  struct swat3_sim *sim = calloc(1, sizeof *sim), *control = calloc(1, sizeof *control);
+  CHECK(sim && control);
+  CHECK(swat3_sim_init(sim, NULL) == 0 && swat3_sim_init(control, NULL) == 0);
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  CHECK(swat3_sim_load_mission(control, "synthetic") == 0);
+  sim->sa.cells[0].reverb = 0.0f;
+  swat3_audio_update(a, sim, 1, 0);
+  uint64_t before = digest(sim);
+  swat3_audio_event(a, SWAT3_SA_GUNSHOT_SUPPRESSED, sim->player.pos, swat3_weapon_find(&sim->weapons,"mp5s"), NULL);
+  swat3_audio_update(a, sim, 1, 0);
   swat3_audio_mix(a, lr, 64);
   CHECK(lr[0] != 0 && lr[31 * 2] != 0 && lr[32 * 2] == 0); /* Downsampling. */
-  CHECK(digest(&sim) == before);
+  CHECK(digest(sim) == before);
   /* Mixer never consumes or changes the sim's SA world/voices. */
-  CHECK(sim.sa.voices[0].active == 0);
+  CHECK(sim->sa.voices[0].active == 0);
 
-  sim.sound_sink = swat3_audio_event;
-  sim.sound_ctx = a;
+  sim->sound_sink = swat3_audio_event;
+  sim->sound_ctx = a;
   for (int t = 0; t < 120; t++) {
     struct swat3_input_state in = {0};
     if (t % 9 == 0) in.actions = SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE);
     if (t == 30) in.actions |= SWAT3_ACT_EXT_FLASHBANG;
     if (t == 60) in.actions |= SWAT3_ACT_EXT_SHOUT;
-    swat3_sim_step(&sim, &in);
-    swat3_sim_step(&control, &in);
-    swat3_audio_update(a, &sim, 1, 0);
+    swat3_sim_step(sim, &in);
+    swat3_sim_step(control, &in);
+    swat3_audio_update(a, sim, 1, 0);
     swat3_audio_mix(a, lr, (size_t)(t * 31 % 2048)); /* Uneven callback scheduling. */
-    CHECK(digest(&sim) == digest(&control));
+    CHECK(digest(sim) == digest(control));
   }
   /* Mission/menu transition must kill gameplay voices and reverb tails. */
-  swat3_audio_event(a, SWAT3_SA_GUNSHOT_UNSUPPRESSED, sim.player.pos, 0, NULL);
-  swat3_audio_update(a, &sim, 1, 0);
-  swat3_audio_update(a, &sim, 0, 0);
+  swat3_audio_event(a, SWAT3_SA_GUNSHOT_UNSUPPRESSED, sim->player.pos, 0, NULL);
+  swat3_audio_update(a, sim, 1, 0);
+  swat3_audio_update(a, sim, 0, 0);
   swat3_audio_mix(a, lr, 1024);
   for (int i = 0; i < 2048; i++) CHECK(lr[i] == 0);
   /* Exercise SDL callback lifetime, device locking and close-before-free. */
@@ -1930,8 +1931,9 @@ int main(int argc, char **argv)
   for (int i = 0; i < 32; i++) swat3_audio_menu(a, 1);
   SDL_Delay(60);
   swat3_audio_destroy(a);
-  swat3_sim_shutdown(&sim);
-  swat3_sim_shutdown(&control);
+  swat3_sim_shutdown(sim);
+  swat3_sim_shutdown(control);
+  free(sim); free(control);
   swat3_vfs_destroy(vfs);
   const char *files[] = {"Click", "Gunshot_AR15", "Gunshot_MP5_SUP", "TESTCUE1001"};
   for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {

@@ -494,6 +494,30 @@ static void paint_portal_skies(struct sky_view *view, struct swat3_canvas *canva
   }
 }
 
+int swat3_sky_get_faces(struct swat3_tex_cache *textures,
+                        const struct swat3_scn *scene, const char *skybox_name,
+                        const struct swat3_image *out_faces[6])
+{
+  if (!out_faces)
+    return 0;
+  for (size_t s = 0; s < SKY_SIDES; s++)
+    out_faces[s] = NULL;
+  if (!textures || !scene || (!textures->vfs && !textures->swat4_root[0]) ||
+      !textures->active_map[0])
+    return 0;
+
+  const char *const names[] = {skybox_name, scene->skybox_name, scene->default_skybox_name};
+  const struct sky_cube *cube = NULL;
+  for (size_t i = 0; i < sizeof names / sizeof names[0] && !cube; i++)
+    cube = get_cube(textures, names[i]);
+  if (!cube)
+    return 0;
+
+  for (size_t s = 0; s < SKY_SIDES; s++)
+    out_faces[s] = &cube->faces[s];
+  return 1;
+}
+
 void swat3_canvas_draw_sky(struct swat3_canvas *canvas, const struct swat3_camera_basis *camera,
                            const struct swat3_scn *scene, struct swat3_tex_cache *textures)
 {

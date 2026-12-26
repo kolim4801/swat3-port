@@ -2,6 +2,8 @@
 #ifndef SWAT3_GPU_WORLD_H
 #define SWAT3_GPU_WORLD_H
 
+#include <stdint.h>
+
 #include "render/raster3d.h"
 
 struct swat3_gpu_world;
@@ -57,10 +59,13 @@ int swat3_gpu_world_is_direct_active(const struct swat3_gpu_world *world);
 unsigned swat3_gpu_world_color_texture(const struct swat3_gpu_world *world);
 void swat3_gpu_world_set_skip_readback(struct swat3_gpu_world *world, int skip);
 void swat3_gpu_world_set_clear_color(struct swat3_gpu_world *world, float r, float g, float b);
+void swat3_gpu_world_set_sky_faces(struct swat3_gpu_world *world,
+                                  const struct swat3_image *const faces[6]);
 /* Copies the active transforms. Missing entries use the authored position. */
 void swat3_gpu_world_set_submodels(struct swat3_gpu_world *world,
                                   const struct swat3_submodel_xfm *sub_xfms, size_t nsub_xfms);
 int swat3_gpu_world_has_submodels(const struct swat3_gpu_world *world);
+int swat3_gpu_world_cell_visible(const struct swat3_gpu_world *world, uint32_t cell_id);
 /* Number of completed GPU renders, excluding cached composites. */
 uint64_t swat3_gpu_world_render_count(const struct swat3_gpu_world *world);
 /* Offscreen timing is opt-in. Cached composites are excluded from the averages.

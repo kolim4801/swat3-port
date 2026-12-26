@@ -1,4 +1,4 @@
-# swat3-port — SWAT 3 + 4 Native 64-Bit Port (v0.6.0 Unified Release)
+# swat3-port — SWAT 3 + 4 Native 64-Bit Port (v0.7.0 Unified Release)
 
 A clean-room ISO C11 & SDL2 (`GPL-3.0-or-later`) 64-bit engine for *SWAT 3: Close Quarters Battle* (Tactical GOTY / Elite Edition) and *SWAT 4: Gold Edition* (Base Game + *The Stetchkov Syndicate*), targeting Linux `x86_64`, Linux `ARM64`, handhelds (**MSI Claw**), and **Khadas VIM1S**.
 
@@ -11,10 +11,10 @@ A clean-room ISO C11 & SDL2 (`GPL-3.0-or-later`) 64-bit engine for *SWAT 3: Clos
 
 This is an independent non-commercial preservation project by **Hedgehog Studios**, unaffiliated with Sierra, Sierra Northwest, Irrational Games, Activision, or GOG.com. See [LEGAL.md](LEGAL.md).
 
-## Official Links (v0.6.0 Unified Release)
+## Official Links (v0.7.0 Unified Release)
 
 - Website, Screenshots & Downloads: [English](https://goodoldgames.dev/en/page/swat-3) · [Deutsch](https://goodoldgames.dev/de/page/swat-3-4-nativer-64-bit-taktik-cqb-port-in-entwicklung)
-- [YouTube Deep-Dive](https://youtu.be/SesUoES5QSw) · [YouTube Short](https://youtube.com/shorts/RPu5Bd3odqk) · [GitHub Releases](https://github.com/kolim4801/swat3-port/releases/tag/v0.6.0)
+- [YouTube Deep-Dive](https://youtu.be/SesUoES5QSw) · [YouTube Short](https://youtube.com/shorts/RPu5Bd3odqk) · [GitHub Releases](https://github.com/kolim4801/swat3-port/releases/tag/v0.7.0)
 - [Good Old Games Dev Portal](https://goodoldgames.dev)
 - Minimum Hardware Target Guide: [Khadas VIM1S](https://goodoldgames.dev/en/page/khadas-vim1s)
 - Bug Forum & Community Hub: [Bug Forum (`#bugreport`)](https://goodoldgames.dev/en/social/hashtag/bugreport?content_type=thread) · [Port Forum Hub](https://goodoldgames.dev/en/social)
@@ -28,6 +28,15 @@ This is an independent non-commercial preservation project by **Hedgehog Studios
 3. **Unlocked 60–120+ FPS VRR, Hor+ Widescreen, 1080p/1440p GPU Readback & Self-Hosted Cross-Platform Co-op** — Surfaceless OpenGL ES 3 (`--gpu-world`) with packed 1080p/1440p compute readback and 4-pixel `x86_64` SSSE3 SIMD blit, unlocked 60–120+ Hz sub-tick render interpolation keeping the deterministic `30 Hz` simulation tick intact, Hor+ widescreen support, **`107–119 FPS`** on **MSI Claw** and **`30–55 FPS`** on **[Khadas VIM1S](https://goodoldgames.dev/en/page/khadas-vim1s)**; SDL2 GameController with mapping-layer Aim Assist (`off | on | auto`) and Menus-Only Touch; self-hosted `1–5` / `10`-player Co-op, Team Co-op, Deathmatch, Team DM & LMS via TCP lockstep `v16` (`--host 27960`, `--join IP:27960`, `--host-players 10` with field packs mounted for 10-player sessions, `--input-buffer 0..6`) and UDP LAN discovery (`:27963`) with zero master servers; use the same build on all peers; bit-identical `x86_64` / `ARM64` deterministic replays.
 
 Version 0.4.1 includes a shadow-casting 3D flashlight cone in `--gpu-world` and a matching 3D view-space CPU fallback cone (without a CPU shadow map), throwable Lightsticks/Chemlites, native SWAT 4 `.bik` playback, and Quick Mission Maker. Press `Q` on Mission Select or launch with `--quick-mission suspects=6,civs=4,diff=normal`.
+
+## Version 0.7.0
+
+- **49/49 single-player missions at >= 30 FPS on Khadas VIM1S:** `800x600`, Mali-G31 Panfrost, `--render gles2 --gpu-world --world-percent 35 --no-vsync --flashlight`; `0` Panfrost GPU faults.
+  - **28/28 SWAT 3 GOTY:** `34.65–167.59 FPS` across the full sweep. Post-optimization regression checks: `MissionA` `106.57 FPS`, `MissionH` `40.78 FPS`, `MissionN` `118.26 FPS`, `MissionT` `85.71 FPS`, and `MissionA --swat4` `86.92 FPS`.
+  - **21/21 SWAT 4 Gold + The Stetchkov Syndicate:** `31.03–84.60 FPS`. FPS by mission: `SP-AutoGarage` 84.60, `SP-Arcade` 77.80, `SP-ConvenienceStore` 73.95, `SP-Hotel` 58.57, `SP-ArmsDeal` 58.47, `SP-FoodWall` 57.78, `SP-Tenement` 56.77, `SP-RedLibrary` 56.41, `SP-Casino` 55.13, `SP-Training` 54.32, `SP-Backstage` 52.53, `SP-Office` 45.17, `SP-HalfwayHouse` 45.09, `SP-Hospital` 44.41, `SP-Subway` 43.10, `SP-FairfaxResidence` 35.46, `SP-ABomb` 38.24, `SP-Warehouse` 35.08, `SP-DrugLab` 34.10, `SP-DNA` 36.86, `SP-JewelryHeist` 31.03.
+- Spatial and rendering optimizations with zero visual loss: quantile core-focused spatial grids, door-panel AABB/reachability culling, parallel `.s4m` lighting bake (up to 4 threads), direct-GPU skybox pass with rear-face culling, dynamic opaque meshes in the flashlight shadow map with coalesced draws, 3x4 affine matrix skinning, parallel SWAT 4 `.ukx` NPC posing across up to 4 cores, cell-bucketed and GPU-batched translucent sorting, masked/cutout-dominant foliage alpha binarization, LRU-cached border-keyed SWAT 4 HUD icons, and full SWAT 4 `.ukx`/`.gsm`/`.utx`/HUD prewarming with map-scoped texture cache selection before upload.
+- EAX 2.0-style stereo room reverb with 7 presets and smooth crossfade, carried forward from v0.6.0 and tuned.
+- Updated `tools/install.sh` and `tools/install/swat3port-install.sh` to v0.7.0, supporting `--prefix`, `--source`, `--prebuilt`, `--yes`, and `--uninstall` while preserving user `settings.ini`.
 
 Version 0.6.0 adds:
 
@@ -51,7 +60,7 @@ Version 0.5.0 adds:
 | Clean-Room VFS & SWAT 3/UE2 Container Loaders | Hardened UE2 package bounds and Windows-1252/UTF-16LE decoding. |
 | 1:1 GOTY Shell / UE2 Combiner / Karma Physics / UKX Mocap / 49-Mission Collision Audit | Unified shell, materials, physics, mocap and collision coverage across the 49-mission career. |
 | Authentic Enemy AI / Spatial Awareness / Lockstep `v16` | Tactical AI, cell-and-portal awareness and deterministic self-hosted multiplayer. |
-| ES3 `--gpu-world` (1080p/1440p + SSSE3) & Multi-Arch Verification | `78/78` Host Release; full-port ASan+UBSan+LSan audit with 11 memory/bounds/overflow fixes; ARM64 `qemu-aarch64`; MSI Claw & Khadas VIM1S hardware verified. |
+| ES3 `--gpu-world` (1080p/1440p + SSSE3) & Multi-Arch Verification | `78/78` Host Release CTests passing (`100%`); bit-identical `--replay 300 --headless` (`8c35f757fdf08a60`) across `x86_64` and `ARM64`; full-port ASan+UBSan+LSan audit with 11 memory/bounds/overflow fixes; ARM64 `qemu-aarch64`; MSI Claw & Khadas VIM1S hardware verified. |
 | Minimum-target baseline | Khadas VIM1S: 4× Cortex-A35, Mali-G31 Panfrost GLES2/ES3, KMSDRM; frame, memory, and binary-size budgets enforced via `perf-check`. |
 
 ## Multiplayer Menu & Binding Requirements
@@ -96,7 +105,7 @@ Version 0.5.0 adds:
    ```
    SWAT 3 GOTY runs standalone out of the box. To unlock optional SWAT 4 visuals, mocap, and 21 SP / 24 MP campaigns, launch with:
    ```sh
-   ./build/swat3port --swat4-dir /path/to/swat4
+   ./build/swat3port --swat4 /path/to/swat4
    ```
    Or run `export SWAT4_DIR=/path/to/swat4`, pointing to your extracted GOG *SWAT 4: Gold Edition* install directory containing `Content/` (and optionally `ContentExpansion/`).
 

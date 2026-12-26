@@ -376,6 +376,48 @@ static int i_nonblocking_poly(const struct swat3_scn_poly *p)
          strstr(t, "TRIGGER") != NULL;
 }
 
+static struct {
+  const struct swat3_scn_poly *polys;
+  uint32_t npolys;
+  uint64_t generation;
+  uint8_t *bits;
+} items_nb_cache;
+
+static void items_nb_cache_cleanup(void)
+{
+  free(items_nb_cache.bits);
+  items_nb_cache.bits = NULL;
+}
+
+static int items_poly_is_nonblocking(const struct swat3_sim *sim, uint32_t i)
+{
+  const struct swat3_scn *scn = &sim->scn;
+  if (i >= scn->npolys)
+    return i_nonblocking_poly(NULL);
+  if (items_nb_cache.polys != scn->polys || items_nb_cache.npolys != scn->npolys ||
+      items_nb_cache.generation != sim->scene_generation) {
+    static int cleanup_status;
+    if (!cleanup_status)
+      cleanup_status = atexit(items_nb_cache_cleanup) == 0 ? 1 : -1;
+    if (cleanup_status < 0)
+      return i_nonblocking_poly(&scn->polys[i]);
+    items_nb_cache_cleanup();
+    items_nb_cache.polys = scn->polys;
+    items_nb_cache.npolys = scn->npolys;
+    items_nb_cache.generation = sim->scene_generation;
+    items_nb_cache.bits = calloc((scn->npolys - 1u) / 8u + 1u, sizeof *items_nb_cache.bits);
+    if (items_nb_cache.bits) {
+      for (uint32_t j = 0; j < scn->npolys; j++) {
+        if (i_nonblocking_poly(&scn->polys[j]))
+          items_nb_cache.bits[j / 8u] |= (uint8_t)(1u << (j % 8u));
+      }
+    }
+  }
+  if (!items_nb_cache.bits)
+    return i_nonblocking_poly(&scn->polys[i]);
+  return (items_nb_cache.bits[i / 8u] & (1u << (i % 8u))) != 0;
+}
+
 static int i_point_in_poly3d(struct swat3_vec3 hp, const struct swat3_plane *pl,
                              const struct swat3_scn_poly *p,
                              const struct swat3_vec3 *verts, uint32_t nverts,
@@ -480,7 +522,7 @@ static int items_has_los(const struct swat3_sim *sim, struct swat3_vec3 a,
       }
       for (; i < end; i++) {
         const struct swat3_scn_poly *p = &sim->scn.polys[i];
-        if (p->num_verts < 3 || p->plane_idx >= sim->scn.nplanes || i_nonblocking_poly(p))
+        if (p->num_verts < 3 || p->plane_idx >= sim->scn.nplanes || items_poly_is_nonblocking(sim, i))
           continue;
         const struct swat3_plane *pl = &sim->scn.planes[p->plane_idx];
         float d0 = pl->nx * a.x + pl->ny * a.y + pl->nz * a.z - pl->dist;
@@ -514,9 +556,15 @@ static int items_has_los(const struct swat3_sim *sim, struct swat3_vec3 a,
       continue;
     }
     if (d->breached && fabsf(d->target_deg) > 25.f) continue;
+    if (fmaxf(a.y, b.y) < d->hinge.y - 4.0f || fminf(a.y, b.y) > d->hinge.y + 88.0f)
+      continue;
+    float lx = d->latch.x - d->hinge.x, lz = d->latch.z - d->hinge.z;
+    float r = 1.03f * (fabsf(lx) + fabsf(lz)) + 1.0f;
+    if (fmaxf(a.x, b.x) < d->hinge.x - r || fminf(a.x, b.x) > d->hinge.x + r ||
+        fmaxf(a.z, b.z) < d->hinge.z - r || fminf(a.z, b.z) > d->hinge.z + r)
+      continue;
     float rad = d->open_deg * (3.14159265f / 180.0f);
     float c = cosf(rad), s = sinf(rad);
-    float lx = d->latch.x - d->hinge.x, lz = d->latch.z - d->hinge.z;
     float vx = lx * c - lz * s;
     float vz = lx * s + lz * c;
     float det = vx * sz - vz * sx;
@@ -1404,7 +1452,7 @@ static float items_floor_y(const struct swat3_sim *sim, float x, float y_ref, fl
     }
     for (; i < end; i++) {
       const struct swat3_scn_poly *p = &scn->polys[i];
-      if (p->num_verts < 3 || p->plane_idx >= scn->nplanes || i_nonblocking_poly(p))
+      if (p->num_verts < 3 || p->plane_idx >= scn->nplanes || items_poly_is_nonblocking(sim, i))
         continue;
       if ((uint64_t)p->first_corner + p->num_verts > scn->ncorners)
         continue;
@@ -1456,7 +1504,7 @@ static int items_hit_wall(const struct swat3_sim *sim, struct swat3_vec3 cur,
     }
     for (; i < end; i++) {
       const struct swat3_scn_poly *p = &scn->polys[i];
-      if (p->num_verts < 3 || p->plane_idx >= scn->nplanes || i_nonblocking_poly(p))
+      if (p->num_verts < 3 || p->plane_idx >= scn->nplanes || items_poly_is_nonblocking(sim, i))
         continue;
       const struct swat3_plane *pl = &scn->planes[p->plane_idx];
       float d0 = pl->nx * cur.x + pl->ny * cur.y + pl->nz * cur.z - pl->dist;

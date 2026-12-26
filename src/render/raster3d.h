@@ -26,6 +26,7 @@ struct swat3_canvas {
   int gpu_dynamic_active; /* Opt in during a GPU dynamic pass. */
   int gpu_queue_only; /* Leave canvas pixels and depth untouched while queueing. */
   int hud_overlay_only;
+  int hud_unchanged;
   unsigned world_gl_tex;
 };
 
@@ -152,6 +153,11 @@ struct swat3_tex_cache {
 void swat3_tex_cache_init(struct swat3_tex_cache *tc, struct swat3_vfs *vfs);
 void swat3_tex_cache_set_swat4(struct swat3_tex_cache *tc, const char *swat4_root);
 void swat3_tex_cache_free(struct swat3_tex_cache *tc);
+void swat3_tex_cache_prewarm_translucent(const struct swat3_scn *scene,
+                                         uint64_t revision,
+                                         struct swat3_tex_cache *tc,
+                                         const struct swat3_image **out_imgs,
+                                         size_t *out_count, size_t cap);
 /* A different map retires its texture and material references before drawing.
  * Re-entering the same map keeps textures cached, even with a new scene revision. */
 void swat3_tex_cache_use_map(struct swat3_tex_cache *tc, const char *map);
@@ -266,6 +272,27 @@ void swat3_canvas_draw_scn_translucent(struct swat3_canvas *c,
 typedef const char *(*swat3_gsm_tex_resolve_fn)(const char *base_tex,
                                                 char *scratch, size_t scratch_sz,
                                                 void *user);
+
+struct swat3_gpu_gsm_item {
+  const struct swat3_gsm *gsm;
+  struct swat3_vec3 foot_pos;
+  float yaw_rad, scale_y;
+  uint32_t tint_rgba;
+  struct swat3_actor_light actor_light;
+  const struct swat3_image *mat_tex[64];
+  const struct swat3_gsm *pose_gsm;
+  const struct swat3_bone_pose *pose;
+  uint32_t pose_nbones;
+  uint8_t is_corpse_fallback;
+  const struct swat3_gsm *attach_item;
+  const struct swat3_image *attach_tex[64];
+  char attach_grip[16];
+  uint8_t attach_preinverted;
+};
+void swat3_canvas_draw_gsm_world_batch(struct swat3_canvas *c,
+                                       const struct swat3_camera_basis *cb,
+                                       const struct swat3_gpu_gsm_item *items,
+                                       size_t nitems);
 
 void swat3_canvas_draw_gsm_world_skinned(struct swat3_canvas *c,
                                          const struct swat3_camera *cam,

@@ -518,6 +518,9 @@ static void ensure_patrol_pairs(struct swat3_tactical_graph *tg, const struct sw
         const float arrive_radius = patrol_arrive_radius(node);
         for (size_t j = i + 1u; j < tg->nnodes; ++j) {
             struct swat3_tac_node *next = &tg->nodes[j];
+            if (fabsf(next->pos.x - node->pos.x) > 480.0f ||
+                fabsf(next->pos.z - node->pos.z) > 480.0f)
+                continue;
             if (((node->flags & SWAT3_TAC_NODE_HAS_NEXT) &&
                  (next->flags & SWAT3_TAC_NODE_HAS_NEXT)) ||
                 !patrol_same_floor(next, node->pos))
@@ -535,6 +538,12 @@ static void ensure_patrol_pairs(struct swat3_tactical_graph *tg, const struct sw
         }
     }
     tg->patrol_pairs_ready = 1u;
+}
+
+void swat3_tactical_graph_prewarm(struct swat3_tactical_graph *tg, const struct swat3_sim *sim)
+{
+    if (tg && sim && !tg->patrol_pairs_ready)
+        ensure_patrol_pairs(tg, sim);
 }
 
 int swat3_tactical_graph_next_patrol(struct swat3_tactical_graph *tg,

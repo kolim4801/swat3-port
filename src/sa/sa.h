@@ -36,8 +36,9 @@ enum swat3_sa_eax_preset {
 /* The installed training map has 145 doors. Keep snapshots within 96 KiB. */
 #define SWAT3_SA_MAX_DOORS   160
 #define SWAT3_SA_MAX_VOICES  16
-#define SWAT3_SA_FLOOR_GRID_DIM  16
-#define SWAT3_SA_FLOOR_GRID_REFS 8192
+#define SWAT3_SA_FLOOR_GRID_DIM  48
+#define SWAT3_SA_FLOOR_POLY_CAP 8192
+#define SWAT3_SA_FLOOR_GRID_REFS 32768
 #define SWAT3_SA_SIGHT_BLOCK_FACES 256
 #define SWAT3_SA_MAX_SIGHT_BLOCKS  320
 #define SWAT3_SA_SAMPLE_RATE 22050
@@ -101,14 +102,19 @@ struct swat3_sa_voice {
   struct swat3_sa_echo echo;
 };
 
-struct swat3_sa_floor_ref {
+struct swat3_sa_floor_poly {
   uint32_t polygon;
   float x0, z0, x1, z1;
+  float y_min, y_max;
+  float anchor_x, anchor_y, anchor_z;
+  float nx, ny, nz;
+  int16_t slot;
 };
 
 struct swat3_sa_door_panel {
   uint32_t model;
   float row_lower[2], row_upper[2];
+  float bmin[3], bmax[3];
   uint8_t rows;
 };
 
@@ -157,8 +163,10 @@ struct swat3_sa_world {
   const void *floor_scn_polys;
   float floor_gx0, floor_gz0, floor_gx1, floor_gz1;
   float floor_inv_dx, floor_inv_dz;
-  uint16_t floor_grid_off[SWAT3_SA_FLOOR_GRID_DIM * SWAT3_SA_FLOOR_GRID_DIM + 1];
-  struct swat3_sa_floor_ref floor_grid_refs[SWAT3_SA_FLOOR_GRID_REFS];
+  uint32_t floor_poly_count;
+  uint32_t floor_grid_off[SWAT3_SA_FLOOR_GRID_DIM * SWAT3_SA_FLOOR_GRID_DIM + 1];
+  uint16_t floor_grid_refs[SWAT3_SA_FLOOR_GRID_REFS];
+  struct swat3_sa_floor_poly floor_polys[SWAT3_SA_FLOOR_POLY_CAP];
   uint8_t sight_blocks_valid;
   uint32_t sight_scn_npolys;
   uint32_t sight_block_faces;
@@ -202,6 +210,9 @@ void swat3_sa_propagate_adjusted(const struct swat3_sa_world *sa,
 /* Test a segment against opaque surfaces and current door panels. */
 int swat3_sa_segment_clear(const struct swat3_sa_world *sa, const struct swat3_scn *scn,
                             struct swat3_vec3 from, struct swat3_vec3 to);
+int swat3_sa_segment_clear_hint(const struct swat3_sa_world *sa, const struct swat3_scn *scn,
+                                 struct swat3_vec3 from, struct swat3_vec3 to,
+                                 uint32_t *io_blocker_poly);
 
 /* Evaluate AI sight with light-level, closed-door & flashlight awareness (SA-P08). */
 int swat3_sa_can_see(const struct swat3_sa_world *sa,

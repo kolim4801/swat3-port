@@ -1892,9 +1892,19 @@ static int skin_s4_pose_local(const struct swat4_ukx_mesh *ukx,
   }
 
   float dq[128][4];
+  float bm[128][12];
   for (size_t b = 0; b < ukx->nbones; b++) {
     float inv[4] = { -wq_bind[b][0], -wq_bind[b][1], -wq_bind[b][2], wq_bind[b][3] };
     qmul(wq_pose[b], inv, dq[b]);
+    float e0[3] = {1.f, 0.f, 0.f}, e1[3] = {0.f, 1.f, 0.f}, e2[3] = {0.f, 0.f, 1.f};
+    float bp[3] = { wp_bind[b][0], wp_bind[b][1], wp_bind[b][2] };
+    qrot(dq[b], e0);
+    qrot(dq[b], e1);
+    qrot(dq[b], e2);
+    qrot(dq[b], bp);
+    bm[b][0] = e0[0]; bm[b][1] = e1[0]; bm[b][2]  = e2[0]; bm[b][3]  = wp_pose[b][0] - bp[0];
+    bm[b][4] = e0[1]; bm[b][5] = e1[1]; bm[b][6]  = e2[1]; bm[b][7]  = wp_pose[b][1] - bp[1];
+    bm[b][8] = e0[2]; bm[b][9] = e1[2]; bm[b][10] = e2[2]; bm[b][11] = wp_pose[b][2] - bp[2];
   }
 
   float wsum[SWAT4_UKX_MAX_POSE];
@@ -1907,16 +1917,12 @@ static int skin_s4_pose_local(const struct swat4_ukx_mesh *ukx,
     if (inf->pt_idx >= ukx->npoints || inf->bone_idx >= ukx->nbones || inf->weight <= 0.0f)
       continue;
     uint16_t pi = inf->pt_idx, bi = inf->bone_idx;
-    float d[3] = {
-      ukx->points[pi].x - wp_bind[bi][0],
-      ukx->points[pi].y - wp_bind[bi][1],
-      ukx->points[pi].z - wp_bind[bi][2]
-    };
-    qrot(dq[bi], d);
-    float w = inf->weight;
-    accum[pi].x += (wp_pose[bi][0] + d[0]) * w;
-    accum[pi].y += (wp_pose[bi][1] + d[1]) * w;
-    accum[pi].z += (wp_pose[bi][2] + d[2]) * w;
+    const float *m = bm[bi];
+    const float px = ukx->points[pi].x, py = ukx->points[pi].y, pz = ukx->points[pi].z;
+    const float w = inf->weight;
+    accum[pi].x += (m[0] * px + m[1] * py + m[2] * pz + m[3]) * w;
+    accum[pi].y += (m[4] * px + m[5] * py + m[6] * pz + m[7]) * w;
+    accum[pi].z += (m[8] * px + m[9] * py + m[10] * pz + m[11]) * w;
     wsum[pi] += w;
   }
 

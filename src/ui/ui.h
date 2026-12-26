@@ -62,6 +62,8 @@ enum swat3_ui_coop_action {
 };
 
 struct swat3_ui {
+  uint64_t hud_cache_sig, hud_nonempty_bands;
+  int hud_cache_valid, hud_band_mask_valid;
   float look_preview_yaw, look_preview_pitch;
   enum swat3_ui_screen screen;
   int selected_idx;

@@ -84,6 +84,7 @@ struct swat3_tac_snap {
 };
 
 void swat3_tactical_graph_reset(struct swat3_tactical_graph *tg);
+void swat3_tactical_graph_prewarm(struct swat3_tactical_graph *tg, const struct swat3_sim *sim);
 void swat3_tactical_graph_collect(struct swat3_tactical_graph *tg,
                                  const struct swat3_scn *scn,
                                  const struct swat3_sa_world *sa);

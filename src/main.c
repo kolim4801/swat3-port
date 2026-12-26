@@ -1076,10 +1076,12 @@ static int on_render(void *ctx, double alpha)
         strcmp(backend_name, "gles2") == 0 && !a->screenshot_path;
     a->scene.world_fb = NULL;
     a->scene.world_gl_tex = 0;
+    a->canvas.hud_unchanged = 0;
     swat3_ui_render_world_interp(&a->ui, &a->sim, &a->st, &a->canvas,
                                  a->world_canvas.fb ? &a->world_canvas : NULL, &a->tc,
                                  swat3_audio_sprite_state(a->audio, &a->sim),
                                  live_game ? alpha : 1.0);
+    a->scene.hud_unchanged = a->canvas.hud_overlay_only ? a->canvas.hud_unchanged : 0;
     a->scene.fb = a->canvas.fb;
     if (a->canvas.hud_overlay_only) {
       a->scene.world_gl_tex = a->canvas.world_gl_tex;

@@ -6,7 +6,9 @@
 #include "render/decals.h"
 #include "render/gpu_world.h"
 #include "render/sky.h"
+#include "core/grid_ray.h"
 #include "core/loop.h"
+#include "core/log.h"
 #include "fmt/swat4_ini.h"
 #include "fmt/swat4_s4m.h"
 #include "fmt/swat4_ukx.h"
@@ -16,6 +18,7 @@
 #include <limits.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -26,10 +29,13 @@
 #include <arm_neon.h>
 #endif
 
+#define GPU_DYNAMIC_WARN_ONCE() do { static atomic_flag warned = ATOMIC_FLAG_INIT; if (!atomic_flag_test_and_set(&warned)) { swat3_log(SWAT3_LOG_WARN, "gpu-world", "%s:%d: dynamic GPU rendering disabled", __func__, __LINE__); } } while (0)
+
 struct translucent_face {
   const struct swat3_scn_poly *poly;
   const struct swat3_image *texture;
   struct swat3_vec3 center;
+  struct swat3_vec3 bmin, bmax;
   float radius;
   uint32_t model; /* Zero for the world model, otherwise one-based. */
 };
@@ -61,6 +67,10 @@ struct swat3_translucent_scene {
   const struct swat3_scn *scene;
   uint64_t revision;
   struct translucent_face *faces;
+  uint32_t *bucket_offsets;
+  uint32_t ncells, nbuckets;
+  struct swat3_vec3 unassigned_bmin[16], unassigned_bmax[16];
+  uint8_t unassigned_has[16];
   struct translucent_draw *visible;
   size_t count, capacity, visible_capacity;
   struct world_gsm_entry *world_meshes;
@@ -82,6 +92,7 @@ static void free_world_meshes(struct swat3_translucent_scene *cache)
 static void free_translucent_scene(struct swat3_translucent_scene *cache)
 {
   free(cache->faces);
+  free(cache->bucket_offsets);
   free(cache->visible);
   free(cache->view.pixels);
   free(cache->view.depth);
@@ -953,14 +964,18 @@ static const struct swat3_tex_entry *get_texture(struct swat3_tex_cache *tc, con
       free(buf);
     }
   }
+  int loaded_from_s4_world = 0;
   int decoded = image.px != NULL;
   if (decoded && scope == TEXTURE_WORLD && tc->swat4_root[0] && !has_path)
     upgrade_s3_world_tex_to_s4(tc, name, wal_flags, &image);
   if (!image.px && tc->swat4_root[0]) {
     if (is_s4_ui)
       (void)try_load_swat4_tex(tc, name + 6, NULL, 0u, 0, &image);
-    else if (!has_path)
+    else if (!has_path) {
       (void)try_load_swat4_tex(tc, name, mission, 256u, scope == TEXTURE_WORLD, &image);
+      if (scope == TEXTURE_WORLD && image.px)
+        loaded_from_s4_world = 1;
+    }
     decoded = image.px != NULL;
   }
   if (!image.px && scope == TEXTURE_EXACT)
@@ -975,6 +990,8 @@ static const struct swat3_tex_entry *get_texture(struct swat3_tex_cache *tc, con
         strcmp(fb, "Con_Tex.con_concrete") != 0)
       (void)try_load_swat4_tex(tc, "Con_Tex.con_concrete", NULL, 256u, 1, &image);
     decoded = image.px != NULL;
+    if (decoded)
+      loaded_from_s4_world = 1;
   }
   if (!image.px && !has_path)
     make_fallback_tex(name, &image);
@@ -995,13 +1012,23 @@ static const struct swat3_tex_entry *get_texture(struct swat3_tex_cache *tc, con
   e->wal_value = wal_value;
   if (decoded && colorkey_mode && scope != TEXTURE_EXACT) {
     const size_t count = (size_t)image.w * image.h;
+    size_t a0 = 0, a_partial = 0, a255 = 0;
     for (size_t i = 0; i < count; i++) {
       const unsigned alpha = image.px[i] & 255u;
-      e->has_opaque_alpha |= alpha == 255u;
-      e->has_partial_alpha |= alpha >= 16u && alpha < 255u;
-      if (e->has_opaque_alpha && e->has_partial_alpha)
-        break;
+      if (alpha == 0u) a0++;
+      else if (alpha == 255u) a255++;
+      else if (alpha >= 16u) a_partial++;
     }
+    if (loaded_from_s4_world && a_partial > 0u &&
+        a0 * 100u >= count && a255 * 10u >= count && a_partial * 10u <= count * 3u) {
+      for (size_t i = 0; i < count; i++) {
+        uint32_t a = ((image.px[i] & 0xffu) >= 128u) ? 255u : 0u;
+        image.px[i] = (image.px[i] & 0xffffff00u) | a;
+      }
+      a_partial = 0u;
+    }
+    e->has_opaque_alpha = (a255 > 0u);
+    e->has_partial_alpha = (a_partial > 0u);
   } else {
     e->has_opaque_alpha = e->loaded;
   }
@@ -2276,7 +2303,7 @@ void swat3_canvas_draw_decal(struct swat3_canvas *c, const struct swat3_camera *
         return;
     }
     if (c && c->gpu_queue_only) {
-      c->gpu_dynamic_active = 0;
+      GPU_DYNAMIC_WARN_ONCE();      c->gpu_dynamic_active = 0;
       return;
     }
     draw_world_poly(c, cam, verts, 4, tex, opacity | mode);
@@ -2866,6 +2893,15 @@ static int draw_scn_opaque(struct swat3_canvas *c,
     .nsub_xfms = nsub_xfms, .tc = tc, .flow_u = flow_u
   };
   swat3_gpu_world_set_submodels(c->gpu_world, sub_xfms, nsub_xfms);
+  if (c->gpu_world) {
+    if (direct_active) {
+      const struct swat3_image *sky_faces[6] = {0};
+      const int has_sky = swat3_sky_get_faces(tc, scn, c->skybox_name, sky_faces);
+      swat3_gpu_world_set_sky_faces(c->gpu_world, has_sky ? sky_faces : NULL);
+    } else {
+      swat3_gpu_world_set_sky_faces(c->gpu_world, NULL);
+    }
+  }
   const int static_gpu = c->gpu_world &&
     swat3_gpu_world_draw_interleaved(c->gpu_world, c->gpu_revision, c, &cb, scn, tc,
                                      in_flight_cpu, in_flight_ctx) == 0;
@@ -2879,7 +2915,8 @@ static int draw_scn_opaque(struct swat3_canvas *c,
   if (scn->nsubmodels && (!static_gpu || !swat3_gpu_world_has_submodels(c->gpu_world)))
     draw_brushes(&brushes, static_gpu);
 
-  swat3_canvas_draw_sky(c, &cb, scn, tc);
+  if (!(direct_active && static_gpu))
+    swat3_canvas_draw_sky(c, &cb, scn, tc);
   return 1;
 }
 
@@ -3257,6 +3294,7 @@ static int collect_translucent_faces(struct swat3_translucent_scene *cache,
     const struct swat3_scn_poly *poly = &model->polys[i];
     if (!swat3_bsp_face_drawable(poly) || (poly->flags & SWAT3_SCN_SURFACE_REFLECTIVE))
       continue;
+    if (poly->num_verts < 3u || poly->num_verts > 24u) continue;
     const struct swat3_tex_entry *entry = swat3_tex_cache_world_entry(textures, poly->tex_name);
     if (poly->alpha >= 255u && (!entry || !entry->has_partial_alpha))
       continue;
@@ -3264,7 +3302,7 @@ static int collect_translucent_faces(struct swat3_translucent_scene *cache,
         poly->num_verts > model->ncorners - poly->first_corner)
       continue;
 
-    struct swat3_vec3 center = {0}, points[24];
+    struct swat3_vec3 center = {0}, points[24] = {{0}};
     uint16_t j = 0;
     for (; j < poly->num_verts; j++) {
       const uint32_t index = model->indices[poly->first_corner + j];
@@ -3283,10 +3321,17 @@ static int collect_translucent_faces(struct swat3_translucent_scene *cache,
     center.z *= weight;
     if (!isfinite(center.x) || !isfinite(center.y) || !isfinite(center.z))
       continue;
+    struct swat3_vec3 bmin = points[0], bmax = points[0];
     float radius_squared = 0.f;
     for (uint16_t j = 0; j < poly->num_verts; j++) {
       const float x = points[j].x - center.x, y = points[j].y - center.y, z = points[j].z - center.z;
       radius_squared = fmaxf(radius_squared, x*x + y*y + z*z);
+      bmin.x = fminf(bmin.x, points[j].x);
+      bmin.y = fminf(bmin.y, points[j].y);
+      bmin.z = fminf(bmin.z, points[j].z);
+      bmax.x = fmaxf(bmax.x, points[j].x);
+      bmax.y = fmaxf(bmax.y, points[j].y);
+      bmax.z = fmaxf(bmax.z, points[j].z);
     }
     if (cache->count == cache->capacity) {
       if (cache->capacity > SIZE_MAX / 2 / sizeof *cache->faces)
@@ -3299,10 +3344,115 @@ static int collect_translucent_faces(struct swat3_translucent_scene *cache,
       cache->capacity = size;
     }
     cache->faces[cache->count++] = (struct translucent_face){
-      poly, entry_image(entry), center, sqrtf(radius_squared), model_index
+      poly, entry_image(entry), center, bmin, bmax, sqrtf(radius_squared), model_index
     };
   }
   return 0;
+}
+
+static void bucket_translucent_faces(struct swat3_translucent_scene *cache)
+{
+  if (!cache->count || cache->count > UINT32_MAX)
+    return;
+
+  uint32_t ncells = 0;
+  for (size_t i = 0; i < cache->count; i++) {
+    const struct translucent_face *face = &cache->faces[i];
+    const uint32_t cell = face->poly->cell_id;
+    if (!face->model && cell < 512u && cell >= ncells)
+      ncells = cell + 1u;
+  }
+  const uint32_t nbuckets = ncells + 16u + 1u;
+  uint32_t *offsets = calloc((size_t)nbuckets + 1u, sizeof *offsets);
+  struct translucent_face *sorted = malloc(cache->count * sizeof *sorted);
+  uint32_t *bucket_of = malloc(cache->count * sizeof *bucket_of);
+  if (!offsets || !sorted || !bucket_of) {
+    free(offsets);
+    free(sorted);
+    free(bucket_of);
+    return;
+  }
+
+  double min_x = INFINITY, max_x = -INFINITY, min_z = INFINITY, max_z = -INFINITY;
+  size_t unassigned_count = 0;
+  for (size_t i = 0; i < cache->count; i++) {
+    const struct translucent_face *face = &cache->faces[i];
+    if (face->model || face->poly->cell_id < ncells)
+      continue;
+    min_x = fmin(min_x, face->bmin.x);
+    max_x = fmax(max_x, face->bmax.x);
+    min_z = fmin(min_z, face->bmin.z);
+    max_z = fmax(max_z, face->bmax.z);
+    unassigned_count++;
+  }
+
+  double ua_ox = min_x, ua_oz = min_z;
+  double ua_span_x = max_x - min_x, ua_span_z = max_z - min_z;
+  if (unassigned_count >= 64u) {
+    double sx[2048], sz[2048];
+    const size_t sample_count = unassigned_count < 2048u ? unassigned_count : 2048u;
+    size_t ns = 0, unassigned_index = 0;
+    for (size_t i = 0; i < cache->count && ns < sample_count; i++) {
+      const struct translucent_face *face = &cache->faces[i];
+      if (face->model || face->poly->cell_id < ncells)
+        continue;
+      if (unassigned_index++ == (uint64_t)ns * unassigned_count / sample_count) {
+        sx[ns] = face->center.x;
+        sz[ns] = face->center.z;
+        ns++;
+      }
+    }
+    swat3_grid_focus_range(sx, ns, min_x, max_x, &ua_ox, &ua_span_x);
+    swat3_grid_focus_range(sz, ns, min_z, max_z, &ua_oz, &ua_span_z);
+  }
+  const double inv_x = ua_span_x > 0.0 ? 4.0 / ua_span_x : 0.0;
+  const double inv_z = ua_span_z > 0.0 ? 4.0 / ua_span_z : 0.0;
+
+  for (size_t i = 0; i < cache->count; i++) {
+    const struct translucent_face *face = &cache->faces[i];
+    uint32_t bucket;
+    if (face->model) {
+      bucket = ncells + 16u;
+    } else if (face->poly->cell_id < ncells) {
+      bucket = face->poly->cell_id;
+    } else {
+      const uint32_t gx = (uint32_t)fmin(3.0, fmax(0.0, (face->center.x - ua_ox) * inv_x));
+      const uint32_t gz = (uint32_t)fmin(3.0, fmax(0.0, (face->center.z - ua_oz) * inv_z));
+      const uint32_t q = gz * 4u + gx;
+      bucket = ncells + q;
+      struct swat3_vec3 *lo = &cache->unassigned_bmin[q];
+      struct swat3_vec3 *hi = &cache->unassigned_bmax[q];
+      if (cache->unassigned_has[q]) {
+        lo->x = fminf(lo->x, face->bmin.x);
+        lo->y = fminf(lo->y, face->bmin.y);
+        lo->z = fminf(lo->z, face->bmin.z);
+        hi->x = fmaxf(hi->x, face->bmax.x);
+        hi->y = fmaxf(hi->y, face->bmax.y);
+        hi->z = fmaxf(hi->z, face->bmax.z);
+      } else {
+        *lo = face->bmin;
+        *hi = face->bmax;
+        cache->unassigned_has[q] = 1u;
+      }
+    }
+    bucket_of[i] = bucket;
+    offsets[bucket + 1u]++;
+  }
+
+  for (uint32_t b = 1; b <= nbuckets; b++)
+    offsets[b] += offsets[b - 1u];
+  uint32_t cursor[512u + 16u + 1u];
+  memcpy(cursor, offsets, nbuckets * sizeof *cursor);
+  for (size_t i = 0; i < cache->count; i++)
+    sorted[cursor[bucket_of[i]]++] = cache->faces[i];
+
+  free(bucket_of);
+  free(cache->faces);
+  cache->faces = sorted;
+  cache->capacity = cache->count;
+  cache->bucket_offsets = offsets;
+  cache->ncells = ncells;
+  cache->nbuckets = nbuckets;
 }
 
 static int prepare_translucent_scene(struct swat3_translucent_scene *cache,
@@ -3314,6 +3464,11 @@ static int prepare_translucent_scene(struct swat3_translucent_scene *cache,
     return 0;
   cache->scene = NULL;
   cache->count = 0;
+  cache->ncells = 0;
+  cache->nbuckets = 0;
+  memset(cache->unassigned_has, 0, sizeof cache->unassigned_has);
+  free(cache->bucket_offsets);
+  cache->bucket_offsets = NULL;
   cache->view.w = 0;
   cache->view.valid = 0;
   cache->view.animated = 0;
@@ -3331,9 +3486,32 @@ static int prepare_translucent_scene(struct swat3_translucent_scene *cache,
     cache->visible = visible;
     cache->visible_capacity = cache->count;
   }
+  bucket_translucent_faces(cache);
   cache->scene = scene;
   cache->revision = revision;
   return 0;
+}
+
+void swat3_tex_cache_prewarm_translucent(const struct swat3_scn *scene,
+                                         uint64_t revision,
+                                         struct swat3_tex_cache *tc,
+                                         const struct swat3_image **out_imgs,
+                                         size_t *out_count, size_t cap)
+{
+  if (!scene || !tc || !out_imgs || !out_count) return;
+  if (!tc->translucent_scene)
+    tc->translucent_scene = calloc(1, sizeof *tc->translucent_scene);
+  if (!tc->translucent_scene) return;
+  const struct swat3_scn_submodel world = world_geometry(scene);
+  prepare_translucent_scene(tc->translucent_scene, scene, revision, &world, tc);
+  for (size_t i = 0; i < tc->translucent_scene->count && *out_count < cap; i++) {
+    const struct translucent_face *face = &tc->translucent_scene->faces[i];
+    if (!face->texture) continue;
+    size_t j = 0;
+    for (; j < *out_count; j++)
+      if (out_imgs[j] == face->texture) break;
+    if (j == *out_count) out_imgs[(*out_count)++] = face->texture;
+  }
 }
 
 static int translucent_order(const void *left, const void *right)
@@ -3341,7 +3519,23 @@ static int translucent_order(const void *left, const void *right)
   const struct translucent_draw *a = left, *b = right;
   if (a->depth > b->depth) return -1;
   if (a->depth < b->depth) return 1;
-  return (a->face > b->face) - (a->face < b->face);
+  /* Preserve collection order for equal-depth faces after bucketing. */
+  if (a->face->model != b->face->model)
+    return a->face->model < b->face->model ? -1 : 1;
+  return (a->face->poly > b->face->poly) - (a->face->poly < b->face->poly);
+}
+
+static int translucent_order_gpu(const void *left, const void *right)
+{
+  const struct translucent_draw *a = left, *b = right;
+  const float da = floorf(a->depth), db = floorf(b->depth);
+  if (da > db) return -1;
+  if (da < db) return 1;
+  if (a->face->texture != b->face->texture)
+    return (uintptr_t)a->face->texture < (uintptr_t)b->face->texture ? -1 : 1;
+  if (a->face->model != b->face->model)
+    return a->face->model < b->face->model ? -1 : 1;
+  return (a->face->poly > b->face->poly) - (a->face->poly < b->face->poly);
 }
 
 static const struct swat3_submodel_xfm *face_transform(const struct translucent_face *face,
@@ -3372,50 +3566,81 @@ static int draw_translucent_faces(struct swat3_canvas *canvas, const struct swat
   }
   size_t count = 0;
   int animated = 0;
-  for (size_t i = 0; i < cache->count; i++) {
-    const struct translucent_face *face = &cache->faces[i];
-    if (!face->model && face->poly == excluded_world_face)
-      continue;
-    const struct swat3_submodel_xfm *xf = face_transform(face, transforms, transform_count);
-    if (xf && xf->hidden)
-      continue;
-    const struct brush_rotation rotation = swat3_brush_rotation(xf);
-    const struct swat3_vec3 center = rotate_brush_point(face->center, &rotation);
-    const float x = center.x - camera->pos.x, y = center.y - camera->pos.y, z = center.z - camera->pos.z;
-    const float depth = x * camera->fwd.x + y * camera->fwd.y + z * camera->fwd.z;
-    if (depth + face->radius < camera_near)
-      continue;
-    const float cx = x * camera->right.x + y * camera->right.y + z * camera->right.z;
-    const float cy = x * camera->up.x + y * camera->up.y + z * camera->up.z;
-    if (!isfinite(depth) || fabsf(cx) > depth * horizontal + face->radius * horizontal_scale ||
-        fabsf(cy) > depth * vertical + face->radius * vertical_scale)
-      continue;
-    const struct swat3_scn_submodel *model = face->model ? &scene->submodels[face->model - 1] : world;
-    struct swat3_vec3 lo = {INFINITY, INFINITY, INFINITY};
-    struct swat3_vec3 hi = {-INFINITY, -INFINITY, -INFINITY};
-    for (uint16_t j = 0; j < face->poly->num_verts; j++) {
-      const struct swat3_vec3 v = rotate_brush_point(
-          model->verts[model->indices[face->poly->first_corner + j]], &rotation);
-      lo.x = fminf(lo.x, v.x); lo.y = fminf(lo.y, v.y); lo.z = fminf(lo.z, v.z);
-      hi.x = fmaxf(hi.x, v.x); hi.y = fmaxf(hi.y, v.y); hi.z = fmaxf(hi.z, v.z);
+  const int gpu = canvas->gpu_queue_only && canvas->gpu_world && canvas->gpu_dynamic_active;
+  const int bucketed = gpu && cache->bucket_offsets && cache->nbuckets > 0;
+  const uint32_t nbuckets = bucketed ? cache->nbuckets : 1u;
+  for (uint32_t b = 0; b < nbuckets; b++) {
+    if (bucketed) {
+      if (b < cache->ncells && !swat3_gpu_world_cell_visible(canvas->gpu_world, b))
+        continue;
+      if (b >= cache->ncells && b < cache->ncells + 16u) {
+        const uint32_t q = b - cache->ncells;
+        if (!cache->unassigned_has[q] ||
+            !swat3_canvas_aabb_visible(canvas, camera, cache->unassigned_bmin[q],
+                                       cache->unassigned_bmax[q], NULL, 0, 0))
+          continue;
+      }
     }
-    if (!swat3_canvas_aabb_visible(canvas, camera, lo, hi, NULL, 0, 0))
-      continue;
-    animated |= face->poly->flowing;
-    if (tiles.min_z && !swat3_canvas_aabb_visible(canvas, camera, lo, hi, tiles.min_z,
-                                   tiles.columns, tiles.rows))
-      continue;
-    cache->visible[count++] = (struct translucent_draw){face, depth};
+
+    const size_t start = bucketed ? cache->bucket_offsets[b] : 0;
+    const size_t end = bucketed ? cache->bucket_offsets[b + 1u] : cache->count;
+    for (size_t i = start; i < end; i++) {
+      const struct translucent_face *face = &cache->faces[i];
+      if (!face->model && face->poly == excluded_world_face)
+        continue;
+      if (gpu && !bucketed && !face->model &&
+          !swat3_gpu_world_cell_visible(canvas->gpu_world, face->poly->cell_id))
+        continue;
+      const int cached_world = bucketed && !face->model;
+      const struct swat3_submodel_xfm *xf = cached_world ? NULL :
+          face_transform(face, transforms, transform_count);
+      if (xf && xf->hidden)
+        continue;
+      const struct brush_rotation rotation = cached_world ? (struct brush_rotation){0} :
+          swat3_brush_rotation(xf);
+      const struct swat3_vec3 center = cached_world ? face->center :
+          rotate_brush_point(face->center, &rotation);
+      const float x = center.x - camera->pos.x, y = center.y - camera->pos.y, z = center.z - camera->pos.z;
+      const float depth = x * camera->fwd.x + y * camera->fwd.y + z * camera->fwd.z;
+      if (depth + face->radius < camera_near)
+        continue;
+      const float cx = x * camera->right.x + y * camera->right.y + z * camera->right.z;
+      const float cy = x * camera->up.x + y * camera->up.y + z * camera->up.z;
+      if (!isfinite(depth) || fabsf(cx) > depth * horizontal + face->radius * horizontal_scale ||
+          fabsf(cy) > depth * vertical + face->radius * vertical_scale)
+        continue;
+      struct swat3_vec3 lo = face->bmin, hi = face->bmax;
+      if (!cached_world) {
+        const struct swat3_scn_submodel *model = face->model ? &scene->submodels[face->model - 1] : world;
+        lo = (struct swat3_vec3){INFINITY, INFINITY, INFINITY};
+        hi = (struct swat3_vec3){-INFINITY, -INFINITY, -INFINITY};
+        for (uint16_t j = 0; j < face->poly->num_verts; j++) {
+          const struct swat3_vec3 v = rotate_brush_point(
+              model->verts[model->indices[face->poly->first_corner + j]], &rotation);
+          lo.x = fminf(lo.x, v.x); lo.y = fminf(lo.y, v.y); lo.z = fminf(lo.z, v.z);
+          hi.x = fmaxf(hi.x, v.x); hi.y = fmaxf(hi.y, v.y); hi.z = fmaxf(hi.z, v.z);
+        }
+      }
+      if (!swat3_canvas_aabb_visible(canvas, camera, lo, hi, NULL, 0, 0))
+        continue;
+      animated |= face->poly->flowing;
+      if (tiles.min_z && !swat3_canvas_aabb_visible(canvas, camera, lo, hi, tiles.min_z,
+                                     tiles.columns, tiles.rows))
+        continue;
+      cache->visible[count++] = (struct translucent_draw){face, depth};
+    }
   }
   if (!count)
     return animated;
-  qsort(cache->visible, count, sizeof *cache->visible, translucent_order);
+  qsort(cache->visible, count, sizeof *cache->visible,
+        (gpu && count > 64u) ? translucent_order_gpu : translucent_order);
   for (size_t i = 0; i < count; i++) {
     const struct translucent_face *face = cache->visible[i].face;
     const struct swat3_scn_submodel *model = face->model ? &scene->submodels[face->model - 1] : world;
-    const struct brush_rotation rotation = swat3_brush_rotation(face_transform(face, transforms, transform_count));
+    const struct brush_rotation rotation = gpu && !face->model ? (struct brush_rotation){0} :
+        swat3_brush_rotation(face_transform(face, transforms, transform_count));
     const unsigned opacity = face->poly->alpha < 255u ? face->poly->alpha : 255u;
-    if (canvas->gpu_queue_only && canvas->gpu_world && canvas->gpu_dynamic_active) {
+    if (gpu) {
       const struct swat3_scn_poly *p = face->poly;
       if (!model->uvs || p->num_verts < 3 || p->num_verts > 32)
         continue;
@@ -3425,7 +3650,9 @@ static int draw_translucent_faces(struct swat3_canvas *canvas, const struct swat
         const uint16_t corners[3] = {0, j, (uint16_t)(j + 1)};
         for (unsigned k = 0; k < 3; k++) {
           const uint32_t ci = p->first_corner + corners[k];
-          const struct swat3_vec3 v = rotate_brush_point(model->verts[model->indices[ci]], &rotation);
+          struct swat3_vec3 v = model->verts[model->indices[ci]];
+          if (face->model)
+            v = rotate_brush_point(v, &rotation);
           tris[n++] = (struct swat3_gpu_mesh_vtx){v.x, v.y, v.z,
             model->uvs[ci].u + (p->flowing ? phase : 0.f), model->uvs[ci].v,
             1.f, 1.f, 1.f, opacity / 255.f};
@@ -4126,12 +4353,12 @@ static struct gsm_camera_vertex gsm_camera_vertex(const struct swat3_canvas *c,
     .wpos = wp,
     .shade = 0.84f + 0.16f * h_frac
   };
-  const double x = (double)cb->focal_x * vertex.pos.x;
-  const double y = (double)cb->focal_y * vertex.pos.y;
-  const double w = (double)cb->half_w * vertex.pos.z;
-  const double h = (double)cb->half_h * vertex.pos.z;
-  vertex.outside = (unsigned)(x + w < 0.0) | ((unsigned)(-x + (c->w - cb->half_w) * vertex.pos.z < 0.0) << 1) |
-                   ((unsigned)(y + (c->h - cb->half_h) * vertex.pos.z < 0.0) << 2) | ((unsigned)(-y + h < 0.0) << 3);
+  const float x = cb->focal_x * vertex.pos.x;
+  const float y = cb->focal_y * vertex.pos.y;
+  const float w = cb->half_w * vertex.pos.z;
+  const float h = cb->half_h * vertex.pos.z;
+  vertex.outside = (unsigned)(x + w < 0.0f) | ((unsigned)(-x + (c->w - cb->half_w) * vertex.pos.z < 0.0f) << 1) |
+                   ((unsigned)(y + (c->h - cb->half_h) * vertex.pos.z < 0.0f) << 2) | ((unsigned)(-y + h < 0.0f) << 3);
   return vertex;
 }
 
@@ -4195,7 +4422,7 @@ static int queue_gsm_batch(struct swat3_canvas *c, const struct gsm_mesh_batch *
                                 SWAT3_GPU_BLEND_OPAQUE, 1, viewmodel) == 0)
     return 0;
   if (c->gpu_queue_only) {
-    c->gpu_dynamic_active = 0;
+    GPU_DYNAMIC_WARN_ONCE();    c->gpu_dynamic_active = 0;
     return -1;
   }
   return 1;
@@ -4269,7 +4496,8 @@ struct gsm_world_shading {
 
 static void shade_gsm_triangle(const struct gsm_world_shading *shading, const uint16_t cs[3],
                                const struct gsm_camera_vertex vertex[3],
-                               const struct swat3_image *tex, uint32_t mid, struct cvtx cv[3])
+                               const struct swat3_image *tex, uint32_t mid, struct cvtx cv[3],
+                               struct swat3_gpu_mesh_vtx gpu[3])
 {
   const struct swat3_camera_basis *cb = shading->cb;
   const struct swat3_gsm *gsm = shading->gsm;
@@ -4360,6 +4588,9 @@ static void shade_gsm_triangle(const struct gsm_world_shading *shading, const ui
     mg = (float)((flat >> 16) & 0xffu) / 255.0f;
     mb = (float)((flat >> 8)  & 0xffu) / 255.0f;
   }
+  const float tr_gpu = shading->tr * (1.0f / 255.0f);
+  const float tg_gpu = shading->tg * (1.0f / 255.0f);
+  const float tb_gpu = shading->tb * (1.0f / 255.0f);
   for (int k = 0; k < 3; k++) {
     const struct swat3_gsm_corner *corner = &gsm->corners[cs[k]];
     const struct swat3_vec2 uv = gsm->uvs && corner->uv_idx < gsm->nuvs
@@ -4372,7 +4603,14 @@ static void shade_gsm_triangle(const struct gsm_world_shading *shading, const ui
     if (sr > 255.f) sr = 255.f;
     if (sg > 255.f) sg = 255.f;
     if (sb_v > 255.f) sb_v = 255.f;
-    cv[k] = (struct cvtx){pos.x, pos.y, pos.z, uv.u, uv.v, sr, sg, sb_v};
+if (cv) cv[k] = (struct cvtx){pos.x, pos.y, pos.z, uv.u, uv.v, sr, sg, sb_v};
+    if (gpu) {
+      const struct swat3_vec3 wp = vertex[k].wpos;
+      gpu[k] = (struct swat3_gpu_mesh_vtx){wp.x, wp.y, wp.z, uv.u, uv.v,
+        fminf(1.f, (tri_r * ao + dlr) * tr_gpu * mr),
+        fminf(1.f, (tri_g * ao + dlg) * tg_gpu * mg),
+        fminf(1.f, (tri_b * ao + dlb) * tb_gpu * mb), 1.f};
+    }
   }
 }
 
@@ -4423,10 +4661,7 @@ static void gsm_shade_tris_rows(unsigned t0, unsigned t1, void *arg)
 
     const uint32_t mid = tri->mat_id;
     out->tex = mid < 64u ? job->mat_tex[mid] : NULL;
-    struct cvtx cv[3];
-    shade_gsm_triangle(job->shading, cs, vertex, out->tex, mid, cv);
-    for (int k = 0; k < 3; k++)
-      out->v[k] = pack_gsm_vertex(vertex[k].wpos, &cv[k]);
+    shade_gsm_triangle(job->shading, cs, vertex, out->tex, mid, NULL, out->v);
     out->valid = 1;
   }
 }
@@ -4450,7 +4685,7 @@ static int submit_gsm_parallel_batch(struct swat3_canvas *c, const struct swat3_
       if (!gsm_cached_triangle(job, cs, vertex))
         continue;
       struct cvtx cv[3];
-      shade_gsm_triangle(job->shading, cs, vertex, batch->tex, tri->mat_id, cv);
+      shade_gsm_triangle(job->shading, cs, vertex, batch->tex, tri->mat_id, cv, NULL);
       draw_cam_poly(c, cb, cv, 3, batch->tex, NULL, SWAT3_FOREGROUND_OWNER, NULL, 0, 0.f);
     }
   }
@@ -4490,6 +4725,81 @@ static void gsm_project_rows(unsigned start, unsigned end, void *arg)
                                          job->cz_m, job->scale_y, job->tilt);
 }
 
+struct gsm_thread_scratch {
+  struct gsm_camera_vertex camera[8192];
+  struct swat3_vec3 skin[8192];
+};
+
+#if !defined(_WIN32)
+static pthread_key_t gsm_scratch_key;
+static pthread_once_t gsm_scratch_once = PTHREAD_ONCE_INIT;
+static int gsm_scratch_ready;
+static void gsm_scratch_cleanup(void)
+{
+  if (gsm_scratch_ready) {
+    void *p = pthread_getspecific(gsm_scratch_key);
+    free(p);
+    pthread_setspecific(gsm_scratch_key, NULL);
+  }
+}
+static void gsm_scratch_init(void)
+{
+  if (pthread_key_create(&gsm_scratch_key, free) == 0) {
+    if (atexit(gsm_scratch_cleanup) == 0) gsm_scratch_ready = 1;
+    else pthread_key_delete(gsm_scratch_key);
+  }
+}
+static struct gsm_thread_scratch *gsm_scratch_get(void)
+{
+  pthread_once(&gsm_scratch_once, gsm_scratch_init);
+  if (!gsm_scratch_ready) return NULL;
+  struct gsm_thread_scratch *p = pthread_getspecific(gsm_scratch_key);
+  if (!p) {
+    p = malloc(sizeof *p);
+    if (p && pthread_setspecific(gsm_scratch_key, p) != 0) { free(p); return NULL; }
+  }
+  return p;
+}
+#else
+static struct gsm_thread_scratch *gsm_scratch_get(void) { return NULL; }
+#endif
+
+static struct gsm_world_shading gsm_shading_init(const struct swat3_camera_basis *cb,
+ const struct swat3_gsm *gsm, uint32_t tint_rgba)
+{
+  float tr = (float)((tint_rgba >> 24) & 0xffu) / 255.0f;
+  float tg = (float)((tint_rgba >> 16) & 0xffu) / 255.0f;
+  float tb = (float)((tint_rgba >> 8) & 0xffu) / 255.0f;
+  struct swat3_vec3 cl_up = { cb->right.y, cb->up.y, cb->fwd.y };
+  struct swat3_vec3 cl_dir = { 0.36f, 0.64f, -0.68f };
+  float amb_r = 148.0f, amb_g = 151.0f, amb_b = 156.0f;
+  float dir_r = 96.0f,  dir_g = 94.0f,  dir_b = 90.0f;
+  if (cb->actor_light.active && !cb->disable_lightmaps) {
+    struct swat3_vec3 wd = cb->actor_light.dir;
+    cl_dir = (struct swat3_vec3){
+      wd.x * cb->right.x + wd.y * cb->right.y + wd.z * cb->right.z,
+      wd.x * cb->up.x    + wd.y * cb->up.y    + wd.z * cb->up.z,
+      wd.x * cb->fwd.x   + wd.y * cb->fwd.y   + wd.z * cb->fwd.z
+    };
+    float cl_len = sqrtf(cl_dir.x * cl_dir.x + cl_dir.y * cl_dir.y + cl_dir.z * cl_dir.z);
+    if (cl_len > 1e-4f) {
+      cl_dir.x /= cl_len; cl_dir.y /= cl_len; cl_dir.z /= cl_len;
+    }
+    amb_r = cb->actor_light.amb_r;
+    amb_g = cb->actor_light.amb_g;
+    amb_b = cb->actor_light.amb_b;
+    dir_r = cb->actor_light.dir_r;
+    dir_g = cb->actor_light.dir_g;
+    dir_b = cb->actor_light.dir_b;
+  }
+  return (struct gsm_world_shading){
+    .cb = cb, .gsm = gsm, .cl_up = cl_up, .cl_dir = cl_dir,
+    .amb_r = amb_r, .amb_g = amb_g, .amb_b = amb_b,
+    .dir_r = dir_r, .dir_g = dir_g, .dir_b = dir_b,
+    .tr = tr, .tg = tg, .tb = tb
+  };
+}
+
 static void draw_gsm_world_basis(struct swat3_canvas *c,
                                          const struct swat3_camera_basis *basis,
                                          const struct swat3_gsm *gsm,
@@ -4507,7 +4817,7 @@ static void draw_gsm_world_basis(struct swat3_canvas *c,
   tri_cb.ndlights = 0u; /* Dynamic lights are folded into the vertex colors. */
   const int gpu_dynamic = c->gpu_world && c->gpu_dynamic_active;
   if (c->gpu_queue_only && !gpu_dynamic) {
-    c->gpu_dynamic_active = 0;
+    GPU_DYNAMIC_WARN_ONCE();    c->gpu_dynamic_active = 0;
     return;
   }
   struct gsm_mesh_batch batch;
@@ -4515,17 +4825,14 @@ static void draw_gsm_world_basis(struct swat3_canvas *c,
   struct gsm_raster_batch raster_batch = {.c = c, .cb = &tri_cb, .count = 0};
 
   float fx = cosf(yaw_rad), fz = sinf(yaw_rad);
-  float tr = (float)((tint_rgba >> 24) & 0xffu) / 255.0f;
-  float tg = (float)((tint_rgba >> 16) & 0xffu) / 255.0f;
-  float tb = (float)((tint_rgba >> 8)  & 0xffu) / 255.0f;
-
   float cx_m = 0.5f * (gsm->bmin.x + gsm->bmax.x);
   float cz_m = 0.5f * (gsm->bmin.z + gsm->bmax.z);
   /* Positions are shared across triangles and UV seams. Cache their
    * camera coordinates and viewport tests for this draw of the posed mesh. */
   enum { MAX_CACHED_POSITIONS = 8192 };
-  struct gsm_camera_vertex camera_vertices[MAX_CACHED_POSITIONS];
-  const int cached = gsm->npos && gsm->npos <= MAX_CACHED_POSITIONS;
+  struct gsm_thread_scratch *scratch = gsm_scratch_get();
+  struct gsm_camera_vertex *camera_vertices = scratch ? scratch->camera : NULL;
+  const int cached = camera_vertices && gsm->npos && gsm->npos <= MAX_CACHED_POSITIONS;
   unsigned outside_mesh = 15u;
   int mesh_front = 0;
   if (cached) {
@@ -4545,44 +4852,12 @@ static void draw_gsm_world_basis(struct swat3_canvas *c,
   uint8_t mat_ready[64] = { 0 };
   const struct swat3_image *mat_tex[64] = { 0 };
 
-  struct swat3_vec3 cl_up = { cb.right.y, cb.up.y, cb.fwd.y };
-  struct swat3_vec3 cl_dir = { 0.36f, 0.64f, -0.68f };
-  float amb_r = 148.0f, amb_g = 151.0f, amb_b = 156.0f;
-  float dir_r = 96.0f,  dir_g = 94.0f,  dir_b = 90.0f;
-  if (cb.actor_light.active && !cb.disable_lightmaps) {
-    struct swat3_vec3 wd = cb.actor_light.dir;
-    cl_dir = (struct swat3_vec3){
-      wd.x * cb.right.x + wd.y * cb.right.y + wd.z * cb.right.z,
-      wd.x * cb.up.x    + wd.y * cb.up.y    + wd.z * cb.up.z,
-      wd.x * cb.fwd.x   + wd.y * cb.fwd.y   + wd.z * cb.fwd.z
-    };
-    float cl_len = sqrtf(cl_dir.x * cl_dir.x + cl_dir.y * cl_dir.y + cl_dir.z * cl_dir.z);
-    if (cl_len > 1e-4f) {
-      cl_dir.x /= cl_len; cl_dir.y /= cl_len; cl_dir.z /= cl_len;
-    }
-    amb_r = cb.actor_light.amb_r;
-    amb_g = cb.actor_light.amb_g;
-    amb_b = cb.actor_light.amb_b;
-    dir_r = cb.actor_light.dir_r;
-    dir_g = cb.actor_light.dir_g;
-    dir_b = cb.actor_light.dir_b;
-  }
-  const struct gsm_world_shading shading = {
-    .cb = &cb, .gsm = gsm, .cl_up = cl_up, .cl_dir = cl_dir,
-    .amb_r = amb_r, .amb_g = amb_g, .amb_b = amb_b,
-    .dir_r = dir_r, .dir_g = dir_g, .dir_b = dir_b,
-    .tr = tr, .tg = tg, .tb = tb
-  };
+  const struct gsm_world_shading shading = gsm_shading_init(&cb, gsm, tint_rgba);
 
-  if (gpu_dynamic && !hidden && cached && gsm->ntris >= 64) {
-    enum { GSM_STACK_TRIS = 2048 };
-    struct gsm_par_tri stack_out[GSM_STACK_TRIS];
+  if (gpu_dynamic && !hidden && cached && gsm->ntris >= 512) {
     const size_t ntris = gsm->ntris;
-    struct gsm_par_tri *out = NULL;
-    if (ntris <= GSM_STACK_TRIS)
-      out = stack_out;
-    else if (ntris <= SIZE_MAX / sizeof *out)
-      out = malloc(ntris * sizeof *out);
+    struct gsm_par_tri *out = ntris <= SIZE_MAX / sizeof *out
+        ? malloc(ntris * sizeof *out) : NULL;
     if (out) {
       if (tc) {
         for (uint32_t t = 0; t < gsm->ntris; t++) {
@@ -4618,8 +4893,7 @@ static void draw_gsm_world_basis(struct swat3_canvas *c,
       }
       if (t == gsm->ntris)
         submit_gsm_parallel_batch(c, &tri_cb, &batch, &job, first, t);
-      if (out != stack_out)
-        free(out);
+      free(out);
       return;
     }
   }
@@ -4665,7 +4939,7 @@ static void draw_gsm_world_basis(struct swat3_canvas *c,
       continue;
 
     struct cvtx cv[3];
-    shade_gsm_triangle(&shading, cs, vertex, tex, mid, cv);
+    shade_gsm_triangle(&shading, cs, vertex, tex, mid, cv, NULL);
     if (gpu_dynamic) {
       const struct swat3_vec3 world_pos[] = {vertex[0].wpos, vertex[1].wpos, vertex[2].wpos};
       if (append_gsm_triangle(c, &tri_cb, &batch, cv, world_pos, tex, mid) != 0)
@@ -4678,6 +4952,264 @@ static void draw_gsm_world_basis(struct swat3_canvas *c,
     submit_gsm_batch(c, &tri_cb, &batch, 0);
   else
     flush_gsm_raster(&raster_batch);
+}
+
+struct gsm_batch_output {
+  size_t offset, count;
+};
+struct gsm_batch_bucket {
+  const struct swat3_image *tex;
+  size_t offset, count, next;
+};
+
+/* The render thread owns these buffers and waits for every batch job. */
+static struct gsm_batch_output *batch_out;
+static struct swat3_gpu_mesh_vtx *batch_verts, *packed_verts;
+static const struct swat3_image **batch_tex;
+static struct gsm_batch_bucket *batch_buckets;
+static uint16_t *batch_bucket_ids;
+static size_t batch_bucket_id_cap;
+static size_t batch_out_cap, batch_vert_cap, batch_tex_cap, packed_vert_cap, batch_bucket_cap;
+static int batch_atexit_registered;
+
+static void gsm_batch_cleanup(void)
+{
+  free(batch_out);
+  free(batch_verts);
+  free(batch_tex);
+  free(packed_verts);
+  free(batch_buckets);
+  free(batch_bucket_ids);
+  batch_bucket_ids = NULL;
+  batch_bucket_id_cap = 0;
+}
+
+static void *gsm_batch_reserve(void *buffer, size_t *cap, size_t need, size_t elem_size)
+{
+  if (need <= *cap) return buffer;
+  const size_t max_cap = SIZE_MAX / elem_size;
+  if (need > max_cap) return NULL;
+  size_t new_cap = *cap <= max_cap / 2 ? *cap * 2 : max_cap;
+  if (new_cap < need) new_cap = need;
+  void *grown = realloc(buffer, new_cap * elem_size);
+  if (grown) *cap = new_cap;
+  return grown;
+}
+
+static size_t gsm_batch_bucket_index(const struct swat3_image *tex, size_t nbuckets)
+{
+  size_t i = 0;
+  while (i < nbuckets && batch_buckets[i].tex != tex) ++i;
+  return i;
+}
+
+struct gsm_batch_job {
+  const struct swat3_canvas *c;
+  const struct swat3_camera_basis *cb;
+  const struct swat3_gpu_gsm_item *items;
+  struct gsm_batch_output *out;
+  struct swat3_gpu_mesh_vtx *verts;
+  const struct swat3_image **tex;
+};
+
+static void gsm_batch_mesh(const struct gsm_batch_job *job, const struct swat3_gpu_gsm_item *item,
+                           const struct swat3_camera_basis *cb, const struct swat3_gsm *gsm,
+                           const struct swat3_image *const *textures,
+                           struct gsm_camera_vertex *camera, struct gsm_batch_output *out)
+{
+  if (!gsm || !gsm->pos || !gsm->tris || !gsm->corners) return;
+  const float fx = cosf(item->yaw_rad), fz = sinf(item->yaw_rad);
+  const float cx = .5f * (gsm->bmin.x + gsm->bmax.x);
+  const float cz = .5f * (gsm->bmin.z + gsm->bmax.z);
+  const int cached = camera && gsm->npos <= 8192;
+  if (cached) {
+    const struct gsm_projection_job projection = {job->c, cb, gsm, item->foot_pos, fx, fz,
+                                                   cx, cz, item->scale_y, NULL, camera};
+    gsm_project_rows(0, gsm->npos, (void *)&projection);
+  }
+  const struct gsm_world_shading shading = gsm_shading_init(cb, gsm, item->tint_rgba);
+  for (uint32_t t = 0; t < gsm->ntris; ++t) {
+    const struct swat3_gsm_tri *tri = &gsm->tris[t];
+    const uint16_t cs[3] = {tri->c0, tri->c1, tri->c2};
+    struct gsm_camera_vertex v[3];
+    unsigned outside = 15u;
+    int front = 0, bad = 0;
+    for (unsigned k = 0; k < 3; ++k) {
+      if (cs[k] >= gsm->ncorners || gsm->corners[cs[k]].pos_idx >= gsm->npos) { bad = 1; break; }
+      const uint16_t p = gsm->corners[cs[k]].pos_idx;
+      v[k] = cached ? camera[p] : gsm_camera_vertex(job->c, cb, gsm, gsm->pos[p],
+                                                      item->foot_pos, fx, fz, cx, cz,
+                                                      item->scale_y, NULL);
+      outside &= v[k].outside;
+      front |= v[k].pos.z >= camera_near;
+    }
+    if (bad || outside || !front) continue;
+    const struct swat3_image *tex = tri->mat_id < 64 ? textures[tri->mat_id] : NULL;
+const size_t index = out->offset + out->count++;
+job->tex[index] = tex;
+struct cvtx cv[3];
+shade_gsm_triangle(&shading, cs, v, tex, tri->mat_id,
+                   job->c->gpu_queue_only ? NULL : cv, job->verts + index * 3);
+if (!job->c->gpu_queue_only) {
+  struct swat3_camera_basis tri_cb = *cb;
+  tri_cb.ndlights = 0;
+  draw_cam_poly((struct swat3_canvas *)job->c, &tri_cb, cv, 3, tex, NULL,
+                SWAT3_FOREGROUND_OWNER, NULL, 0, 0.f);
+}
+  }
+}
+
+static void gsm_batch_worker(unsigned begin, unsigned end, void *arg)
+{
+  struct gsm_batch_job *job = arg;
+  struct gsm_thread_scratch *scratch = gsm_scratch_get();
+  struct gsm_camera_vertex *camera = scratch ? scratch->camera : NULL;
+  struct swat3_vec3 *skin = scratch ? scratch->skin : malloc(sizeof scratch->skin);
+  for (unsigned i = begin; i < end; ++i) {
+    const struct swat3_gpu_gsm_item *item = &job->items[i];
+    if (!item->gsm) continue;
+    struct swat3_camera_basis cb = *job->cb;
+    cb.actor_light = item->actor_light;
+    struct swat3_gsm posed = *item->gsm;
+    if (skin && item->pose_gsm && item->pose && item->pose_nbones >= item->pose_gsm->nbones &&
+        item->pose_gsm->npos <= 8192 && item->pose_gsm->npos == posed.npos &&
+        swat3_gsm_skin(item->pose_gsm, item->pose, skin, 8192) == 0) posed.pos = skin;
+    else if (item->is_corpse_fallback) {
+      if (!skin || !posed.pos || posed.npos > 8192) continue;
+      for (uint32_t j = 0; j < posed.npos; ++j) {
+        skin[j] = posed.pos[j];
+        skin[j].y = posed.bmin.y + posed.pos[j].z - posed.bmin.z;
+        skin[j].z = (posed.bmin.z + posed.bmax.z) * .5f + posed.pos[j].y - posed.bmin.y;
+      }
+      posed.pos = skin;
+    }
+    gsm_batch_mesh(job, item, &cb, &posed, item->mat_tex, camera, &job->out[i]);
+    if (skin && item->attach_item && item->pose_gsm && item->pose &&
+        item->pose_nbones >= item->pose_gsm->nbones && item->attach_grip[0] &&
+        item->attach_item->npos <= 8192) {
+      char grip[sizeof item->attach_grip + 1];
+      memcpy(grip, item->attach_grip, sizeof item->attach_grip);
+      grip[sizeof item->attach_grip] = 0;
+      int result = item->attach_preinverted
+        ? swat3_gsm_attach_preinverted(item->pose_gsm, item->pose, item->attach_item, grip, skin, 8192)
+        : swat3_gsm_attach(item->pose_gsm, item->pose, item->attach_item, grip, skin, 8192);
+      if (!result) {
+        struct swat3_gsm attached = *item->attach_item;
+        attached.pos = skin; attached.bmin = item->pose_gsm->bmin; attached.bmax = item->pose_gsm->bmax;
+        gsm_batch_mesh(job, item, &cb, &attached, item->attach_tex, camera, &job->out[i]);
+      }
+    }
+  }
+  if (!scratch) free(skin);
+}
+
+void swat3_canvas_draw_gsm_world_batch(struct swat3_canvas *c,
+                                       const struct swat3_camera_basis *cb,
+                                       const struct swat3_gpu_gsm_item *items, size_t nitems)
+{
+  if (!c || !cb || !items || !nitems || !c->gpu_world || !c->gpu_dynamic_active) return;
+  if (nitems > UINT_MAX) goto fail;
+  if (!batch_atexit_registered) {
+    if (atexit(gsm_batch_cleanup) != 0) goto fail;
+    batch_atexit_registered = 1;
+  }
+  struct gsm_batch_output *out = gsm_batch_reserve(batch_out, &batch_out_cap, nitems, sizeof *out);
+  if (!out) goto fail;
+  batch_out = out;
+  size_t total = 0;
+  for (size_t i = 0; i < nitems; ++i) {
+    out[i] = (struct gsm_batch_output){.offset = total};
+    const size_t n = items[i].gsm ? items[i].gsm->ntris : 0;
+    const size_t attached = items[i].attach_item ? items[i].attach_item->ntris : 0;
+    if (n > SIZE_MAX - total || attached > SIZE_MAX - total - n) goto fail;
+    total += n + attached;
+  }
+  if (!total) return;
+  if (total > SIZE_MAX / (3 * sizeof *batch_verts)) goto fail;
+  struct swat3_gpu_mesh_vtx *verts = gsm_batch_reserve(batch_verts, &batch_vert_cap,
+                                                      total * 3, sizeof *verts);
+  if (!verts) goto fail;
+  batch_verts = verts;
+  const struct swat3_image **tex = gsm_batch_reserve(batch_tex, &batch_tex_cap, total, sizeof *tex);
+  if (!tex) goto fail;
+  batch_tex = tex;
+  struct gsm_batch_job job = {c, cb, items, out, verts, tex};
+  if (!c->gpu_queue_only || (nitems == 1 && total < 512)) gsm_batch_worker(0, (unsigned)nitems, &job);
+  else swat3_raster_parallel_for((unsigned)nitems, gsm_batch_worker, &job);
+  if (!c->gpu_queue_only || !c->gpu_dynamic_active) return;
+
+  uint16_t *ids = gsm_batch_reserve(batch_bucket_ids, &batch_bucket_id_cap, total, sizeof *ids);
+  if (!ids) goto fail;
+  batch_bucket_ids = ids;
+
+  size_t nbuckets = 0;
+  uint16_t htab[256];
+  memset(htab, 0xFF, sizeof htab);
+  size_t last_b = SIZE_MAX;
+  const struct swat3_image *last_tex = NULL;
+  for (size_t i = 0; i < nitems; ++i) {
+    const size_t end = out[i].offset + out[i].count;
+    for (size_t j = out[i].offset; j < end; ++j) {
+      size_t b;
+      size_t hslot = 0;
+      if (last_b != SIZE_MAX && tex[j] == last_tex) {
+        b = last_b;
+      } else if (nbuckets < 192) {
+        hslot = (size_t)(((uint64_t)(uintptr_t)tex[j] * UINT64_C(11400714819323198485)) >> 56);
+        while (htab[hslot] != UINT16_MAX && batch_buckets[htab[hslot]].tex != tex[j])
+          hslot = (hslot + 1u) & 255u;
+        b = htab[hslot] == UINT16_MAX ? nbuckets : htab[hslot];
+      } else {
+        b = gsm_batch_bucket_index(tex[j], nbuckets);
+      }
+      if (b == nbuckets) {
+        if (nbuckets >= 65534) goto fail;
+        struct gsm_batch_bucket *buckets = gsm_batch_reserve(batch_buckets, &batch_bucket_cap,
+                                                             nbuckets + 1, sizeof *buckets);
+        if (!buckets) goto fail;
+        batch_buckets = buckets;
+        if (nbuckets < 192) htab[hslot] = (uint16_t)b;
+        batch_buckets[nbuckets++] = (struct gsm_batch_bucket){.tex = tex[j]};
+      }
+      last_tex = tex[j];
+      last_b = b;
+      batch_bucket_ids[j] = (uint16_t)b;
+      ++batch_buckets[b].count;
+    }
+  }
+  size_t packed_count = 0;
+  for (size_t b = 0; b < nbuckets; ++b) {
+    batch_buckets[b].next = batch_buckets[b].offset = packed_count;
+    packed_count += batch_buckets[b].count;
+  }
+  if (!packed_count) return;
+  struct swat3_gpu_mesh_vtx *packed = gsm_batch_reserve(packed_verts, &packed_vert_cap,
+                                                       packed_count * 3, sizeof *packed);
+  if (!packed) goto fail;
+  packed_verts = packed;
+  for (size_t i = 0; i < nitems; ++i) {
+    const size_t end = out[i].offset + out[i].count;
+    for (size_t j = out[i].offset; j < end;) {
+      const uint16_t b = batch_bucket_ids[j];
+      size_t run_end = j + 1;
+      while (run_end < end && batch_bucket_ids[run_end] == b) ++run_end;
+      const size_t run_len = run_end - j;
+      struct gsm_batch_bucket *bucket = &batch_buckets[b];
+      memcpy(packed + bucket->next * 3, verts + j * 3, run_len * 3 * sizeof *packed);
+      bucket->next += run_len;
+      j = run_end;
+    }
+  }
+  for (size_t b = 0; b < nbuckets && c->gpu_dynamic_active; ++b) {
+    const struct gsm_batch_bucket *bucket = &batch_buckets[b];
+    if (swat3_gpu_world_queue_tris(c->gpu_world, packed + bucket->offset * 3, bucket->count * 3,
+                                   bucket->tex, SWAT3_GPU_BLEND_OPAQUE, 1, 0) != 0)
+      goto fail;
+  }
+  return;
+
+fail:
+  GPU_DYNAMIC_WARN_ONCE();  c->gpu_dynamic_active = 0;
 }
 
 void swat3_canvas_draw_gsm_world_skinned(struct swat3_canvas *c,
@@ -4764,7 +5296,7 @@ void swat3_canvas_draw_gsm_viewmodel_lit(struct swat3_canvas *c,
     return;
   const int gpu_dynamic = c->gpu_world && c->gpu_dynamic_active;
   if (c->gpu_queue_only && !gpu_dynamic) {
-    c->gpu_dynamic_active = 0;
+    GPU_DYNAMIC_WARN_ONCE();    c->gpu_dynamic_active = 0;
     return;
   }
   if (!c->gpu_queue_only)
@@ -4943,7 +5475,7 @@ static void draw_swat4_vm_gsm(struct swat3_canvas *c,
   uint8_t mat_ready[VM_MAT_CACHE] = {0};
   const int gpu_dynamic = c->gpu_world && c->gpu_dynamic_active;
   if (c->gpu_queue_only && !gpu_dynamic) {
-    c->gpu_dynamic_active = 0;
+    GPU_DYNAMIC_WARN_ONCE();    c->gpu_dynamic_active = 0;
     return;
   }
   struct gsm_mesh_batch batch;
