@@ -168,8 +168,9 @@ int main(int argc, char **argv)
   /* --- loop: hang guards (dt beyond clamp -> max 5 ticks, backlog dropped) */
   swat3_tick_reset(&c);
   CHECK(swat3_tick_advance(&c, 10.0) == SWAT3_TICK_MAX_CATCHUP);
-  CHECK(c.acc <= SWAT3_TICK_DT_SECONDS);
-  CHECK(swat3_tick_advance(&c, 0.0) == 0); /* collapsed backlog: no echo burst */
+  CHECK(nearly(swat3_tick_alpha(&c), 0.5));
+  CHECK(swat3_tick_advance(&c, SWAT3_TICK_DT_SECONDS * 0.25) == 0);
+  CHECK(nearly(swat3_tick_alpha(&c), 0.75));
   CHECK(c.tick == SWAT3_TICK_MAX_CATCHUP);
 
   /* --- loop: determinism — same dt sequence, bit-identical outcome --- */

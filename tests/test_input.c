@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/loop.h"
 #include "core/settings.h"
 #include "input/input.h"
 
@@ -320,6 +321,24 @@ static int test_assist_comfort(void)
 }
 
 /* Pure passthrough bit-exactness (the parity anchor). */
+static int test_stick_look_preview(void)
+{
+  reset_input(SWAT3_AIM_ASSIST_ON, 1.3f, 0.9f, 0.15f, 0.15f);
+  swat3_input_set_assist_target((const float[2]){ 0.08f, -0.02f });
+  pad_axis(SDL_CONTROLLER_AXIS_RIGHTX, 12000);
+  pad_axis(SDL_CONTROLLER_AXIS_RIGHTY, -8000);
+
+  const float dt_sec = 0.5f / (float)SWAT3_TICK_RATE_HZ;
+  float dx, dy;
+  swat3_input_poll_stick_look(dt_sec, &dx, &dy);
+  struct swat3_input_state st = tick();
+  const float tick_fraction = dt_sec * (float)SWAT3_TICK_RATE_HZ;
+  CHECK(st.look_dx > 0.0f && st.look_dy < 0.0f);
+  CHECK(dx == st.look_dx * tick_fraction && dy == st.look_dy * tick_fraction);
+  swat3_input_shutdown();
+  return 0;
+}
+
 static int test_passthrough(void)
 {
   static const float v[] = { 0.0f, 1.0f, -3.5f, 0.1f, 1234.5f, -0.00001f };
@@ -733,6 +752,8 @@ int main(void)
   if (test_parity_assist_off())
     return 1;
   if (test_assist_comfort())
+    return 1;
+  if (test_stick_look_preview())
     return 1;
   if (test_passthrough())
     return 1;

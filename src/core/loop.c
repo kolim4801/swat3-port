@@ -25,10 +25,10 @@ unsigned swat3_tick_advance(struct swat3_tick_clock *c, double frame_dt)
     c->tick++;
     n++;
   }
-  /* Backlog drop: we are already > MAX_CATCHUP ticks behind — collapse the
-   * remainder to exactly one pending tick instead of carrying the stall. */
-  if (c->acc >= SWAT3_TICK_DT_SECONDS)
-    c->acc = SWAT3_TICK_DT_SECONDS;
+  /* The frame delta clamp bounds the backlog. Drop whole pending ticks and
+   * preserve the fractional time for interpolation and the next frame. */
+  while (c->acc >= SWAT3_TICK_DT_SECONDS)
+    c->acc -= SWAT3_TICK_DT_SECONDS;
 
   c->alpha = c->acc / SWAT3_TICK_DT_SECONDS;
   return n;

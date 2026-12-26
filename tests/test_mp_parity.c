@@ -702,6 +702,38 @@ static int test_soak_10p_54000_ticks(void)
   return 0;
 }
 
+static int test_host_accept_budget(void)
+{
+  struct swat3_net *host = swat3_net_create();
+  CHECK(host != NULL);
+  CHECK(swat3_net_host(host, 0, 2, SWAT3_MP_COOP, "synthetic") == 0);
+  struct sockaddr_in addr = {.sin_family = AF_INET,
+                             .sin_port = htons(swat3_net_bound_port(host)),
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  int clients[SWAT3_NET_MAX_PLAYERS];
+  for (size_t i = 0; i < SWAT3_NET_MAX_PLAYERS; i++) {
+    clients[i] = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(clients[i] >= 0);
+    CHECK(connect(clients[i], (struct sockaddr *)&addr, sizeof addr) == 0);
+  }
+
+  struct swat3_input_state input = {0};
+  struct swat3_net_frame frame;
+  char byte;
+  struct pollfd rejected = {.fd = clients[1], .events = POLLIN};
+  struct pollfd last = {.fd = clients[SWAT3_NET_MAX_PLAYERS - 1], .events = POLLIN};
+  CHECK(swat3_net_step_tick(host, 1, &input, 0, &frame) == 0);
+  CHECK(poll(&rejected, 1, 100) == 1 && recv(rejected.fd, &byte, 1, MSG_DONTWAIT) == 0);
+  CHECK(poll(&last, 1, 20) == 0);
+  CHECK(swat3_net_step_tick(host, 2, &input, 0, &frame) == 0);
+  CHECK(poll(&last, 1, 100) == 1 && recv(last.fd, &byte, 1, MSG_DONTWAIT) == 0);
+
+  for (size_t i = 0; i < SWAT3_NET_MAX_PLAYERS; i++)
+    close(clients[i]);
+  swat3_net_destroy(host);
+  return 0;
+}
+
 static int run_tcp_10p_soak(unsigned input_buffer)
 {
   struct swat3_net *host = swat3_net_create();
@@ -1020,6 +1052,7 @@ int main(int argc, char **argv)
   if (argc >= 2 && !strcmp(argv[1], "--owner"))
     return test_owner_data();
   if (test_voip_mulaw_and_loopback() != 0) return 1;
+  if (test_host_accept_budget() != 0) return 1;
   if (test_mp_models_armor_and_speed() != 0) return 1;
   if (test_custom_chat_persistence_and_trigger() != 0) return 1;
   if (test_mp_dm_scoring_evac_steal_and_respawn() != 0) return 1;

@@ -424,7 +424,12 @@ void swat3_hud_eval_indicator(const struct swat3_sim *sim, const struct swat3_pl
         out->frame = (uint8_t)(((total_ticks - remaining) * ind->frames) / total_ticks);
     }
   } else if (hud_ieq(ind->name, "Throw")) {
-    out->visible = (uint8_t)(sim->nthrown > 0 && sim->thrown[0].active);
+    for (size_t i = 0; i < sim->nthrown; i++) {
+      if (sim->thrown[i].active) {
+        out->visible = 1;
+        break;
+      }
+    }
     hud_copy(out->sprite_path, sizeof out->sprite_path, "SWATDATA/UI/ui_Slider_strip.bmp");
     out->frame = anim_frame;
   } else if (hud_ieq(ind->name, "Compass")) {

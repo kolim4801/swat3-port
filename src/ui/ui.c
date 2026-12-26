@@ -3993,8 +3993,9 @@ static void draw_effect_billboard(struct swat3_canvas *c, const struct swat3_cam
                                   float alpha_scale, uint32_t fallback_rgba)
 {
   struct swat3_decal_material mat;
+  const float fade = fmaxf(0.f, fminf(1.f, alpha_scale));
   if (swat3_decal_sprite_frame(tc, map, revision, sprite_id, age, &mat)) {
-    unsigned scaled = (unsigned)(mat.opacity * fmaxf(0.f, fminf(1.f, alpha_scale)));
+    unsigned scaled = (unsigned)(mat.opacity * fade);
     if (scaled) {
       mat.opacity = scaled;
       draw_quad3d(c, cam, pos, right, up,
@@ -4004,8 +4005,9 @@ static void draw_effect_billboard(struct swat3_canvas *c, const struct swat3_cam
     }
     return;
   }
-  if (fallback_rgba)
-    draw_quad3d(c, cam, pos, right, up, hx, hy, fallback_rgba, NULL);
+  mat = (struct swat3_decal_material){.opacity = (unsigned)((fallback_rgba & 0xffu) * fade)};
+  if (mat.opacity)
+    draw_quad3d(c, cam, pos, right, up, hx, hy, fallback_rgba | 0xffu, &mat);
 }
 
 static int is_swat4_visual(const struct swat3_sim *sim, const struct swat3_tex_cache *tc);
@@ -4758,8 +4760,10 @@ void swat3_ui_prewarm_mission(struct swat3_ui *ui, const struct swat3_sim *sim,
     swat3_tex_cache_use_map(tc, sim->missions[sim->current_mission].map_name);
   swat3_sim_prepare_opaque_ray_grid(sim);
   swat3_ai_prewarm(sim);
+  swat3_raster_prewarm_mirrors(&sim->scn, sim->scene_generation);
   if (gpu_world) swat3_gpu_world_prewarm(gpu_world, sim->scene_generation, &sim->scn, tc);
   if (!tc) return;
+  swat3_tex_cache_prewarm_actor_light(tc, &sim->scn, sim->scene_generation);
   const struct swat3_image *imgs[512];
   const size_t cap = sizeof imgs / sizeof imgs[0];
   size_t count = 0;
@@ -7520,11 +7524,7 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
   if (self_npc_idx < 0 && sim->player.health > 0 &&
       (ui->look_preview_yaw != 0.0f || ui->look_preview_pitch != 0.0f)) {
     local.yaw_rad += ui->look_preview_yaw;
-    if (have_interp && interp_within_reach(ui->interp.player_pos, sim->player.pos))
-      local.pitch_rad = interp_f(clamp_look_pitch(ui->interp.player_pitch + ui->look_preview_pitch),
-                                 clamp_look_pitch(sim->player.pitch_rad + ui->look_preview_pitch), t);
-    else
-      local.pitch_rad = clamp_look_pitch(local.pitch_rad + ui->look_preview_pitch);
+    local.pitch_rad = clamp_look_pitch(local.pitch_rad + ui->look_preview_pitch);
   }
   if (self_npc_idx >= 0) {
     const struct swat3_npc *me = &sim->npcs[self_npc_idx];
@@ -7608,7 +7608,7 @@ static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
       anchor.y - scp * dist,
       anchor.z - sinf(cyaw) * ccp * dist
     };
-    cam.pos = swat3_sim_trace_camera(sim, anchor, desired_cam, 10.0f);
+    cam.pos = swat3_sim_trace_camera_boom(sim, anchor, desired_cam, 10.0f);
     if (cam.pos.y < local.pos.y + 10.0f) cam.pos.y = local.pos.y + 10.0f;
     cam.yaw_rad = cyaw; cam.pitch_rad = cpitch; cam.roll_rad = 0.0f; cam.fov_y_deg = 65.0f;
   }

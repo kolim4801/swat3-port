@@ -981,7 +981,6 @@ void swat3_physics_fx_emit_glass_shards(struct swat3_physics_fx *pfx, vec3 pos,
 static void step_particle(struct swat3_physics_fx *pfx, struct swat3_particle *p,
                           const struct swat3_sim *sim)
 {
-  const int first_step = p->ttl_ticks == p->max_ticks;
   if (p->ttl_ticks == 0 || --p->ttl_ticks == 0) {
     p->active = 0;
     return;
@@ -1009,7 +1008,7 @@ static void step_particle(struct swat3_physics_fx *pfx, struct swat3_particle *p
     if (p->vel.y < 0.f)
       p->vel.y *= -0.35f;
   }
-  p->render_prev_pos = first_step ? next : p->pos;
+  p->render_prev_pos = p->pos;
   p->pos = next;
   p->size += p->grow_rate * dt;
   p->rot_rad += p->rot_vel * dt;

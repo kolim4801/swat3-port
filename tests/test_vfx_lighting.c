@@ -270,6 +270,64 @@ static int mean_luma(const uint32_t *fb, unsigned w, unsigned h)
   return (int)(sum / (n * 3u));
 }
 
+static int test_gas_fallback_fade(void)
+{
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim && !swat3_sim_init(sim, NULL) && !swat3_sim_load_mission(sim, "synthetic"));
+  sim->player.pos = (struct swat3_vec3){0.f, 0.f, 0.f};
+  sim->player.yaw_rad = 0.f;
+
+  struct swat3_ui ui;
+  struct swat3_settings st;
+  struct swat3_canvas c = {0};
+  swat3_ui_init(&ui);
+  swat3_settings_defaults(&st);
+  ui.screen = SWAT3_UI_IN_GAME;
+  CHECK(!swat3_canvas_init(&c, 160, 120));
+  swat3_ui_render_world(&ui, sim, &st, &c, NULL, NULL, NULL);
+  const int clear = mean_luma(c.fb, c.w, c.h);
+
+  sim->gas_clouds[0] = (struct swat3_gas_cloud){
+    .active = 1, .pos = {90.f, 30.f, 0.f}, .radius = 100.f, .ticks_left = 45
+  };
+  swat3_ui_render_world(&ui, sim, &st, &c, NULL, NULL, NULL);
+  const int full = mean_luma(c.fb, c.w, c.h);
+  sim->gas_clouds[0].ticks_left = 12;
+  swat3_ui_render_world(&ui, sim, &st, &c, NULL, NULL, NULL);
+  const int fading = mean_luma(c.fb, c.w, c.h);
+  sim->gas_clouds[0].ticks_left = 1;
+  swat3_ui_render_world(&ui, sim, &st, &c, NULL, NULL, NULL);
+  const int last = mean_luma(c.fb, c.w, c.h);
+  swat3_canvas_free(&c);
+  swat3_sim_shutdown(sim);
+  free(sim);
+
+  CHECK(full > fading && fading > last && last <= clear + 1);
+  return 0;
+}
+
+static int test_flash_blind_recovery(void)
+{
+  struct swat3_canvas c = {0};
+  const struct swat3_scn scene = {0};
+  struct swat3_camera cam = {.fov_y_deg = 70.f};
+  CHECK(!swat3_canvas_init(&c, 8, 8));
+
+  swat3_canvas_draw_scn_opaque(&c, &cam, &scene, NULL, 0, NULL);
+  const unsigned clear_r = c.fb[0] >> 24;
+  cam.flash_blind = 0.021f;
+  swat3_canvas_draw_scn_opaque(&c, &cam, &scene, NULL, 0, NULL);
+  const unsigned before_r = c.fb[0] >> 24;
+  cam.flash_blind = 0.019f;
+  swat3_canvas_draw_scn_opaque(&c, &cam, &scene, NULL, 0, NULL);
+  const unsigned after_r = c.fb[0] >> 24;
+  swat3_canvas_free(&c);
+
+  CHECK(after_r > clear_r);
+  CHECK(before_r >= after_r && before_r - after_r <= 1u);
+  return 0;
+}
+
 static int test_lighting_dlights_brightness_and_gpu_parity(void)
 {
   struct swat3_canvas c = {0};
@@ -521,7 +579,9 @@ int main(int argc, char **argv)
 {
   int owner = argc > 1 && !strcmp(argv[1], "--owner");
   if (!owner) {
+    CHECK(!test_flash_blind_recovery());
     CHECK(!test_vfx_blood_toggle_and_replay());
+    CHECK(!test_gas_fallback_fade());
     CHECK(!test_lighting_dlights_brightness_and_gpu_parity());
     CHECK(!test_decal_multiply_and_door_attach());
     puts("test_vfx_lighting OK");

@@ -592,7 +592,7 @@ static int test_swat4_standing_surrender(const char *install_root)
   struct swat4_ukx_pose_blend blend = {0};
   struct swat3_vec3 positions[8192];
   struct swat3_gsm posed = {0};
-  const struct swat4_ukx_mocap_params params = {
+  struct swat4_ukx_mocap_params params = {
     .role = SWAT3_ROLE_SUSPECT,
     .state = SWAT3_NPC_SURRENDERING,
     .state_sec = 0.25f,
@@ -603,10 +603,27 @@ static int test_swat4_standing_surrender(const char *install_root)
   int result = swat4_ukx_pose_mocap_gsm_blended(&mesh, &anims, &params, 0.25, &blend,
                                               positions, sizeof positions / sizeof positions[0],
                                               &posed, NULL);
-  swat4_ukx_free_mesh(&mesh);
-  swat4_ukx_free_anim_set(&anims);
   CHECK(result == 0);
   CHECK(ieq_s(blend.cur_lo, "sComply") && blend.cur_lo_loop == 0);
+
+  memset(&blend, 0, sizeof blend);
+  params.state = SWAT3_NPC_ENGAGING;
+  params.hit_flinch = 1;
+  params.hit_flinch_sec = 0.10f;
+  CHECK(swat4_ukx_pose_mocap_gsm_blended(&mesh, &anims, &params, 1.0, &blend,
+                                        positions, sizeof positions / sizeof positions[0],
+                                        &posed, NULL) == 0);
+  CHECK(blend.cur_up[0] && blend.cur_up_frame > 0.0f && blend.blend_t == 1.0f);
+  const uint32_t flinch_sig = blend.active_sig;
+  params.hit_flinch_sec = 0.0f;
+  CHECK(swat4_ukx_pose_mocap_gsm_blended(&mesh, &anims, &params, 1.01, &blend,
+                                        positions, sizeof positions / sizeof positions[0],
+                                        &posed, NULL) == 0);
+  CHECK(blend.active_sig == flinch_sig && blend.blend_t == 0.0f);
+  CHECK(ieq_s(blend.prev_up, blend.cur_up) && blend.prev_up_frame > blend.cur_up_frame);
+
+  swat4_ukx_free_mesh(&mesh);
+  swat4_ukx_free_anim_set(&anims);
   return 0;
 }
 

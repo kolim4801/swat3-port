@@ -1188,6 +1188,19 @@ static int test_items_review_regressions(void)
                                     0.0f, &owp, &owy) == 1);
   CHECK(owp.x < 18.f);
 
+  /* Cross the old 14-unit probe threshold while approaching the wall. */
+  float previous_x = 0.f;
+  for (int i = 0; i < 2; i++) {
+    float x = 3.75f + 0.5f * (float)i;
+    sim->player.pos.x = x;
+    CHECK(swat3_items_optiwand_camera(sim, 0, (struct swat3_vec3){ x, 56.f, 0.f },
+                                      0.f, &owp, &owy) == 1);
+    CHECK(owp.x > 17.5f && owp.x < 18.f);
+    if (i > 0) CHECK(fabsf(owp.x - previous_x) < 0.2f);
+    previous_x = owp.x;
+  }
+  sim->player.pos.x = 10.f;
+
   /* 13. Sloped floor evaluates plane equation y(x,z) instead of vertex average */
   struct swat3_plane slope_pl = { -0.4472136f, 0.8944272f, 0.0f, 0.0f };
   struct swat3_vec3 sverts[4] = {

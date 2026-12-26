@@ -2365,14 +2365,22 @@ void swat3_sa_mix_stereo(struct swat3_sa_world *sa, int16_t *out_lr,
       struct swat3_sa_voice *v = &sa->voices[i];
       if (!v->active)
         continue;
+      /* Cue setup can set the initial gain before the first frame. Slew
+       * later gain and pan changes, including across loop boundaries. */
+      if (v->cursor == 0) {
+        v->mixed_gain_l = v->gain_l;
+        v->mixed_gain_r = v->gain_r;
+      }
       if (v->cursor >= v->nsamples) {
         if (v->loop && v->nsamples) v->cursor = 0;
         else { v->active = 0; continue; }
       }
       float s = (float)v->pcm[v->cursor++];
       float a = v->lowpass_cutoff;
-      v->lp_state_l += a * (s * v->gain_l - v->lp_state_l);
-      v->lp_state_r += a * (s * v->gain_r - v->lp_state_r);
+      v->mixed_gain_l += 0.0625f * (v->gain_l - v->mixed_gain_l);
+      v->mixed_gain_r += 0.0625f * (v->gain_r - v->mixed_gain_r);
+      v->lp_state_l += a * (s * v->mixed_gain_l - v->lp_state_l);
+      v->lp_state_r += a * (s * v->mixed_gain_r - v->lp_state_r);
       ml += v->lp_state_l;
       mr += v->lp_state_r;
       float weight = fabsf(v->gain_l) + fabsf(v->gain_r);

@@ -169,14 +169,20 @@ static int stream_hud_bands(struct stream_state *st, const uint32_t *fb, int upl
     }
     st->hud_prev_valid = 1;
   }
+  SDL_Rect viewport;
+  SDL_RenderGetViewport(st->ren, &viewport);
   for (unsigned b = 0; b < nbands;) {
     while (b < nbands && !st->hud_visible[b]) b++;
     if (b == nbands) break;
     unsigned start = b * 16u;
     while (b < nbands && st->hud_visible[b]) b++;
     unsigned end = b == nbands ? st->h : b * 16u;
-    SDL_Rect rect = { 0, (int)start, (int)st->w, (int)(end - start) };
-    if (SDL_RenderCopy(st->ren, st->hud_tex, &rect, &rect) != 0)
+    SDL_Rect src = { 0, (int)start, (int)st->w, (int)(end - start) };
+    /* Scale both edges so consecutive bands share the same pixel boundary. */
+    int top = (int)((int64_t)start * viewport.h / st->h);
+    int bottom = (int)((int64_t)end * viewport.h / st->h);
+    SDL_Rect dst = { 0, top, viewport.w, bottom - top };
+    if (dst.h > 0 && SDL_RenderCopy(st->ren, st->hud_tex, &src, &dst) != 0)
       return -1;
   }
   return 0;

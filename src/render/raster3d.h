@@ -153,6 +153,9 @@ struct swat3_tex_cache {
 void swat3_tex_cache_init(struct swat3_tex_cache *tc, struct swat3_vfs *vfs);
 void swat3_tex_cache_set_swat4(struct swat3_tex_cache *tc, const char *swat4_root);
 void swat3_tex_cache_free(struct swat3_tex_cache *tc);
+void swat3_tex_cache_prewarm_actor_light(struct swat3_tex_cache *tc,
+                                        const struct swat3_scn *scn,
+                                        uint64_t revision);
 void swat3_tex_cache_prewarm_translucent(const struct swat3_scn *scene,
                                          uint64_t revision,
                                          struct swat3_tex_cache *tc,
@@ -245,6 +248,8 @@ void swat3_canvas_draw_scn_opaque(struct swat3_canvas *c,
                            const struct swat3_submodel_xfm *sub_xfms,
                            size_t nsub_xfms,
                            struct swat3_tex_cache *tc);
+/* Prepare the mirror list on the thread that will draw the scene. */
+void swat3_raster_prewarm_mirrors(const struct swat3_scn *scene, uint64_t revision);
 void swat3_canvas_draw_scn_mirrors(struct swat3_canvas *c,
                                  const struct swat3_camera *cam,
                                  const struct swat3_scn *scn,

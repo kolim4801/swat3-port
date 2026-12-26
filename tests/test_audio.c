@@ -1146,6 +1146,32 @@ static int test_voice_generations(void)
   return 0;
 }
 
+static int test_voice_pan_slew(void)
+{
+  struct swat3_sa_world mixer;
+  swat3_sa_init(&mixer);
+  int16_t sample = 12000;
+  struct swat3_pcm pcm = {SWAT3_AUDIO_RATE, 1, &sample};
+  struct swat3_vec3 zero = {0};
+  int slot = swat3_sa_trigger_voice(&mixer, &pcm, SWAT3_SA_RADIO, zero, zero, 0);
+  CHECK(slot >= 0);
+  struct swat3_sa_voice *voice = &mixer.voices[slot];
+  voice->loop = 1;
+  voice->gain_l = 1.0f;
+  voice->gain_r = 0.0f;
+  voice->reverb_send = 0.0f;
+  int16_t lr[256];
+  swat3_sa_mix_stereo(&mixer, lr, 1);
+  CHECK(lr[0] == sample && lr[1] == 0);
+
+  voice->gain_l = 0.0f;
+  voice->gain_r = 1.0f;
+  swat3_sa_mix_stereo(&mixer, lr, 128);
+  CHECK(lr[0] > sample * 9 / 10 && lr[1] > 0 && lr[1] < sample / 10);
+  CHECK(lr[254] < 10 && lr[255] > sample - 10);
+  return 0;
+}
+
 static int test_ambient(const char *dir, struct swat3_vfs *vfs)
 {
   const char *parts[] = {"SWATDATA", "SWATDATA/Data", "SWATDATA/Data/Mission", "SWATDATA/Data/Mission/Sound"};
@@ -1862,6 +1888,7 @@ int main(int argc, char **argv)
   CHECK(!test_dialog_parser());
   CHECK(!test_stream_decoder());
   CHECK(!test_voice_generations());
+  CHECK(!test_voice_pan_slew());
   char dir[256];
   snprintf(dir, sizeof dir, "%s/swat3_audio_XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : ".");
   CHECK(mkdtemp(dir));

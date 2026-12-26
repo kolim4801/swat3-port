@@ -1106,20 +1106,23 @@ int swat3_items_optiwand_camera(const struct swat3_sim *sim, int slot,
       return 1;
     }
   }
-  static const float dists[4] = { 22.f, 14.f, 6.f, 2.f };
-  struct swat3_vec3 best_pos = eye;
-  for (int i = 0; i < 4; i++) {
-    struct swat3_vec3 cand = {
-      eye.x + cosf(yaw_rad) * dists[i],
-      eye.y,
-      eye.z + sinf(yaw_rad) * dists[i]
-    };
-    if (items_has_los(sim, eye, cand, -1)) {
-      best_pos = cand;
-      break;
+  const float dx = cosf(yaw_rad), dz = sinf(yaw_rad);
+  float distance = 22.f;
+  const struct swat3_vec3 desired = { eye.x + dx * distance, eye.y, eye.z + dz * distance };
+  if (!items_has_los(sim, eye, desired, -1)) {
+    float clear = 0.f, blocked = distance;
+    for (int i = 0; i < 7; i++) {
+      const float mid = (clear + blocked) * 0.5f;
+      const struct swat3_vec3 probe = { eye.x + dx * mid, eye.y, eye.z + dz * mid };
+      if (items_has_los(sim, eye, probe, -1))
+        clear = mid;
+      else
+        blocked = mid;
     }
+    /* Cover the door LOS test's 0.5% endpoint tolerance over the 22-unit ray. */
+    distance = fmaxf(0.f, clear - 0.125f);
   }
-  *out_pos = best_pos;
+  *out_pos = (struct swat3_vec3){ eye.x + dx * distance, eye.y, eye.z + dz * distance };
   *out_yaw_rad = yaw_rad;
   return 1;
 }

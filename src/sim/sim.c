@@ -7854,7 +7854,7 @@ static void emit_kit_sfx(struct swat3_sim *sim, const struct swat3_kit *kit,
 /* Returns the weapon only on ticks that discharged a round. */
 static const struct swat3_weapon *step_kit(const struct swat3_sim *sim,
                                            struct swat3_kit *kit, uint32_t pressed, uint32_t actions,
-                                           float *pitch_kick, int *out_sfx_ev)
+                                           uint8_t arm_injury, float *pitch_kick, int *out_sfx_ev)
 {
   const struct swat3_weapon_catalog *weapons = &sim->weapons;
   *pitch_kick = 0.f;
@@ -7917,7 +7917,8 @@ static const struct swat3_weapon *step_kit(const struct swat3_sim *sim,
   kit->fire_cooldown = (int)fmaxf(1.f, ceilf(gun->fire_delay * SWAT3_TICK_RATE_HZ));
   kit->muzzle_flash_ticks = gun->flash_mul > 0.f ? 1 : 0;
   *pitch_kick = kit->recoil * (3.14159265f / 180.f);
-  kit->recoil = gun->recoil_deg;
+  const float shot_recoil = gun->recoil_deg * (1.0f + 0.6f * ((float)arm_injury * 0.01f));
+  kit->recoil = fmaxf(kit->recoil, shot_recoil);
   return gun;
 }
 
@@ -8272,6 +8273,24 @@ struct swat3_vec3 swat3_sim_trace_camera(const struct swat3_sim *sim,
 
   struct swat3_vec3 res = { from.x + back_t * dx, from.y + back_t * dy, from.z + back_t * dz };
   return res;
+}
+
+struct swat3_vec3 swat3_sim_trace_camera_boom(const struct swat3_sim *sim,
+                                             struct swat3_vec3 from,
+                                             struct swat3_vec3 to, float pad)
+{
+  const float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
+  const float len = sqrtf(dx * dx + dy * dy + dz * dz);
+  if (len < 1e-4f || pad <= 0.0f)
+    return swat3_sim_trace_camera(sim, from, to, pad);
+
+  /* Apply the clearance before the desired camera reaches the wall. */
+  const float extra = pad / len;
+  const struct swat3_vec3 beyond = { to.x + dx * extra, to.y + dy * extra, to.z + dz * extra };
+  const struct swat3_vec3 clamped = swat3_sim_trace_camera(sim, from, beyond, pad);
+  const float along = (clamped.x - to.x) * dx + (clamped.y - to.y) * dy +
+                      (clamped.z - to.z) * dz;
+  return along < 0.0f ? clamped : to;
 }
 
 int swat3_sim_wall_clearance_ok(const struct swat3_sim *sim, struct swat3_vec3 cur,
@@ -9864,21 +9883,23 @@ int swat3_sim_walk(const struct swat3_sim *sim, struct swat3_vec3 *pos,
     *pos = next;
     return 1;
   }
-  if (fabsf(delta_x) > 1e-3f) {
-    struct swat3_vec3 try_x = {pos->x + delta_x, pos->y, pos->z};
-    if (player_step_valid(sim, *pos, &try_x)) {
-      *pos = try_x;
+  const float abs_x = fabsf(delta_x), abs_z = fabsf(delta_z);
+  const int z_first = abs_z > abs_x;
+  for (int i = 0; i < 2; i++) {
+    const int use_z = i == 0 ? z_first : !z_first;
+    if ((use_z ? abs_z : abs_x) <= 1e-3f)
+      continue;
+    struct swat3_vec3 axis = *pos;
+    if (use_z)
+      axis.z += delta_z;
+    else
+      axis.x += delta_x;
+    if (player_step_valid(sim, *pos, &axis)) {
+      *pos = axis;
       return 1;
     }
   }
-  if (fabsf(delta_z) > 1e-3f) {
-    struct swat3_vec3 try_z = {pos->x, pos->y, pos->z + delta_z};
-    if (player_step_valid(sim, *pos, &try_z)) {
-      *pos = try_z;
-      return 1;
-    }
-  }
-  if (fabsf(delta_x) > 1e-3f && fabsf(delta_z) > 1e-3f) {
+  if (abs_x > 1e-3f && abs_z > 1e-3f) {
     static const float k_slide_ang[6] = {
       0.523599f, -0.523599f, 0.959931f, -0.959931f, 1.308997f, -1.308997f
     };
@@ -10448,7 +10469,8 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
   struct swat3_kit *kit = &sim->player.kit;
   float pitch_kick;
   int kit_sfx = 0;
-  const struct swat3_weapon *gun = step_kit(sim, kit, pressed, in->actions, &pitch_kick, &kit_sfx);
+  const struct swat3_weapon *gun = step_kit(sim, kit, pressed, in->actions,
+                                            sim->player.inj.arm_injury, &pitch_kick, &kit_sfx);
   emit_kit_sfx(sim, kit, sim->player.pos, kit_sfx);
   const struct swat3_vec3 eye = {
     sim->player.pos.x + rx * sim->player.lean * 12.0f,
@@ -10456,8 +10478,6 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
     sim->player.pos.z + rz * sim->player.lean * 12.0f
   };
   if (gun) {
-    if (sim->player.inj.arm_injury > 0)
-      kit->recoil *= 1.0f + 0.6f * ((float)sim->player.inj.arm_injury * 0.01f);
     swat3_ai_notify_gunshot(sim, kit, sim->player.pos);
 
     float hit_dist = (gun->zoom >= 2.0f || sm_ieq(gun->key, "win70"))
@@ -11355,11 +11375,10 @@ void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
 
       float pitch_kick;
       int ok_sfx = 0;
-      const struct swat3_weapon *ogun = step_kit(sim, &o->kit, pressed, ci->actions, &pitch_kick, &ok_sfx);
+      const struct swat3_weapon *ogun = step_kit(sim, &o->kit, pressed, ci->actions,
+                                                 o->inj.arm_injury, &pitch_kick, &ok_sfx);
       emit_kit_sfx(sim, &o->kit, o->pos, ok_sfx);
       if (ogun) {
-        if (o->inj.arm_injury > 0)
-          o->kit.recoil *= 1.0f + 0.6f * ((float)o->inj.arm_injury * 0.01f);
         swat3_ai_notify_gunshot(sim, &o->kit, o->pos);
         const struct swat3_vec3 o_eye = clear_shot_eye(sim, o->pos, swat3_sim_officer_eye(o));
         float hd = (ogun->zoom >= 2.0f || sm_ieq(ogun->key, "win70"))

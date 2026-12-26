@@ -747,7 +747,8 @@ int swat3_net_step_tick(struct swat3_net *n, uint64_t tickno,
 
   if (n->mode == SWAT3_NET_HOST) {
     uint32_t accepted = 0;
-    while (n->listen_fd >= 0) {
+    /* A refilling accept queue must not delay the active squad's tick. */
+    for (int attempt = 1; attempt < SWAT3_NET_MAX_PLAYERS && n->listen_fd >= 0; attempt++) {
       int cfd = accept(n->listen_fd, NULL, NULL);
       if (cfd < 0)
         break;

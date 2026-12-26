@@ -186,6 +186,20 @@ static int test_synthetic_hud_and_roles(void)
   }
   sim.player.kit.channel_ticks = 12;
 
+  const struct swat3_hud_indicator_def *throw_ind = swat3_hud_find_indicator(lead_rt, "Throw");
+  CHECK(throw_ind != NULL);
+  sim.nthrown = 2;
+  for (size_t expired = 0; expired <= sim.nthrown; expired++) {
+    sim.thrown[0].active = (uint8_t)(expired == 0);
+    sim.thrown[1].active = (uint8_t)(expired < 2);
+    const uint64_t before_throw = sim_digest(&sim);
+    swat3_hud_eval_indicator(&sim, &sim.player, throw_ind,
+                             800, 600, 64, 12, 0, 0, 0, 0, &ist);
+    CHECK(ist.visible == (expired < 2));
+    CHECK(sim_digest(&sim) == before_throw);
+  }
+  sim.nthrown = 0;
+
   /* Role resolution and distinct HUD hints across roles and Stealth/Dynamic modes */
   CHECK(swat3_hud_resolve_role(0, 0, 0) == SWAT3_HUD_ROLE_OFFICER_LEAD);
   CHECK(swat3_hud_resolve_role(1, 0, 0) == SWAT3_HUD_ROLE_OFFICER);

@@ -900,7 +900,10 @@ static int extract_zip_entry_limit(struct vfs_mount *m, const struct zip_entry *
   if (mread(m, e->lhdr_off, lhdr, 30) != 0 || rd32(lhdr) != 0x04034b50u)
     return -1;
   uint16_t lnlen = rd16(lhdr + 26), lelen = rd16(lhdr + 28);
-  size_t data_off = (size_t)e->lhdr_off + 30u + lnlen + lelen;
+  size_t data_off = (size_t)e->lhdr_off + sizeof lhdr;
+  if ((size_t)lnlen + lelen > SIZE_MAX - data_off)
+    return -1;
+  data_off += (size_t)lnlen + lelen;
   uint8_t *dst = malloc((size_t)e->uncomp_sz + 1u);
   if (!dst)
     return -1;
@@ -911,19 +914,27 @@ static int extract_zip_entry_limit(struct vfs_mount *m, const struct zip_entry *
       return -1;
     }
   } else if (e->method == 8) {
-    uint8_t *comp = malloc(e->comp_sz ? e->comp_sz : 1u);
-    if (!comp) {
-      free(dst);
-      return -1;
-    }
-    if (e->comp_sz && mread(m, data_off, comp, e->comp_sz) != 0) {
-      free(comp);
-      free(dst);
-      return -1;
+    const uint8_t *comp;
+    uint8_t *owned_comp = NULL;
+    if (m->kind == MOUNT_ZIP_MEM) {
+      if (data_off > m->mem_sz || e->comp_sz > m->mem_sz - data_off) {
+        free(dst);
+        return -1;
+      }
+      comp = m->mem + data_off;
+    } else {
+      owned_comp = malloc(e->comp_sz ? e->comp_sz : 1u);
+      if (!owned_comp || (e->comp_sz && mread(m, data_off, owned_comp, e->comp_sz) != 0)) {
+        free(owned_comp);
+        free(dst);
+        return -1;
+      }
+      comp = owned_comp;
     }
     size_t got = 0;
     int rc = swat3_vfs_inflate(comp, e->comp_sz, dst, e->uncomp_sz, &got);
-    free(comp);
+    if (owned_comp)
+      free(owned_comp);
     if (rc != 0 || got != e->uncomp_sz) {
       free(dst);
       return -1;

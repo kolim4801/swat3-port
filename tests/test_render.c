@@ -484,9 +484,9 @@ static int exercise(SDL_Window **windows, struct swat3_renderer_present *present
       CHECK(memcmp(canvas.fb, fb2, (size_t)w * h * sizeof *fb2) == 0);
       CHECK(swat3_renderer_present(ren) == 0);
       if (p == 0 && r == 0) {
-        g_ctx = "accelerated readback after output resize";
-        const int sizes[][2] = {{(int)w * 2, (int)h * 2}, {(int)w / 2, (int)h / 2}};
+        const int sizes[][2] = {{(int)w * 2, (int)h + 37}, {(int)w / 2, (int)h / 2}};
         for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+          g_ctx = "accelerated readback after output resize";
           int out_w = sizes[i][0], out_h = sizes[i][1];
           SDL_SetWindowSize(win, out_w, out_h);
           SDL_PumpEvents();
@@ -498,6 +498,34 @@ static int exercise(SDL_Window **windows, struct swat3_renderer_present *present
           CHECK(memcmp(canvas.fb, fb2, (size_t)w * h * sizeof *fb2) == 0);
           CHECK(SDL_GetRenderTarget(SDL_GetRenderer(win)) == NULL);
           CHECK(swat3_renderer_present(ren) == 0);
+
+          g_ctx = "composited HUD after output resize";
+          const uint32_t world = 0xff0000ffu;
+          memset(fb, 0, (size_t)w * h * sizeof *fb);
+          for (size_t j = (size_t)w * (h - 16u); j < (size_t)w * h; j++)
+            fb[j] = 0x00ff00ffu;
+          struct swat3_scene composite = s;
+          composite.fb = fb;
+          composite.world_fb = &world;
+          composite.world_w = composite.world_h = 1;
+          SDL_Renderer *presenter = SDL_GetRenderer(win);
+          /* A texture provides a drawable of the requested size on offscreen SDL. */
+          SDL_Texture *drawable = SDL_CreateTexture(presenter, SDL_PIXELFORMAT_ABGR8888,
+                                                    SDL_TEXTUREACCESS_TARGET, out_w, out_h);
+          CHECK(drawable != NULL);
+          CHECK(SDL_SetRenderTarget(presenter, drawable) == 0);
+          CHECK(swat3_renderer_draw(ren, &composite) == 0);
+          const SDL_Rect top = {out_w - 1, 0, 1, 1};
+          const SDL_Rect bottom = {out_w - 1, out_h - 1, 1, 1};
+          uint32_t pixel;
+          CHECK(SDL_RenderReadPixels(presenter, &top, SDL_PIXELFORMAT_RGBA8888,
+                                     &pixel, sizeof pixel) == 0);
+          CHECK(pixel == world);
+          CHECK(SDL_RenderReadPixels(presenter, &bottom, SDL_PIXELFORMAT_RGBA8888,
+                                     &pixel, sizeof pixel) == 0);
+          CHECK(pixel == 0x00ff00ffu);
+          CHECK(SDL_SetRenderTarget(presenter, NULL) == 0);
+          SDL_DestroyTexture(drawable);
         }
       }
       swat3_tex_cache_free(&cache);
@@ -541,7 +569,21 @@ static int test_planar_mirror_reflection(void)
   swat3_canvas_draw_scn_opaque(&canvas, &camera, &scene, NULL, 0, NULL);
   swat3_canvas_draw_scn_mirrors(&canvas, &camera, &scene, NULL, 0, NULL);
 
-  const uint32_t pixel = canvas.fb[48 * canvas.w + 48];
+  const size_t center = 48 * canvas.w + 48;
+  const uint32_t pixel = canvas.fb[center];
+  canvas.gpu_revision = 1;
+  swat3_raster_prewarm_mirrors(&scene, canvas.gpu_revision);
+  swat3_canvas_draw_scn_opaque(&canvas, &camera, &scene, NULL, 0, NULL);
+  swat3_canvas_draw_scn_mirrors(&canvas, &camera, &scene, NULL, 0, NULL);
+  CHECK(canvas.fb[center] == pixel);
+
+  faces[0].flags = 0;
+  canvas.gpu_revision++;
+  swat3_raster_prewarm_mirrors(&scene, canvas.gpu_revision);
+  swat3_canvas_draw_scn_opaque(&canvas, &camera, &scene, NULL, 0, NULL);
+  const uint32_t wall = canvas.fb[center];
+  swat3_canvas_draw_scn_mirrors(&canvas, &camera, &scene, NULL, 0, NULL);
+  CHECK(wall != pixel && canvas.fb[center] == wall);
   const unsigned r = pixel >> 24;
   const unsigned g = (pixel >> 16) & 255u;
   const unsigned b = (pixel >> 8) & 255u;
@@ -550,9 +592,41 @@ static int test_planar_mirror_reflection(void)
   return 0;
 }
 
+static int test_actor_light_prewarm(void)
+{
+  g_ctx = "mission actor light prewarm";
+  struct swat3_tex_cache *tc = calloc(1, sizeof *tc);
+  CHECK(tc);
+  swat3_tex_cache_init(tc, NULL);
+  struct swat3_vec3 verts[] = {{0, 0, 0}, {0, 0, 16}, {16, 0, 0}};
+  struct swat3_vec2 uvs[3] = {0};
+  uint32_t indices[] = {0, 1, 2};
+  struct swat3_scn_poly poly = {.tex_name = "floor", .alpha = 255, .num_verts = 3};
+  const struct swat3_scn scene = {
+    .npolys = 1, .nverts = 3, .ncorners = 3,
+    .polys = &poly, .verts = verts, .uvs = uvs, .indices = indices
+  };
+  const struct swat3_vec3 foot = {4, 12, 4};
+  struct swat3_actor_light first, next;
+  swat3_tex_cache_prewarm_actor_light(tc, &scene, 1);
+  const int prepared = tc->floor_light_cache != NULL;
+  swat3_scn_sample_actor_light_cached(tc, &scene, 1, foot, 0, &first);
+  for (size_t i = 0; i < 3; i++)
+    verts[i].y = 8.f;
+  swat3_tex_cache_prewarm_actor_light(tc, &scene, 2);
+  swat3_scn_sample_actor_light_cached(tc, &scene, 2, foot, 0, &next);
+  swat3_tex_cache_free(tc);
+  free(tc);
+  CHECK(prepared);
+  CHECK(first.active && first.floor_y == 0.f);
+  CHECK(next.active && next.floor_y == 8.f);
+  return 0;
+}
+
 int main(void)
 {
   CHECK(test_planar_mirror_reflection() == 0);
+  CHECK(test_actor_light_prewarm() == 0);
   SDL_Window *windows[PRESENT_CASES] = { NULL };
   struct swat3_renderer_present present[PRESENT_CASES] = { { NULL } };
   int rc = exercise(windows, present);

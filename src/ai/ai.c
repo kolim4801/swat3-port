@@ -6662,8 +6662,8 @@ static void swat3_ai_step_impl(struct swat3_sim *sim)
       step_len = hypotf(step_dx, step_dz);
       moved_this_tick = step_len > 0.05f;
       /* Keep weapon pointed downrange when side-stepping / back-stepping < 38" to yield space */
-      if (!(ocmd == SWAT3_ORDER_FALL_IN && d < 38.0f &&
-            dist_xz(off->pos, sim->player.pos) < 58.0f)) {
+      if (moved_this_tick && !(ocmd == SWAT3_ORDER_FALL_IN && d < 38.0f &&
+                              dist_xz(off->pos, sim->player.pos) < 58.0f)) {
         if (step_len > 0.65f || d > 24.0f) {
           float move_yaw = (step_len > 0.65f) ? direction_angle(step_dz, step_dx)
                                               : direction_angle(dz, dx);
@@ -7807,8 +7807,10 @@ static void swat3_ai_step_impl(struct swat3_sim *sim)
       if (n->state == SWAT3_NPC_IDLE && n->ai_mode == SWAT3_AI_MODE_NORMAL &&
           sim->tac_graph && i < SWAT3_TAC_MAX_NPCS) {
         struct swat3_vec3 pat_init;
+        /* Spread initial patrol-node searches over three ticks. */
         if (sim->tac_graph->npc[i].archetype == SWAT4_ARCH_PATROLLER &&
             sim->tac_graph->npc[i].patrol_pause_ticks == 0u &&
+            sim->tick % 3u == i % 3u &&
             swat3_tactical_graph_next_patrol(sim->tac_graph, sim, i, n->pos, &pat_init)) {
           n->state = SWAT3_NPC_PATROL;
           n->ai_timer = 0u;

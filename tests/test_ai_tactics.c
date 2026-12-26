@@ -270,6 +270,33 @@ static void test_alt_portal_doorway_routing(void)
     delete_sim(sim);
 }
 
+static void test_idle_patrol_acquisition_is_staggered(void)
+{
+    struct swat3_scn_kv patrol_a[] = {
+        KV("classname", "PatrolPoint"), KV("origin", "60 0 0")
+    };
+    struct swat3_scn_kv patrol_b[] = {
+        KV("classname", "PatrolPoint"), KV("origin", "160 0 0")
+    };
+    struct swat3_scn_entity entities[] = { ENTITY(patrol_a), ENTITY(patrol_b) };
+    struct swat3_sim *sim = new_sim(entities, (uint32_t)COUNT(entities));
+
+    sim->player.pos = (struct swat3_vec3){0, 0, -1000};
+    for (size_t i = 0; i < 3u; ++i) {
+        add_suspect(sim, i, "HallPatrol", (struct swat3_vec3){0, 0, 32.0f * (float)i});
+        sim->npcs[i].state = SWAT3_NPC_IDLE;
+    }
+    swat3_tactical_graph_collect(sim->tac_graph, &sim->scn, &sim->sa);
+    swat3_tactical_graph_assign_npcs(sim->tac_graph, sim);
+
+    for (sim->tick = 0; sim->tick < 3u; ++sim->tick) {
+        swat3_ai_step(sim);
+        for (size_t i = 0; i < 3u; ++i)
+            CHECK(sim->npcs[i].state == (i <= sim->tick ? SWAT3_NPC_PATROL : SWAT3_NPC_IDLE));
+    }
+    delete_sim(sim);
+}
+
 static void test_archetype_routines(void)
 {
     struct swat3_scn_kv patrol_a[] = {
@@ -340,6 +367,7 @@ int main(void)
     test_collect_and_archetypes();
     test_cover_escape_threat_queries();
     test_alt_portal_doorway_routing();
+    test_idle_patrol_acquisition_is_staggered();
     test_archetype_routines();
     return EXIT_SUCCESS;
 }

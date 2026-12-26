@@ -2922,7 +2922,7 @@ static int draw_scn_opaque(struct swat3_canvas *c,
 
 static uint32_t flash_blind_color(const struct swat3_camera *cam)
 {
-  if (cam->flash_blind > 0.02f) {
+  if (cam->flash_blind > 0.0f) {
     float fb_a = cam->flash_blind > 0.92f ? 0.92f : cam->flash_blind;
     return 0xfff8e800u | (uint32_t)(fb_a * 255.0f);
   }
@@ -2963,6 +2963,34 @@ static void draw_scn_translucent_basis(struct swat3_canvas *canvas,
                                        size_t transform_count, struct swat3_tex_cache *textures,
                                        uint32_t skip_world_poly);
 
+static _Thread_local struct {
+  const struct swat3_scn *scene;
+  uint64_t revision;
+  uint32_t faces[64];
+  unsigned nfaces;
+  int overflow;
+} raster_mirrors;
+
+void swat3_raster_prewarm_mirrors(const struct swat3_scn *scene, uint64_t revision)
+{
+  if (!scene || !scene->polys ||
+      (revision && raster_mirrors.scene == scene && raster_mirrors.revision == revision))
+    return;
+  raster_mirrors.scene = scene;
+  raster_mirrors.revision = revision;
+  raster_mirrors.nfaces = 0;
+  raster_mirrors.overflow = 0;
+  for (uint32_t i = 0; i < scene->npolys; i++) {
+    if (!(scene->polys[i].flags & SWAT3_SCN_SURFACE_REFLECTIVE))
+      continue;
+    if (raster_mirrors.nfaces == sizeof raster_mirrors.faces / sizeof raster_mirrors.faces[0]) {
+      raster_mirrors.overflow = 1;
+      break;
+    }
+    raster_mirrors.faces[raster_mirrors.nfaces++] = i;
+  }
+}
+
 void swat3_canvas_draw_scn_mirrors(struct swat3_canvas *c,
                                   const struct swat3_camera *cam,
                                   const struct swat3_scn *scn,
@@ -2986,26 +3014,8 @@ void swat3_canvas_draw_scn_mirrors_ex(struct swat3_canvas *c,
       (c->face_priority && (size_t)c->w > SIZE_MAX / sizeof *c->face_priority / c->h) ||
       c->w > INT_MAX || c->h > INT_MAX || (scn->nsubmodels && !scn->submodels))
     return;
-  static _Thread_local struct {
-    const struct swat3_scn *scene;
-    uint64_t revision;
-    uint32_t faces[64];
-    unsigned nfaces;
-    int overflow;
-  } cache;
-  if (!c->gpu_revision || cache.scene != scn || cache.revision != c->gpu_revision) {
-    cache.scene = scn;
-    cache.revision = c->gpu_revision;
-    cache.nfaces = 0;
-    cache.overflow = 0;
-    for (uint32_t i = 0; i < scn->npolys; i++) {
-      if (scn->polys[i].flags & SWAT3_SCN_SURFACE_REFLECTIVE) {
-        if (cache.nfaces == 64) { cache.overflow = 1; break; }
-        cache.faces[cache.nfaces++] = i;
-      }
-    }
-  }
-  if (!cache.nfaces && !cache.overflow) return;
+  swat3_raster_prewarm_mirrors(scn, c->gpu_revision);
+  if (!raster_mirrors.nfaces && !raster_mirrors.overflow) return;
 
   enum { MAX_MIRRORS = 4, MAX_CANDIDATES = 64 };
   struct mirror_face {
@@ -3015,9 +3025,9 @@ void swat3_canvas_draw_scn_mirrors_ex(struct swat3_canvas *c,
     double range_sq;
   } mirrors[MAX_CANDIDATES];
   unsigned count = 0;
-  const uint32_t face_count = cache.overflow ? scn->npolys : cache.nfaces;
+  const uint32_t face_count = raster_mirrors.overflow ? scn->npolys : raster_mirrors.nfaces;
   for (uint32_t candidate = 0; candidate < face_count; candidate++) {
-    const uint32_t i = cache.overflow ? candidate : cache.faces[candidate];
+    const uint32_t i = raster_mirrors.overflow ? candidate : raster_mirrors.faces[candidate];
     const struct swat3_scn_poly *p = &scn->polys[i];
     if (!(p->flags & SWAT3_SCN_SURFACE_REFLECTIVE) || !swat3_bsp_face_drawable(p) ||
         p->first_corner > scn->ncorners || p->num_verts > scn->ncorners - p->first_corner)
@@ -4190,6 +4200,29 @@ static int sample_scn_floor_at(const struct swat3_floor_light_cache *fc,
   return found;
 }
 
+static struct swat3_floor_light_cache *get_floor_light_cache(struct swat3_tex_cache *tc,
+                                                             const struct swat3_scn *scn,
+                                                             uint64_t revision)
+{
+  if (!tc || !revision)
+    return NULL;
+  if (!tc->floor_light_cache)
+    tc->floor_light_cache = calloc(1, sizeof *tc->floor_light_cache);
+  if (!tc->floor_light_cache)
+    return NULL;
+  if (prepare_floor_light_cache(tc->floor_light_cache, scn, revision) != 0)
+    return NULL;
+  return tc->floor_light_cache;
+}
+
+void swat3_tex_cache_prewarm_actor_light(struct swat3_tex_cache *tc,
+                                        const struct swat3_scn *scn,
+                                        uint64_t revision)
+{
+  if (scn && scn->npolys)
+    (void)get_floor_light_cache(tc, scn, revision);
+}
+
 void swat3_scn_sample_actor_light_cached(struct swat3_tex_cache *tc,
                                          const struct swat3_scn *scn,
                                          uint64_t revision,
@@ -4206,15 +4239,7 @@ void swat3_scn_sample_actor_light_cached(struct swat3_tex_cache *tc,
       !isfinite(foot_pos.y) || !isfinite(foot_pos.z))
     return;
 
-  struct swat3_floor_light_cache *fc = NULL;
-  if (tc && revision != 0u) {
-    if (!tc->floor_light_cache)
-      tc->floor_light_cache = calloc(1, sizeof *tc->floor_light_cache);
-    if (tc->floor_light_cache &&
-        prepare_floor_light_cache(tc->floor_light_cache, scn, revision) == 0) {
-      fc = tc->floor_light_cache;
-    }
-  }
+  struct swat3_floor_light_cache *fc = get_floor_light_cache(tc, scn, revision);
 
   unsigned slot = 0;
   if (fc) {

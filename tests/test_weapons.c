@@ -132,9 +132,15 @@ static int test_merge_and_sim(void)
   CHECK(kit->recoil > 3.f && shots.count == 1);
   step(sim, 0);
   CHECK(shots.count == 1);
+  sim->player.inj.arm_injury = 50;
+  kit->recoil = 7.f;
   step(sim, 0);
   CHECK(shots.count == 2);
-  for (int i = 0; i < 3; i++) step(sim, 0);
+  CHECK(fabsf(kit->recoil - 6.02f) < 0.0001f);
+  step(sim, 0);
+  CHECK(shots.count == 2 && fabsf(kit->recoil - 5.1772f) < 0.0001f);
+  sim->player.inj.arm_injury = 0;
+  for (int i = 0; i < 2; i++) step(sim, 0);
   CHECK(shots.count == 3 && kit->mag_ammo[1][w] == 2 && kit->mag_ammo[0][w] == 9);
 
   step(sim, SWAT3_ACTION_BIT(SWAT3_ACTION_RELOAD));

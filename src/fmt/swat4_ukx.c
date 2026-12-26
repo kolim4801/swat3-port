@@ -2152,7 +2152,11 @@ int swat4_ukx_pose_mocap_gsm_blended(const struct swat4_ukx_mesh *ukx,
       double raw_dt = time_sec - blend->last_time_sec;
       float dt_s = (raw_dt > 0.0) ? (raw_dt > 0.25 ? 0.25f : (float)raw_dt) : 0.0f;
       blend->last_time_sec = time_sec;
-      const int transitioned = (desc.sig != blend->active_sig);
+      /* Another hit can restart the same one-shot before it finishes. */
+      const int flinch_restart = raw_dt >= 0.0 && mp->hit_flinch &&
+                                 mp->hit_flinch_sec < 0.55f && desc.up_seq &&
+                                 desc.up_frame < blend->cur_up_frame;
+      const int transitioned = (desc.sig != blend->active_sig) || flinch_restart;
       if (blend->blend_t < 1.0f) {
         if (!blend->use_snap) {
           blend->prev_lo_frame += dt_s * blend->prev_lo_fps;

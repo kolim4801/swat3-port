@@ -204,6 +204,22 @@ static void test_particles(void)
     assert(!fx.particles[i].active);
 }
 
+static void test_particle_first_step_interpolation(void)
+{
+  struct swat3_physics_fx fx;
+  const struct swat3_vec3 origin = {10, 20, 30};
+  swat3_physics_fx_init(&fx);
+  swat3_physics_fx_emit_sparks(&fx, origin, (struct swat3_vec3){1, 0, 0}, 1);
+  const struct swat3_particle *spark = &fx.particles[0];
+  const struct swat3_vec3 spawn = spark->pos;
+
+  swat3_physics_fx_step(&fx, NULL);
+  assert(spark->active && spark->pos.x > spawn.x);
+  assert(spark->render_prev_pos.x == spawn.x);
+  assert(spark->render_prev_pos.y == spawn.y);
+  assert(spark->render_prev_pos.z == spawn.z);
+}
+
 static void test_render(void)
 {
   struct swat3_canvas canvas = {0};
@@ -696,6 +712,7 @@ int main(void)
   test_obb_rotational_edge_cases();
   test_obb_hinged_door_latch_slide();
   test_particles();
+  test_particle_first_step_interpolation();
   test_render();
   return 0;
 }

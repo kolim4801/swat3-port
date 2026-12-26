@@ -2118,6 +2118,31 @@ static int test_keyboard_capture(void)
   return 0;
 }
 
+static int test_corner_slide_favors_larger_component(void)
+{
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim);
+  struct swat3_prop_box box = {
+    .x0 = 9.0f, .x1 = 30.0f, .y0 = 0.0f, .y1 = 60.0f,
+    .z0 = 9.0f, .z1 = 30.0f
+  };
+  sim->scn.prop_boxes = &box;
+  sim->scn.nprop_boxes = 1;
+
+  const struct swat3_vec3 start = { -0.25f, 0.0f, -0.25f };
+  struct swat3_vec3 pos = start;
+  CHECK(swat3_sim_walk(sim, &pos, 0.5f, 1.0f));
+  CHECK(pos.x == start.x && pos.z == start.z + 1.0f);
+  pos = start;
+  CHECK(swat3_sim_walk(sim, &pos, 1.0f, 0.5f));
+  CHECK(pos.x == start.x + 1.0f && pos.z == start.z);
+  CHECK(swat3_sim_walk(sim, &pos, 0.5f, 1.0f));
+  CHECK(pos.x == start.x + 1.5f && pos.z == start.z);
+
+  free(sim);
+  return 0;
+}
+
 static int test_lean_shot_wall_clearance(void)
 {
   struct swat3_sim *sim = calloc(1, sizeof *sim);
@@ -2154,6 +2179,35 @@ static int test_lean_shot_wall_clearance(void)
 
   sim->scn = saved_scn;
   swat3_sim_shutdown(sim);
+  free(sim);
+  return 0;
+}
+
+static int test_death_cam_wall_clearance(void)
+{
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim);
+  struct swat3_plane plane = { -1.f, 0.f, 0.f, -100.f };
+  struct swat3_vec3 verts[] = {
+    { 100.f, 0.f, -30.f }, { 100.f, 0.f, 30.f },
+    { 100.f, 100.f, 30.f }, { 100.f, 100.f, -30.f }
+  };
+  uint32_t indices[] = { 0, 1, 2, 3 };
+  struct swat3_scn_poly poly = { .tex_name = "steel_wall", .alpha = 255, .num_verts = 4 };
+  sim->loaded = 1;
+  sim->scn = (struct swat3_scn){
+    .planes = &plane, .nplanes = 1, .verts = verts, .nverts = 4,
+    .indices = indices, .ncorners = 4, .polys = &poly, .npolys = 1
+  };
+
+  const struct swat3_vec3 anchor = v3(0.f, 12.f, 0.f);
+  const float desired[] = { 89.f, 90.f, 99.9f, 100.f, 100.1f };
+  for (size_t i = 0; i < sizeof desired / sizeof desired[0]; i++) {
+    const struct swat3_vec3 eye = swat3_sim_trace_camera_boom(sim, anchor,
+                                                           v3(desired[i], 12.f, 0.f), 10.f);
+    CHECK(fabsf(eye.x - fminf(desired[i], 90.f)) < 0.001f);
+    CHECK(eye.y == anchor.y && eye.z == anchor.z);
+  }
   free(sim);
   return 0;
 }
@@ -2201,6 +2255,16 @@ static int test_subtick_render_interpolation(void)
   swat3_sim_mix_replay(sim, &r1);
   CHECK(swat3_replay_digest(&r1) == h0);
 
+  sim->player.pitch_rad = -1.2f;
+  ui->interp.player_pitch = -0.2f;
+  /* At alpha 0.75 the blended pitch plus either preview reaches the limit. */
+  swat3_ui_set_look_preview(ui, 0.0f, -0.5f);
+  swat3_ui_render_world_interp(ui, sim, &st, &c0, NULL, &tc, NULL, 0.75);
+  swat3_ui_set_look_preview(ui, 0.0f, -2.0f);
+  swat3_ui_render_world_interp(ui, sim, &st, &c5, NULL, &tc, NULL, 0.75);
+  CHECK(memcmp(c0.fb, c5.fb, bytes) == 0);
+  CHECK(sim->player.pitch_rad == -1.2f);
+
   swat3_canvas_free(&c0);
   swat3_canvas_free(&c5);
   swat3_canvas_free(&c1);
@@ -2241,7 +2305,11 @@ int main(int argc, char **argv)
     return 1;
   if (test_real_mission_perf() != 0)
     return 1;
+  if (test_corner_slide_favors_larger_component() != 0)
+    return 1;
   if (test_lean_shot_wall_clearance() != 0)
+    return 1;
+  if (test_death_cam_wall_clearance() != 0)
     return 1;
   if (test_subtick_render_interpolation() != 0)
     return 1;

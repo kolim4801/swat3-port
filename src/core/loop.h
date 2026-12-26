@@ -21,16 +21,16 @@
 #define SWAT3_TICK_MAX_FRAME_DT 0.25
 
 struct swat3_tick_clock {
-  double acc;        /* leftover time towards the next tick, < DT (or == DT after clamp) */
+  double acc;        /* leftover time towards the next tick, < DT */
   uint64_t tick;     /* completed ticks since reset */
   double alpha;      /* acc / DT in [0,1]: interpolation factor for rendering */
 };
 
 void swat3_tick_reset(struct swat3_tick_clock *c);
 
-/* Advance by one frame delta (already clamped to MAX_FRAME_DT; <=0 is a
- * no-op). Runs at most MAX_CATCHUP ticks, then drops leftover backlog down
- * to DT so a stall cannot echo through later frames. Returns the number of
+/* Advance by one frame delta (clamped to MAX_FRAME_DT; <=0 is a no-op).
+ * Runs at most MAX_CATCHUP ticks, then drops whole pending ticks while
+ * preserving the fractional remainder. Returns the number of
  * ticks to simulate; tick numbers for the callbacks are
  * c->tick - n + 1 .. c->tick. Updates c->alpha. */
 unsigned swat3_tick_advance(struct swat3_tick_clock *c, double frame_dt);

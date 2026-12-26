@@ -478,6 +478,35 @@ static int test_vfs_and_dat(void)
   return 0;
 }
 
+static int test_memory_zip_deflate(void)
+{
+  static const char name[] = "cue.wav";
+  static const char expected[] = "HELLO SWAT3";
+  uint8_t zip[1024];
+  const size_t zip_len = build_test_zip(zip, "unused.txt", "", name);
+  struct swat3_vfs *v = swat3_vfs_create();
+  CHECK(v && swat3_vfs_mount_zip_mem(v, zip, zip_len, "Sfx.zip") == 0);
+
+  uint8_t *first, *second;
+  size_t len;
+  CHECK(swat3_vfs_slurp_audio(v, "sfx", name, &first, &len) == 0);
+  CHECK(len == sizeof expected - 1 && memcmp(first, expected, sizeof expected) == 0);
+  first[0] = 0;
+  CHECK(swat3_vfs_slurp_audio(v, "sfx", name, &second, &len) == 0);
+  CHECK(len == sizeof expected - 1 && memcmp(second, expected, sizeof expected) == 0);
+  CHECK(first[0] == 0);
+  free(first);
+  free(second);
+
+  /* The second central-directory record advertises bytes beyond the archive. */
+  const size_t record = zip_len - 22u - (46u + sizeof name - 1u);
+  put_u32(zip + record + 20u, (uint32_t)zip_len);
+  CHECK(swat3_vfs_mount_zip_mem(v, zip, zip_len, "Bad.zip") == 0);
+  CHECK(swat3_vfs_slurp_audio(v, "bad", name, &second, &len) != 0);
+  swat3_vfs_destroy(v);
+  return 0;
+}
+
 static int test_indexed_bmp(void)
 {
   enum { PIXEL_OFFSET = 70 };
@@ -902,7 +931,7 @@ int main(void)
     return 1;
   if (test_world_texture_scope() != 0)
     return 1;
-  if (test_vfs_and_dat() != 0)
+  if (test_vfs_and_dat() != 0 || test_memory_zip_deflate() != 0)
     return 1;
   if (test_inflate_block_boundaries() != 0)
     return 1;

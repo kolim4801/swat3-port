@@ -96,6 +96,7 @@ struct swat3_sa_voice {
   size_t nsamples;
   size_t cursor;
   float gain_l, gain_r;
+  float mixed_gain_l, mixed_gain_r;
   float lowpass_cutoff;
   float lp_state_l, lp_state_r;
   float reverb_send;

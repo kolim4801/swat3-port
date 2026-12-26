@@ -626,6 +626,20 @@ static int test_smooth_yaw_and_suspect_los(void)
   step_n(sim, 1);
   CHECK(ai_test_angle_diff(sim->npcs[0].yaw_rad, y0) <= 0.80f);
 
+  /* A stalled officer turns toward sector coverage once per tick. */
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  sim->nnpcs = 1u;
+  sim->ndoors = 0u;
+  sim->cmd_state.elem_order = SWAT3_ORDER_FALL_IN;
+  sim->player.pos = (struct swat3_vec3){ 260.0f, 0.0f, 0.0f };
+  sim->player.yaw_rad = -1.570796f;
+  sim->npcs[0].pos = (struct swat3_vec3){ 0.0f, 0.0f, 0.0f };
+  sim->npcs[0].yaw_rad = 0.0f;
+  sim->npcs[0].inj.leg_injury = 200;
+  swat3_ai_step(sim);
+  CHECK(sim->npcs[0].pos.x == 0.0f && sim->npcs[0].pos.z == 0.0f);
+  CHECK(fabsf(sim->npcs[0].yaw_rad + 0.24f) < 1e-4f);
+
   /* 2. Armed suspect detects Lead at ~2.2m (86") even 90 deg off-axis + alerts accomplice. */
   CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
   swat3_sim_set_difficulty(sim, 1);
