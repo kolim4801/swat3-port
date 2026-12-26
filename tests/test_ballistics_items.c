@@ -605,13 +605,26 @@ static int test_utilities_and_ui_keys(void)
   sim->npcs[3].pos = (struct swat3_vec3){ 80.f, 0.f, 0.f };
   sim->npcs[3].health = 100;
   sim->npcs[3].state = SWAT3_NPC_CUFFED;
+  const uint8_t c2_stock = sim->player.kit.util_counts[SWAT3_UTIL_SEMTEX];
   in.actions = SWAT3_ACT_EXT_UTIL_SELECT(SWAT3_UTIL_SEMTEX) | SWAT3_ACT_EXT_UTIL_USE;
+  swat3_sim_step(sim, &in);
+  CHECK(sim->player.kit.channel_kind == SWAT3_CHAN_SEMTEX);
+  in.actions = 0;
+  sim->player.yaw_rad = 3.14159265f;
+  swat3_sim_step(sim, &in);
+  CHECK(sim->player.kit.channel_kind == SWAT3_CHAN_NONE);
+  CHECK(!sim->doors[0].c2_planted && sim->doors[0].locked);
+  CHECK(sim->player.kit.util_counts[SWAT3_UTIL_SEMTEX] == c2_stock);
+
+  sim->player.yaw_rad = 0.f;
+  in.actions = SWAT3_ACT_EXT_UTIL_USE;
   swat3_sim_step(sim, &in);
   CHECK(sim->player.kit.channel_kind == SWAT3_CHAN_SEMTEX);
   in.actions = 0;
   for (int t = 0; t < 80; t++)
     swat3_sim_step(sim, &in);
   CHECK(sim->doors[0].c2_planted == 1);
+  CHECK(sim->player.kit.util_counts[SWAT3_UTIL_SEMTEX] == c2_stock - 1);
   in.actions = SWAT3_ACT_EXT_UTIL_USE;
   swat3_sim_step(sim, &in);
   CHECK(sim->doors[0].c2_planted == 0 && sim->doors[0].breached == 1 && sim->doors[0].locked == 0);

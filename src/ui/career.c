@@ -3,6 +3,7 @@
 #include "ui/career.h"
 #include "core/replay.h"
 #include "sim/sim.h"
+#include "sim/swat4_equip.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -15,8 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static const char save_header[] = "SWAT3PORT-CAREER 3";
-static const char previous_header[] = "SWAT3PORT-CAREER 2";
+static const char save_header[] = "SWAT3PORT-CAREER 4";
 
 static int read_line(FILE *file, char *line, size_t capacity)
 {
@@ -112,14 +112,23 @@ int swat3_career_load(struct swat3_career *career, const struct swat3_sim *sim,
   char points[32], latest[8];
   int header_ok = read_line(file, header, sizeof header) == 0;
   int legacy = header_ok && strcmp(header, "SWAT3PORT-CAREER 1") == 0;
-  int with_loadout = header_ok && strcmp(header, save_header) == 0;
-  int valid = header_ok && (legacy || with_loadout || strcmp(header, previous_header) == 0) &&
+  int with_medals = header_ok && strcmp(header, save_header) == 0;
+  int with_loadout = header_ok && strcmp(header, "SWAT3PORT-CAREER 3") == 0;
+  int valid = header_ok && (legacy || with_medals || with_loadout ||
+                            strcmp(header, "SWAT3PORT-CAREER 2") == 0) &&
               read_line(file, mission, sizeof mission) == 0 &&
               read_line(file, fingerprint, sizeof fingerprint) == 0 &&
               read_line(file, points, sizeof points) == 0 &&
-              (legacy || read_line(file, latest, sizeof latest) == 0) &&
-              (!with_loadout || read_loadout(file, &saved.loadout) == 0) &&
-              fgetc(file) == EOF && !ferror(file);
+              (legacy || read_line(file, latest, sizeof latest) == 0);
+  if (valid && with_medals) {
+    int medals = read_number(file, 0x0f);
+    with_loadout = read_number(file, 1);
+    valid = medals >= 0 && with_loadout >= 0;
+    if (valid)
+      saved.medals_mask = (uint8_t)medals;
+  }
+  valid = valid && (!with_loadout || read_loadout(file, &saved.loadout) == 0) &&
+          fgetc(file) == EOF && !ferror(file);
   if (fclose(file) != 0 || !valid)
     return -1;
 
@@ -167,9 +176,9 @@ static int replace_progress(const struct swat3_career *career, const struct swat
   int ok = 0;
   if (file) {
     const char *name = sim->missions[career->next - 1].map_name;
-    const char *header = career->loadout.squad ? save_header : previous_header;
-    ok = fprintf(file, "%s\n%s\n%016" PRIx64 "\n%d\n%d\n", header, name,
-                 catalog_prefix(sim, career->next), career->total_score, career->last_score) >= 0 &&
+    ok = fprintf(file, "%s\n%s\n%016" PRIx64 "\n%d\n%d\n%d\n%d\n", save_header, name,
+                 catalog_prefix(sim, career->next), career->total_score, career->last_score,
+                 career->medals_mask, career->loadout.squad != 0) >= 0 &&
          (!career->loadout.squad || write_loadout(file, &career->loadout)) &&
          fflush(file) == 0 && fsync(fd) == 0;
     if (fclose(file) != 0)
@@ -280,8 +289,12 @@ static void finish_assignment(struct swat3_career *career, const struct swat3_si
 
 void swat3_career_finish(struct swat3_career *career, const struct swat3_sim *sim)
 {
-  if (can_finish_assignment(career, sim) && sim->score.mission_complete)
-    finish_assignment(career, sim);
+  if (!can_finish_assignment(career, sim) || !sim->score.mission_complete)
+    return;
+  if ((sim->swat4.flags & SWAT4_SIM_ACTIVE) &&
+      sim->score.total_score < swat4_difficulty_required_score(swat3_sim_get_difficulty(sim)))
+    return;
+  finish_assignment(career, sim);
 }
 
 int swat3_career_can_finish_training(const struct swat3_career *career,

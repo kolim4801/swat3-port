@@ -3253,16 +3253,33 @@ static void ai_officer_door_action(struct swat3_sim *sim, struct swat3_npc *off,
     if (ocmd == SWAT3_ORDER_MIRROR) {
       if (!(sim->cmd_state.team_flags[tidx] & 8u) &&
           off->kit.util_counts[SWAT3_UTIL_OPTIWAND] > 0u) {
+        float tx, tz, nx, nz;
+        ai_door_axes(sim, d_door, &dmid, &tx, &tz, &nx, &nz);
+        if ((off->pos.x - dmid.x) * nx + (off->pos.z - dmid.z) * nz > 0.f) {
+          nx = -nx;
+          nz = -nz;
+        }
+        /* Put the lens just beyond the threshold, clear of the mirrored panel. */
+        const struct swat3_vec3 lens = {
+          dmid.x + nx * 2.f, dmid.y + 10.f, dmid.z + nz * 2.f
+        };
         int armed_s = 0, unarmed_c = 0;
         for (size_t k = 0; k < sim->nnpcs; k++) {
           const struct swat3_npc *cn = &sim->npcs[k];
           if (!cn->active || cn->role == SWAT3_ROLE_OFFICER ||
               cn->state == SWAT3_NPC_INCAPACITATED || cn->state == SWAT3_NPC_CUFFED)
             continue;
-          if (dist_xz(dmid, cn->pos) <= 320.0f) {
-            if (cn->role == SWAT3_ROLE_SUSPECT && !cn->friendly) armed_s++;
-            else unarmed_c++;
-          }
+          const float dx = cn->pos.x - dmid.x;
+          const float dy = cn->pos.y - dmid.y;
+          const float dz = cn->pos.z - dmid.z;
+          if (dx * nx + dz * nz <= 0.f ||
+              dx * dx + dy * dy + dz * dz > 320.f * 320.f ||
+              !ai_door_los(sim, lens, (struct swat3_vec3){
+                cn->pos.x, cn->pos.y + 44.f, cn->pos.z
+              }, -1))
+            continue;
+          if (cn->role == SWAT3_ROLE_SUSPECT && !cn->friendly) armed_s++;
+          else unarmed_c++;
         }
         sim->cmd_state.team_flags[tidx] |= 8u;
         char mbuf[96];
@@ -3365,12 +3382,19 @@ static void ai_officer_door_action(struct swat3_sim *sim, struct swat3_npc *off,
   }
 }
 
+static int ai_drop_visible(const struct swat3_sim *sim, struct swat3_vec3 pos,
+                           struct swat3_vec3 drop)
+{
+  pos.y += 44.0f;
+  drop.y += 12.0f;
+  return ai_door_los(sim, pos, drop, -1);
+}
+
 static int ai_find_unsecured_drop(const struct swat3_sim *sim, struct swat3_vec3 pos,
                                   float max_dist)
 {
   int best = -1;
   float best_d2 = max_dist * max_dist;
-  struct swat3_vec3 eye = { pos.x, pos.y + 44.0f, pos.z };
   for (size_t i = 0; i < sim->ndrops; i++) {
     const struct swat3_dropped_evidence *dr = &sim->drops[i];
     if (!dr->active || dr->secured ||
@@ -3379,8 +3403,7 @@ static int ai_find_unsecured_drop(const struct swat3_sim *sim, struct swat3_vec3
       continue;
     float dx = dr->pos.x - pos.x, dz = dr->pos.z - pos.z;
     float d2 = dx * dx + dz * dz;
-    if (d2 < best_d2 &&
-        ai_door_los(sim, eye, (struct swat3_vec3){ dr->pos.x, dr->pos.y + 12.0f, dr->pos.z }, -1)) {
+    if (d2 < best_d2 && ai_drop_visible(sim, pos, dr->pos)) {
       best_d2 = d2;
       best = (int)i;
     }
@@ -7123,6 +7146,7 @@ static void swat3_ai_step_impl(struct swat3_sim *sim)
 
   const int decitick = ((sim->tick % 3u) == 0u);
   const int swat4_active = (sim->swat4.flags & SWAT4_SIM_ACTIVE) != 0u;
+  const int swat4_resistant_civilians = swat4_active && swat3_sim_get_difficulty(sim) >= 2;
   const float los_thresh = ai_surrender_threshold(sim, 1);
 
   struct swat3_vec3 p_eye = {
@@ -7237,6 +7261,9 @@ static void swat3_ai_step_impl(struct swat3_sim *sim)
         }
         continue;
       }
+      /* Preserve the resistance used by the compliance shout at close range. */
+      if (swat4_resistant_civilians && n->morale > 0.20f)
+        continue;
       int near_swat = (sim->player.health > 0 && dist_xz(n->pos, sim->player.pos) < 160.0f &&
                        ai_door_los(sim, n_eye, p_eye, -1));
       for (size_t k = 0; !near_swat && k < sim->nnpcs; k++) {
@@ -7321,6 +7348,12 @@ static void swat3_ai_step_impl(struct swat3_sim *sim)
       float dd = sqrtf(dx * dx + dz * dz);
       ai_turn_toward_yaw(n, direction_angle(dz, dx), 0.72f);
       if (dd <= 34.0f && fabsf(n->pos.y - dr->pos.y) <= 64.0f) {
+        /* A door may have closed since the suspect chose this weapon. */
+        if (!ai_drop_visible(sim, n->pos, dr->pos)) {
+          n->ai_mode = (uint8_t)SWAT3_AI_MODE_FLEEING;
+          n->ai_target_p1 = 0u;
+          continue;
+        }
         swat3_weapon_id pw = (swat3_weapon_id)dr->wpn;
         const struct swat3_weapon *wg = swat3_weapon_get(&sim->weapons, pw);
         n->primary_wpn = pw;

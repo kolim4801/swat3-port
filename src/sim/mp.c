@@ -662,6 +662,7 @@ static void check_mp_victory(struct swat3_sim *sim)
   if (mp->active_slots == 0 || (mp->flags & SWAT3_MP_FLAG_MATCH_OVER))
     return;
 
+  const int time_expired = mp->time_limit_s > 0u && mp->match_sec >= mp->time_limit_s;
   if (mp->gamemode == SWAT3_SIM_MP_DEATHMATCH && mp->max_score > 0) {
     for (int s = 0; s < (int)mp->active_slots; s++) {
       if (mp->slots[s].score >= mp->max_score) {
@@ -672,14 +673,16 @@ static void check_mp_victory(struct swat3_sim *sim)
         return;
       }
     }
-  } else if (mp->gamemode == SWAT3_SIM_MP_TEAM_DEATHMATCH && mp->max_score > 0) {
-    if (mp->team_score[0] >= mp->max_score || mp->team_score[1] >= mp->max_score) {
+  } else if (mp->gamemode == SWAT3_SIM_MP_TEAM_DEATHMATCH) {
+    if ((mp->max_score > 0 &&
+         (mp->team_score[0] >= mp->max_score || mp->team_score[1] >= mp->max_score)) ||
+        (time_expired && mp->team_score[0] != mp->team_score[1])) {
       uint8_t win_team = (mp->team_score[0] >= mp->team_score[1]) ? 0u : 1u;
       mp->flags |= SWAT3_MP_FLAG_MATCH_OVER;
       int best_s = 0xff;
       int16_t best_sc = INT16_MIN;
       for (int s = 0; s < (int)mp->active_slots; s++) {
-        if (mp->slots[s].team == win_team && mp->slots[s].score > best_sc) {
+        if (mp->slots[s].team == win_team && (best_s == 0xff || mp->slots[s].score > best_sc)) {
           best_sc = mp->slots[s].score;
           best_s = s;
         }
@@ -704,7 +707,7 @@ static void check_mp_victory(struct swat3_sim *sim)
     }
   }
 
-  if (mp->time_limit_s > 0u && mp->match_sec >= mp->time_limit_s) {
+  if (time_expired) {
     int order[10];
     size_t count = 0;
     swat3_mp_rank_slots(sim, order, &count);

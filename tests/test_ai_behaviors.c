@@ -190,6 +190,39 @@ static int test_difficulty_and_combat_rates(void)
   return 0;
 }
 
+static int test_swat4_stubborn_civilian_compliance(void)
+{
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim && swat3_sim_init(sim, NULL) == 0);
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  sim->swat4.flags = SWAT4_SIM_ACTIVE;
+  swat3_sim_set_difficulty(sim, 2);
+  sim->player.pos = (struct swat3_vec3){0.f, 0.f, 0.f};
+  sim->player.yaw_rad = sim->player.pitch_rad = 0.f;
+  sim->npcs[0].active = sim->npcs[1].active = sim->npcs[2].active = 0;
+  struct swat3_npc *civilian = &sim->npcs[3];
+  civilian->role = SWAT3_ROLE_CIVILIAN;
+  civilian->pos = (struct swat3_vec3){40.f, 0.f, 0.f};
+  civilian->morale = 0.90f;
+
+  swat3_sim_shout_compliance(sim);
+  CHECK(fabsf(civilian->morale - 0.65f) < 1e-4f);
+  step_n(sim, 1);
+  CHECK(civilian->state == SWAT3_NPC_IDLE);
+
+  const struct swat3_input_state shove = {.actions = SWAT3_ACT_EXT_MELEE};
+  swat3_sim_step(sim, &shove);
+  CHECK(civilian->stun_sec > 0.f && civilian->morale > 0.20f);
+  swat3_sim_shout_compliance(sim);
+  CHECK(civilian->state == SWAT3_NPC_SURRENDERING);
+  swat3_sim_use_interact(sim);
+  CHECK(civilian->state == SWAT3_NPC_CUFFED);
+
+  swat3_sim_shutdown(sim);
+  free(sim);
+  return 0;
+}
+
 static int test_hide_flee_hostage_rearm(void)
 {
   struct swat3_sim *sim = calloc(1, sizeof *sim);
@@ -323,18 +356,34 @@ static int test_hide_flee_hostage_rearm(void)
   step_n(sim, 12);
   CHECK(sim->npcs[2].state == SWAT3_NPC_ENGAGING && sim->npcs[2].armed == 1);
 
-  /* Dropped-weapon REARMING recovery */
+  /* A door closes after the suspect spots the dropped gun within pickup range. */
   sim->npcs[2].armed = 0;
   sim->npcs[2].primary_wpn = SWAT3_NO_WEAPON;
   sim->npcs[2].secondary_wpn = SWAT3_NO_WEAPON;
   sim->npcs[2].primary_ammo = 0u;
   sim->npcs[2].secondary_ammo = 0u;
-  sim->npcs[2].state = SWAT3_NPC_ALERTED;
-  sim->npcs[2].ai_mode = (uint8_t)SWAT3_AI_MODE_REARMING;
-  sim->npcs[2].ai_target_p1 = 1u; /* npcs[2]'s own dropped primary weapon at sim->drops[0] */
+  sim->npcs[2].state = SWAT3_NPC_SURRENDERING;
+  sim->npcs[2].ai_mode = SWAT3_AI_MODE_FAKE_SURRENDER;
+  sim->npcs[2].ai_timer = 0u;
+  sim->npcs[2].pos = (struct swat3_vec3){ 120.f, 0.f, 0.f };
   CHECK(sim->ndrops >= 1u && sim->drops[0].active == 1u && !sim->drops[0].secured);
+  sim->drops[0].pos = (struct swat3_vec3){ 150.f, 0.f, 0.f };
+  sim->ndoors = 1;
+  sim->doors[0] = (struct swat3_door){
+    .hinge = { 135.f, 0.f, -24.f }, .latch = { 135.f, 0.f, 24.f },
+    .open_deg = 90.f, .target_deg = 90.f, .max_deg = 90.f, .submodel_idx = -1
+  };
+  const int evidence = sim->score.evidence_total;
+  swat3_ai_step(sim);
+  CHECK(sim->npcs[2].ai_mode == SWAT3_AI_MODE_REARMING && sim->npcs[2].ai_target_p1 == 1u);
+  sim->doors[0].open_deg = sim->doors[0].target_deg = 0.f;
+  swat3_ai_step(sim);
+  CHECK(!sim->npcs[2].armed && sim->npcs[2].ai_target_p1 == 0u);
+  CHECK(sim->drops[0].active && sim->score.evidence_total == evidence);
+  sim->doors[0].open_deg = sim->doors[0].target_deg = 90.f;
   step_n(sim, 25);
   CHECK(sim->npcs[2].armed == 1 && sim->drops[0].active == 0u);
+  CHECK(sim->score.evidence_total == evidence - 1);
 
   /* 5. Squad anti-clumping separation, player-yield, crouch parity & SA sound bearing */
   CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
@@ -1911,6 +1960,7 @@ int main(int argc, char **argv)
   if (test_fall_in_corner_recovery() != 0) return 1;
   if (test_config_parsing() != 0) return 1;
   if (test_difficulty_and_combat_rates() != 0) return 1;
+  if (test_swat4_stubborn_civilian_compliance() != 0) return 1;
   if (test_hide_flee_hostage_rearm() != 0) return 1;
   if (test_replay_and_snapshot_sanitization() != 0) return 1;
   if (test_smooth_yaw_and_suspect_los() != 0) return 1;

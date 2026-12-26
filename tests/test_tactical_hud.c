@@ -157,7 +157,7 @@ static int test_synthetic_hud_and_roles(void)
   sim.gas_clouds[0].radius = 120.0f;
   sim.mission_exit_cell = 1;
   sim.player.kit.channel_kind = SWAT3_CHAN_TOOLKIT_DOOR;
-  sim.player.kit.channel_ticks = 12;
+  sim.ballistics.cfg.toolkit_time = 4.0f;
 
   struct swat3_hud_indicator_state ist;
   swat3_hud_eval_indicator(&sim, &sim.player,
@@ -173,10 +173,18 @@ static int test_synthetic_hud_and_roles(void)
                            swat3_hud_find_indicator(lead_rt, "Exit"),
                            800, 600, 32, 16, 0, 0, 0, 0, &ist);
   CHECK(ist.visible == 1 && strcmp(ist.sprite_path, "SWATDATA/UI/ui_EXIT.BMP") == 0);
-  swat3_hud_eval_indicator(&sim, &sim.player,
-                           swat3_hud_find_indicator(lead_rt, "Progress"),
-                           800, 600, 64, 12, 0, 0, 0, 0, &ist);
-  CHECK(ist.visible == 1);
+  const struct swat3_hud_indicator_def *progress = swat3_hud_find_indicator(lead_rt, "Progress");
+  const uint16_t remaining_ticks[] = {120, 60, 59, 1, 0};
+  const uint8_t expected_frames[] = {0, 4, 4, 7, 0};
+  for (size_t i = 0; i < sizeof remaining_ticks / sizeof remaining_ticks[0]; i++) {
+    sim.player.kit.channel_ticks = remaining_ticks[i];
+    const uint64_t before_progress = sim_digest(&sim);
+    swat3_hud_eval_indicator(&sim, &sim.player, progress,
+                             800, 600, 64, 12, 0, 0, 0, 0, &ist);
+    CHECK(ist.visible == (remaining_ticks[i] > 0) && ist.frame == expected_frames[i]);
+    CHECK(sim_digest(&sim) == before_progress);
+  }
+  sim.player.kit.channel_ticks = 12;
 
   /* Role resolution and distinct HUD hints across roles and Stealth/Dynamic modes */
   CHECK(swat3_hud_resolve_role(0, 0, 0) == SWAT3_HUD_ROLE_OFFICER_LEAD);

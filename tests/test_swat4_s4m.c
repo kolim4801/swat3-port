@@ -187,7 +187,7 @@ static void build_synth_s4m(struct mem_buf *b)
     N_NONE, N_ENGINE, N_MODELCLS, N_PSCLS, N_DOORCLS, N_SMACLS, N_ESCLS, N_ERCLS,
     N_SMCLS, N_TESTSM, N_PROPBOX, N_VEC, N_ROT, N_LOC, N_ROTP, N_SMPROP,
     N_SPGRP, N_ARCHPROP, N_ARCHNAME, N_CHANCE, N_MIN, N_MAX, N_COUNT, N_IRANGE,
-    N_GRPA, N_ARCH1, N_M1, N_PS0, N_D0, N_SMA0, N_ES0, N_ER0
+    N_GRPA, N_ARCH1, N_M1, N_PS0, N_D0, N_SMA0, N_ES0, N_ER0, N_PS1, N_ENTRYTYPE
   };
   const char *names[] = {
     "None", "Engine", "Model", "SwatPlayerStart", "FoodWall_Standard_Door",
@@ -195,11 +195,12 @@ static void build_synth_s4m(struct mem_buf *b)
     "StaticMesh", "Test_sm", "PropBox", "Vector", "Rotator",
     "Location", "Rotation", "StaticMesh", "SpawnerGroup", "Archetypes", "Archetype",
     "Chance", "Min", "Max", "Count", "IntegerRange",
-    "GroupA", "SynthEnemy", "Model1", "PS0", "Door0", "SMA0", "ES0", "ER0"
+    "GroupA", "SynthEnemy", "Model1", "PS0", "Door0", "SMA0", "ES0", "ER0",
+    "PS1", "EntryType"
   };
   for (int i = 0; i < 64; i++) mb_u8(b, 0u);
   size_t noff = b->len;
-  for (int i = 0; i < 32; i++) {
+  for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
     int32_t sl = (int32_t)(strlen(names[i]) + 1u);
     mb_ci(b, sl); mb_push(b, names[i], (size_t)sl); mb_u32(b, 0u);
   }
@@ -213,7 +214,7 @@ static void build_synth_s4m(struct mem_buf *b)
   mb_ci(b, N_ENGINE); mb_ci(b, N_SMCLS); mb_u32(b, -7); mb_ci(b, N_PROPBOX); /* -8 */
 
   struct mem_buf ed = {0};
-  uint32_t e_off[6] = {0}, e_sz[6] = {0};
+  uint32_t e_off[7] = {0}, e_sz[7] = {0};
 
   /* Exp 0: Model1 (2 zones z=0 & z=1, 3 solid nodes + 1 PF_Portal node!) */
   e_off[0] = (uint32_t)(b->len + ed.len);
@@ -257,11 +258,14 @@ static void build_synth_s4m(struct mem_buf *b)
   for (int v = 0; v < 16; v++) { mb_ci(&ed, vidx[v]); mb_ci(&ed, -1); }
   e_sz[0] = (uint32_t)(b->len + ed.len) - e_off[0];
 
-  /* Exp 1: SwatPlayerStart (-120, 0, 64) facing +X (Yaw=0) */
+  /* Exp 1: Secondary SwatPlayerStart, exported before the primary. */
   e_off[1] = (uint32_t)(b->len + ed.len);
   mb_stack_prefix(&ed);
-  prop_vec3(&ed, N_LOC, N_VEC, -120.f, 0.f, 64.f);
+  prop_vec3(&ed, N_LOC, N_VEC, 120.f, 0.f, 64.f);
   prop_rot(&ed, N_ROTP, N_ROT, 0, 0, 0);
+  mb_ci(&ed, N_ENTRYTYPE);
+  mb_u8(&ed, SWAT4_PROP_BYTE);
+  mb_u8(&ed, 1u);
   mb_ci(&ed, N_NONE);
   e_sz[1] = (uint32_t)(b->len + ed.len) - e_off[1];
 
@@ -319,21 +323,31 @@ static void build_synth_s4m(struct mem_buf *b)
   mb_ci(&ed, N_NONE);
   e_sz[5] = (uint32_t)(b->len + ed.len) - e_off[5];
 
+  /* Exp 6: Primary SwatPlayerStart with the default EntryType omitted. */
+  e_off[6] = (uint32_t)(b->len + ed.len);
+  mb_stack_prefix(&ed);
+  prop_vec3(&ed, N_LOC, N_VEC, -120.f, 0.f, 64.f);
+  mb_ci(&ed, N_NONE);
+  e_sz[6] = (uint32_t)(b->len + ed.len) - e_off[6];
+
   mb_push(b, ed.d, ed.len);
   free(ed.d);
 
   size_t exp_off = b->len;
-  const int32_t cls_refs[6] = { -1, -2, -3, -4, -5, -6 };
-  const int32_t nrefs[6] = { N_M1, N_PS0, N_D0, N_SMA0, N_ES0, N_ER0 };
-  const uint32_t flags[6] = { 0x00070001u, 0x02070001u, 0x02070001u, 0x02070001u, 0x02070001u, 0x00070001u };
-  for (int i = 0; i < 6; i++) {
+  const int32_t cls_refs[7] = { -1, -2, -3, -4, -5, -6, -2 };
+  const int32_t nrefs[7] = { N_M1, N_PS1, N_D0, N_SMA0, N_ES0, N_ER0, N_PS0 };
+  const uint32_t flags[7] = {
+    0x00070001u, 0x02070001u, 0x02070001u, 0x02070001u, 0x02070001u, 0x00070001u, 0x02070001u
+  };
+  for (int i = 0; i < 7; i++) {
     mb_ci(b, cls_refs[i]); mb_ci(b, 0); mb_u32(b, 0u); mb_ci(b, nrefs[i]);
     mb_u32(b, flags[i]); mb_ci(b, (int32_t)e_sz[i]); mb_ci(b, (int32_t)e_off[i]);
   }
   mb_patch32(b, 0u, SWAT4_UE2_MAGIC);
   mb_patch32(b, 4u, 129u | (27u << 16));
-  mb_patch32(b, 12u, 32u); mb_patch32(b, 16u, (uint32_t)noff);
-  mb_patch32(b, 20u, 6u);  mb_patch32(b, 24u, (uint32_t)exp_off);
+  mb_patch32(b, 12u, (uint32_t)(sizeof names / sizeof names[0]));
+  mb_patch32(b, 16u, (uint32_t)noff);
+  mb_patch32(b, 20u, 7u);  mb_patch32(b, 24u, (uint32_t)exp_off);
   mb_patch32(b, 28u, 8u);  mb_patch32(b, 32u, (uint32_t)ioff);
 }
 
@@ -549,8 +563,10 @@ static int test_synthetic_s4m(void)
   struct swat4_s4m_mission m = {0};
   CHECK(swat4_s4m_load_mission(root, mi, 1, &m) == 0);
   CHECK(m.scn.npolys == 5u && m.scn.nsubmodels == 1u);
-  CHECK(m.nentrypoints == 1u && m.ndoors == 1u && m.nspawners == 1u &&
+  CHECK(m.nentrypoints == 2u && m.ndoors == 1u && m.nspawners == 1u &&
         m.nrosters == 1u && m.narchetypes == 1u);
+  CHECK(strcmp(m.entrypoints[0].label, "PS0") == 0);
+  CHECK(strcmp(m.entrypoints[1].label, "PS1") == 0);
   CHECK(strcmp(m.archetypes[0].primary_weapon, "SwatEquipment.MP5") == 0);
 
   struct swat3_sa_world *sa = calloc(1, sizeof *sa);

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Regression tests for 12-class *_data.dat catalog, bounded LRU GSA cache,
  * and contextual character pose selection/blending (PAR-G11). */
+#include "fmt/swat4_ukx.h"
 #include "sim/char_anim.h"
 #include "sim/sim.h"
 #include "ui/ui.h"
@@ -584,8 +585,37 @@ static int test_owner_retail_catalog_and_render(const char *gd)
   return 0;
 }
 
+static int test_swat4_standing_surrender(const char *install_root)
+{
+  struct swat4_ukx_anim_set anims = {0};
+  struct swat4_ukx_mesh mesh = {0};
+  struct swat4_ukx_pose_blend blend = {0};
+  struct swat3_vec3 positions[8192];
+  struct swat3_gsm posed = {0};
+  const struct swat4_ukx_mocap_params params = {
+    .role = SWAT3_ROLE_SUSPECT,
+    .state = SWAT3_NPC_SURRENDERING,
+    .state_sec = 0.25f,
+  };
+
+  CHECK(swat4_ukx_load_anim_set(install_root, "SWATMaleAnimation", &anims) == 0);
+  CHECK(swat4_ukx_load_mesh(install_root, "SWATMaleAnimation", "SwatOfficer", 0, &mesh) == 0);
+  int result = swat4_ukx_pose_mocap_gsm_blended(&mesh, &anims, &params, 0.25, &blend,
+                                              positions, sizeof positions / sizeof positions[0],
+                                              &posed, NULL);
+  swat4_ukx_free_mesh(&mesh);
+  swat4_ukx_free_anim_set(&anims);
+  CHECK(result == 0);
+  CHECK(ieq_s(blend.cur_lo, "sComply") && blend.cur_lo_loop == 0);
+  return 0;
+}
+
 int main(int argc, char **argv)
 {
+  if (argc > 1 && strcmp(argv[1], "--swat4-owner") == 0) {
+    const char *gd = getenv("SWAT4_TEST_GAMEDATA");
+    return gd && *gd ? test_swat4_standing_surrender(gd) : 77;
+  }
   int owner_only = (argc > 1 && strcmp(argv[1], "--owner") == 0);
   if (!owner_only) {
     CHECK(test_parsing_and_selection() == 0);

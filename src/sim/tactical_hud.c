@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "core/loop.h"
 #include "core/settings.h"
 #include "fmt/mission.h"
 #include "input/input.h"
@@ -410,8 +411,17 @@ void swat3_hud_eval_indicator(const struct swat3_sim *sim, const struct swat3_pl
     out->visible = (uint8_t)(local->kit.channel_kind != SWAT3_CHAN_NONE && local->kit.channel_ticks > 0);
     hud_copy(out->sprite_path, sizeof out->sprite_path, "SWATDATA/UI/ui_Slider_strip.bmp");
     if (out->visible && ind->frames > 0) {
-      int f = (int)(local->kit.channel_ticks % ind->frames);
-      out->frame = (uint8_t)f;
+      const int is_c2 = local->kit.channel_kind == SWAT3_CHAN_SEMTEX;
+      const double seconds = is_c2 ? sim->ballistics.cfg.c2_apply_time
+                                   : sim->ballistics.cfg.toolkit_time;
+      const double raw_ticks = seconds * SWAT3_TICK_RATE_HZ;
+      int total_ticks = is_c2 ? 75 : 150;
+      if (isfinite(raw_ticks) && raw_ticks > 0.0)
+        total_ticks = raw_ticks <= 1.0 ? 1 : raw_ticks >= 1800.0 ? 1800 : (int)lround(raw_ticks);
+
+      const int remaining = local->kit.channel_ticks;
+      if (remaining < total_ticks)
+        out->frame = (uint8_t)(((total_ticks - remaining) * ind->frames) / total_ticks);
     }
   } else if (hud_ieq(ind->name, "Throw")) {
     out->visible = (uint8_t)(sim->nthrown > 0 && sim->thrown[0].active);

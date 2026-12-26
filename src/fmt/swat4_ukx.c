@@ -878,7 +878,7 @@ static int want_s4_anim_seq(const char *nm)
     "AimCenter", "cAimCenter", "LowReady", "cLowReady", "sStackUp", "cStackUp",
     "sStand", "cStand", "sCrouch",
     "cFidget", "sFidget", "sEnemyFidget", "cEnemyFidget", "sCivilianFidget",
-    "comply", "cComply", "cuffs", "sCuff", "sGetCuffed",
+    "comply", "sComply", "cComply", "cuffs", "sCuff", "sGetCuffed",
     "sReaction", "cReaction", "sLoop", "cLoop", "sTaser", "cTaser",
     "sFlashbang", "sGas", "sStunned", "cArmsUp", "sArmsUp"
   };

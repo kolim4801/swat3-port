@@ -252,8 +252,8 @@ static const struct swat3_image *read_sprite(struct swat3_tex_cache *cache, cons
   char number[16] = "";
   if (def->frames > 1)
     snprintf(number, sizeof number, "%d", frame);
-  const char *const extensions[] = {explicit_ext ? dot : native_alpha ? ".bmp" : ".tga",
-                                     native_alpha ? ".tga" : ".bmp"};
+  const char *const extensions[] = {explicit_ext ? dot : ".bmp",
+                                     (explicit_ext && !strcasecmp(dot, ".tga")) ? ".bmp" : ".tga"};
   char legacy[4][64];
   static const char *const subdirs[] = {"sprites/", "decals/", "decal/", ""};
   for (size_t i = 0; i < sizeof subdirs / sizeof subdirs[0]; i++)
@@ -272,7 +272,7 @@ static const struct swat3_image *read_sprite(struct swat3_tex_cache *cache, cons
     const char *scope = sources[i].scope;
     if (!sources[i].folder || (scope && !*scope) || (qualified && *sources[i].folder))
       continue;
-    for (size_t e = 0; e < (explicit_ext ? 1u : 2u); e++) {
+    for (size_t e = 0; e < 2u; e++) {
       char path[128];
       const int n = snprintf(path, sizeof path, "%s%.*s%s%s", sources[i].folder,
                              stem, def->name, number, extensions[e]);

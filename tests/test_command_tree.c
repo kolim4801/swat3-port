@@ -312,10 +312,29 @@ static int run_synthetic_suite(void)
   CHECK(sim->doors[0].locked == 0u);
   CHECK(fabsf(sim->npcs[2].pos.x - blue_x0) < 0.5f); /* Blue held position */
 
-  /* Mirror -> sets team_flags[0] bit 8 */
+  /* Mirror reports the visible suspect, excluding civilians nearby on our side
+   * and across a second closed door. */
+  const struct swat3_door other_door = sim->doors[1];
+  sim->doors[1].hinge = (struct swat3_vec3){ 210.f, 0.f, -24.f };
+  sim->doors[1].latch = (struct swat3_vec3){ 210.f, 0.f,  24.f };
+  sim->npcs[4] = (struct swat3_npc){
+    .active = 1u, .role = SWAT3_ROLE_HOSTAGE, .health = 100,
+    .pos = { 30.f, 0.f, 0.f }
+  };
+  sim->npcs[5] = sim->npcs[4];
+  sim->npcs[5].pos.x = 260.f;
+  sim->nnpcs = 6;
   swat3_sim_issue_tactical_order(sim, SWAT3_TEAM_RED, SWAT3_ORDER_MIRROR);
   swat3_sim_step(sim, &idle);
   CHECK((sim->cmd_state.team_flags[0] & 8u) != 0u);
+  int mirror_reported = 0;
+  for (size_t i = 0; i < sizeof sim->radio_log / sizeof sim->radio_log[0]; i++) {
+    if (strcmp(sim->radio_log[i], "Element: Mirroring - 1 suspect(s), 0 civilian(s).") == 0)
+      mirror_reported = 1;
+  }
+  CHECK(mirror_reported);
+  sim->nnpcs = 4;
+  sim->doors[1] = other_door;
 
   /* GasClear -> opens unlocked door 0 & spawns CS gas cloud from Red's kit */
   swat3_sim_issue_tactical_order(sim, SWAT3_TEAM_RED, SWAT3_ORDER_GAS_CLEAR);

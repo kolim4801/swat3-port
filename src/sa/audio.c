@@ -1382,6 +1382,15 @@ static size_t queue_variants_opts(struct swat3_audio *a, const char *noun,
       if (!found)
         continue;
       if (dedup && priority < 2 && first_cue) {
+        if (a->has_completed && a->completed.priority <= priority &&
+            !SDL_strcasecmp(a->completed.cue->noun, first_cue->noun) &&
+            !SDL_strcasecmp(a->completed.cue->verb, first_cue->verb)) {
+          lock(a);
+          const int on_air = owned_voice(a, a->radio_voice, a->radio_generation) != NULL;
+          unlock(a);
+          if (on_air)
+            return found;
+        }
         for (size_t q = 0; q < a->nradio; q++) {
           if (a->radio[q].priority <= priority &&
               !SDL_strcasecmp(a->radio[q].cue->noun, first_cue->noun) &&

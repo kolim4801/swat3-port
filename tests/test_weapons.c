@@ -152,6 +152,16 @@ static int test_merge_and_sim(void)
   snap.weapon_signature ^= 1u;
   CHECK(swat3_sim_import_snapshot(sim, &snap) != 0);
 
+  step(sim, 0);
+  swat3_sim_select_weapon(sim, w);
+  const int shots_before_hold = shots.count;
+  for (int i = 0; i < 10; i++) step(sim, fire);
+  CHECK(shots.count == shots_before_hold + 4 && kit->mag_ammo[0][w] == 5);
+  CHECK(kit->burst_left == 2);
+  for (int i = 0; i < 9; i++) step(sim, 0);
+  CHECK(shots.count == shots_before_hold + 6 && kit->mag_ammo[0][w] == 3);
+  CHECK(kit->burst_left == 0);
+
   CHECK(!write_file(sub, "MODGUNS.DAT", "Guns\n{\ninvalid\n}\n"));
   struct swat3_weapon_catalog probe;
   CHECK(swat3_weapons_load(&probe, vfs) != 0);

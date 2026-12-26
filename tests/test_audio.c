@@ -118,8 +118,19 @@ static int test_music_streams(struct swat3_vfs *v)
   /* Silence fades the current track using its own outgoing duration. */
   t=swat3_music_load(v,"","Click",1,1,0,.1f);CHECK(t);swat3_music_select(&m,t,"LOOP");
   swat3_music_select(&m,NULL,"");
-  for(int tick=0;tick<3;tick++){memset(lr,0,sizeof lr);swat3_music_pump(&m);swat3_music_mix(&m,lr,735);}
-  CHECK(!swat3_music_stats(&m).streams);swat3_music_reset(&m);
+  memset(lr,0,sizeof lr);swat3_music_mix(&m,lr,735);
+  CHECK(fabsf(swat3_music_stats(&m).gain[0]-2.f/3)<.0001f);
+  /* Selecting a new cue during the fade to silence preserves its end frame. */
+  CHECK(swat3_music_can_select(&m,"RETURN"));
+  t=swat3_music_load(v,"","Gunshot_MP5_SUP",.5f,1,0,0);CHECK(t);
+  swat3_music_select(&m,t,"RETURN");
+  memset(lr,0,sizeof lr);swat3_music_mix(&m,lr,735);
+  CHECK(fabsf(swat3_music_stats(&m).gain[0]-1.f/3)<.0001f);
+  memset(lr,0,sizeof lr);swat3_music_mix(&m,lr,734);
+  CHECK(swat3_music_stats(&m).streams==2);
+  swat3_music_mix(&m,lr+1468,1);
+  CHECK(swat3_music_stats(&m).streams==1&&swat3_music_stats(&m).gain[0]==0);
+  swat3_music_reset(&m);
   CHECK(!swat3_music_load(v,"","MissingMusic",1,1,0,0));
   CHECK(!swat3_music_load(v,"","Click",NAN,1,0,0));return 0;
 }

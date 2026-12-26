@@ -409,6 +409,22 @@ static int test_door_links_with_overlapping_cell_bounds(void)
   CHECK(open.perceived_db > closed.perceived_db);
   CHECK(open.lowpass_cutoff > closed.lowpass_cutoff);
 
+  /* The doorway still links cells that end before the outer probes. */
+  vertices[0].x = vertices[3].x = -24.f;
+  vertices[4].x = vertices[5].x = 24.f;
+  const struct swat3_vec3 near_source = {-12, 48, 50}, near_listener = {12, 48, 50};
+  struct swat3_sa_hearing narrow_closed, narrow_open;
+  swat3_sa_build_from_scn(&world, &scene);
+  CHECK(world.nportals == 1 && world.portals[0].door_idx == 0);
+  swat3_sa_propagate(&world, SWAT3_SA_FOOTSTEP_RUN, near_source, near_listener, 0, &narrow_closed);
+  CHECK(narrow_closed.heard && narrow_closed.hops == 1 && narrow_closed.lowpass_cutoff == 0.28f);
+  swat3_sa_set_door_open(&world, 0, 1.f);
+  swat3_sa_propagate(&world, SWAT3_SA_FOOTSTEP_RUN, near_source, near_listener, 0, &narrow_open);
+  CHECK(narrow_open.heard && narrow_open.hops == 1 && narrow_open.lowpass_cutoff == 0.94f);
+  CHECK(narrow_open.perceived_db > narrow_closed.perceived_db);
+  vertices[0].x = vertices[3].x = -100.f;
+  vertices[4].x = vertices[5].x = 100.f;
+
   /* A door inside one room should not create an acoustic boundary. */
   faces[1].cell_id = 0;
   swat3_sa_build_from_scn(&world, &scene);
@@ -487,6 +503,24 @@ static int test_door_links_with_overlapping_cell_bounds(void)
                                (struct swat3_vec3){28, 48, 50}));
   CHECK(swat3_sa_segment_clear(&world, &scene, (struct swat3_vec3){-28, 48, 50},
                               (struct swat3_vec3){-12, 48, 50}));
+
+  /* A sliding panel supplies the doorway when the compiled link is absent. */
+  scene.npolys = 2;
+  door[0].val = "SlidingDoor";
+  door[1].val = "20 0 0";
+  door[2].val = "20 96 0";
+  swat3_sa_build_from_scn(&world, &scene);
+  CHECK(world.nportals == 1 && world.portals[0].door_idx == 0);
+  scene.ncompiled_portals = 0;
+  swat3_sa_build_from_scn(&world, &scene);
+  CHECK(world.nportals == 1 && world.portals[0].door_idx == 0);
+  CHECK(world.portals[0].open_fraction == 0.f);
+  swat3_sa_propagate(&world, SWAT3_SA_GUNSHOT_UNSUPPRESSED, west, east, 0, &closed);
+  CHECK(closed.heard && closed.hops == 1 && closed.lowpass_cutoff == 0.28f);
+  swat3_sa_set_door_open(&world, 0, 1.f);
+  swat3_sa_propagate(&world, SWAT3_SA_GUNSHOT_UNSUPPRESSED, west, east, 0, &open);
+  CHECK(open.heard && open.hops == 1 && open.lowpass_cutoff == 0.94f);
+  CHECK(open.perceived_db > closed.perceived_db);
   return 0;
 }
 

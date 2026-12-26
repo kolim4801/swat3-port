@@ -160,6 +160,16 @@ static struct swat3_vfs *build_vfx_vfs(void)
     if (mount_bmp24(v, vp, imgs[i].r, imgs[i].g, imgs[i].b))
       return NULL;
   }
+  /* The retail impact table can resolve a base name with both formats present. */
+  const char *const impact_bmp = "SWATDATA/Textures/GlobalDecals/bmark.bmp";
+  const char *const impact_tga = "SWATDATA/Textures/GlobalDecals/bmark.tga";
+  const uint8_t tga[] = {
+    0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 32, 0x28,
+    80, 60, 120, 255
+  };
+  if (mount_bmp24(v, impact_bmp, 40, 40, 42) ||
+      mount_entry(v, impact_tga, impact_tga, tga, sizeof tga))
+    return NULL;
   return v;
 }
 
@@ -193,6 +203,10 @@ static int test_vfx_blood_toggle_and_replay(void)
   CHECK(swat3_decal_sprite_frame(tc, "", 1u, "sem_smoke", 0.0, &f0));
   CHECK(swat3_decal_sprite_frame(tc, "", 1u, "corona_small", 0.0, &f0) && f0.additive);
   CHECK(swat3_decal_material(tc, "", 1u, "sem_blast", &f0) && f0.image != NULL);
+  CHECK(swat3_tex_cache_get_asset(tc, NULL, "SWATDATA/Textures/GlobalDecals/bmark.tga", 1));
+  const struct swat3_image *impact_bmp =
+      swat3_tex_cache_get_asset(tc, NULL, "SWATDATA/Textures/GlobalDecals/bmark.bmp", 1);
+  CHECK(impact_bmp && swat3_decal_material(tc, "", 1u, "bullet_med", &f0) && f0.image == impact_bmp);
 
   sim->player.pos = (struct swat3_vec3){0.f, 0.f, 0.f};
   sim->player.yaw_rad = 0.f;

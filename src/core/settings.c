@@ -488,8 +488,13 @@ int swat3_settings_load_swat_cfg_buf(struct swat3_settings *s, const char *buf, 
             if (*sp) {
               *sp++ = '\0';
               sp = trim(sp);
-              (void)parse_int_clamped(v, WIN_MIN, WIN_MAX, &loaded.window_w, "res.w");
-              (void)parse_int_clamped(sp, WIN_MIN, WIN_MAX, &loaded.window_h, "res.h");
+              int width = loaded.window_w;
+              int height = loaded.window_h;
+              if (parse_int_clamped(v, WIN_MIN, WIN_MAX, &width, "res.w") == 0 &&
+                  parse_int_clamped(sp, WIN_MIN, WIN_MAX, &height, "res.h") == 0) {
+                loaded.window_w = width;
+                loaded.window_h = height;
+              }
             }
           } else if (!strcasecmp(k, "blood")) {
             apply_kv(&loaded, "gameplay", "blood", v);

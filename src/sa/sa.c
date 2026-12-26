@@ -717,6 +717,31 @@ static void build_route_lower_bounds(struct swat3_sa_world *sa)
   sa->route_min_loss_valid = 1;
 }
 
+static void link_door_rooms(struct swat3_sa_world *sa, const struct swat3_scn *scn,
+                            int door_idx, struct swat3_vec3 mid,
+                            struct swat3_vec3 normal, float floor_y)
+{
+  struct swat3_vec3 pa = {mid.x + normal.x * 42.f, mid.y, mid.z + normal.z * 42.f};
+  struct swat3_vec3 pb = {mid.x - normal.x * 42.f, mid.y, mid.z - normal.z * 42.f};
+  int ca = swat3_sa_cell_at(sa, pa);
+  int cb = swat3_sa_cell_at(sa, pb);
+  if (ca == cb) {
+    /* Overlapping room bounds require mapped floor surfaces on both sides. */
+    ca = mapped_floor_cell_at(sa, scn, pa.x, floor_y, pa.z, 1);
+    cb = mapped_floor_cell_at(sa, scn, pb.x, floor_y, pb.z, 1);
+    /* The outer samples can overshoot narrow cells next to the doorway. */
+    static const float offsets[] = {4.f, 8.f, 16.f, 32.f};
+    for (size_t i = 0; i < sizeof offsets / sizeof offsets[0] &&
+                       (ca < 0 || cb < 0 || ca == cb); i++) {
+      const float dx = normal.x * offsets[i], dz = normal.z * offsets[i];
+      ca = mapped_floor_cell_at(sa, scn, mid.x + dx, floor_y, mid.z + dz, 1);
+      cb = mapped_floor_cell_at(sa, scn, mid.x - dx, floor_y, mid.z - dz, 1);
+    }
+  }
+  if (ca >= 0 && cb >= 0 && ca != cb)
+    swat3_sa_add_portal(sa, ca, cb, door_idx, 0.0f, mid);
+}
+
 void swat3_sa_build_from_scn(struct swat3_sa_world *sa, const struct swat3_scn *scn)
 {
   if (!sa)
@@ -1005,22 +1030,12 @@ void swat3_sa_build_from_scn(struct swat3_sa_world *sa, const struct swat3_scn *
       struct swat3_vec3 nrm = (len > 1.f)
           ? (struct swat3_vec3){ -dz / len, 0.f, dx / len }
           : (struct swat3_vec3){ 0.f, 0.f, 1.f };
-      struct swat3_vec3 pa = { mid.x + nrm.x * 42.f, mid.y, mid.z + nrm.z * 42.f };
-      struct swat3_vec3 pb = { mid.x - nrm.x * 42.f, mid.y, mid.z - nrm.z * 42.f };
-      int ca = swat3_sa_cell_at(sa, pa);
-      int cb = swat3_sa_cell_at(sa, pb);
-      if (ca == cb) {
-        /* Overlapping room bounds can place both sides in one room. Require
-         * mapped floor surfaces on both sides before adding another link. */
-        ca = mapped_floor_cell_at(sa, scn, pa.x, floor_y, pa.z, 1);
-        cb = mapped_floor_cell_at(sa, scn, pb.x, floor_y, pb.z, 1);
-      }
-      if (ca >= 0 && cb >= 0 && ca != cb)
-        swat3_sa_add_portal(sa, ca, cb, door_idx, 0.0f, mid);
+      link_door_rooms(sa, scn, door_idx, mid, nrm, floor_y);
     }
     door_idx++;
   }
 
+  const int first_sliding_door = door_idx;
   for (uint32_t e = 0; e < scn->nentities && door_idx < SWAT3_SA_MAX_DOORS; e++) {
     const struct swat3_scn_entity *ent = &scn->entities[e];
     if (!sa_ieq(swat3_scn_ent_get(ent, "classname"), "SlidingDoor"))
@@ -1074,6 +1089,30 @@ void swat3_sa_build_from_scn(struct swat3_sa_world *sa, const struct swat3_scn *
   }
   if (scn->ncompiled_portals)
     add_compiled_portals(sa, scn);
+  if (first_sliding_door < door_idx && scn->submodels) {
+    uint8_t linked[SWAT3_SA_MAX_DOORS] = {0};
+    for (int i = 0; i < sa->nportals; i++) {
+      int idx = sa->portals[i].door_idx;
+      if (idx >= first_sliding_door && idx < door_idx)
+        linked[idx] = 1;
+    }
+    for (int i = first_sliding_door; i < door_idx; i++) {
+      if (linked[i])
+        continue;
+      /* Origin2 describes travel. Use the closed panel to find the doorway. */
+      const struct swat3_scn_submodel *model = &scn->submodels[sa->door_panels[i].model];
+      const struct swat3_vec3 lo = model->bmin, hi = model->bmax;
+      const float width = hi.x - lo.x, depth = hi.z - lo.z;
+      if (!isfinite(width) || !isfinite(depth) || !isfinite(hi.y - lo.y) ||
+          width < 0.f || depth < 0.f || width == depth || hi.y <= lo.y)
+        continue;
+      const struct swat3_vec3 mid = {lo.x + 0.5f * width, lo.y + 0.5f * (hi.y - lo.y),
+                                    lo.z + 0.5f * depth};
+      const struct swat3_vec3 normal = width < depth ? (struct swat3_vec3){1, 0, 0}
+                                                     : (struct swat3_vec3){0, 0, 1};
+      link_door_rooms(sa, scn, i, mid, normal, lo.y);
+    }
+  }
   if (has_portal_markers && sa->nportals == 0 && sa->ncells > 1 && sa->floor_grid_valid)
     infer_floor_portals(sa, scn);
   build_route_lower_bounds(sa);

@@ -16,6 +16,7 @@ struct swat3_music_track {
   atomic_uint_fast64_t read,write,underruns;
   atomic_int eof;
   int active,loop;
+  int fading_out;
   uint64_t loops,fade_left;
   float volume,gain,target,fade_out;
 };
@@ -106,7 +107,10 @@ struct swat3_music_track *swat3_music_load_pcm(int16_t *owned_pcm,size_t nsample
 void swat3_music_select(struct swat3_music *m,struct swat3_music_track *next,const char *name)
 {
   for(int i=0;i<2;i++)if(m->tracks[i]) {
-    struct swat3_music_track *t=m->tracks[i];t->target=0;t->fade_left=fade_frames(t->fade_out);
+    struct swat3_music_track *t=m->tracks[i];
+    if(t->fading_out)continue;
+    t->fading_out=1;
+    t->target=0;t->fade_left=fade_frames(t->fade_out);
     if(!t->fade_left)t->active=0;
   }
   swat3_music_collect(m);

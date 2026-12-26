@@ -95,6 +95,12 @@ static int test_settings_and_swat_cfg(void)
     "brightness=-15\r\n";
   CHECK(swat3_settings_load_swat_cfg_buf(&s, cfg_txt, sizeof cfg_txt - 1) == 0);
   CHECK(s.window_w == 1024 && s.window_h == 768);
+  const char bad_height[] = "res=1280 nope\r\n";
+  CHECK(swat3_settings_load_swat_cfg_buf(&s, bad_height, sizeof bad_height - 1) == 0);
+  CHECK(s.window_w == 1024 && s.window_h == 768);
+  const char bad_width[] = "res=nope 720\r\n";
+  CHECK(swat3_settings_load_swat_cfg_buf(&s, bad_width, sizeof bad_width - 1) == 0);
+  CHECK(s.window_w == 1024 && s.window_h == 768);
   CHECK(s.blood == 0 && s.lightmaps == 0 && s.shoot_good_guys == 0);
   CHECK(s.sound_volume == 45 && s.music_volume == 60 && s.dialog_volume == 75);
   CHECK(s.difficulty == 2 && s.invert_mouse == 1 && s.brightness == -15);

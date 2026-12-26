@@ -470,9 +470,15 @@ static int test_dialog_arbitration_and_spatial(void)
   CHECK(strcmp(swat3_audio_caption(a), "Clear.") == 0);
   CHECK(swat3_audio_dialog_stats(a).queued == 1); /* Duplicate CLR skipped. */
 
-  /* While Clear. is playing, queue another routine CLR, then preempt with OFFICER_DOWN. */
+  /* A repeat during playback must not put another copy on the queue. */
   sim->tick++;
   swat3_audio_event(a, SWAT3_SA_RADIO, sim->player.pos, -1, "@DLG:PLAYER:CLR:ALL");
+  swat3_audio_update(a, sim, 1, 0);
+  CHECK(swat3_audio_dialog_stats(a).queued == 1);
+
+  /* An urgent report still preempts distinct queued routine chatter. */
+  sim->tick++;
+  swat3_audio_event(a, SWAT3_SA_RADIO, sim->npcs[0].pos, -1, "@DLG:SS1:SURRENDER:ALL");
   swat3_audio_event(a, SWAT3_SA_RADIO, sim->player.pos, -1, "@DLG:RED_TEAM1:OFFICER_DOWN:ALL");
   swat3_audio_update(a, sim, 1, 0);
   CHECK(strcmp(swat3_audio_caption(a), "Clear.") == 0);
@@ -488,6 +494,12 @@ static int test_dialog_arbitration_and_spatial(void)
     swat3_audio_mix(a, drain, 1024);
   sim->tick += 30;
   swat3_audio_update(a, sim, 1, 0);
+  CHECK(swat3_audio_dialog_stats(a).started == 2);
+
+  /* Once the original has finished, the same cue can play again. */
+  swat3_audio_event(a, SWAT3_SA_RADIO, sim->player.pos, -1, "@DLG:PLAYER:CLR:ALL");
+  swat3_audio_update(a, sim, 1, 0);
+  CHECK(strcmp(swat3_audio_caption(a), "Clear.") == 0);
 
   /* 2. RANDOM_1..3 rotation across repeated NO_AMMO:* events. */
   char caps[3][64];

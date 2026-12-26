@@ -1243,7 +1243,7 @@ static int test_pack_resume(const char *game_data, const struct swat3_sim *combi
   FILE *save_file = fopen(base_save, "r");
   char header[32];
   CHECK(save_file && fgets(header, sizeof header, save_file) && !fclose(save_file));
-  CHECK(!strcmp(header, "SWAT3PORT-CAREER 3\n"));
+  CHECK(!strcmp(header, "SWAT3PORT-CAREER 4\n"));
   swat3_sim_shutdown(base);
   free(base);
   swat3_vfs_destroy(vfs);

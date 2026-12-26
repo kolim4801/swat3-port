@@ -71,6 +71,53 @@ static void test_shootable_explosion(void)
   assert(swat3_world_entities_load_snap(&we, &snap) == -1);
 }
 
+static void test_camera_wall_occlusion(void)
+{
+  struct swat3_scn_kv camera[] = {
+    KV("classname", "SecurityCam"), KV("origin", "0 64 0"),
+    KV("Target", "alarm"), KV("LightCone", "120"), KV("spawnflags", "4")
+  };
+  struct swat3_scn_entity entity = ENTITY(0, camera);
+  static struct swat3_plane plane = { .nx = 1, .dist = 32 };
+  static struct swat3_scn_poly wall = {
+    .tex_name = "concrete", .alpha = 255, .num_verts = 4
+  };
+  static struct swat3_vec3 verts[] = {
+    {32, 16, -24}, {32, 56, -24}, {32, 56, 24}, {32, 16, 24}
+  };
+  static uint32_t indices[] = {0, 1, 2, 3};
+  static struct swat3_sim sim = {
+    .loaded = 1,
+    .scn = {
+      .nplanes = 1, .planes = &plane, .npolys = 1, .polys = &wall,
+      .nverts = COUNT(verts), .verts = verts,
+      .ncorners = COUNT(indices), .indices = indices
+    }
+  };
+  static struct swat3_world_entities we;
+  const struct swat3_scn scn = { .nentities = 1, .entities = &entity };
+  char fired[1][SWAT3_WORLD_TARGET_CAP];
+
+  for (int remote = 0; remote <= 1; ++remote) {
+    sim.player.health = remote ? 0 : 100;
+    sim.nnpcs = remote ? 1u : 0u;
+    sim.npcs[0].active = 1;
+    sim.npcs[0].role = SWAT3_ROLE_OFFICER;
+    sim.npcs[0].health = 100;
+    struct swat3_vec3 *pos = remote ? &sim.npcs[0].pos : &sim.player.pos;
+    *pos = (struct swat3_vec3){64, 0, 0};
+    swat3_world_entities_collect(&we, &scn);
+
+    size_t nfired = 0;
+    swat3_world_entities_step(&we, &sim, fired, &nfired, COUNT(fired));
+    assert(nfired == 0);
+
+    pos->y = 64;
+    swat3_world_entities_step(&we, &sim, fired, &nfired, COUNT(fired));
+    assert(nfired == 1 && strcmp(fired[0], "alarm") == 0);
+  }
+}
+
 int main(void)
 {
   struct swat3_scn_kv mover[] = {
@@ -206,5 +253,6 @@ int main(void)
                                       COUNT(lights));
   assert(nlights >= 1);
   test_shootable_explosion();
+  test_camera_wall_occlusion();
   return 0;
 }

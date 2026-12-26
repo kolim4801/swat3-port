@@ -377,8 +377,13 @@ static int test_synthetic_mods(void)
   swat3_tex_cache_free(&tc);
   swat3_vfs_destroy(vfs);
 
+  static const char crlf_profile[] = "SWAT3_MODS_V1\r\nmods/alphamod.zip\r\nmods/betamod.zip\r\n";
+  CHECK(write_bin(mods.profile, (const uint8_t *)crlf_profile, sizeof crlf_profile - 1) == 0);
+  swat3_mods_free(&mods);
+
   vfs = swat3_vfs_create();
   CHECK(vfs && swat3_vfs_mount_zip(vfs, core_zip) == 0 && swat3_vfs_mount_dir(vfs, root) == 0);
+  CHECK(swat3_mods_open(&mods, vfs) == 0 && mods.saved.count == 2u);
   swat3_mods_mount(&mods, vfs, root);
   CHECK(mods.active.count == 2u);
   CHECK(swat3_sim_init(sim, vfs) == 0);
@@ -433,8 +438,8 @@ static int test_synthetic_mods(void)
     unlink(bp);
   }
   char p2[420];
-  snprintf(p2, sizeof p2, "%s/swat3-port/mods.list", cfg_dir); unlink(p2);
-  snprintf(p2, sizeof p2, "%s/swat3-port", cfg_dir); rmdir(p2);
+  snprintf(p2, sizeof p2, "%s/swat3port/mods.list", cfg_dir); unlink(p2);
+  snprintf(p2, sizeof p2, "%s/swat3port", cfg_dir); rmdir(p2);
   rmdir(cfg_dir); rmdir(mods_dir); rmdir(shell_dir); rmdir(root);
   if (saved_xdg) { setenv("XDG_CONFIG_HOME", saved_xdg, 1); free(saved_xdg); }
   else unsetenv("XDG_CONFIG_HOME");

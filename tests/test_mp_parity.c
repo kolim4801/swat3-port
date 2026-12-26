@@ -421,6 +421,27 @@ static int test_mp_tdm_teams_ai_ff_and_enemy_free(void)
   return 0;
 }
 
+static int test_mp_tdm_time_limit_uses_team_score(void)
+{
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim && swat3_sim_init(sim, NULL) == 0 && swat3_sim_load_mission(sim, "synthetic") == 0);
+  CHECK(swat3_mp_configure(sim, SWAT3_SIM_MP_TEAM_DEATHMATCH, 4, 20, 1, 0, 0) == 0);
+  sim->mp.slots[0].score = 7;
+  sim->mp.slots[2].score = 4;
+  sim->mp.slots[3].score = 5;
+  sim->mp.team_score[0] = 7;
+  sim->mp.team_score[1] = 9;
+  for (int tick = 0; tick < 29; tick++)
+    swat3_mp_step_tick(sim);
+  CHECK((sim->mp.flags & SWAT3_MP_FLAG_MATCH_OVER) == 0u);
+  swat3_mp_step_tick(sim);
+  CHECK((sim->mp.flags & SWAT3_MP_FLAG_MATCH_OVER) != 0u);
+  CHECK(sim->mp.winner_slot == 3u && sim->score.mission_complete == 1);
+  swat3_sim_shutdown(sim);
+  free(sim);
+  return 0;
+}
+
 static int test_mp_lms_life_support_penalties_and_ranking(void)
 {
   struct swat3_sim *sim = calloc(1, sizeof *sim);
@@ -1003,6 +1024,7 @@ int main(int argc, char **argv)
   if (test_custom_chat_persistence_and_trigger() != 0) return 1;
   if (test_mp_dm_scoring_evac_steal_and_respawn() != 0) return 1;
   if (test_mp_tdm_teams_ai_ff_and_enemy_free() != 0) return 1;
+  if (test_mp_tdm_time_limit_uses_team_score() != 0) return 1;
   if (test_mp_lms_life_support_penalties_and_ranking() != 0) return 1;
   if (test_mp_coop_assumable_ai_leader_ui_scoreboard_and_debrief() != 0) return 1;
   if (test_lan_discovery_all_modes_and_dedup() != 0) return 1;

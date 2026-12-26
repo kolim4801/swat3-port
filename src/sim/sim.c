@@ -7852,10 +7852,11 @@ static void emit_kit_sfx(struct swat3_sim *sim, const struct swat3_kit *kit,
 }
 
 /* Returns the weapon only on ticks that discharged a round. */
-static const struct swat3_weapon *step_kit(const struct swat3_weapon_catalog *weapons,
-                                           struct swat3_kit *kit, uint32_t pressed,
+static const struct swat3_weapon *step_kit(const struct swat3_sim *sim,
+                                           struct swat3_kit *kit, uint32_t pressed, uint32_t actions,
                                            float *pitch_kick, int *out_sfx_ev)
 {
+  const struct swat3_weapon_catalog *weapons = &sim->weapons;
   *pitch_kick = 0.f;
   if (out_sfx_ev)
     *out_sfx_ev = 0;
@@ -7903,7 +7904,10 @@ static const struct swat3_weapon *step_kit(const struct swat3_weapon_catalog *we
     kit->burst_left = 0;
     return NULL;
   }
-  if ((pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE)) && !kit->fire_cooldown && !kit->burst_left)
+  const uint32_t fire = SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE);
+  const int repeat_burst = !(sim->swat4.flags & SWAT4_SIM_ACTIVE) && gun->burst > 1 &&
+                           (actions & fire);
+  if (((pressed & fire) || repeat_burst) && !kit->fire_cooldown && !kit->burst_left)
     kit->burst_left = gun->burst;
   if (!kit->burst_left || kit->fire_cooldown)
     return NULL;
@@ -10156,6 +10160,14 @@ static float advance_lean(float current, uint32_t actions)
   return current + (target - current) * 0.25f;
 }
 
+static struct swat3_vec3 clear_shot_eye(const struct swat3_sim *sim,
+                                       struct swat3_vec3 base,
+                                       struct swat3_vec3 leaned_eye)
+{
+  base.y = leaned_eye.y;
+  return swat3_sim_trace_camera(sim, base, leaned_eye, 6.0f);
+}
+
 static int actor_blocks_pos(const struct swat3_sim *sim, struct swat3_vec3 cur,
                             struct swat3_vec3 cand, struct swat3_vec3 other, float radius)
 {
@@ -10436,7 +10448,7 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
   struct swat3_kit *kit = &sim->player.kit;
   float pitch_kick;
   int kit_sfx = 0;
-  const struct swat3_weapon *gun = step_kit(&sim->weapons, kit, pressed, &pitch_kick, &kit_sfx);
+  const struct swat3_weapon *gun = step_kit(sim, kit, pressed, in->actions, &pitch_kick, &kit_sfx);
   emit_kit_sfx(sim, kit, sim->player.pos, kit_sfx);
   const struct swat3_vec3 eye = {
     sim->player.pos.x + rx * sim->player.lean * 12.0f,
@@ -10451,9 +10463,10 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
     float hit_dist = (gun->zoom >= 2.0f || sm_ieq(gun->key, "win70"))
                    ? 3200.f : 2400.f;
     float shot_pitch = sim->player.pitch_rad + pitch_kick;
-    swat3_ballistics_fire(sim, -1, eye, sim->player.yaw_rad, shot_pitch,
+    const struct swat3_vec3 shot_eye = clear_shot_eye(sim, sim->player.pos, eye);
+    swat3_ballistics_fire(sim, -1, shot_eye, sim->player.yaw_rad, shot_pitch,
                           gun, kit->ammo_slot, &hit_dist);
-    notify_trigger_ray(sim, eye, sim->player.yaw_rad, shot_pitch, hit_dist + 2.0f, 8);
+    notify_trigger_ray(sim, shot_eye, sim->player.yaw_rad, shot_pitch, hit_dist + 2.0f, 8);
   }
   if (shove && sim->player.melee_cooldown == 0u) {
     sim->player.melee_cooldown = SWAT3_MELEE_COOLDOWN_TICKS;
@@ -11342,13 +11355,13 @@ void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
 
       float pitch_kick;
       int ok_sfx = 0;
-      const struct swat3_weapon *ogun = step_kit(&sim->weapons, &o->kit, pressed, &pitch_kick, &ok_sfx);
+      const struct swat3_weapon *ogun = step_kit(sim, &o->kit, pressed, ci->actions, &pitch_kick, &ok_sfx);
       emit_kit_sfx(sim, &o->kit, o->pos, ok_sfx);
       if (ogun) {
         if (o->inj.arm_injury > 0)
           o->kit.recoil *= 1.0f + 0.6f * ((float)o->inj.arm_injury * 0.01f);
         swat3_ai_notify_gunshot(sim, &o->kit, o->pos);
-        const struct swat3_vec3 o_eye = swat3_sim_officer_eye(o);
+        const struct swat3_vec3 o_eye = clear_shot_eye(sim, o->pos, swat3_sim_officer_eye(o));
         float hd = (ogun->zoom >= 2.0f || sm_ieq(ogun->key, "win70"))
                  ? 3200.f : 2200.f;
         float shot_pitch = o->pitch_rad + pitch_kick;

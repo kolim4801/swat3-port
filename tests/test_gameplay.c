@@ -2118,6 +2118,46 @@ static int test_keyboard_capture(void)
   return 0;
 }
 
+static int test_lean_shot_wall_clearance(void)
+{
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim && !swat3_sim_init(sim, NULL) && !swat3_sim_load_mission(sim, "synthetic"));
+  struct swat3_plane planes[] = {
+    { -1.f, 0.f, 0.f, -50.f }, { 0.f, 0.f, 1.f, -8.f }
+  };
+  struct swat3_vec3 verts[] = {
+    { 50.f, 0.f, -30.f }, { 50.f, 0.f, 30.f },
+    { 50.f, 100.f, 30.f }, { 50.f, 100.f, -30.f },
+    { -20.f, 0.f, -8.f }, { 20.f, 0.f, -8.f },
+    { 20.f, 100.f, -8.f }, { -20.f, 100.f, -8.f }
+  };
+  uint32_t indices[] = { 0, 1, 2, 3, 4, 5, 6, 7 };
+  struct swat3_scn_poly polys[] = {
+    { .tex_name = "steel_wall", .alpha = 255, .num_verts = 4 },
+    { .tex_name = "steel_wall", .alpha = 255, .num_verts = 4,
+      .plane_idx = 1, .first_corner = 4 }
+  };
+  sim->loaded = 1;
+  sim->nnpcs = sim->ndoors = 0;
+  const struct swat3_scn saved_scn = sim->scn;
+  sim->scn = (struct swat3_scn){
+    .planes = planes, .nplanes = 2, .verts = verts, .nverts = 8,
+    .indices = indices, .ncorners = 8, .polys = polys, .npolys = 2
+  };
+
+  const struct swat3_input_state in = {
+    .actions = SWAT3_ACTION_BIT(SWAT3_ACTION_LEAN_RIGHT) | SWAT3_ACTION_BIT(SWAT3_ACTION_FIRE)
+  };
+  sim->player.lean = 1.0f;
+  swat3_sim_step(sim, &in);
+  CHECK(sim->ndecals > 0 && fabsf(sim->decals[0].pos.z + 2.0f) < 0.1f);
+
+  sim->scn = saved_scn;
+  swat3_sim_shutdown(sim);
+  free(sim);
+  return 0;
+}
+
 static int test_subtick_render_interpolation(void)
 {
   struct swat3_sim *sim = calloc(1, sizeof *sim);
@@ -2200,6 +2240,8 @@ int main(int argc, char **argv)
   if (test_pad_flow() != 0)
     return 1;
   if (test_real_mission_perf() != 0)
+    return 1;
+  if (test_lean_shot_wall_clearance() != 0)
     return 1;
   if (test_subtick_render_interpolation() != 0)
     return 1;

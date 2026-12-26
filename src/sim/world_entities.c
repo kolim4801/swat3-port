@@ -696,7 +696,7 @@ static int sees_actor(const struct swat3_world_entity *e, const struct swat3_sim
   vec3 delta = sub(pos, e->pos);
   return dot(delta, delta) <= range * range &&
          dot(dir, unit(delta, dir)) >= cosf(cone * 0.5f * RAD) &&
-         !swat3_sim_segment_blocked_by_wall(sim, e->pos, pos);
+         !swat3_sim_ray_blocked_opaque(sim, e->pos, pos);
 }
 
 static vec3 camera_dir(const struct swat3_world_entity *e)

@@ -9,7 +9,16 @@
 
 #include "core/log.h"
 
-static const char header[] = "SWAT3_MODS_V1\n";
+static const char header[] = "SWAT3_MODS_V1";
+
+static int strip_line_ending(char *line)
+{
+  size_t n = strcspn(line, "\r\n");
+  if (line[n] != '\n' && !(line[n] == '\r' && line[n + 1] == '\n'))
+    return -1;
+  line[n] = '\0';
+  return 0;
+}
 
 static int read_order(struct swat3_mods *mods, size_t *missing)
 {
@@ -18,15 +27,14 @@ static int read_order(struct swat3_mods *mods, size_t *missing)
     return errno == ENOENT ? 0 : -1;
   struct swat3_mod_order order = {0};
   char line[162];
-  int ok = fgets(line, sizeof line, file) && !strcmp(line, header);
+  int ok = fgets(line, sizeof line, file) && strip_line_ending(line) == 0 &&
+           !strcmp(line, header);
 
   while (ok && fgets(line, sizeof line, file)) {
-    size_t n = strcspn(line, "\r\n");
-    if (line[n] != '\n' || order.count == SWAT3_MOD_ORDER_MAX) {
+    if (strip_line_ending(line) != 0 || order.count == SWAT3_MOD_ORDER_MAX) {
       ok = 0;
       break;
     }
-    line[n] = '\0';
     size_t i = 0;
     while (i < mods->files.count && strcmp(line, mods->files.paths[i]))
       i++;
@@ -146,7 +154,7 @@ void swat3_mods_mount(struct swat3_mods *mods, struct swat3_vfs *vfs, const char
 static int write_order(FILE *file, const void *data)
 {
   const struct swat3_mods *mods = data;
-  if (fputs(header, file) < 0)
+  if (fprintf(file, "%s\n", header) < 0)
     return -1;
   for (size_t i = 0; i < mods->saved.count; i++) {
     if (fprintf(file, "%s\n", mods->files.paths[mods->saved.indices[i]]) < 0)

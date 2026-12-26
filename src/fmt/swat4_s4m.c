@@ -1029,6 +1029,7 @@ struct actor_props {
   uint8_t has_loc, has_rot, has_scale3d, has_hinge_l, has_hinge_r, has_knob_l;
   uint8_t bad_loc;
   uint8_t is_locked, initially_open, is_exit, b_hidden;
+  uint8_t entry_type;
   uint8_t want_tags;
   uint8_t has_tag;
   uint8_t alloc_failed;
@@ -1216,6 +1217,8 @@ static int actor_prop_cb(const struct swat4_ue2_pkg *pkg,
     }
   } else if (ieq(pr->name, "Rotation") && swat4_ue2_prop_rotator(pr, ap->rot) == 0) {
     ap->has_rot = 1u;
+  } else if (ieq(pr->name, "EntryType")) {
+    (void)swat4_ue2_prop_u8(pr, &ap->entry_type);
   } else if (ieq(pr->name, "DrawScale")) {
     (void)swat4_ue2_prop_f32(pr, &ap->draw_scale);
   } else if (ieq(pr->name, "DrawScale3D") && swat4_ue2_prop_vec3(pr, ap->scale3d) == 0) {
@@ -3440,6 +3443,7 @@ int swat4_s4m_load_mission(const char *install_root,
   /* Extract actors & rosters. */
   struct sm_cache *smc = calloc(1, sizeof *smc);
   size_t sp_cap = 0, rg_cap = 0;
+  size_t first_secondary_start = SIZE_MAX;
   struct s4_lighting_info *lighting = calloc(1, sizeof *lighting);
   struct s4_door_class_def *door_defs = calloc(S4_DOOR_CLASS_MAX, sizeof *door_defs);
   struct s4_door_build_info *door_builds = calloc(SWAT4_SA_MAX_DOORS, sizeof *door_builds);
@@ -3560,7 +3564,16 @@ int swat4_s4m_load_mission(const char *install_root,
 
     if (is_ps || is_os) {
       if (out->nentrypoints < 16u) {
-        struct swat4_s4m_entrypoint *ep = &out->entrypoints[out->nentrypoints++];
+        size_t slot = out->nentrypoints++;
+        /* EntryType defaults to primary (0). Keep player starts in menu order. */
+        if (is_ps && ap.entry_type == 0u && first_secondary_start != SIZE_MAX) {
+          slot = first_secondary_start++;
+          memmove(&out->entrypoints[slot + 1], &out->entrypoints[slot],
+                  (out->nentrypoints - slot - 1) * sizeof out->entrypoints[0]);
+        } else if (is_ps && ap.entry_type == 1u && first_secondary_start == SIZE_MAX) {
+          first_secondary_start = slot;
+        }
+        struct swat4_s4m_entrypoint *ep = &out->entrypoints[slot];
         memset(ep, 0, sizeof *ep);
         ep->is_officer = (uint8_t)is_os;
         copy_str(ep->label, sizeof ep->label, ap.label[0] ? ap.label : on);

@@ -6,6 +6,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "sim/swat4_equip.h"
 #include "ui/ui.h"
 
 #define CHECK(ok) do { \
@@ -79,6 +80,32 @@ static int test_training_gate(void)
   return 0;
 }
 
+static int test_swat4_career_score_gate(const char *save)
+{
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim);
+  struct swat3_mission_entry map = {.map_name = "assignment"};
+  struct swat3_career career = {0};
+  sim->missions = &map;
+  sim->nmissions = sim->loaded = 1;
+  sim->player.health = 100;
+  sim->swat4.flags = SWAT4_SIM_ACTIVE;
+  swat3_sim_set_difficulty(sim, SWAT4_DIFF_HARD);
+  CHECK(swat3_career_load(&career, sim, save) == 0);
+
+  sim->score.mission_complete = 1;
+  sim->score.total_score = 74;
+  swat3_career_finish(&career, sim);
+  CHECK(career.next == 0 && career.total_score == 0 && access(save, F_OK) != 0);
+
+  sim->score.total_score = 75;
+  swat3_career_finish(&career, sim);
+  CHECK(career.next == 1 && career.total_score == 75 && !career.save_failed);
+  CHECK(unlink(save) == 0);
+  free(sim);
+  return 0;
+}
+
 int main(void)
 {
   CHECK(test_prelude() == 0);
@@ -87,6 +114,7 @@ int main(void)
   CHECK(mkdtemp(dir));
   char save[sizeof dir + sizeof "/progress"];
   snprintf(save, sizeof save, "%s/progress", dir);
+  CHECK(test_swat4_career_score_gate(save) == 0);
 
   struct swat3_mission_entry maps[] = {
     {.map_name = "relayannex"}, {.map_name = "junction"}, {.map_name = "switchyard"}
@@ -136,31 +164,37 @@ int main(void)
   CHECK(ui.mission_cursor == 0 && ui.screen == SWAT3_UI_MISSION_SELECT);
 
   sim->score.mission_complete = 1;
-  sim->score.total_score = 83;
+  sim->score.total_score = 95;
   swat3_ui_show_debrief(&ui, sim);
   swat3_ui_show_debrief(&ui, sim);
-  CHECK(ui.career.next == 1 && ui.career.total_score == 83);
+  CHECK(ui.career.next == 1 && ui.career.total_score == 95);
+  CHECK(ui.career.medals_mask == 2 && ui.career.last_awarded_medal == 2);
 
   swat3_ui_init(&ui);
   CHECK(swat3_career_load(&ui.career, sim, save) == 0);
   ui.selected_idx = 1;
   (void)swat3_ui_key_nav(&ui, sim, NULL, 40);
   CHECK(ui.screen == SWAT3_UI_MISSION_SELECT && ui.mission_cursor == 1);
-  CHECK(ui.career.next == 1 && ui.career.total_score == 83);
+  CHECK(ui.career.next == 1 && ui.career.total_score == 95);
+  CHECK(ui.career.medals_mask == 2 && ui.career.last_awarded_medal == 0);
 
   sim->current_mission = 1;
-  sim->score.total_score = 91;
+  const struct swat3_career_loadout kit = {.squad = 1, .officers = {1, 2, 3, 4, 5}};
+  ui.career.loadout = kit;
   swat3_ui_show_debrief(&ui, sim);
+  CHECK(ui.career.medals_mask == 10 && ui.career.last_awarded_medal == 4);
   (void)swat3_ui_key_nav(&ui, sim, NULL, 40);
   CHECK(ui.screen == SWAT3_UI_MISSION_SELECT && ui.career.next == 2);
-  CHECK(ui.career.total_score == 174);
+  CHECK(ui.career.total_score == 190);
   ui.selected_idx = 2;
   (void)swat3_ui_key_nav(&ui, sim, NULL, 40);
   CHECK(ui.screen == SWAT3_UI_MISSION_SELECT);
 
   swat3_ui_init(&ui);
   CHECK(swat3_career_load(&ui.career, sim, save) == 0);
-  CHECK(ui.career.next == 2 && ui.career.total_score == 174);
+  CHECK(ui.career.next == 2 && ui.career.total_score == 190);
+  CHECK(ui.career.medals_mask == 10 && ui.career.last_awarded_medal == 0);
+  CHECK(memcmp(&ui.career.loadout, &kit, sizeof kit) == 0);
   sim->nmissions = 3;
   CHECK(swat3_career_load(&ui.career, sim, save) == 0 && ui.career.next == 2);
   sim->career_missions = 2;
@@ -173,7 +207,8 @@ int main(void)
 
   sim->current_mission = 0;
   swat3_career_finish(&stale, sim);
-  CHECK(stale.next == 2 && stale.total_score == 174 && !stale.save_failed);
+  CHECK(stale.next == 2 && stale.total_score == 190 && !stale.save_failed);
+  CHECK(stale.medals_mask == 10 && stale.last_awarded_medal == 0);
 
   /* A foreign or malformed save must never be silently overwritten. */
   strcpy(maps[0].map_name, "another_campaign");

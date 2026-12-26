@@ -1160,6 +1160,29 @@ static float c2_place_dist(const struct swat3_sim *sim)
   return d;
 }
 
+static int c2_aims_at_door(const struct swat3_door *door, struct swat3_vec3 eye,
+                           float yaw, float pitch)
+{
+  const float angle = door->open_deg * (3.14159265f / 180.f);
+  const float lx = door->latch.x - door->hinge.x;
+  const float lz = door->latch.z - door->hinge.z;
+  const float vx = lx * cosf(angle) - lz * sinf(angle);
+  const float vz = lx * sinf(angle) + lz * cosf(angle);
+  const float dx = cosf(yaw) * cosf(pitch);
+  const float dz = sinf(yaw) * cosf(pitch);
+  const float det = vx * dz - vz * dx;
+  if (fabsf(det) <= 1e-4f)
+    return 0;
+
+  const float hx = door->hinge.x - eye.x;
+  const float hz = door->hinge.z - eye.z;
+  const float t = (vx * hz - vz * hx) / det;
+  const float u = (dx * hz - dz * hx) / det;
+  const float y = eye.y + sinf(pitch) * t;
+  return t > 0.01f && u >= -0.05f && u <= 1.05f &&
+         y >= door->hinge.y - 4.f && y <= door->hinge.y + 88.f;
+}
+
 void swat3_items_step_actor(struct swat3_sim *sim, int owner_slot,
                             uint32_t actions, uint32_t prev_actions)
 {
@@ -1205,12 +1228,14 @@ void swat3_items_step_actor(struct swat3_sim *sim, int owner_slot,
       } else {
         struct swat3_vec3 m = swat3_door_midpoint(sim, cd);
         float dx = m.x - pos.x, dz = m.z - pos.z;
-        float max_d = (kit->channel_kind == SWAT3_CHAN_SEMTEX)
-                      ? (c2_place_dist(sim) + 5.f) : 125.f;
+        const int is_c2 = kit->channel_kind == SWAT3_CHAN_SEMTEX;
+        float max_d = is_c2 ? c2_place_dist(sim) + 5.f : 125.f;
+        const int c2_lost_aim = is_c2 && !(sim->swat4.flags & SWAT4_SIM_ACTIVE) &&
+                               !c2_aims_at_door(cd, eye, yaw, pitch);
         if (dx * dx + dz * dz > max_d * max_d ||
             fabsf(m.y - pos.y) > 84.f ||
             fabsf(cd->open_deg) >= 25.f ||
-            (kit->channel_kind == SWAT3_CHAN_SEMTEX && (cd->spawnflags & 4u) != 0u) ||
+            (is_c2 && (cd->spawnflags & 4u) != 0u) || c2_lost_aim ||
             (kit->channel_kind == SWAT3_CHAN_TOOLKIT_DOOR &&
              !cd->locked && !(cd->door_flags & SWAT3_DOOR_WEDGED)) ||
             !items_has_los(sim, eye, (struct swat3_vec3){ m.x, m.y + 40.f, m.z },
