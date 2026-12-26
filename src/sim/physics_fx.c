@@ -897,8 +897,18 @@ static void emit_particle(struct swat3_physics_fx *pfx, struct swat3_particle pa
   particle.max_ticks = particle.ttl_ticks;
   particle.rot_rad = random01(pfx) * 6.2831853f;
   particle.rot_vel = (2.f * random01(pfx) - 1.f) * 4.f;
-  pfx->particles[pfx->next_particle] = particle;
-  pfx->next_particle = (pfx->next_particle + 1) % SWAT3_MAX_PARTICLES;
+  size_t slot = pfx->next_particle;
+  if (!pfx->particles[slot].active) {
+    /* Step in slot order so each particle gets the same RNG draws as before. */
+    size_t i = pfx->nactive_particles++;
+    while (i > 0 && pfx->active_particle_slots[i - 1] > slot) {
+      pfx->active_particle_slots[i] = pfx->active_particle_slots[i - 1];
+      --i;
+    }
+    pfx->active_particle_slots[i] = (uint16_t)slot;
+  }
+  pfx->particles[slot] = particle;
+  pfx->next_particle = (slot + 1) % SWAT3_MAX_PARTICLES;
 }
 
 void swat3_physics_fx_emit_cs_gas(struct swat3_physics_fx *pfx, vec3 pos, size_t count)
@@ -1027,9 +1037,15 @@ void swat3_physics_fx_step(struct swat3_physics_fx *pfx, const struct swat3_sim 
     if (pfx->ragdolls[i].active)
       step_ragdoll(&pfx->ragdolls[i], sim);
 
-  for (size_t i = 0; i < SWAT3_MAX_PARTICLES; ++i)
-    if (pfx->particles[i].active)
-      step_particle(pfx, &pfx->particles[i], sim);
+  size_t live = 0;
+  for (size_t i = 0; i < pfx->nactive_particles; ++i) {
+    uint16_t slot = pfx->active_particle_slots[i];
+    struct swat3_particle *particle = &pfx->particles[slot];
+    step_particle(pfx, particle, sim);
+    if (particle->active)
+      pfx->active_particle_slots[live++] = slot;
+  }
+  pfx->nactive_particles = live;
 
   if (sim && ++pfx->gas_ticks >= 6) {
     pfx->gas_ticks = 0;

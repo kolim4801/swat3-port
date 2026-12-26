@@ -769,6 +769,57 @@ static int test_combiner_edge_cases(void)
   return 0;
 }
 
+static int test_ue2_export_lookup(void)
+{
+  /* The last two distinct names have the same folded hash. */
+  const char *names[] = {"Outer", "Asset", "ASSET", "key_1s1lnkb", "key_16kmd7z"};
+  struct mem_buf b = {0};
+  for (int i = 0; i < 64; i++)
+    mb_u8(&b, 0u);
+  size_t name_off = b.len;
+  for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+    size_t len = strlen(names[i]) + 1u;
+    mb_ci(&b, (int32_t)len);
+    mb_push(&b, names[i], len);
+    mb_u32(&b, 0u);
+  }
+  size_t exp_off = b.len;
+  for (int32_t i = 0; i < 5; i++) {
+    mb_ci(&b, i == 2 ? 1 : 0); /* Export 0 supplies the second Asset's class. */
+    mb_ci(&b, 0);
+    mb_u32(&b, i == 2 ? 1u : 0u);
+    mb_ci(&b, i);
+    mb_u32(&b, 0u);
+    mb_ci(&b, 0);
+  }
+  mb_patch32(&b, 0u, SWAT4_UE2_MAGIC);
+  mb_patch32(&b, 4u, 129u | (27u << 16));
+  mb_patch32(&b, 12u, 5u);
+  mb_patch32(&b, 16u, (uint32_t)name_off);
+  mb_patch32(&b, 20u, 5u);
+  mb_patch32(&b, 24u, (uint32_t)exp_off);
+
+  struct swat4_ue2_pkg pkg;
+  CHECK(swat4_ue2_open_mem(b.d, b.len, &pkg) == 0);
+  CHECK(pkg.export_index != NULL);
+  struct swat4_ue2_pkg unindexed = pkg;
+  unindexed.export_index = NULL;
+  const struct swat4_ue2_pkg *variants[] = {&pkg, &unindexed};
+  for (size_t i = 0; i < sizeof variants / sizeof variants[0]; i++) {
+    const struct swat4_ue2_pkg *p = variants[i];
+    size_t idx = 0;
+    CHECK(swat4_ue2_find_export(p, "asset", NULL, &idx) == 0 && idx == 1);
+    CHECK(swat4_ue2_find_export(p, "ASSET", "outer", &idx) == 0 && idx == 2);
+    CHECK(swat4_ue2_find_export(p, "outer.Asset", NULL, &idx) == 0 && idx == 2);
+    CHECK(swat4_ue2_find_export(p, "key_1s1lnkb", NULL, &idx) == 0 && idx == 3);
+    CHECK(swat4_ue2_find_export(p, "KEY_16KMD7Z", NULL, &idx) == 0 && idx == 4);
+    CHECK(swat4_ue2_find_export(p, "missing", NULL, &idx) == -1 && idx == 4);
+  }
+  swat4_ue2_close(&pkg);
+  free(b.d);
+  return 0;
+}
+
 static int test_synthetic_ue2_pkg(void)
 {
   struct mem_buf b = {0};
@@ -903,11 +954,17 @@ static int test_synthetic_ue2_pkg(void)
 
   size_t idx = 0;
   struct swat3_image img = {0};
+  struct swat3_image world = {0};
+  const uint32_t masked_p8[] = {0xc80a1400u, 0x28b43cffu, 0x28b43cffu, 0xc80a1400u};
   CHECK(swat4_ue2_find_export(&pkg, "sh_p8", NULL, &idx) == 0);
   CHECK(swat4_ue2_load_texture(&pkg, idx, &img) == 0);
-  CHECK(img.w == 2u && img.h == 2u && (img.px[0] & 0xffu) == 0u &&
-        img.px[0] == 0xc80a1400u && img.px[1] == 0x28b43cffu);
+  CHECK(swat4_ue2_load_texture_world(NULL, &pkg, idx, &world, 0u) == 0);
+  CHECK(img.w == 2u && img.h == 2u && img.px && img.px != world.px &&
+        memcmp(img.px, masked_p8, sizeof masked_p8) == 0);
   swat3_fmt_free_image(&img);
+  CHECK(world.w == 2u && world.h == 2u && world.px &&
+        memcmp(world.px, masked_p8, sizeof masked_p8) == 0);
+  swat3_fmt_free_image(&world);
 
   CHECK(swat4_ue2_find_export(&pkg, "TEX_DXT1", "Texture", &idx) == 0);
   CHECK(swat4_ue2_load_texture(&pkg, idx, &img) == 0);
@@ -1117,6 +1174,7 @@ int main(int argc, char **argv)
     return test_owner_corpus();
   return test_synthetic_ini_and_catalog() ||
          test_compact_index_vectors() ||
+         test_ue2_export_lookup() ||
          test_synthetic_ue2_pkg() ||
          test_shader_graph_depth_and_cycles() ||
          test_shader_self_illum_and_color_modifier() ||

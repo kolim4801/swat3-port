@@ -70,6 +70,7 @@ struct swat4_ue2_pkg {
   size_t nimports;
   struct swat4_ue2_export *exports;
   size_t nexports;
+  struct swat4_ue2_export_key *export_index;
 };
 
 struct swat4_ue2_prop {

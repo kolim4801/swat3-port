@@ -83,6 +83,8 @@ struct swat3_physics_fx {
   size_t nbreakables, next_particle;
   uint32_t rng;
   uint8_t gas_ticks;
+  uint16_t active_particle_slots[SWAT3_MAX_PARTICLES];
+  size_t nactive_particles;
 };
 
 void swat3_physics_fx_init(struct swat3_physics_fx *pfx);

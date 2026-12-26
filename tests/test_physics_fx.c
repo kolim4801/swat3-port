@@ -202,6 +202,38 @@ static void test_particles(void)
     swat3_physics_fx_step(&fx, NULL);
   for (size_t i = 0; i < SWAT3_MAX_PARTICLES; ++i)
     assert(!fx.particles[i].active);
+  assert(fx.nactive_particles == 0);
+}
+
+static void test_particle_active_slots(void)
+{
+  struct swat3_physics_fx fx;
+  const struct swat3_vec3 origin = {0, 0, 0}, dir = {1, 0, 0};
+  const size_t last = SWAT3_MAX_PARTICLES - 1;
+  swat3_physics_fx_init(&fx);
+  swat3_physics_fx_emit_sparks(&fx, origin, dir, last);
+  swat3_physics_fx_emit_cs_gas(&fx, origin, 1);
+  swat3_physics_fx_emit_sparks(&fx, origin, dir, 1);
+  assert(fx.next_particle == 1);
+  assert(fx.nactive_particles == SWAT3_MAX_PARTICLES);
+
+  const unsigned spark_ttl = fx.particles[0].ttl_ticks;
+  const unsigned gas_ttl = fx.particles[last].ttl_ticks;
+  for (unsigned tick = 0; tick < spark_ttl; ++tick)
+    swat3_physics_fx_step(&fx, NULL);
+  assert(fx.nactive_particles == 1);
+  assert(fx.active_particle_slots[0] == last);
+  assert(!fx.particles[0].active);
+  assert(fx.particles[last].ttl_ticks == gas_ttl - spark_ttl);
+
+  swat3_physics_fx_emit_smoke(&fx, origin, 1.f, 1);
+  const unsigned smoke_ttl = fx.particles[1].ttl_ticks;
+  swat3_physics_fx_step(&fx, NULL);
+  assert(fx.nactive_particles == 2);
+  assert(fx.active_particle_slots[0] == 1);
+  assert(fx.active_particle_slots[1] == last);
+  assert(fx.particles[1].ttl_ticks == smoke_ttl - 1);
+  assert(fx.particles[last].ttl_ticks == gas_ttl - spark_ttl - 1);
 }
 
 static void test_particle_first_step_interpolation(void)
@@ -712,6 +744,7 @@ int main(void)
   test_obb_rotational_edge_cases();
   test_obb_hinged_door_latch_slide();
   test_particles();
+  test_particle_active_slots();
   test_particle_first_step_interpolation();
   test_render();
   return 0;

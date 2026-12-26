@@ -582,6 +582,7 @@ static int test_sight_block_culling(void)
   uint32_t indices[NPOLYS * 4];
   struct swat3_plane planes[NPOLYS];
   struct swat3_scn_poly polys[NPOLYS];
+  enum { TRANSLUCENT = 171, MALFORMED = 172, BLOCKER = 173 };
   memset(polys, 0, sizeof polys);
   for (int i = 0; i < NPOLYS; i++) {
     float x = (float)(i * 20 + 20);
@@ -597,7 +598,7 @@ static int test_sight_block_culling(void)
     polys[i].plane_idx = (uint32_t)i;
     polys[i].first_corner = (uint32_t)(i * 4);
     polys[i].num_verts = 4;
-    polys[i].alpha = (i == 173) ? 255u : 10u; /* only face 173 blocks sight */
+    polys[i].alpha = i == BLOCKER ? 255u : 10u;
   }
   struct swat3_scn scn = {0};
   scn.npolys = NPOLYS;
@@ -614,8 +615,8 @@ static int test_sight_block_culling(void)
   swat3_sa_build_from_scn(world, &scn);
   CHECK(world->sight_blocks_valid == 1);
 
-  float blocker_x = (float)(173 * 20 + 20);
-  float blocker_z = (float)((173 % 5) * 40) + 15.f;
+  float blocker_x = verts[BLOCKER * 4].x;
+  float blocker_z = verts[BLOCKER * 4].z + 15.f;
   for (int q = 0; q < 24; q++) {
     struct swat3_vec3 a = { blocker_x - 15.f, 40.f, (float)(q * 10) };
     struct swat3_vec3 b = { blocker_x + 15.f, 40.f, (float)(q * 10) };
@@ -629,6 +630,17 @@ static int test_sight_block_culling(void)
   CHECK(swat3_sa_segment_clear(world, &scn,
                                (struct swat3_vec3){ blocker_x - 10.f, 40.f, blocker_z + 60.f },
                                (struct swat3_vec3){ blocker_x + 10.f, 40.f, blocker_z + 60.f }));
+
+  polys[MALFORMED].alpha = 255u;
+  indices[MALFORMED * 4 + 3] = scn.nverts;
+  swat3_sa_build_from_scn(world, &scn);
+  for (int i = TRANSLUCENT; i <= BLOCKER; i++) {
+    const struct swat3_vec3 a = { verts[i * 4].x - 10.f, 40.f, verts[i * 4].z + 15.f };
+    const struct swat3_vec3 b = { a.x + 20.f, a.y, a.z };
+    uint32_t hit = UINT32_MAX;
+    CHECK(swat3_sa_segment_clear_hint(world, &scn, a, b, &hit) == (i != BLOCKER));
+    CHECK(hit == (i == BLOCKER ? (uint32_t)BLOCKER : UINT32_MAX));
+  }
   free(world);
   return 0;
 }

@@ -11,6 +11,7 @@
 #include "vfs/vfs.h"
 
 struct swat3_gpu_world;
+struct depth_sort_face;
 
 struct swat3_canvas {
   unsigned w, h;
@@ -28,6 +29,8 @@ struct swat3_canvas {
   int hud_overlay_only;
   int hud_unchanged;
   unsigned world_gl_tex;
+  struct depth_sort_face *depth_order_scratch;
+  size_t depth_order_capacity;
 };
 
 int swat3_canvas_init(struct swat3_canvas *c, unsigned w, unsigned h);

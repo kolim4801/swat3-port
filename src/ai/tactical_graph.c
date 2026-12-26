@@ -65,17 +65,39 @@ struct tac_candidate {
     float distance;
 };
 
+static int candidate_after(struct tac_candidate a, struct tac_candidate b, int descending)
+{
+    /* Equal distances retain the original graph traversal order. */
+    if (a.distance == b.distance)
+        return a.index > b.index;
+    return descending ? a.distance < b.distance : a.distance > b.distance;
+}
+
+static void sift_candidates(struct tac_candidate *candidates, size_t root, size_t count,
+                            int descending)
+{
+    const struct tac_candidate item = candidates[root];
+    while (root < count / 2) {
+        size_t child = 2 * root + 1;
+        if (child + 1 < count && candidate_after(candidates[child + 1], candidates[child], descending))
+            ++child;
+        if (!candidate_after(candidates[child], item, descending))
+            break;
+        candidates[root] = candidates[child];
+        root = child;
+    }
+    candidates[root] = item;
+}
+
 static void sort_candidates(struct tac_candidate *candidates, size_t count, int descending)
 {
-    for (size_t i = 1; i < count; ++i) {
-        const struct tac_candidate item = candidates[i];
-        size_t j = i;
-        while (j > 0 && (descending ? candidates[j - 1].distance < item.distance
-                                     : candidates[j - 1].distance > item.distance)) {
-            candidates[j] = candidates[j - 1];
-            --j;
-        }
-        candidates[j] = item;
+    for (size_t i = count / 2; i > 0; --i)
+        sift_candidates(candidates, i - 1, count, descending);
+    while (count > 1) {
+        const struct tac_candidate last = candidates[--count];
+        candidates[count] = candidates[0];
+        candidates[0] = last;
+        sift_candidates(candidates, 0, count, descending);
     }
 }
 

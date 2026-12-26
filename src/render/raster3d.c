@@ -252,6 +252,7 @@ void swat3_canvas_free(struct swat3_canvas *c)
   free(c->fb);
   free(c->zb);
   free(c->face_priority);
+  free(c->depth_order_scratch);
   memset(c, 0, sizeof *c);
 }
 
@@ -2567,8 +2568,18 @@ static void draw_bsp_polys(struct swat3_canvas *c, const struct swat3_camera_bas
   const int xform = rotation.active || rotation.has_offset;
 
   struct depth_sort_face *order = NULL;
-  if (reorder && npolys && c->face_priority && sizeof *order <= SIZE_MAX / npolys)
-    order = malloc((size_t)npolys * sizeof *order);
+  if (reorder && npolys && c->face_priority && sizeof *order <= SIZE_MAX / npolys) {
+    if (npolys > c->depth_order_capacity) {
+      struct depth_sort_face *grown = realloc(c->depth_order_scratch,
+                                             (size_t)npolys * sizeof *grown);
+      if (grown) {
+        c->depth_order_scratch = grown;
+        c->depth_order_capacity = npolys;
+      }
+    }
+    if (npolys <= c->depth_order_capacity)
+      order = c->depth_order_scratch;
+  }
 
   struct depth_tiles tiles = {
     (c->w + DEPTH_TILE_SIZE - 1) / DEPTH_TILE_SIZE,
@@ -2640,7 +2651,6 @@ static void draw_bsp_polys(struct swat3_canvas *c, const struct swat3_camera_bas
                   world && c->face_priority ? index : UINT32_MAX, occlusion, filter, flow_u);
   }
   free(tiles.min_z);
-  free(order);
 }
 
 struct frustum_plane {
@@ -3853,13 +3863,15 @@ void swat3_canvas_draw_scn(struct swat3_canvas *canvas, const struct swat3_camer
 }
 
 enum {
-  FLOOR_GRID_N = 32,
-  FLOOR_GRID_CELLS = FLOOR_GRID_N * FLOOR_GRID_N
+  FLOOR_GRID_N = 64,
+  FLOOR_GRID_CELLS = FLOOR_GRID_N * FLOOR_GRID_N,
+  FLOOR_GRID_MAX_REFS = 256
 };
 
 struct floor_tri_entry {
   uint32_t poly_idx;
   uint32_t c0, c1, c2;
+  float tx0, tx1, tz0, tz1, ty_min, ty_max;
   uint8_t gx0, gx1, gz0, gz1;
 };
 
@@ -3876,6 +3888,9 @@ struct swat3_floor_light_cache {
   struct floor_tri_entry *tris;
   size_t ntris;
   uint32_t *cell_tris;
+  uint32_t *overflow_tris;
+  uint32_t noverflow;
+  int grid_ready;
   uint32_t cell_head[FLOOR_GRID_CELLS];
   uint32_t cell_count[FLOOR_GRID_CELLS];
   struct {
@@ -3892,17 +3907,135 @@ static void free_floor_light_cache(struct swat3_floor_light_cache *fc)
     return;
   free(fc->tris);
   free(fc->cell_tris);
+  free(fc->overflow_tris);
   memset(fc, 0, sizeof *fc);
 }
 
 static int floor_grid_idx(float coord, float min_c, float inv_step)
 {
-  float f = floorf((coord - min_c) * inv_step);
-  if (!isfinite(f) || f <= 0.0f)
+  float f = (coord - min_c) * inv_step;
+  if (!(f > 0.0f))
     return 0;
   if (f >= (float)(FLOOR_GRID_N - 1))
     return FLOOR_GRID_N - 1;
   return (int)f;
+}
+
+static int floor_grid_cell(const struct swat3_floor_light_cache *fc, float x, float z)
+{
+  return floor_grid_idx(z, fc->min_z, fc->inv_cd) * FLOOR_GRID_N +
+         floor_grid_idx(x, fc->min_x, fc->inv_cw);
+}
+
+static int compare_floor_coord(const void *a, const void *b)
+{
+  float x = *(const float *)a, y = *(const float *)b;
+  return (x > y) - (x < y);
+}
+
+static void floor_grid_axis(const struct swat3_floor_light_cache *fc, float *ends,
+                            int z_axis, float *origin, float *inv_step)
+{
+  for (size_t i = 0; i < fc->ntris; i++) {
+    const struct floor_tri_entry *ft = &fc->tris[i];
+    ends[2 * i]     = z_axis ? ft->tz0 : ft->tx0;
+    ends[2 * i + 1] = z_axis ? ft->tz1 : ft->tx1;
+  }
+  size_t count = 2 * fc->ntris;
+  qsort(ends, count, sizeof *ends, compare_floor_coord);
+  size_t trim = count / 20;
+  *origin = ends[trim] - 2.0f;
+  *inv_step = (float)(FLOOR_GRID_N /
+                     fmax(64.0, (double)ends[count - 1 - trim] - ends[trim] + 4.0));
+}
+
+static int floor_tri_cell_refs(const struct floor_tri_entry *ft)
+{
+  return (ft->gx1 - ft->gx0 + 1) * (ft->gz1 - ft->gz0 + 1);
+}
+
+static int build_floor_grid(struct swat3_floor_light_cache *fc)
+{
+  if (!fc->ntris)
+    return 0;
+  float *ends = malloc(fc->ntris * 2 * sizeof *ends);
+  if (!ends)
+    return -1;
+  floor_grid_axis(fc, ends, 0, &fc->min_x, &fc->inv_cw);
+  floor_grid_axis(fc, ends, 1, &fc->min_z, &fc->inv_cd);
+  free(ends);
+
+  uint32_t overflow = 0;
+  for (size_t i = 0; i < fc->ntris; i++) {
+    struct floor_tri_entry *ft = &fc->tris[i];
+    ft->gx0 = (uint8_t)floor_grid_idx(ft->tx0, fc->min_x, fc->inv_cw);
+    ft->gx1 = (uint8_t)floor_grid_idx(ft->tx1, fc->min_x, fc->inv_cw);
+    ft->gz0 = (uint8_t)floor_grid_idx(ft->tz0, fc->min_z, fc->inv_cd);
+    ft->gz1 = (uint8_t)floor_grid_idx(ft->tz1, fc->min_z, fc->inv_cd);
+    if (floor_tri_cell_refs(ft) > FLOOR_GRID_MAX_REFS) {
+      overflow++;
+      continue;
+    }
+    for (int gz = ft->gz0; gz <= ft->gz1; gz++)
+      for (int gx = ft->gx0; gx <= ft->gx1; gx++)
+        fc->cell_count[gz * FLOOR_GRID_N + gx]++;
+  }
+
+  uint32_t total_refs = 0;
+  for (int c = 0; c < FLOOR_GRID_CELLS; c++) {
+    if (fc->cell_count[c] > UINT32_MAX - total_refs)
+      return 0;
+    fc->cell_head[c] = total_refs;
+    total_refs += fc->cell_count[c];
+    fc->cell_count[c] = 0;
+  }
+  if (total_refs && SIZE_MAX / total_refs < sizeof *fc->cell_tris)
+    return 0;
+  if (total_refs)
+    fc->cell_tris = malloc((size_t)total_refs * sizeof *fc->cell_tris);
+  if (overflow)
+    fc->overflow_tris = malloc((size_t)overflow * sizeof *fc->overflow_tris);
+  if ((total_refs && !fc->cell_tris) || (overflow && !fc->overflow_tris)) {
+    free(fc->cell_tris);
+    free(fc->overflow_tris);
+    fc->cell_tris = NULL;
+    fc->overflow_tris = NULL;
+    return -1;
+  }
+  for (size_t i = 0; i < fc->ntris; i++) {
+    const struct floor_tri_entry *ft = &fc->tris[i];
+    if (floor_tri_cell_refs(ft) > FLOOR_GRID_MAX_REFS) {
+      fc->overflow_tris[fc->noverflow++] = (uint32_t)i;
+      continue;
+    }
+    for (int gz = ft->gz0; gz <= ft->gz1; gz++) {
+      for (int gx = ft->gx0; gx <= ft->gx1; gx++) {
+        int c = gz * FLOOR_GRID_N + gx;
+        fc->cell_tris[fc->cell_head[c] + fc->cell_count[c]++] = (uint32_t)i;
+      }
+    }
+  }
+  fc->grid_ready = 1;
+  return 0;
+}
+
+static void floor_tri_height_bounds(struct floor_tri_entry *ft, float y0, float y1, float y2)
+{
+  float lo = fminf(y0, fminf(y1, y2));
+  float hi = fmaxf(y0, fmaxf(y1, y2));
+  float scale = fmaxf(fabsf(lo), fabsf(hi));
+  /* At most two weights can be negative, down to -0.02 each. Include
+   * that extrapolation and rounding of the weights and interpolated Y. */
+  if (scale <= 1e35f && ft->tx0 >= -1e15f && ft->tx1 <= 1e15f &&
+      ft->tz0 >= -1e15f && ft->tz1 <= 1e15f) {
+    float pad = 0.041f * (hi - lo) + (16.0f * FLT_EPSILON) * scale + 16.0f * FLT_MIN;
+    ft->ty_min = lo - pad;
+    ft->ty_max = hi + pad;
+  } else {
+    /* Extreme coordinates can overflow the sampler's intermediate arithmetic. */
+    ft->ty_min = -INFINITY;
+    ft->ty_max = INFINITY;
+  }
 }
 
 static int is_floor_poly_candidate(const struct swat3_scn *scn,
@@ -3969,35 +4102,17 @@ static int prepare_floor_light_cache(struct swat3_floor_light_cache *fc,
     return 0;
 
   free_floor_light_cache(fc);
-  float min_x = 1e30f, max_x = -1e30f, min_z = 1e30f, max_z = -1e30f;
   size_t max_tris = 0;
   for (uint32_t pi = 0; pi < scn->npolys; pi++) {
     const struct swat3_scn_poly *p = &scn->polys[pi];
     if (!is_floor_poly_candidate(scn, p))
       continue;
-    for (uint16_t k = 0; k < p->num_verts; k++) {
-      uint32_t vi = scn->indices[p->first_corner + k];
-      if (vi >= scn->nverts) continue;
-      struct swat3_vec3 v = scn->verts[vi];
-      if (!isfinite(v.x) || !isfinite(v.z)) continue;
-      if (v.x < min_x) min_x = v.x;
-      if (v.x > max_x) max_x = v.x;
-      if (v.z < min_z) min_z = v.z;
-      if (v.z > max_z) max_z = v.z;
-    }
     max_tris += (size_t)(p->num_verts - 2u);
   }
-  if (!max_tris || !(min_x <= max_x) || !(min_z <= max_z)) {
+  if (!max_tris) {
     publish_floor_cache_id(fc, scn, revision);
     return 0;
   }
-
-  float span_x = fmaxf(64.0f, (max_x - min_x) + 4.0f);
-  float span_z = fmaxf(64.0f, (max_z - min_z) + 4.0f);
-  fc->min_x = min_x - 2.0f;
-  fc->min_z = min_z - 2.0f;
-  fc->inv_cw = (float)FLOOR_GRID_N / span_x;
-  fc->inv_cd = (float)FLOOR_GRID_N / span_z;
 
   fc->tris = malloc(max_tris * sizeof *fc->tris);
   if (!fc->tris) {
@@ -4023,54 +4138,22 @@ static int prepare_floor_light_cache(struct swat3_floor_light_cache *fc,
         continue;
       if (!is_upward_floor_tri(scn, p, v0, v1, v2))
         continue;
-      float tx0 = fminf(v0.x, fminf(v1.x, v2.x)) - 0.5f;
-      float tx1 = fmaxf(v0.x, fmaxf(v1.x, v2.x)) + 0.5f;
-      float tz0 = fminf(v0.z, fminf(v1.z, v2.z)) - 0.5f;
-      float tz1 = fmaxf(v0.z, fmaxf(v1.z, v2.z)) + 0.5f;
-      int gx0 = floor_grid_idx(tx0, fc->min_x, fc->inv_cw);
-      int gx1 = floor_grid_idx(tx1, fc->min_x, fc->inv_cw);
-      int gz0 = floor_grid_idx(tz0, fc->min_z, fc->inv_cd);
-      int gz1 = floor_grid_idx(tz1, fc->min_z, fc->inv_cd);
       struct floor_tri_entry *ft = &fc->tris[fc->ntris++];
       ft->poly_idx = pi;
       ft->c0 = c0; ft->c1 = c1; ft->c2 = c2;
-      ft->gx0 = (uint8_t)gx0; ft->gx1 = (uint8_t)gx1;
-      ft->gz0 = (uint8_t)gz0; ft->gz1 = (uint8_t)gz1;
-      for (int gz = gz0; gz <= gz1; gz++)
-        for (int gx = gx0; gx <= gx1; gx++)
-          fc->cell_count[gz * FLOOR_GRID_N + gx]++;
+      ft->tx0 = fminf(v0.x, fminf(v1.x, v2.x)) - 0.5f;
+      ft->tx1 = fmaxf(v0.x, fmaxf(v1.x, v2.x)) + 0.5f;
+      ft->tz0 = fminf(v0.z, fminf(v1.z, v2.z)) - 0.5f;
+      ft->tz1 = fmaxf(v0.z, fmaxf(v1.z, v2.z)) + 0.5f;
+      floor_tri_height_bounds(ft, v0.y, v1.y, v2.y);
     }
   }
 
-  uint32_t total_refs = 0;
-  for (int c = 0; c < FLOOR_GRID_CELLS; c++) {
-    if (fc->cell_count[c] > UINT32_MAX - total_refs) {
-      free_floor_light_cache(fc);
-      return -1;
-    }
-    fc->cell_head[c] = total_refs;
-    total_refs += fc->cell_count[c];
-    fc->cell_count[c] = 0;
-  }
-  if (!total_refs) {
+  if (!fc->ntris) {
     free_floor_light_cache(fc);
-    publish_floor_cache_id(fc, scn, revision);
-    return 0;
-  }
-
-  fc->cell_tris = malloc((size_t)total_refs * sizeof *fc->cell_tris);
-  if (!fc->cell_tris) {
+  } else if (build_floor_grid(fc) < 0) {
     free_floor_light_cache(fc);
     return -1;
-  }
-  for (size_t ti = 0; ti < fc->ntris; ti++) {
-    const struct floor_tri_entry *ft = &fc->tris[ti];
-    for (int gz = (int)ft->gz0; gz <= (int)ft->gz1; gz++) {
-      for (int gx = (int)ft->gx0; gx <= (int)ft->gx1; gx++) {
-        int c = gz * FLOOR_GRID_N + gx;
-        fc->cell_tris[fc->cell_head[c] + fc->cell_count[c]++] = (uint32_t)ti;
-      }
-    }
   }
   publish_floor_cache_id(fc, scn, revision);
   return 0;
@@ -4157,16 +4240,28 @@ static int sample_scn_floor_at(const struct swat3_floor_light_cache *fc,
   float best_y = -1e30f;
   int found = 0;
 
-  if (fc && fc->scene == scn && fc->cell_tris) {
-    int gx = floor_grid_idx(x, fc->min_x, fc->inv_cw);
-    int gz = floor_grid_idx(z, fc->min_z, fc->inv_cd);
-    int c = gz * FLOOR_GRID_N + gx;
-    uint32_t head = fc->cell_head[c], cnt = fc->cell_count[c];
-    for (uint32_t k = 0; k < cnt; k++) {
-      uint32_t ti = fc->cell_tris[head + k];
+  if (fc && fc->scene == scn) {
+    if (!fc->grid_ready)
+      return 0;
+    int c = floor_grid_cell(fc, x, z);
+    uint32_t cell = fc->cell_head[c], end = cell + fc->cell_count[c];
+    uint32_t overflow = 0;
+    /* Visit both lists in scene order so equal heights retain the same winner. */
+    while (cell < end || overflow < fc->noverflow) {
+      uint32_t ti;
+      if (cell < end && (overflow == fc->noverflow ||
+                         fc->cell_tris[cell] < fc->overflow_tris[overflow]))
+        ti = fc->cell_tris[cell++];
+      else
+        ti = fc->overflow_tris[overflow++];
       if (ti >= fc->ntris)
         continue;
       const struct floor_tri_entry *ft = &fc->tris[ti];
+      /* tx0..tz1 use the same min - 0.5f/max + 0.5f AABB rejected by
+       * eval_floor_tri_sample() before barycentrics, so this cannot reject an accepted point. */
+      if (x < ft->tx0 || x > ft->tx1 || z < ft->tz0 || z > ft->tz1 ||
+          ft->ty_min > y_ref + 28.0f || ft->ty_max < y_ref - 120.0f || ft->ty_max < best_y)
+        continue;
       if (ft->poly_idx >= scn->npolys)
         continue;
       eval_floor_tri_sample(scn, &scn->polys[ft->poly_idx], ft->c0, ft->c1, ft->c2,
@@ -4175,9 +4270,6 @@ static int sample_scn_floor_at(const struct swat3_floor_light_cache *fc,
     }
     return found;
   }
-  if (fc && fc->scene == scn && !fc->cell_tris)
-    return 0;
-
   for (uint32_t pi = 0; pi < scn->npolys; pi++) {
     const struct swat3_scn_poly *p = &scn->polys[pi];
     if (!is_floor_poly_candidate(scn, p))
@@ -5900,7 +5992,7 @@ static struct {
   struct { unsigned y0, y1; } jobs[7];
   void (*fn)(unsigned, unsigned, void *);
   void *ctx;
-  unsigned generation, remaining, created;
+  unsigned pending, remaining, created;
   int stop, ready;
 } blit_pool = { .mutex = PTHREAD_MUTEX_INITIALIZER, .submit = PTHREAD_MUTEX_INITIALIZER,
                 .start = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER };
@@ -5909,14 +6001,13 @@ static _Thread_local int in_parallel_job = 0;
 
 static void *blit_worker(void *arg)
 {
-  const size_t index = (size_t)(uintptr_t)arg;
-  unsigned seen = 0;
+  (void)arg;
   pthread_mutex_lock(&blit_pool.mutex);
   for (;;) {
-    while (!blit_pool.stop && seen == blit_pool.generation)
+    while (!blit_pool.stop && !blit_pool.pending)
       pthread_cond_wait(&blit_pool.start, &blit_pool.mutex);
     if (blit_pool.stop) break;
-    seen = blit_pool.generation;
+    const unsigned index = --blit_pool.pending;
     const unsigned y0 = blit_pool.jobs[index].y0, y1 = blit_pool.jobs[index].y1;
     void (*fn)(unsigned, unsigned, void *) = blit_pool.fn;
     void *ctx = blit_pool.ctx;
@@ -5946,7 +6037,7 @@ static void blit_pool_init(void)
   if (cpus < 2) return;
   const unsigned workers = cpus > 8 ? 7 : (unsigned)(cpus - 1);
   for (unsigned i = 0; i < workers; i++) {
-    if (pthread_create(&blit_pool.threads[i], NULL, blit_worker, (void *)(uintptr_t)i) != 0) {
+    if (pthread_create(&blit_pool.threads[i], NULL, blit_worker, NULL) != 0) {
       blit_pool_shutdown();
       return;
     }
@@ -5970,16 +6061,20 @@ static void raster_parallel_rows_min(unsigned start, unsigned end,
     if (blit_pool.ready) {
       pthread_mutex_lock(&blit_pool.submit);
       pthread_mutex_lock(&blit_pool.mutex);
-      unsigned n = blit_pool.created, height = end - start;
+      const unsigned height = end - start;
+      const unsigned n = height > blit_pool.created ? blit_pool.created : height - 1;
       blit_pool.fn = fn;
       blit_pool.ctx = ctx;
       for (unsigned i = 0; i < n; i++) {
         blit_pool.jobs[i].y0 = start + (unsigned)((uint64_t)height * i / (n + 1));
         blit_pool.jobs[i].y1 = start + (unsigned)((uint64_t)height * (i + 1) / (n + 1));
       }
-      blit_pool.remaining = n;
-      blit_pool.generation++;
-      pthread_cond_broadcast(&blit_pool.start);
+      /* Leave one nonempty range for the caller and wake only workers with work. */
+      blit_pool.pending = blit_pool.remaining = n;
+      if (n == blit_pool.created)
+        pthread_cond_broadcast(&blit_pool.start);
+      else
+        for (unsigned i = 0; i < n; i++) pthread_cond_signal(&blit_pool.start);
       pthread_mutex_unlock(&blit_pool.mutex);
       in_parallel_job = 1;
       fn(start + (unsigned)((uint64_t)height * n / (n + 1)), end, ctx);
@@ -6082,6 +6177,13 @@ void swat3_canvas_blit_region_scaled(struct swat3_canvas *c,
     const unsigned iy = sy + (unsigned)(((int64_t)py - dy) * sh / dh);
     const uint32_t *srow = img->px + (size_t)iy * img->w;
     uint32_t *drow = c->fb + (size_t)py * c->w;
+    if (alpha_blend && fraction_step == 0u) {
+      /* Integral source steps need no fractional carry. */
+      for (unsigned ix = first_ix, px = (unsigned)x0;
+           px < (unsigned)x1; px++, ix += step)
+        drow[px] = blend_px(drow[px], srow[ix]);
+      continue;
+    }
     unsigned ix = first_ix, fraction = first_fraction;
     for (int px = x0; px < x1; px++) {
       const uint32_t sp = srow[ix];

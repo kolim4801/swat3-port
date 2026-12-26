@@ -62,6 +62,27 @@ static int ascii_ieq(const char *a, const char *b)
   return *a == '\0' && *b == '\0';
 }
 
+struct swat4_ue2_export_key {
+  uint32_t hash;
+  uint32_t index;
+};
+
+static uint32_t export_name_hash(const char *name)
+{
+  uint32_t hash = 2166136261u;
+  for (; *name; name++)
+    hash = (hash ^ (unsigned char)ch_lo(*name)) * 16777619u;
+  return hash;
+}
+
+static int compare_export_keys(const void *left, const void *right)
+{
+  const struct swat4_ue2_export_key *a = left, *b = right;
+  if (a->hash != b->hash)
+    return a->hash < b->hash ? -1 : 1;
+  return (a->index > b->index) - (a->index < b->index);
+}
+
 int swat4_ue2_read_compact_index(const uint8_t *buf, size_t len,
                                  size_t *pos, int32_t *out)
 {
@@ -228,6 +249,17 @@ static int parse_pkg(const uint8_t *buf, size_t len, struct swat4_ue2_pkg *out)
     out->exports[i] = ex;
     out->nexports++;
   }
+  if (ecnt > 1u)
+    out->export_index = malloc(ecnt * sizeof *out->export_index);
+  if (out->export_index) {
+    for (uint32_t i = 0; i < ecnt; i++) {
+      const char *name = swat4_ue2_name(out, out->exports[i].object_name);
+      out->export_index[i] = (struct swat4_ue2_export_key){
+        name ? export_name_hash(name) : 0u, i
+      };
+    }
+    qsort(out->export_index, ecnt, sizeof *out->export_index, compare_export_keys);
+  }
   return 0;
 }
 
@@ -343,6 +375,7 @@ void swat4_ue2_close(struct swat4_ue2_pkg *pkg)
   free(pkg->names);
   free(pkg->imports);
   free(pkg->exports);
+  free(pkg->export_index);
   free(pkg->owned_buf);
   memset(pkg, 0, sizeof *pkg);
 }
@@ -428,7 +461,26 @@ int swat4_ue2_find_export(const struct swat4_ue2_pkg *pkg, const char *obj_name,
     leaf = dot + 1;
   }
 
-  for (size_t i = 0; i < pkg->nexports; i++) {
+  const struct swat4_ue2_export_key *index = pkg->export_index;
+  size_t first = 0;
+  uint32_t hash = 0;
+  if (index) {
+    hash = export_name_hash(leaf);
+    size_t end = pkg->nexports;
+    while (first < end) {
+      size_t mid = first + (end - first) / 2u;
+      if (index[mid].hash < hash)
+        first = mid + 1u;
+      else
+        end = mid;
+    }
+  }
+
+  /* Entries with the same hash stay in export order. Verify each name. */
+  for (size_t pos = first; pos < pkg->nexports; pos++) {
+    if (index && index[pos].hash != hash)
+      break;
+    size_t i = index ? index[pos].index : pos;
     const char *on = swat4_ue2_name(pkg, pkg->exports[i].object_name);
     if (!on || !ascii_ieq(on, leaf))
       continue;
@@ -2221,8 +2273,8 @@ static int load_texture_resolved_dfs(const char *s4_root,
                          ? visited->peak_live_pixels - visited->live_pixels : 0u;
   if (saved_peak_live > visited->peak_live_pixels)
     visited->peak_live_pixels = saved_peak_live;
-  /* The finalized image belongs to the entry export, including any wrapper effects. */
-  if (visited->memo && visited->cutoffs == saved_cutoffs)
+  /* Memoize finalized child images only. The caller takes the root image and frees the memo. */
+  if (saved_count != 0 && visited->memo && visited->cutoffs == saved_cutoffs)
     ue2_mat_memo_store(visited->memo, pkg->buf, pkg_name, exp_idx, max_dim, world_mode,
                        (uint8_t)(subdepth > UINT8_MAX ? UINT8_MAX : subdepth),
                        fresh_visits, subpeak, rc, out);

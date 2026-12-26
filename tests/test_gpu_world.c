@@ -2,6 +2,13 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+#if defined(__linux__)
+#include <SDL2/SDL.h>
+#define SDL_USE_BUILTIN_OPENGL_DEFINITIONS
+#include <SDL2/SDL_opengles2.h>
+#endif
 
 #include "render/gpu_world.h"
 
@@ -242,6 +249,12 @@ static int test_gpu_dynamic_meshes(void)
     {6, -2, 8, 1, 0, 0, 0, 1, 1},
     {4,  2, 8, 0, 1, 0, 0, 1, 1}
   };
+  struct swat3_gpu_mesh_vtx additive[6], alpha[6];
+  for (size_t i = 0; i < 6; i++) {
+    additive[i] = alpha[i] = decal[i];
+    additive[i].g = alpha[i].g = 0;
+    additive[i].b = alpha[i].r = 1;
+  }
 
   CHECK(swat3_canvas_init(&canvas, WIDTH, HEIGHT) == 0);
   canvas.gpu_world = gpu;
@@ -251,16 +264,21 @@ static int test_gpu_dynamic_meshes(void)
   swat3_gpu_world_begin_dynamic(gpu);
   CHECK(swat3_gpu_world_queue_tris(gpu, world, 3, NULL, SWAT3_GPU_BLEND_OPAQUE, 1, 0) == 0);
   CHECK(swat3_gpu_world_queue_tris(gpu, decal, 6, NULL, SWAT3_GPU_BLEND_ALPHA, 0, 0) == 0);
+  CHECK(swat3_gpu_world_queue_tris(gpu, additive, 6, NULL, SWAT3_GPU_BLEND_ADDITIVE, 0, 0) == 0);
+  CHECK(swat3_gpu_world_queue_tris(gpu, alpha, 6, NULL, SWAT3_GPU_BLEND_ALPHA, 0, 0) == 0);
   CHECK(swat3_gpu_world_queue_tris(gpu, viewmodel, 3, NULL, SWAT3_GPU_BLEND_OPAQUE, 1, 1) == 0);
   const int rc = swat3_gpu_world_flush_dynamic(gpu, &canvas, &basis);
   CHECK(rc == 0);
-  CHECK(swat3_gpu_world_dynamic_tri_count(gpu) >= 4);
+  CHECK(swat3_gpu_world_dynamic_tri_count(gpu) >= 8);
 
-  /* Each submission contributes a different color to the black framebuffer. */
-  uint32_t colors = 0;
-  for (size_t i = 0; i < WIDTH * HEIGHT; i++)
-    colors |= canvas.fb[i];
-  CHECK((colors & 0xff000000u) && (colors & 0x00ff0000u) && (colors & 0x0000ff00u));
+  /* At the decal center, alpha green, additive blue, then alpha red. */
+  const uint32_t mixed = canvas.fb[WIDTH * (HEIGHT / 2) + WIDTH / 2];
+  CHECK(abs((int)(mixed >> 24) - 128) <= 1);
+  CHECK(abs((int)((mixed >> 16) & 255) - 64) <= 1);
+  CHECK(abs((int)((mixed >> 8) & 255) - 64) <= 1);
+
+  CHECK(canvas.fb[WIDTH * (HEIGHT / 2) + 40] == 0xff0000ffu);
+  CHECK(canvas.fb[WIDTH * (HEIGHT / 2) + 88] == 0x0000ffffu);
 
 cleanup:
   swat3_canvas_free(&canvas);
@@ -268,8 +286,192 @@ cleanup:
   return failed;
 }
 
+#if defined(__linux__)
+static int test_mirror_targets(void)
+{
+  enum { SIZE = 64 };
+  if (SDL_VideoInit("offscreen") != 0)
+    return 0;
+  int failed = 0;
+  struct swat3_gpu_world *gpu = NULL;
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+  SDL_Window *window = SDL_CreateWindow("mirror targets", 0, 0, SIZE, SIZE,
+                                        SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+  SDL_GLContext context = window ? SDL_GL_CreateContext(window) : NULL;
+  if (!context)
+    goto cleanup;
+  gpu = swat3_gpu_world_create(SIZE, SIZE);
+  if (!swat3_gpu_world_can_present_direct(gpu))
+    goto cleanup;
+  swat3_gpu_world_set_skip_readback(gpu, 1);
+
+  PFNGLGENFRAMEBUFFERSPROC gen_fbo;
+  PFNGLBINDFRAMEBUFFERPROC bind_fbo;
+  PFNGLFRAMEBUFFERTEXTURE2DPROC attach_texture;
+  PFNGLREADPIXELSPROC read_pixels;
+#define LOAD_GL(fn, name) do { \
+    void *proc = SDL_GL_GetProcAddress(name); \
+    CHECK(proc && sizeof(fn) == sizeof(proc)); \
+    memcpy(&(fn), &proc, sizeof(fn)); \
+  } while (0)
+  LOAD_GL(gen_fbo, "glGenFramebuffers");
+  LOAD_GL(bind_fbo, "glBindFramebuffer");
+  LOAD_GL(attach_texture, "glFramebufferTexture2D");
+  LOAD_GL(read_pixels, "glReadPixels");
+#undef LOAD_GL
+
+  struct swat3_vec3 wall[] = {{16,-16,16}, {16,-16,-16}, {16,16,-16}, {16,16,16}};
+  struct swat3_vec2 uv[4] = {{0}};
+  uint32_t indices[] = {0, 1, 2, 3};
+  const uint8_t red[] = {220, 15, 30};
+  struct swat3_scn_poly poly = {.tex_name = "testwall", .alpha = 255, .num_verts = 4,
+    .lmap_w = 1, .lmap_h = 1, .lightmap_rgb = red};
+  const struct swat3_scn scene = {.npolys = 1, .nverts = 4, .ncorners = 4,
+    .polys = &poly, .verts = wall, .indices = indices, .uvs = uv};
+  struct swat3_canvas canvas = {.w = SIZE, .h = SIZE};
+  const struct swat3_camera_basis view = {.right = {0,0,-1}, .up = {0,1,0}, .fwd = {1,0,0},
+    .focal_x = SIZE / 2, .focal_y = SIZE / 2, .half_w = SIZE / 2, .half_h = SIZE / 2};
+  struct swat3_camera_basis reflected[2] = {view, view};
+  reflected[0].focal_x = reflected[0].focal_y = reflected[0].half_w = reflected[0].half_h = 64;
+  reflected[1] = reflected[0];
+  reflected[1].fwd.x = -1;
+  reflected[1].right.z = 1;
+  const struct swat3_vec3 mirrors[][4] = {
+    {{8,-2,6}, {8,-2,2}, {8,2,2}, {8,2,6}},
+    {{8,-2,-2}, {8,-2,-6}, {8,2,-6}, {8,2,-2}}
+  };
+  const uint8_t expected[][3] = {{220, 15, 30}, {26, 38, 54}};
+  GLuint fbo = 0;
+  gen_fbo(1, &fbo);
+  CHECK(fbo);
+  for (int frame = 0; frame < 2; frame++) {
+    for (int i = 0; i < 2; i++)
+      CHECK(swat3_gpu_world_queue_mirror(gpu, &reflected[i ^ frame], mirrors[i], 4, 1.f) == 0);
+    CHECK(swat3_gpu_world_draw(gpu, 1, &canvas, &view, &scene, NULL) == 0);
+    bind_fbo(GL_FRAMEBUFFER, fbo);
+    attach_texture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                   swat3_gpu_world_color_texture(gpu), 0);
+    for (int i = 0; i < 2; i++) {
+      uint8_t pixel[4] = {0};
+      read_pixels(16 + 32 * i, SIZE / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+      CHECK(pixel[3] == 255);
+      for (int channel = 0; channel < 3; channel++)
+        CHECK(abs(pixel[channel] - expected[i ^ frame][channel]) <= 1);
+    }
+  }
+
+cleanup:
+  swat3_gpu_world_destroy(gpu);
+  if (context) SDL_GL_DeleteContext(context);
+  if (window) SDL_DestroyWindow(window);
+  SDL_VideoQuit();
+  return failed;
+}
+#endif
+
+static int test_static_run_frustum(struct swat3_gpu_world *gpu, unsigned width, unsigned height)
+{
+  int failed = 0;
+  struct swat3_canvas canvas = {0};
+  struct swat3_vec3 verts[] = {{8,-16,13}, {8,-16,9}, {8,16,9}, {8,16,13}};
+  struct swat3_vec2 uv[4] = {{0}};
+  uint32_t indices[] = {0, 1, 2, 3};
+  const uint8_t red[] = {220, 15, 30};
+  struct swat3_scn_poly poly = {
+    .tex_name = "testwall", .alpha = 255, .num_verts = 4,
+    .lmap_w = 1, .lmap_h = 1, .lightmap_rgb = red
+  };
+  const struct swat3_scn scene = {
+    .npolys = 1, .nverts = 4, .ncorners = 4,
+    .polys = &poly, .verts = verts, .indices = indices, .uvs = uv
+  };
+  struct swat3_camera_basis view = {
+    .right = {0, 0, -1}, .up = {0, 1, 0}, .fwd = {1, 0, 0},
+    .focal_x = height / 2.f, .focal_y = height / 2.f,
+    .half_w = width / 2.f, .half_h = height / 2.f
+  };
+  const size_t edge = (size_t)width * (height / 2) + 2;
+  CHECK(swat3_canvas_init(&canvas, width, height) == 0);
+  swat3_canvas_clear(&canvas, 0x203040ffu);
+  /* The tall quad's sphere overlaps the view, but its box is wholly left. */
+  CHECK(swat3_gpu_world_draw(gpu, 100, &canvas, &view, &scene, NULL) == 0);
+  for (size_t i = 0; i < (size_t)width * height; i++)
+    CHECK(canvas.fb[i] == 0x203040ffu && canvas.zb[i] == 0.f);
+
+  /* The same box crosses the left plane with an off-center projection. */
+  view.half_w += 16.f;
+  CHECK(swat3_gpu_world_draw(gpu, 100, &canvas, &view, &scene, NULL) == 0);
+  CHECK(canvas.fb[edge] == 0xdc0f1effu);
+  CHECK(fabsf(canvas.zb[edge] - .125f) < 1e-6f);
+
+cleanup:
+  swat3_canvas_free(&canvas);
+  return failed;
+}
+
+static int test_static_index_width(struct swat3_gpu_world *gpu, unsigned width, unsigned height)
+{
+  /* The brush uses the highest indices. Adding one world corner makes
+   * its last vertex index UINT16_MAX, the GLES restart value. */
+  enum { FILLER_FACES = UINT16_MAX / 3 - 1 };
+  int failed = 0;
+  struct swat3_canvas canvas = {0}, reference = {0};
+  struct swat3_scn_poly *fillers = calloc(FILLER_FACES, sizeof *fillers);
+  CHECK(fillers);
+  for (size_t i = 0; i < FILLER_FACES; i++)
+    fillers[i] = (struct swat3_scn_poly){.tex_name = "testwall", .alpha = 255, .num_verts = 3};
+
+  struct swat3_vec3 world_verts[] = {{20,-4,40}, {20,-4,36}, {20,4,36}, {20,4,40}};
+  struct swat3_vec3 brush_verts[] = {{8,-4,4}, {8,-4,-4}, {8,4,0}};
+  struct swat3_vec2 uv[4] = {{0}};
+  uint32_t indices[] = {0, 1, 2, 3};
+  const uint8_t baked[] = {190, 70, 30};
+  struct swat3_scn_poly brush_face = {
+    .tex_name = "testwall", .alpha = 255, .num_verts = 3,
+    .lightmap_rgb = baked, .lmap_w = 1, .lmap_h = 1
+  };
+  struct swat3_scn_submodel brush = {
+    .npolys = 1, .nverts = 3, .ncorners = 3, .polys = &brush_face,
+    .verts = brush_verts, .indices = indices, .uvs = uv
+  };
+  struct swat3_scn scene = {
+    .npolys = FILLER_FACES, .nverts = 4, .ncorners = 4, .polys = fillers,
+    .verts = world_verts, .indices = indices, .uvs = uv, .nsubmodels = 1, .submodels = &brush
+  };
+  CHECK(swat3_canvas_init(&canvas, width, height) == 0);
+  CHECK(swat3_canvas_init(&reference, width, height) == 0);
+  const struct swat3_camera camera = {.fov_y_deg = 90};
+  struct swat3_camera_basis view;
+  swat3_camera_basis_init(&canvas, &camera, &view);
+  swat3_canvas_clear(&reference, 0x203040ffu);
+  CHECK(swat3_gpu_world_draw(gpu, 101, &reference, &view, &scene, NULL) == 0);
+  const size_t center = (size_t)width * (height / 2) + width / 2;
+  CHECK(reference.fb[center] == 0xbe461effu);
+  CHECK(fabsf(reference.zb[center] - .125f) < 1e-6f);
+
+  const size_t pixels = (size_t)width * height;
+  for (unsigned i = 0; i < 2; i++) {
+    fillers[FILLER_FACES - 1].num_verts = 4 - i;
+    swat3_canvas_clear(&canvas, 0x203040ffu);
+    CHECK(swat3_gpu_world_draw(gpu, 102 + i, &canvas, &view, &scene, NULL) == 0);
+    CHECK(memcmp(canvas.fb, reference.fb, pixels * sizeof *canvas.fb) == 0);
+    CHECK(memcmp(canvas.zb, reference.zb, pixels * sizeof *canvas.zb) == 0);
+  }
+
+cleanup:
+  swat3_canvas_free(&reference);
+  swat3_canvas_free(&canvas);
+  free(fillers);
+  return failed;
+}
+
 int main(void)
 {
+#if defined(__linux__)
+  if (test_mirror_targets())
+    return 1;
+#endif
   enum { WIDTH = 65, HEIGHT = 64, CENTER = WIDTH * (HEIGHT / 2) + WIDTH / 2 };
   struct swat3_gpu_world *gpu = swat3_gpu_world_create(WIDTH, HEIGHT);
   if (test_texture_flow(gpu, WIDTH, HEIGHT)) {
@@ -278,6 +480,11 @@ int main(void)
   }
   if (!gpu)
     return getenv("SWAT3_REQUIRE_GPU_WORLD") ? 1 : 77;
+  if (test_static_run_frustum(gpu, WIDTH, HEIGHT) ||
+      test_static_index_width(gpu, WIDTH, HEIGHT)) {
+    swat3_gpu_world_destroy(gpu);
+    return 1;
+  }
 
   struct swat3_gpu_world *full = swat3_gpu_world_create(800, 450);
   swat3_gpu_world_enable_profiling(full);
@@ -360,6 +567,15 @@ int main(void)
   CHECK(swat3_gpu_world_draw(gpu, canvas.gpu_revision, &canvas, &changed, &scene, NULL) == 0);
   CHECK(canvas.fb[CENTER] != 0xdc0f1effu);
   CHECK(swat3_gpu_world_get_timings(gpu).frames == 2);
+  /* The nearer quad misses this view ray but blocks the offset flashlight. */
+  const size_t shadow_pixel = CENTER - 8;
+  CHECK(canvas.fb[shadow_pixel] == 0x0f1ed7ffu);
+  CHECK(fabsf(canvas.zb[shadow_pixel] - .05f) < 1e-6f);
+  changed.no_flash_shadow = 1;
+  swat3_canvas_clear(&canvas, 0x203040ffu);
+  CHECK(swat3_gpu_world_draw(gpu, canvas.gpu_revision, &canvas, &changed, &scene, NULL) == 0);
+  CHECK(canvas.fb[shadow_pixel] != 0x0f1ed7ffu);
+  CHECK(fabsf(canvas.zb[shadow_pixel] - .05f) < 1e-6f);
   changed = basis;
   changed.pos.x = -5.f;
   CHECK(swat3_gpu_world_draw(gpu, canvas.gpu_revision, &canvas, &changed, &scene, NULL) == 0);
@@ -383,6 +599,25 @@ int main(void)
   CHECK(swat3_gpu_world_draw_interleaved(gpu, canvas.gpu_revision, &canvas, &basis,
                                        &scene, NULL, draw_overlay_fixture, &fixture) == 0);
   CHECK(fixture.calls == 1 && canvas.fb[CENTER + 1] == static_color);
+
+  /* At depth 10, both fog ranges produce a half blend. The second range
+   * relies on the one-unit minimum span. */
+  const float fog_ranges[][2] = {{8.f, 12.f}, {9.5f, 9.75f}};
+  changed = basis;
+  changed.fog_enabled = 1;
+  changed.fog_r = 20.f / 255.f;
+  changed.fog_g = 25.f / 255.f;
+  changed.fog_b = 50.f / 255.f;
+  for (size_t i = 0; i < sizeof fog_ranges / sizeof fog_ranges[0]; i++) {
+    changed.fog_start = fog_ranges[i][0];
+    changed.fog_end = fog_ranges[i][1];
+    swat3_canvas_clear(&canvas, 0x203040ffu);
+    CHECK(swat3_gpu_world_draw(gpu, canvas.gpu_revision, &canvas, &changed, &scene, NULL) == 0);
+    CHECK(canvas.fb[CENTER] == 0x781428ffu && canvas.zb[CENTER] == fixture.depth);
+  }
+  swat3_canvas_clear(&canvas, 0x203040ffu);
+  CHECK(swat3_gpu_world_draw(gpu, canvas.gpu_revision, &canvas, &basis, &scene, NULL) == 0);
+  CHECK(canvas.fb[CENTER] == static_color && canvas.zb[CENTER] == fixture.depth);
 
   polys[1].alpha = 0;
   canvas.gpu_revision++;

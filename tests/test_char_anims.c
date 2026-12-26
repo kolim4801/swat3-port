@@ -622,6 +622,30 @@ static int test_swat4_standing_surrender(const char *install_root)
   CHECK(blend.active_sig == flinch_sig && blend.blend_t == 0.0f);
   CHECK(ieq_s(blend.prev_up, blend.cur_up) && blend.prev_up_frame > blend.cur_up_frame);
 
+  /* The layered aim applies pitch in world space before the head transform. */
+  memset(&blend, 0, sizeof blend);
+  params.hit_flinch = 0;
+  params.weapon_key = "m4";
+  params.aim_pitch_rad = -0.25f;
+  struct swat4_ukx_sockets low, high;
+  CHECK(swat4_ukx_pose_mocap_gsm_blended(&mesh, &anims, &params, 1.5, &blend,
+                                        positions, sizeof positions / sizeof positions[0],
+                                        &posed, &low) == 0);
+  CHECK(blend.cur_up[0] && blend.cur_is_aim && low.valid);
+  params.aim_pitch_rad = 0.25f;
+  CHECK(swat4_ukx_pose_mocap_gsm_blended(&mesh, &anims, &params, 1.5, NULL,
+                                        positions, sizeof positions / sizeof positions[0],
+                                        &posed, &high) == 0);
+  CHECK(high.valid);
+  const float *q = low.head_wq;
+  float c = cosf(0.25f), s = sinf(0.25f);
+  const float expected[4] = {
+    c * q[0] + s * q[3], c * q[1] - s * q[2],
+    c * q[2] + s * q[1], c * q[3] - s * q[0]
+  };
+  for (size_t i = 0; i < 4u; i++)
+    CHECK(fabsf(high.head_wq[i] - expected[i]) < 1e-5f);
+
   swat4_ukx_free_mesh(&mesh);
   swat4_ukx_free_anim_set(&anims);
   return 0;

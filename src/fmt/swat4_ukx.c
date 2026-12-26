@@ -1809,20 +1809,31 @@ static int eval_s4_pose_local(const struct swat4_ukx_mesh *ukx,
   if (!desc->up_seq)
     return 1;
 
-  float lq_up[128][4], lp_up[128][3], wq_up[128][4], wq_lo[128][4];
+  int b_spine = find_exact_bone(ukx, "Bip01_Spine");
+  if (b_spine <= 0)
+    return 1;
+
+  float lq_up[128][4], lp_up[128][3];
   sample_s4_seq_local_array(ukx, anims, desc->up_seq, desc->up_frame, desc->up_loop, lq_up, lp_up);
-  for (size_t i = 0; i < ukx->nbones; i++) {
-    const struct swat4_ukx_bone *b = &ukx->bones[i];
-    if (i == 0u) {
-      memcpy(wq_up[0], lq_up[0], 16u);
-      memcpy(wq_lo[0], out_lq[0], 16u);
-    } else {
-      qmul(wq_up[b->parent_idx], lq_up[i], wq_up[i]);
-      qmul(wq_lo[b->parent_idx], out_lq[i], wq_lo[i]);
-    }
+
+  /* The splice needs world rotations only along the spine's ancestor chain. */
+  uint8_t ancestors[128];
+  size_t depth = 0;
+  for (int i = ukx->bones[b_spine].parent_idx; i > 0; i = ukx->bones[i].parent_idx)
+    ancestors[depth++] = (uint8_t)i;
+
+  float wq_up[4], wq_lo[4];
+  memcpy(wq_up, lq_up[0], sizeof wq_up);
+  memcpy(wq_lo, out_lq[0], sizeof wq_lo);
+  while (depth > 0) {
+    size_t i = ancestors[--depth];
+    float next_up[4], next_lo[4];
+    qmul(wq_up, lq_up[i], next_up);
+    qmul(wq_lo, out_lq[i], next_lo);
+    memcpy(wq_up, next_up, sizeof wq_up);
+    memcpy(wq_lo, next_lo, sizeof wq_lo);
   }
 
-  int b_spine = find_exact_bone(ukx, "Bip01_Spine");
   float q_spine_corr[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
   if (desc->is_aim && !desc->low_ready) {
     float pitch_clamped = fmaxf(-0.50f, fminf(0.50f, desc->pitch_rad));
@@ -1830,14 +1841,13 @@ static int eval_s4_pose_local(const struct swat4_ukx_mesh *ukx,
   }
 
   for (size_t i = 0; i < ukx->nbones; i++) {
-    const int use_up = (b_spine > 0 && bone_in_subtree(ukx->bones, (int)i, b_spine));
-    if (!use_up)
+    if (!bone_in_subtree(ukx->bones, (int)i, b_spine))
       continue;
     if ((int)i == b_spine) {
-      int par = ukx->bones[i].parent_idx;
-      float wq_target[4];
-      qmul(q_spine_corr, wq_up[i], wq_target);
-      float inv_par[4] = { -wq_lo[par][0], -wq_lo[par][1], -wq_lo[par][2], wq_lo[par][3] };
+      float wq_spine[4], wq_target[4];
+      qmul(wq_up, lq_up[i], wq_spine);
+      qmul(q_spine_corr, wq_spine, wq_target);
+      float inv_par[4] = { -wq_lo[0], -wq_lo[1], -wq_lo[2], wq_lo[3] };
       qmul(inv_par, wq_target, out_lq[i]);
     } else {
       memcpy(out_lq[i], lq_up[i], 16u);

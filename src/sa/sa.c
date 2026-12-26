@@ -1478,8 +1478,10 @@ static void prepare_sight_blocks(struct swat3_sa_world *sa, const struct swat3_s
 /* One process-local cache; scene storage is borrowed and never modified. */
 struct sa_grid_poly {
   float lo[3], hi[3], umin, umax, vmin, vmax;
-  uint8_t skip;
 };
+_Static_assert(sizeof(struct sa_grid_poly) == 10 * sizeof(float),
+               "Sight grid polygon bounds must have no padding");
+
 struct sa_world_grid {
   const struct swat3_scn_poly *polys;
   const struct swat3_vec3 *verts;
@@ -1563,7 +1565,8 @@ static void build_world_grid(const struct swat3_scn *scn)
   for (uint32_t i = 0; i < g->npolys; i++) {
     const struct swat3_scn_poly *p = &g->polys[i];
     struct sa_grid_poly *q = &g->bounds[i];
-    q->skip = 1;
+    /* A valid projected minimum is finite after the vertex bounds check. */
+    q->umin = INFINITY;
     if (p->num_verts < 3 || p->plane_idx >= g->nplanes ||
         (uint64_t)p->first_corner + p->num_verts > g->ncorners || is_nonblocking_poly(p))
       continue;
@@ -1613,7 +1616,6 @@ static void build_world_grid(const struct swat3_scn *scn)
         q->hi[k] = nextafterf(q->hi[k] + 0.01f, INFINITY);
       }
     }
-    q->skip = 0;
     if (fabs(normal[axis]) > g->max_normal)
       g->max_normal = fabs(normal[axis]);
     if (q->lo[0] < xmin) xmin = q->lo[0];
@@ -1636,7 +1638,7 @@ invalid_poly:;
   for (int pass = 0; pass < 2; pass++) {
     for (uint32_t i = 0; i < g->npolys; i++) {
       const struct sa_grid_poly *q = &g->bounds[i];
-      if (q->skip) continue;
+      if (q->umin == INFINITY) continue;
       int x0 = grid_coord(q->lo[0], g->x0, g->sx), x1 = grid_coord(q->hi[0], g->x0, g->sx);
       int z0 = grid_coord(q->lo[2], g->z0, g->sz), z1 = grid_coord(q->hi[2], g->z0, g->sz);
       for (int z = z0; z <= z1; z++) for (int x = x0; x <= x1; x++) {
@@ -2353,6 +2355,13 @@ void swat3_sa_mix_stereo(struct swat3_sa_world *sa, int16_t *out_lr,
   if (preset_id >= sizeof preset / sizeof preset[0]) preset_id = 0;
   const float *target = preset[preset_id];
   const size_t rev_mask = (sizeof(sa->rev_buf) / sizeof(sa->rev_buf[0])) - 1u;
+  /* Voices can finish during a block, but new voices start between blocks. */
+  struct swat3_sa_voice *active_voices[SWAT3_SA_MAX_VOICES];
+  size_t active_count = 0;
+  for (size_t i = 0; i < SWAT3_SA_MAX_VOICES; i++) {
+    if (sa->voices[i].active)
+      active_voices[active_count++] = &sa->voices[i];
+  }
   for (size_t f = 0; f < frames; f++) {
     sa->eax_pre_delay_samples += .002f * (target[0] - sa->eax_pre_delay_samples);
     sa->eax_feedback += .002f * (target[1] - sa->eax_feedback);
@@ -2361,8 +2370,8 @@ void swat3_sa_mix_stereo(struct swat3_sa_world *sa, int16_t *out_lr,
     sa->eax_tail_gain += .002f * (target[4] - sa->eax_tail_gain);
     float ml = 0.0f, mr = 0.0f, rsend = 0.0f;
     float room_sum = 0.0f, room_weight = 0.0f;
-    for (int i = 0; i < SWAT3_SA_MAX_VOICES; i++) {
-      struct swat3_sa_voice *v = &sa->voices[i];
+    for (size_t i = 0; i < active_count; i++) {
+      struct swat3_sa_voice *v = active_voices[i];
       if (!v->active)
         continue;
       /* Cue setup can set the initial gain before the first frame. Slew

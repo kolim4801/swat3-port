@@ -1045,10 +1045,11 @@ static double segment_box_entry(vec3 start, vec3 delta, vec3 lo, vec3 hi)
         return INFINITY;
       continue;
     }
-    const double a = (lower[axis] - origin[axis]) / direction[axis];
-    const double b = (upper[axis] - origin[axis]) / direction[axis];
-    enter = fmax(enter, fmin(a, b));
-    leave = fmin(leave, fmax(a, b));
+    const int forward = direction[axis] > 0;
+    const double near_bound = forward ? lower[axis] : upper[axis];
+    const double far_bound = forward ? upper[axis] : lower[axis];
+    enter = fmax(enter, (near_bound - origin[axis]) / direction[axis]);
+    leave = fmin(leave, (far_bound - origin[axis]) / direction[axis]);
     if (enter > leave)
       return INFINITY;
   }

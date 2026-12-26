@@ -1172,6 +1172,44 @@ static int test_voice_pan_slew(void)
   return 0;
 }
 
+static int test_sparse_voice_mix(void)
+{
+  struct swat3_sa_world block, split;
+  swat3_sa_init(&block);
+  block.eax_active_preset = SWAT3_EAX_HALLWAY;
+  const int16_t samples[] = {12000, -4000, 8000};
+  const int last = SWAT3_SA_MAX_VOICES - 1;
+  block.voices[1] = (struct swat3_sa_voice){
+    .active = 1, .pcm = samples, .nsamples = 3, .gain_l = 0.8f,
+    .gain_r = 0.1f, .lowpass_cutoff = 0.4f, .reverb_send = 0.18f
+  };
+  block.voices[last] = (struct swat3_sa_voice){
+    .active = 1, .loop = 1, .pcm = samples, .nsamples = 3, .gain_l = 0.2f,
+    .gain_r = 0.7f, .lowpass_cutoff = 0.7f, .reverb_send = 0.09f
+  };
+  split = block;
+
+  int16_t actual[512], expected[512];
+  swat3_sa_mix_stereo(&block, actual, 256);
+  swat3_sa_mix_stereo(&split, expected, 4);
+  swat3_sa_mix_stereo(&split, expected + 8, 252);
+  CHECK(!memcmp(actual, expected, sizeof actual));
+  CHECK(!block.voices[1].active && block.voices[1].cursor == 3);
+  CHECK(block.voices[last].active && block.voices[last].cursor == 1);
+
+  block.voices[last].loop = split.voices[last].loop = 0;
+  swat3_sa_mix_stereo(&block, actual, 256);
+  swat3_sa_mix_stereo(&split, expected, 3);
+  swat3_sa_mix_stereo(&split, expected + 6, 253);
+  CHECK(!memcmp(actual, expected, sizeof actual));
+  CHECK(!block.voices[last].active && block.voices[last].cursor == 3);
+  int has_tail = 0;
+  for (size_t i = 6; i < sizeof actual / sizeof actual[0]; i++)
+    has_tail |= actual[i] != 0;
+  CHECK(has_tail);
+  return 0;
+}
+
 static int test_ambient(const char *dir, struct swat3_vfs *vfs)
 {
   const char *parts[] = {"SWATDATA", "SWATDATA/Data", "SWATDATA/Data/Mission", "SWATDATA/Data/Mission/Sound"};
@@ -1889,6 +1927,7 @@ int main(int argc, char **argv)
   CHECK(!test_stream_decoder());
   CHECK(!test_voice_generations());
   CHECK(!test_voice_pan_slew());
+  CHECK(!test_sparse_voice_mix());
   char dir[256];
   snprintf(dir, sizeof dir, "%s/swat3_audio_XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : ".");
   CHECK(mkdtemp(dir));

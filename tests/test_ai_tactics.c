@@ -197,6 +197,36 @@ static void test_cover_escape_threat_queries(void)
     delete_sim(sim);
 }
 
+static void test_escape_candidate_order(void)
+{
+    struct swat3_sim *sim = new_sim(NULL, 0);
+    struct swat3_tactical_graph *tg = sim->tac_graph;
+    const struct swat3_vec3 from = {120, 0, 0};
+    const struct swat3_vec3 threat = {0, 0, 0};
+    struct swat3_vec3 goal;
+    struct swat3_scn_poly poly;
+    struct swat3_plane plane;
+    struct swat3_vec3 verts[4];
+    uint32_t indices[4];
+
+    attach_wall_quad(sim, &poly, &plane, verts, indices, 200, 400, 0, 90, 40);
+    tg->nnodes = 128;
+    for (size_t i = 0; i < tg->nnodes; ++i) {
+        tg->nodes[i].flags = SWAT3_TAC_NODE_ESCAPE;
+        tg->nodes[i].pos = (struct swat3_vec3){130.0f + (float)i, 0, 0};
+    }
+    tg->nodes[0].pos = (struct swat3_vec3){300, 0, 32};
+    tg->nodes[64].pos = (struct swat3_vec3){360, 0, 80};
+    tg->nodes[127].pos = (struct swat3_vec3){300, 0, -32};
+
+    CHECK(swat3_tactical_graph_find_escape(tg, sim, from, threat, 500.0f, &goal) == 1);
+    CHECK(position_is(goal, 300, 0, 32));
+    tg->nodes[0].flags = 0;
+    CHECK(swat3_tactical_graph_find_escape(tg, sim, from, threat, 500.0f, &goal) == 1);
+    CHECK(position_is(goal, 300, 0, -32));
+    delete_sim(sim);
+}
+
 static void test_alt_portal_doorway_routing(void)
 {
     struct swat3_scn_kv group[] = {
@@ -366,6 +396,7 @@ int main(void)
 {
     test_collect_and_archetypes();
     test_cover_escape_threat_queries();
+    test_escape_candidate_order();
     test_alt_portal_doorway_routing();
     test_idle_patrol_acquisition_is_staggered();
     test_archetype_routines();

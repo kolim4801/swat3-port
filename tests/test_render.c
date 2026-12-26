@@ -6,6 +6,7 @@
 #include <SDL2/SDL.h>
 #include <math.h>
 #include <stddef.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -248,6 +249,16 @@ static int depth_ordered_scene(void)
   size_t pixels = (size_t)reference.w * reference.h;
   CHECK(memcmp(reference.fb, sorted.fb, pixels * sizeof *sorted.fb) == 0);
   CHECK(memcmp(reference.zb, sorted.zb, pixels * sizeof *sorted.zb) == 0);
+
+  const struct depth_sort_face *scratch = sorted.depth_order_scratch;
+  const size_t capacity = sorted.depth_order_capacity;
+  CHECK(scratch && capacity >= scene.npolys);
+  scene.npolys--;
+  scene.polys++;
+  swat3_canvas_draw_scn(&sorted, &camera, &scene, NULL, 0, NULL);
+  CHECK(sorted.depth_order_scratch == scratch && sorted.depth_order_capacity == capacity);
+  CHECK(memcmp(reference.fb, sorted.fb, pixels * sizeof *sorted.fb) == 0);
+  CHECK(memcmp(reference.zb, sorted.zb, pixels * sizeof *sorted.zb) == 0);
   swat3_canvas_free(&sorted);
   swat3_canvas_free(&reference);
   return 0;
@@ -355,6 +366,24 @@ static int overlapping_scaled_blit(void)
   return 0;
 }
 
+static int integral_step_alpha_blit(void)
+{
+  struct swat3_canvas canvas;
+  CHECK(swat3_canvas_init(&canvas, 4, 2) == 0);
+  uint32_t pixels[] = {
+    0xffffffffu, 0xffffffffu, 0xffffffffu, 0x12345600u, 0xffffffffu,
+    0xff000080u, 0xffffffffu, 0x00ff00ffu, 0xffffffffu
+  };
+  const struct swat3_image image = {9, 1, pixels};
+  swat3_canvas_clear(&canvas, 0x0000ff80u);
+  swat3_canvas_blit_region_scaled(&canvas, &image, 1, 0, 8, 1, -1, 0, 4, 2, 1);
+  const uint32_t expected[] = {0x0000ff80u, 0xaa0055c0u, 0x00ff00ffu, 0x0000ff80u};
+  CHECK(!memcmp(canvas.fb, expected, sizeof expected));
+  CHECK(!memcmp(canvas.fb + 4, expected, sizeof expected));
+  swat3_canvas_free(&canvas);
+  return 0;
+}
+
 static int exercise(SDL_Window **windows, struct swat3_renderer_present *present)
 {
   g_ctx = "texture cache keys";
@@ -367,6 +396,8 @@ static int exercise(SDL_Window **windows, struct swat3_renderer_present *present
   CHECK(mesh_cached_and_large_draw() == 0);
   g_ctx = "overlapping scaled image";
   CHECK(overlapping_scaled_blit() == 0);
+  g_ctx = "integral-step alpha blit";
+  CHECK(integral_step_alpha_blit() == 0);
   /* Cropped strip sampling, clipping and invalid source regions. */
   struct swat3_canvas crop;CHECK(swat3_canvas_init(&crop,4,2)==0);
   uint32_t strip[]={0xff0000ff,0xff0000ff,0x00ff00ff,0x0000ffff};
@@ -483,6 +514,36 @@ static int exercise(SDL_Window **windows, struct swat3_renderer_present *present
       CHECK(swat3_renderer_readback(ren, fb2, maxpx) == 0);
       CHECK(memcmp(canvas.fb, fb2, (size_t)w * h * sizeof *fb2) == 0);
       CHECK(swat3_renderer_present(ren) == 0);
+      if (p == 0 && r == 1) {
+        g_ctx = "composited HUD dirty columns";
+        const uint32_t world = 0xff0000ffu;
+        const size_t count = (size_t)w * h;
+        const size_t from[] = {15u * w + 27u, 16u * w + 33u, count - 5u};
+        const size_t to[] = {from[0] + 3u, from[1] - 2u, count - 1u};
+        memset(canvas.fb, 0, count * sizeof *canvas.fb);
+        for (size_t j = 0; j < SDL_arraysize(from); j++) {
+          canvas.fb[from[j]] = 0x00ff0080u;
+          canvas.fb[from[j] - 8u] = 0x0000ffffu;
+        }
+        struct swat3_scene composite = s;
+        composite.world_fb = &world;
+        composite.world_w = composite.world_h = 1;
+        CHECK(swat3_renderer_draw(ren, &composite) == 0);
+        CHECK(swat3_renderer_readback(ren, fb, maxpx) == 0);
+        CHECK(swat3_renderer_present(ren) == 0);
+        for (size_t j = 0; j < SDL_arraysize(from); j++) {
+          CHECK(fb[from[j]] != world && fb[to[j]] == world);
+          CHECK(fb[from[j] - 8u] == 0x0000ffffu);
+          canvas.fb[to[j]] = canvas.fb[from[j]];
+          canvas.fb[from[j]] = 0;
+          fb[to[j]] = fb[from[j]];
+          fb[from[j]] = world;
+        }
+        CHECK(swat3_renderer_draw(ren, &composite) == 0);
+        CHECK(swat3_renderer_readback(ren, fb2, maxpx) == 0);
+        CHECK(memcmp(fb, fb2, count * sizeof *fb) == 0);
+        CHECK(swat3_renderer_present(ren) == 0);
+      }
       if (p == 0 && r == 0) {
         const int sizes[][2] = {{(int)w * 2, (int)h + 37}, {(int)w / 2, (int)h / 2}};
         for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
@@ -623,8 +684,42 @@ static int test_actor_light_prewarm(void)
   return 0;
 }
 
+struct parallel_range_probe {
+  atomic_uint invalid;
+  atomic_uint visits[17];
+};
+
+static void record_parallel_range(unsigned begin, unsigned end, void *ctx)
+{
+  struct parallel_range_probe *probe = ctx;
+  if (begin >= end || end > SDL_arraysize(probe->visits)) {
+    atomic_fetch_add_explicit(&probe->invalid, 1, memory_order_relaxed);
+    return;
+  }
+  for (unsigned i = begin; i < end; i++)
+    atomic_fetch_add_explicit(&probe->visits[i], 1, memory_order_relaxed);
+}
+
+static int test_parallel_ranges(void)
+{
+  g_ctx = "parallel range dispatch";
+  const unsigned counts[] = {4, 17, 2, 1, 0, 3};
+  for (unsigned repeat = 0; repeat < 8; repeat++) {
+    for (size_t batch = 0; batch < SDL_arraysize(counts); batch++) {
+      const unsigned count = counts[batch];
+      struct parallel_range_probe probe = {0};
+      swat3_raster_parallel_for(count, record_parallel_range, &probe);
+      CHECK(atomic_load_explicit(&probe.invalid, memory_order_relaxed) == 0);
+      for (unsigned i = 0; i < SDL_arraysize(probe.visits); i++)
+        CHECK(atomic_load_explicit(&probe.visits[i], memory_order_relaxed) == (i < count));
+    }
+  }
+  return 0;
+}
+
 int main(void)
 {
+  CHECK(test_parallel_ranges() == 0);
   CHECK(test_planar_mirror_reflection() == 0);
   CHECK(test_actor_light_prewarm() == 0);
   SDL_Window *windows[PRESENT_CASES] = { NULL };

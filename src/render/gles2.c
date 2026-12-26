@@ -35,6 +35,11 @@
 #include "core/log.h"
 #include "core/lsan.h"
 
+struct hud_band {
+  unsigned left, right;
+  uint8_t visible;
+};
+
 struct stream_state {
   unsigned w, h;
   SDL_Renderer *ren;
@@ -44,7 +49,7 @@ struct stream_state {
   uint8_t *hud_strip_buf;
   size_t hud_strip_cap;
   uint32_t *hud_prev;
-  uint8_t *hud_dirty, *hud_visible;
+  struct hud_band *hud_bands;
   int hud_prev_valid;
   int composited_frame;
   int streamed_frame;
@@ -94,7 +99,7 @@ struct stream_copy_context {
   const uint32_t *src;
   uint8_t *dst;
   size_t pitch;
-  unsigned width;
+  unsigned width, src_stride;
 };
 
 static void stream_copy_rows(unsigned y0, unsigned y1, void *opaque)
@@ -102,13 +107,13 @@ static void stream_copy_rows(unsigned y0, unsigned y1, void *opaque)
   const struct stream_copy_context *ctx = opaque;
   for (unsigned y = y0; y < y1; y++)
     copy_rgba_row(ctx->dst + (size_t)y * ctx->pitch,
-                  ctx->src + (size_t)y * ctx->width, ctx->width);
+                  ctx->src + (size_t)y * ctx->src_stride, ctx->width);
 }
 
 struct hud_diff_job {
   const uint32_t *src;
   uint32_t *prev;
-  uint8_t *dirty, *visible;
+  struct hud_band *bands;
   unsigned w, h;
   int full_upload;
 };
@@ -121,21 +126,41 @@ static void hud_diff_bands_worker(unsigned b0, unsigned b1, void *opaque)
     unsigned rows = job->h - y < 16u ? job->h - y : 16u;
     size_t offset = (size_t)y * job->w;
     size_t bytes = (size_t)rows * job->w * sizeof *job->src;
-    job->dirty[b] = (uint8_t)(job->full_upload ||
-        memcmp(job->prev + offset, job->src + offset, bytes) != 0);
-    if (!job->dirty[b]) continue;
+    struct hud_band *band = &job->bands[b];
+    band->left = job->full_upload ? 0u : job->w;
+    band->right = job->full_upload ? job->w : 0u;
+    if (!job->full_upload) {
+      if (memcmp(job->prev + offset, job->src + offset, bytes) == 0) continue;
+      /* Only compare pixels outside the columns already covered by this band. */
+      for (unsigned row = 0; row < rows && (band->left || band->right < job->w); row++) {
+        size_t pos = offset + (size_t)row * job->w;
+        const uint32_t *src = job->src + pos, *prev = job->prev + pos;
+        if (memcmp(src, prev, (size_t)band->left * sizeof *src) != 0) {
+          unsigned x = 0;
+          while (src[x] == prev[x]) x++;
+          band->left = x;
+        }
+        if (band->left == job->w) continue;
+        unsigned right = band->right;
+        if (memcmp(src + right, prev + right, (size_t)(job->w - right) * sizeof *src) != 0) {
+          unsigned x = job->w;
+          while (src[x - 1u] == prev[x - 1u]) x--;
+          band->right = x;
+        }
+      }
+    }
     memcpy(job->prev + offset, job->src + offset, bytes);
-    job->visible[b] = 0;
+    band->visible = 0;
     size_t i = offset, end = offset + (size_t)rows * job->w;
 #if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__))
     uint32x4_t alpha = vdupq_n_u32(0);
     for (; end - i >= 4u; i += 4u)
       alpha = vorrq_u32(alpha, vld1q_u32(job->src + i));
     if (vmaxvq_u32(vandq_u32(alpha, vdupq_n_u32(255u))))
-      job->visible[b] = 1;
+      band->visible = 1;
 #endif
-    for (; !job->visible[b] && i < end; i++)
-      if (job->src[i] & 255u) job->visible[b] = 1;
+    for (; !band->visible && i < end; i++)
+      if (job->src[i] & 255u) band->visible = 1;
   }
 }
 
@@ -144,8 +169,8 @@ static int stream_hud_bands(struct stream_state *st, const uint32_t *fb, int upl
   const unsigned nbands = st->h / 16u + (st->h % 16u != 0);
   if (!st->hud_prev_valid && !fb) return -1;
   if (upload || !st->hud_prev_valid) {
-    uint8_t *dirty = st->hud_dirty;
-    struct hud_diff_job job = { fb, st->hud_prev, dirty, st->hud_visible,
+    const struct hud_band *bands = st->hud_bands;
+    struct hud_diff_job job = { fb, st->hud_prev, st->hud_bands,
                                 st->w, st->h, !st->hud_prev_valid };
     if (nbands >= 8u && !job.full_upload)
       swat3_raster_parallel_for(nbands, hud_diff_bands_worker, &job);
@@ -153,16 +178,21 @@ static int stream_hud_bands(struct stream_state *st, const uint32_t *fb, int upl
       hud_diff_bands_worker(0, nbands, &job);
     unsigned b = 0;
     while (b < nbands) {
-      while (b < nbands && !dirty[b]) b++;
+      while (b < nbands && bands[b].left >= bands[b].right) b++;
       if (b == nbands) break;
       unsigned start = b * 16u;
-      while (b < nbands && dirty[b]) b++;
+      unsigned left = bands[b].left, right = bands[b].right;
+      while (++b < nbands && bands[b].left < bands[b].right) {
+        if (bands[b].left < left) left = bands[b].left;
+        if (bands[b].right > right) right = bands[b].right;
+      }
       unsigned y = b == nbands ? st->h : b * 16u;
-      SDL_Rect rect = { 0, (int)start, (int)st->w, (int)(y - start) };
-      struct stream_copy_context ctx = { fb + (size_t)start * st->w,
-        st->hud_strip_buf, (size_t)st->w * 4u, st->w };
+      unsigned width = right - left;
+      SDL_Rect rect = { (int)left, (int)start, (int)width, (int)(y - start) };
+      struct stream_copy_context ctx = { fb + (size_t)start * st->w + left,
+        st->hud_strip_buf, (size_t)width * 4u, width, st->w };
       swat3_raster_parallel_rows(0, y - start, stream_copy_rows, &ctx);
-      if (SDL_UpdateTexture(st->hud_tex, &rect, st->hud_strip_buf, (int)(st->w * 4u)) != 0) {
+      if (SDL_UpdateTexture(st->hud_tex, &rect, st->hud_strip_buf, (int)ctx.pitch) != 0) {
         st->hud_prev_valid = 0;
         return -1;
       }
@@ -172,10 +202,10 @@ static int stream_hud_bands(struct stream_state *st, const uint32_t *fb, int upl
   SDL_Rect viewport;
   SDL_RenderGetViewport(st->ren, &viewport);
   for (unsigned b = 0; b < nbands;) {
-    while (b < nbands && !st->hud_visible[b]) b++;
+    while (b < nbands && !st->hud_bands[b].visible) b++;
     if (b == nbands) break;
     unsigned start = b * 16u;
-    while (b < nbands && st->hud_visible[b]) b++;
+    while (b < nbands && st->hud_bands[b].visible) b++;
     unsigned end = b == nbands ? st->h : b * 16u;
     SDL_Rect src = { 0, (int)start, (int)st->w, (int)(end - start) };
     /* Scale both edges so consecutive bands share the same pixel boundary. */
@@ -204,11 +234,10 @@ static int stream_prepare_hud(struct stream_state *st)
     st->hud_prev = malloc((size_t)st->w * st->h * sizeof *st->hud_prev);
     if (!st->hud_prev) return -1;
   }
-  if (!st->hud_dirty) {
+  if (!st->hud_bands) {
     size_t nbands = st->h / 16u + (st->h % 16u != 0);
-    st->hud_dirty = malloc(2u * nbands);
-    if (!st->hud_dirty) return -1;
-    st->hud_visible = st->hud_dirty + nbands;
+    st->hud_bands = malloc(nbands * sizeof *st->hud_bands);
+    if (!st->hud_bands) return -1;
   }
   if (st->hud_strip_cap < cap) {
     uint8_t *buf = realloc(st->hud_strip_buf, cap);
@@ -234,7 +263,8 @@ static int stream_composite(struct stream_state *st, const struct swat3_scene *s
   if (stream_prepare_hud(st) != 0) return -1;
   void *pixels; int pitch;
   if (SDL_LockTexture(st->world_tex, NULL, &pixels, &pitch) != 0) return -1;
-  struct stream_copy_context ctx = { s->world_fb, pixels, (size_t)pitch, s->world_w };
+  struct stream_copy_context ctx = { s->world_fb, pixels, (size_t)pitch,
+                                     s->world_w, s->world_w };
   swat3_raster_parallel_rows(0, s->world_h, stream_copy_rows, &ctx);
   SDL_UnlockTexture(st->world_tex);
   if (SDL_RenderCopy(st->ren, st->world_tex, NULL, NULL) != 0) return -1;
@@ -363,7 +393,7 @@ static int stream_draw(void *v, const struct swat3_scene *s)
                 "SDL_LockTexture: %s", SDL_GetError());
       return -1;
     }
-    struct stream_copy_context ctx = { s->fb, dst_pixels, (size_t)pitch, st->w };
+    struct stream_copy_context ctx = { s->fb, dst_pixels, (size_t)pitch, st->w, st->w };
     swat3_raster_parallel_rows(0, st->h, stream_copy_rows, &ctx);
     SDL_UnlockTexture(st->stream_tex);
     if (SDL_RenderCopy(st->ren, st->stream_tex, NULL, NULL) != 0) {
@@ -455,7 +485,7 @@ static void *stream_teardown(void *v)
   if (st->hud_tex) SDL_DestroyTexture(st->hud_tex);
   free(st->hud_strip_buf);
   free(st->hud_prev);
-  free(st->hud_dirty);
+  free(st->hud_bands);
   SDL_Renderer *ren = st->ren;
   free(st);
   return ren;

@@ -71,6 +71,29 @@ static void test_shootable_explosion(void)
   assert(swat3_world_entities_load_snap(&we, &snap) == -1);
 }
 
+static void test_brush_camera_ray_slabs(void)
+{
+  static struct swat3_world_entities we;
+  we.count = 2;
+  we.entities[0] = (struct swat3_world_entity){
+    .kind = SWAT3_WORLD_CAMERA, .submodel = 0, .active = 1,
+    .bmin = {4, 0, -1}, .bmax = {6, 2, 1}
+  };
+  we.entities[1] = we.entities[0];
+  we.entities[1].bmin.x = we.entities[1].bmax.x = 2;
+
+  const struct swat3_vec3 left = {0, 0, 0}, right = {8, 0, 0};
+  const struct swat3_vec3 before = {1, 0, 0}, edge = {2, 0, 0};
+  assert(swat3_world_entities_bullet_ray(&we, left, before, 0) == 0);
+  assert(swat3_world_entities_bullet_ray(&we, left, edge, 0) == 1);
+  assert(!we.entities[0].destroyed && we.entities[1].destroyed);
+
+  we.entities[1].destroyed = 0;
+  we.entities[1].active = 1;
+  assert(swat3_world_entities_bullet_ray(&we, right, left, 0) == 1);
+  assert(we.entities[0].destroyed && !we.entities[1].destroyed);
+}
+
 static void test_camera_wall_occlusion(void)
 {
   struct swat3_scn_kv camera[] = {
@@ -253,6 +276,7 @@ int main(void)
                                       COUNT(lights));
   assert(nlights >= 1);
   test_shootable_explosion();
+  test_brush_camera_ray_slabs();
   test_camera_wall_occlusion();
   return 0;
 }
