@@ -3462,7 +3462,7 @@ static int ai_nearest_swat_pos(const struct swat3_sim *sim, struct swat3_vec3 re
   float best_d = 1e9f;
   struct swat3_vec3 best_pos = ref;
   const int tdm = sim->mp.active_slots > 0u &&
-                  sim->mp.gamemode == SWAT3_SIM_MP_TEAM_DEATHMATCH;
+                  swat3_mp_is_team_mode(sim->mp.gamemode);
   if (sim->player.health > 0 && (!tdm || sim->mp.slots[0].team == 0u)) {
     float d = dist_xz(ref, sim->player.pos);
     best_d = d;
@@ -3644,7 +3644,7 @@ static int ai_friendly_suspect_blocking(const struct swat3_sim *sim, size_t self
                                         struct swat3_vec3 n_eye, struct swat3_vec3 tgt_eye)
 {
   const int tdm_sus = sim->mp.active_slots > 0u &&
-                      sim->mp.gamemode == SWAT3_SIM_MP_TEAM_DEATHMATCH;
+                      swat3_mp_is_team_mode(sim->mp.gamemode);
   for (size_t m = 0; m < sim->nnpcs; m++) {
     if (m == self_idx)
       continue;
@@ -7380,7 +7380,7 @@ static void swat3_ai_step_impl(struct swat3_sim *sim)
     }
 
     const int tdm_sus = sim->mp.active_slots > 0u &&
-                        sim->mp.gamemode == SWAT3_SIM_MP_TEAM_DEATHMATCH;
+                        swat3_mp_is_team_mode(sim->mp.gamemode);
     const int player_targetable = sim->player.health > 0 &&
                                   (!tdm_sus || sim->mp.slots[0].team == 0u);
     if (n->ai_mode == SWAT3_AI_MODE_HOSTAGE_TAKER) {

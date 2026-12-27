@@ -37,6 +37,10 @@ _Static_assert((int)SWAT3_MP_COOP == (int)SWAT3_SIM_MP_COOP &&
                (int)SWAT3_MP_DEATHMATCH == (int)SWAT3_SIM_MP_DEATHMATCH &&
                (int)SWAT3_MP_TEAM_DEATHMATCH == (int)SWAT3_SIM_MP_TEAM_DEATHMATCH &&
                (int)SWAT3_MP_LAST_MAN_STANDING == (int)SWAT3_SIM_MP_LAST_MAN_STANDING &&
+               (int)SWAT3_MP_BARRICADED_SUSPECTS == (int)SWAT3_SIM_MP_BARRICADED_SUSPECTS &&
+               (int)SWAT3_MP_VIP_ESCORT == (int)SWAT3_SIM_MP_VIP_ESCORT &&
+               (int)SWAT3_MP_RAPID_DEPLOYMENT == (int)SWAT3_SIM_MP_RAPID_DEPLOYMENT &&
+               (int)SWAT3_MP_SMASH_AND_GRAB == (int)SWAT3_SIM_MP_SMASH_AND_GRAB &&
                (int)SWAT3_MP_MODE_COUNT == (int)SWAT3_SIM_MP_MODE_COUNT,
                "MP gamemode enums must match between net.h and mp.h");
 
@@ -72,7 +76,7 @@ enum swat3_hud_role swat3_ui_active_hud_role(const struct swat3_ui *ui, const st
   if (sim && sim->mp.active_slots > 0u &&
       (sim->mp.gamemode == SWAT3_SIM_MP_COOP ||
        sim->mp.gamemode == SWAT3_SIM_MP_TEAM_COOP ||
-       sim->mp.gamemode == SWAT3_SIM_MP_TEAM_DEATHMATCH) &&
+       swat3_mp_is_team_mode(sim->mp.gamemode)) &&
       slot >= 0 && slot < (int)sim->mp.active_slots) {
     int leader = swat3_mp_element_leader_slot(sim, sim->mp.slots[slot].team);
     if (leader == slot)
@@ -1137,7 +1141,7 @@ static void start_coop_host(struct swat3_ui *ui, struct swat3_sim *sim)
   ui->scoreboard_open = 0u;
   swat3_ui_set_hud_mode(ui,
       (mode == SWAT3_MP_DEATHMATCH || mode == SWAT3_MP_LAST_MAN_STANDING) ? 1
-      : (mode == SWAT3_MP_TEAM_DEATHMATCH ? 2 : 0), 0);
+      : (swat3_mp_is_team_mode((enum swat3_sim_mp_mode)mode) ? 2 : 0), 0);
   snprintf(ui->mp_status, sizeof ui->mp_status, "Hosting %d-player %s on TCP port %u",
            players, swat3_net_gamemode_name(mode), swat3_net_bound_port(ui->net));
   ui->screen = SWAT3_UI_IN_GAME;
@@ -2128,7 +2132,7 @@ static void activate_btn(struct swat3_ui *ui, struct swat3_sim *sim,
         swat3_ui_set_hud_mode(ui,
                               (ui->mp_gamemode == SWAT3_MP_DEATHMATCH ||
                                ui->mp_gamemode == SWAT3_MP_LAST_MAN_STANDING) ? 1
-                              : (ui->mp_gamemode == SWAT3_MP_TEAM_DEATHMATCH ? 2 : 0),
+                              : (swat3_mp_is_team_mode(ui->mp_gamemode) ? 2 : 0),
                               0);
         join_session(ui, sim, host->ip, host->beacon.tcp_port);
       }
@@ -7474,6 +7478,82 @@ static void draw_deferred_world_actors(const struct world_actor_ctx *ctx)
   }
 }
 
+static void draw_world_marker(struct swat3_canvas *c, const struct swat3_camera_basis *cb,
+                              struct swat3_vec3 world_pos, uint32_t color, const char *label)
+{
+  const struct swat3_vec3 delta = {world_pos.x - cb->pos.x, world_pos.y + 28.f - cb->pos.y,
+                                   world_pos.z - cb->pos.z};
+  const float dist_in = sqrtf(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z);
+  if (!isfinite(dist_in) || c->w <= 16u || c->h <= 24u)
+    return;
+
+  const float depth = delta.x * cb->fwd.x + delta.y * cb->fwd.y + delta.z * cb->fwd.z;
+  const float half_w = 0.5f * (float)c->w, half_h = 0.5f * (float)c->h;
+  const float span_x = half_w - 8.f, span_y = half_h - 8.f;
+  const float dx = (delta.x * cb->right.x + delta.y * cb->right.y + delta.z * cb->right.z) *
+                   (cb->focal_x * half_w / cb->half_w);
+  const float dy = -(delta.x * cb->up.x + delta.y * cb->up.y + delta.z * cb->up.z) *
+                   (cb->focal_y * half_h / cb->half_h);
+  /* Intersect the screen-space direction with the inset viewport. */
+  const float edge = fmaxf(fabsf(dx) / span_x, fabsf(dy) / span_y);
+  const float scale = fmaxf(depth, edge);
+  int x = (int)lroundf(half_w), y = (int)lroundf(half_h);
+  if (scale > 0.f) {
+    x = (int)lroundf(half_w + dx / scale);
+    y = (int)lroundf(half_h + dy / scale);
+  } else {
+    y = (int)c->h - 8;
+  }
+
+  char tag[32];
+  snprintf(tag, sizeof tag, "[%s %.0fm]", label, dist_in * 0.0254f);
+  const int tag_w = (int)strlen(tag) * 8 + 4;
+  const int tag_x = SDL_max(2, SDL_min(x - tag_w / 2, (int)c->w - tag_w - 2));
+  const int tag_y = y + 18 <= (int)c->h ? y + 6 : y - 18;
+  swat3_canvas_fill_rect(c, x - 4, y - 4, 9, 9, 0x080c10ffu);
+  swat3_canvas_fill_rect(c, x - 2, y - 2, 5, 5, color);
+  swat3_canvas_fill_rect(c, tag_x, tag_y, tag_w, 12, 0x080c10eeu);
+  swat3_canvas_draw_text(c, tag_x + 2, tag_y + 2, 1, color, tag);
+}
+
+static void draw_swat4_mp_objective_markers(struct swat3_canvas *c,
+                                            const struct swat3_camera_basis *cb,
+                                            const struct swat3_sim *sim, int local_slot)
+{
+  const struct swat4_mp_obj_state *obj = &sim->mp.obj;
+  const uint8_t local_team = (local_slot >= 0 && local_slot < (int)sim->mp.active_slots)
+                           ? sim->mp.slots[local_slot].team : 0u;
+  switch (sim->mp.gamemode) {
+  case SWAT3_SIM_MP_RAPID_DEPLOYMENT: {
+    static const char *const labels[] = {"B1", "B2", "B3", "B4", "B5"};
+    for (unsigned b = 0; b < obj->nbombs && b < sizeof labels / sizeof labels[0]; b++) {
+      if (!(obj->bomb_defused_mask & (1u << b)))
+        draw_world_marker(c, cb, obj->bomb_pos[b], 0xff6b6bffu, labels[b]);
+    }
+    break;
+  }
+  case SWAT3_SIM_MP_VIP_ESCORT:
+    draw_world_marker(c, cb, obj->goal_pos, 0x6fcf97ffu, "EXIT");
+    if (local_team == 0u && obj->vip_slot != (uint8_t)local_slot &&
+        obj->vip_slot < sim->mp.active_slots) {
+      const int npc = officer_npc_for_slot(sim, obj->vip_slot);
+      if (obj->vip_slot == 0u)
+        draw_world_marker(c, cb, sim->player.pos, 0xf2c94cffu, "VIP");
+      else if (npc >= 0)
+        draw_world_marker(c, cb, sim->npcs[npc].pos, 0xf2c94cffu, "VIP");
+    }
+    break;
+  case SWAT3_SIM_MP_SMASH_AND_GRAB:
+    draw_world_marker(c, cb, obj->goal_pos, 0x6fcf97ffu, "EXIT");
+    if (obj->case_carrier == 0xffu ||
+        (local_team == 1u && obj->case_carrier != (uint8_t)local_slot))
+      draw_world_marker(c, cb, obj->case_pos, 0xf2c94cffu, "CASE");
+    break;
+  default:
+    break;
+  }
+}
+
 static void render_in_game(struct swat3_ui *ui, const struct swat3_sim *sim,
                            const struct swat3_settings *settings,
                            struct swat3_canvas *output, struct swat3_canvas *world,
@@ -7898,7 +7978,50 @@ world_done:
   const int sniper_slot = swat3_ui_sniper_viewport_active(ui, sim);
   const int sa_cell = s4_vis ? swat3_sa_perception_cell_at(&sim->sa, cam.pos) : -1;
   const enum swat3_hud_role hud_role = swat3_ui_active_hud_role(ui, sim);
-  const int can_skip = output->hud_overlay_only && c != output &&
+  char mp_objective[48] = "";
+  if (sim && sim->mp.active_slots > 0u && swat3_mp_is_swat4_mode(sim->mp.gamemode)) {
+    const struct swat4_mp_obj_state *obj = &sim->mp.obj;
+    switch (sim->mp.gamemode) {
+    case SWAT3_SIM_MP_BARRICADED_SUSPECTS:
+      snprintf(mp_objective, sizeof mp_objective, "SWAT %d - %d SUSPECTS",
+               (int)sim->mp.team_score[0], (int)sim->mp.team_score[1]);
+      break;
+    case SWAT3_SIM_MP_VIP_ESCORT: {
+      if (obj->vip_slot >= sim->mp.active_slots) {
+        snprintf(mp_objective, sizeof mp_objective, "VIP PENDING");
+        break;
+      }
+      const unsigned vip = (unsigned)obj->vip_slot + 1u;
+      if (obj->vip_state == SWAT4_MP_VIP_CAPTURED) {
+        const unsigned secs = ((unsigned)obj->vip_hold_ticks + SWAT3_TICK_RATE_HZ - 1u) /
+                              SWAT3_TICK_RATE_HZ;
+        snprintf(mp_objective, sizeof mp_objective, "VIP P%u HELD %02u:%02u",
+                 vip, secs / 60u, secs % 60u);
+      } else {
+        const char *state = obj->vip_state == SWAT4_MP_VIP_EXEC_READY ? "EXECUTE"
+                          : obj->vip_state == SWAT4_MP_VIP_ESCAPED ? "ESCAPED"
+                          : obj->vip_state == SWAT4_MP_VIP_KILLED ? "DOWN" : "FREE";
+        snprintf(mp_objective, sizeof mp_objective, "VIP P%u %s", vip, state);
+      }
+      break;
+    }
+    case SWAT3_SIM_MP_RAPID_DEPLOYMENT:
+      snprintf(mp_objective, sizeof mp_objective, "BOMBS DEFUSED %u/%u",
+               (unsigned)obj->bombs_defused, (unsigned)obj->nbombs);
+      break;
+    case SWAT3_SIM_MP_SMASH_AND_GRAB:
+      if (obj->case_carrier == 0xffu)
+        snprintf(mp_objective, sizeof mp_objective, "CASE: DROPPED");
+      else
+        snprintf(mp_objective, sizeof mp_objective, "CASE: P%u",
+                 (unsigned)obj->case_carrier + 1u);
+      break;
+    }
+  }
+  const int objective_markers = ui->screen == SWAT3_UI_IN_GAME && sim->mp.active_slots > 0u &&
+      swat3_mp_is_timed_objective_mode(sim->mp.gamemode);
+  /* The projected markers depend on the live camera even when HUD text is unchanged. */
+  const int can_skip = output->hud_overlay_only && c != output && !objective_markers &&
       ui->screen == SWAT3_UI_IN_GAME && !ui->console.open &&
       !ui->cmd_menu_open && !ui->weapon_tray_open && !ui->scoreboard_open &&
       !local.kit.optiwand_active && ui->helmetcam_mode == 0 && sniper_slot < 0 &&
@@ -7916,6 +8039,7 @@ world_done:
     HUD_HASH(sim->scene_generation); HUD_HASH(ui->screen); HUD_HASH(ui->local_slot);
     HUD_HASH(s4_vis); HUD_HASH(hud_role); HUD_HASH(self_npc_idx); HUD_HASH(local_dead);
     HUD_HASH(ui->mp_observing); HUD_HASH(ui->mp_observe_slot); HUD_HASH(ui->mp_observe_team);
+    HUD_HASH_STR(mp_objective);
     if (ui->mp_observing) HUD_HASH(sim->mp.active_slots);
     int network_session = has_network_session(ui);
     HUD_HASH(network_session);
@@ -8211,7 +8335,8 @@ world_done:
 
   const int event_failed = (sim->scene_event_mask &
                             ((uint16_t)(1u << SWAT3_EVT_BOMB_EXPLODED) | sim->prevent_event_mask)) != 0;
-  const int objective_rows = (sim->device_objective_required > 0) +
+  const int objective_rows = (mp_objective[0] != '\0') +
+                             (sim->device_objective_required > 0) +
                              (sim->narrest_objectives > 0) +
                              (sim->nrescue_objectives > 0) +
                              (sim->nneutralize_objectives > 0) +
@@ -8272,6 +8397,11 @@ world_done:
   draw_text_clipped(c, pad + 6 * sc, pad + 46 * sc, sc, 0xf2c94cffu,
                     status_width - 12 * sc, hdr);
   int objective_y = pad + 60 * sc;
+  if (mp_objective[0]) {
+    draw_text_clipped(c, pad + 6 * sc, objective_y, sc, 0xf2c94cffu,
+                      status_width - 12 * sc, mp_objective);
+    objective_y += 12 * sc;
+  }
   if (s4_vis) {
     const struct swat3_sa_cell *scell = (sa_cell >= 0) ? &sim->sa.cells[sa_cell] : NULL;
     snprintf(hdr, sizeof hdr, "SA: %.16s | L:%u%% N:%.0fdB",
@@ -8619,6 +8749,9 @@ world_done:
     }
   }
 
+  if (objective_markers)
+    draw_swat4_mp_objective_markers(c, &cb, sim, ui->local_slot);
+
   if (ui->scoreboard_open && (has_network_session(ui) || sim->mp.active_slots > 0u)) {
     const int sb_sc = (c->h >= 420 && sc > 1) ? 2 : 1;
     int order[SWAT3_NET_MAX_PLAYERS];
@@ -8637,13 +8770,14 @@ world_done:
         sim->mp.active_slots > 0u
         ? (sim->mp.gamemode < SWAT3_MP_MODE_COUNT ? sim->mp.gamemode : SWAT3_SIM_MP_COOP)
         : swat3_net_gamemode(ui->net));
-    const int is_tdm = sb_mode == SWAT3_MP_TEAM_DEATHMATCH;
+    const int is_team = swat3_mp_is_team_mode((enum swat3_sim_mp_mode)sb_mode);
+    const int is_swat4 = swat3_mp_is_swat4_mode((enum swat3_sim_mp_mode)sb_mode);
     const int is_lms = sb_mode == SWAT3_MP_LAST_MAN_STANDING;
     const int max_rows = (int)c->h < 280 ? 5 : 10;
     const int vis_rows = (int)nslots < max_rows ? (int)nslots : max_rows;
     const int sb_w = SDL_min((int)c->w - 16, 300 * sb_sc);
     const int row_h = 11 * sb_sc;
-    const int hdr_h = (is_tdm ? 26 : 16) * sb_sc;
+    const int hdr_h = (is_team ? 26 : 16) * sb_sc;
     const int sb_h = hdr_h + (vis_rows + 2) * row_h + 6 * sb_sc;
     const int sbx = ((int)c->w - sb_w) / 2;
     const int sby = ((int)c->h - sb_h) / 2;
@@ -8656,8 +8790,8 @@ world_done:
     draw_text_clipped(c, sbx + 6 * sb_sc, sby + 4 * sb_sc, sb_sc,
                       0xf2c94cffu, sb_w - 12 * sb_sc, hdr);
     int ycur = sby + 16 * sb_sc;
-    if (is_tdm) {
-      snprintf(hdr, sizeof hdr, "GOOD: %d   BAD: %d",
+    if (is_team) {
+      snprintf(hdr, sizeof hdr, is_swat4 ? "SWAT %d - %d SUSPECTS" : "GOOD: %d   BAD: %d",
                (int)sim->mp.team_score[0], (int)sim->mp.team_score[1]);
       draw_text_clipped(c, sbx + 6 * sb_sc, ycur, sb_sc, 0x56ccf2ffu, sb_w - 12 * sb_sc, hdr);
       ycur += 10 * sb_sc;
@@ -8669,7 +8803,8 @@ world_done:
     for (int r = 0; r < vis_rows; r++) {
       const int sl = order[r];
       const struct swat3_mp_slot_state *st = &sim->mp.slots[sl];
-      const char *tstr = is_tdm ? (st->team ? "BAD " : "GOOD") : "SWAT";
+      const char *tstr = is_swat4 ? (st->team ? "SUSP" : "SWAT")
+                       : is_team ? (st->team ? "BAD " : "GOOD") : "SWAT";
       if (is_lms) {
         snprintf(hdr, sizeof hdr, "P%-2d  %s  %4us  %5u  %4u",
                  sl + 1, tstr, (unsigned)st->alive_sec,
@@ -9589,6 +9724,14 @@ int sc = (c->w >= 640) ? 2 : 1;
     } else if (ui->mp_gamemode == SWAT3_MP_LAST_MAN_STANDING) {
       snprintf(rules_lbl, sizeof rules_lbl, "LMS: Lives=%u LifeSup=%s",
                (unsigned)ui->mp_max_lives + 1u, ui->mp_life_support ? "ON" : "OFF");
+    } else if (ui->mp_gamemode == SWAT3_MP_BARRICADED_SUSPECTS) {
+      snprintf(rules_lbl, sizeof rules_lbl, "Score=%d Time=%us",
+               (int)ui->mp_max_score,
+               (ui->mp_time_limit_s == 0u && ui->mp_max_score == 0)
+                   ? SWAT4_MP_DEFAULT_TIME_LIMIT_S : (unsigned)ui->mp_time_limit_s);
+    } else if (swat3_mp_is_swat4_mode(ui->mp_gamemode)) {
+      snprintf(rules_lbl, sizeof rules_lbl, "Time=%us",
+               ui->mp_time_limit_s ? (unsigned)ui->mp_time_limit_s : SWAT4_MP_DEFAULT_TIME_LIMIT_S);
     } else {
       snprintf(rules_lbl, sizeof rules_lbl, "Limit: Score=%d Time=%us",
                (int)ui->mp_max_score, (unsigned)ui->mp_time_limit_s);
@@ -9894,6 +10037,7 @@ int sc = (c->w >= 640) ? 2 : 1;
       char title[64];
       const enum swat3_mp_gamemode dm_mode = (enum swat3_mp_gamemode)(
           sim->mp.gamemode < SWAT3_MP_MODE_COUNT ? sim->mp.gamemode : SWAT3_SIM_MP_DEATHMATCH);
+      const int is_swat4 = swat3_mp_is_swat4_mode((enum swat3_sim_mp_mode)dm_mode);
       snprintf(title, sizeof title, "MATCH DEBRIEF - %s", swat3_net_gamemode_name(dm_mode));
       draw_text_clipped(c, pad, pad, sc, 0xf2c94cffu, width, title);
       const char *map = sim->current_mission < sim->nmissions
@@ -9903,7 +10047,13 @@ int sc = (c->w >= 640) ? 2 : 1;
       const int line = compact ? 13 : 20;
       draw_text_clipped(c, pad, map_y, 1, 0xdde8f5ffu, width, map);
       char banner[96];
-      if (dm_mode == SWAT3_MP_TEAM_DEATHMATCH) {
+      if (is_swat4) {
+        const char *result = sim->mp.obj.winner_team == 0u ? "SWAT WINS"
+                           : sim->mp.obj.winner_team == 1u ? "SUSPECTS WIN" : "DRAW";
+        snprintf(banner, sizeof banner, "%s   SWAT %d - %d SUSPECTS   (%02u:%02u)",
+                 result, (int)sim->mp.team_score[0], (int)sim->mp.team_score[1],
+                 (unsigned)(sim->mp.match_sec / 60u), (unsigned)(sim->mp.match_sec % 60u));
+      } else if (dm_mode == SWAT3_MP_TEAM_DEATHMATCH) {
         const char *win_team = sim->mp.team_score[0] >= sim->mp.team_score[1] ? "GOOD GUYS" : "BAD GUYS";
         snprintf(banner, sizeof banner, "%s WIN   GOOD %d - %d BAD   (%02u:%02u)",
                  win_team, (int)sim->mp.team_score[0], (int)sim->mp.team_score[1],
@@ -9938,7 +10088,8 @@ int sc = (c->w >= 640) ? 2 : 1;
                    i + 1u, sl + 1, md ? md->friendly_name : "SWAT",
                    (unsigned)st->alive_sec, (unsigned)st->lives_left, (unsigned)st->evacs);
         } else {
-          const char *tn = dm_mode == SWAT3_MP_TEAM_DEATHMATCH
+          const char *tn = is_swat4 ? (st->team ? "SUSP" : "SWAT")
+                         : dm_mode == SWAT3_MP_TEAM_DEATHMATCH
                          ? (st->team ? "BAD" : "GOOD") : "DM";
           snprintf(row_txt, sizeof row_txt, "#%-3zu  P%-3d  %-5.5s  %5d  %5u  %5u  %3u",
                    i + 1u, sl + 1, tn, (int)st->score,

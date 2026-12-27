@@ -35,7 +35,11 @@ enum swat3_mp_gamemode {
   SWAT3_MP_DEATHMATCH = 2,
   SWAT3_MP_TEAM_DEATHMATCH = 3,
   SWAT3_MP_LAST_MAN_STANDING = 4,
-  SWAT3_MP_MODE_COUNT = 5
+  SWAT3_MP_BARRICADED_SUSPECTS = 5,
+  SWAT3_MP_VIP_ESCORT = 6,
+  SWAT3_MP_RAPID_DEPLOYMENT = 7,
+  SWAT3_MP_SMASH_AND_GRAB = 8,
+  SWAT3_MP_MODE_COUNT = 9
 };
 
 const char *swat3_net_gamemode_name(enum swat3_mp_gamemode mode);

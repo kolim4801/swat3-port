@@ -35,6 +35,9 @@ void swat3_movie_close(struct swat3_movie *m)
 
 #include "core/lsan.h"
 #include <dlfcn.h>
+#ifdef __APPLE__
+#include <stdio.h>
+#endif
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
@@ -110,6 +113,21 @@ static void libav_unload(libav_api *a)
 static libav_api g_libav;
 static int g_libav_state; /* 0 = untried, 1 = loaded, -1 = unavailable */
 
+static void *dlopen_libav(const char *soname)
+{
+  void *handle = dlopen(soname, RTLD_NOW | RTLD_LOCAL);
+#ifdef __APPLE__
+  static const char *const prefixes[] = { "/opt/homebrew/lib", "/usr/local/lib" };
+  for (size_t i = 0; !handle && i < sizeof prefixes / sizeof prefixes[0]; i++) {
+    char path[128];
+    int len = snprintf(path, sizeof path, "%s/%s", prefixes[i], soname);
+    if (len >= 0 && (size_t)len < sizeof path)
+      handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+  }
+#endif
+  return handle;
+}
+
 static const libav_api *libav_get(void)
 {
   if (g_libav_state == 1)
@@ -119,9 +137,9 @@ static const libav_api *libav_get(void)
   memset(&g_libav, 0, sizeof g_libav);
   /* Transitive DSO DT_INIT constructors pulled in by libavcodec retain one-time global state. */
   swat3_lsan_external_begin();
-  g_libav.util = dlopen(SONAME("avutil", LIBAVUTIL_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
-  g_libav.codec = dlopen(SONAME("avcodec", LIBAVCODEC_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
-  g_libav.format = dlopen(SONAME("avformat", LIBAVFORMAT_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
+  g_libav.util = dlopen_libav(SONAME("avutil", LIBAVUTIL_VERSION_MAJOR));
+  g_libav.codec = dlopen_libav(SONAME("avcodec", LIBAVCODEC_VERSION_MAJOR));
+  g_libav.format = dlopen_libav(SONAME("avformat", LIBAVFORMAT_VERSION_MAJOR));
   swat3_lsan_external_end();
   if (!g_libav.util || !g_libav.codec || !g_libav.format)
     goto missing;

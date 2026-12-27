@@ -3,6 +3,7 @@
 #include "ai/ai.h"
 #include "core/replay.h"
 #include "fmt/fmt.h"
+#include "fmt/swat4_ini.h"
 #include "fmt/swat4_ukx.h"
 #include "fmt/ue2pkg.h"
 #include "net/net.h"
@@ -1196,8 +1197,51 @@ static int test_owner_swat4_sim(int argc, char **argv)
         CHECK(swat3_sim_walk_ai(sim, &np, 0.0f, 0.0f, 0.0f) == 1 &&
               fabsf(np.y - sim->npcs[ni].pos.y) <= 4.5f);
       }
-      if (strcmp(k_chk_maps[mi].map, "SP-Tenement") == 0 && k_chk_maps[mi].ep == 1)
-        CHECK(sim->player.pos.y > -224.0f);
+      if (strcmp(k_chk_maps[mi].map, "SP-Tenement") == 0) {
+        if (k_chk_maps[mi].ep == 1)
+          CHECK(sim->player.pos.y > -224.0f);
+
+        static const char *const world_classes[] = {
+          "Mover", "fan", "DiscoBall", "SwingDoor", "SecurityCam", "Zapper",
+          "Info_Explosion", "Info_Effect", "Launcher", "Rain", "Rat", "LitActor"
+        };
+        size_t eligible_count = 0;
+        for (size_t ei = 0; ei < sim->scn.nentities; ei++) {
+          const char *classname = swat3_scn_ent_get(&sim->scn.entities[ei], "classname");
+          if (!classname)
+            continue;
+          for (size_t ci = 0; ci < sizeof world_classes / sizeof world_classes[0]; ci++) {
+            if (strcasecmp(classname, world_classes[ci]) == 0) {
+              eligible_count++;
+              break;
+            }
+          }
+        }
+        CHECK(sim->world_entities != NULL && sim->world_entities->count == 136u);
+        CHECK(sim->world_entities->count == eligible_count);
+
+        swat3_sim_export_snapshot(sim, snap);
+        CHECK(snap->world_snap.count == 136u);
+        CHECK(swat3_sim_load_mission_ex(sim_b, k_chk_maps[mi].map, k_chk_maps[mi].ep, 0u) == 0);
+        CHECK(swat3_sim_import_snapshot(sim_b, snap) == 0);
+        CHECK(sim_b->world_entities != NULL && sim_b->world_entities->count == 136u);
+        CHECK(sim_hash(sim_b) == sim_hash(sim));
+        CHECK(coop_hash(sim_b) == coop_hash(sim));
+
+        if (k_chk_maps[mi].ep == 0) {
+          const struct swat3_world_entity *explosion = &sim->world_entities->entities[135];
+          int hits = 0;
+          CHECK(explosion->kind == SWAT3_WORLD_EXPLOSION && explosion->destroyed == 0);
+          for (int hit = 0; hit < 16 && !explosion->destroyed; hit++)
+            hits += swat3_world_entities_bullet_hit(sim->world_entities, explosion->pos, 0.0f) == 1;
+          CHECK(hits > 0);
+          CHECK(explosion->destroyed == 1);
+          swat3_sim_export_snapshot(sim, snap);
+          CHECK(swat3_sim_import_snapshot(sim_b, snap) == 0);
+          CHECK(sim_b->world_entities->entities[135].destroyed == 1);
+          CHECK(sim_hash(sim_b) == sim_hash(sim));
+        }
+      }
       if (strcmp(k_chk_maps[mi].map, "SP-HalfwayHouse") == 0)
         CHECK(sim->player.pos.y > -115.0f);
       if (strcmp(k_chk_maps[mi].map, "SP-Training") == 0) {
@@ -1308,6 +1352,50 @@ static int test_owner_swat4_sim(int argc, char **argv)
     swat3_ai_notify_event(sim, SWAT3_SA_SHOUT, sim->player.pos);
     float drop_cover = 0.90f - sim->npcs[2].morale;
     CHECK(drop_cover > drop_solo + 0.05f);
+  }
+
+  static const char *const mp_entity_classes[] = {
+    "mp_bomb_spawn", "mp_vip_goal", "mp_case_spawn", "mp_case_goal", "mp_team_start"
+  };
+  static const struct {
+    const char *name;
+    unsigned minimum[sizeof mp_entity_classes / sizeof mp_entity_classes[0]];
+  } mp_maps[] = {
+    { "MP-Foodwall",  { 3, 1, 0, 0, 2 } },
+    { "MP-Arcade",    { 3, 1, 1, 1, 2 } }
+  };
+  CHECK(swat4_catalog_find_mp_mission(sim->swat4_cat, "MP-Tenement") != NULL);
+  CHECK(swat4_catalog_find_mp_mission(sim->swat4_cat, "MP-Warehouse") != NULL);
+  for (size_t mi = 0; mi < sizeof mp_maps / sizeof mp_maps[0]; mi++) {
+    CHECK(swat3_sim_load_mission(sim, mp_maps[mi].name) == 0);
+    CHECK(sim->loaded == 1 && (sim->swat4.flags & SWAT4_SIM_ACTIVE));
+    for (size_t ci = 0; ci < sizeof mp_entity_classes / sizeof mp_entity_classes[0]; ci++) {
+      if (!mp_maps[mi].minimum[ci])
+        continue;
+      unsigned count = 0;
+      for (uint32_t ei = 0; ei < sim->scn.nentities; ei++) {
+        const char *cls = swat3_scn_ent_get(&sim->scn.entities[ei], "classname");
+        if (cls && strcmp(cls, mp_entity_classes[ci]) == 0)
+          count++;
+      }
+      CHECK(count >= mp_maps[mi].minimum[ci]);
+    }
+  }
+
+  static const enum swat3_sim_mp_mode mp_modes[] = {
+    SWAT3_SIM_MP_BARRICADED_SUSPECTS, SWAT3_SIM_MP_VIP_ESCORT,
+    SWAT3_SIM_MP_RAPID_DEPLOYMENT, SWAT3_SIM_MP_SMASH_AND_GRAB
+  };
+  const struct swat3_input_state mp_idle[6] = {0};
+  CHECK(swat3_sim_load_mission(sim_b, "MP-Arcade") == 0);
+  for (size_t mi = 0; mi < sizeof mp_modes / sizeof mp_modes[0]; mi++) {
+    CHECK(swat3_mp_configure(sim, mp_modes[mi], 6, 50, 180, 0, 0) == 0);
+    CHECK(sim->mp.active_slots == 6u);
+    swat3_sim_step_coop(sim, 0x3fu, mp_idle, 6);
+    swat3_sim_export_snapshot(sim, snap);
+    CHECK(swat3_sim_import_snapshot(sim_b, snap) == 0);
+    CHECK(sim_hash(sim_b) == sim_hash(sim));
+    CHECK(coop_hash(sim_b) == coop_hash(sim));
   }
 
   swat3_tex_cache_free(tc);

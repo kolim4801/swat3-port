@@ -87,6 +87,8 @@ struct swat4_catalog {
   uint8_t has_expansion;
   struct swat4_mission_info *missions;
   size_t nmissions;
+  struct swat4_mission_info *mp_missions;
+  size_t nmp_missions;
   struct swat4_procedure_spec procedures[32];
   size_t nprocedures;
 };
@@ -95,5 +97,7 @@ int swat4_catalog_load(const char *install_root, struct swat4_catalog *out);
 void swat4_catalog_free(struct swat4_catalog *cat);
 const struct swat4_mission_info *swat4_catalog_find_mission(const struct swat4_catalog *cat,
                                                             const char *map_name);
+const struct swat4_mission_info *swat4_catalog_find_mp_mission(const struct swat4_catalog *cat,
+                                                               const char *map_name);
 
 #endif

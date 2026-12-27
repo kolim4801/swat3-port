@@ -4,6 +4,7 @@
 #include "fmt/swat4_ini.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -696,6 +697,73 @@ static int add_mission(struct swat4_catalog *cat, size_t *cap,
   return 0;
 }
 
+const struct swat4_mission_info *swat4_catalog_find_mp_mission(const struct swat4_catalog *cat,
+                                                               const char *map_name)
+{
+  if (!cat || !map_name)
+    return NULL;
+  for (size_t i = 0; i < cat->nmp_missions; i++) {
+    if (ascii_ieq(cat->mp_missions[i].map_name, map_name))
+      return &cat->mp_missions[i];
+  }
+  return NULL;
+}
+
+static int mp_map_file(const struct dirent *entry)
+{
+  const char *name = entry->d_name;
+  size_t len = strlen(name);
+  return len > 7u && len - 4u < sizeof(((struct swat4_mission_info *)0)->map_name) &&
+         ch_lo(name[0]) == 'm' && ch_lo(name[1]) == 'p' && name[2] == '-' &&
+         ascii_ieq(name + len - 4u, ".s4m");
+}
+
+static int mp_map_order(const struct dirent **a, const struct dirent **b)
+{
+  return strcmp((*a)->d_name, (*b)->d_name);
+}
+
+static int scan_mp_maps(struct swat4_catalog *cat, const char *rel, enum swat4_campaign_id camp)
+{
+  char dir[512];
+  if (swat4_resolve_path(cat->root, rel, dir, sizeof dir) != 0)
+    return 0;
+  struct dirent **entries = NULL;
+  int count = scandir(dir, &entries, mp_map_file, mp_map_order);
+  if (count < 0) {
+    if (errno == ENOMEM)
+      return -1;
+    fprintf(stderr, "Skipping optional multiplayer map directory %s: %s\n", dir, strerror(errno));
+    return 0;
+  }
+  int result = 0;
+  for (int i = 0; i < count; i++) {
+    const char *file = entries[i]->d_name;
+    struct swat4_mission_info m = { .campaign = camp, .nentries = 1u };
+    memcpy(m.map_name, file, strlen(file) - 4u);
+    if (swat4_catalog_find_mp_mission(cat, m.map_name))
+      continue;
+    copy_cstr(m.map_path, sizeof m.map_path, dir);
+    struct stat st;
+    if (append_seg(m.map_path, sizeof m.map_path, file, strlen(file)) != 0 ||
+        stat(m.map_path, &st) != 0 || !S_ISREG(st.st_mode))
+      continue;
+    copy_cstr(m.friendly_name, sizeof m.friendly_name, m.map_name);
+    populate_map_int_title(cat->root, &m);
+    struct swat4_mission_info *maps = realloc(cat->mp_missions, (cat->nmp_missions + 1u) * sizeof m);
+    if (!maps) {
+      result = -1;
+      break;
+    }
+    cat->mp_missions = maps;
+    maps[cat->nmp_missions++] = m;
+  }
+  for (int i = 0; i < count; i++)
+    free(entries[i]);
+  free(entries);
+  return result;
+}
+
 int swat4_catalog_load(const char *install_root, struct swat4_catalog *out)
 {
   if (!install_root || !*install_root || !out)
@@ -799,6 +867,11 @@ int swat4_catalog_load(const char *install_root, struct swat4_catalog *out)
                         &oi_b, h_oie ? &oi_e : NULL);
   }
 
+  /* Expansion maps take precedence over base maps with the same name. */
+  if (scan_mp_maps(out, "ContentExpansion/Maps", SWAT4_CAMPAIGN_EXPANSION) != 0 ||
+      scan_mp_maps(out, "Content/Maps", SWAT4_CAMPAIGN_BASE) != 0)
+    goto fail;
+
   if (h_le)
     populate_procedures(out, &lead_e);
   else if (h_lb)
@@ -829,6 +902,7 @@ void swat4_catalog_free(struct swat4_catalog *cat)
     free(cat->missions[i].briefing_lines);
   }
   free(cat->missions);
+  free(cat->mp_missions);
   memset(cat, 0, sizeof *cat);
 }
 

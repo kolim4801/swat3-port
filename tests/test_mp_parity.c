@@ -2,16 +2,17 @@
 /* Wave 10 PAR-M1..M5 multiplayer parity test suite:
  * - mpmodels.dat / MPModelArmor classes, 21-zone armor, speed multipliers
  * - CustomChat.dat (20..24), atomic save/reload, HUD trigger + @SFX: audio
- * - All 5 modes: Co-op, Team Co-op, Deathmatch, Team DM, Last Man Standing
+ * - SWAT 3 modes and all four SWAT 4 objective modes
  * - 10-player squad + 10-Man Career 7-node graph (--owner)
  * - Assumable AI, Element Leader succession, Observe, Tab scoreboard, Debrief
- * - LAN beacon loopback/deduplication across all 5 modes
+ * - LAN beacon loopback across all modes, deduplication, and legacy hello rejection
  * - 54,000-tick (30-min @ 30 Hz) 10p headless deterministic soak
  * - 10-client real TCP socket soak in LAN (buffer=0) & WAN (buffer=6) modes
  * - D-009 SP replay invariance */
 #define _POSIX_C_SOURCE 200809L
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <netinet/in.h>
@@ -581,6 +582,331 @@ static int test_mp_coop_assumable_ai_leader_ui_scoreboard_and_debrief(void)
   return 0;
 }
 
+static int check_objective_snapshot(struct swat3_sim *sim, struct swat3_sim *sim_b,
+                                    struct swat3_sim_snapshot *snap)
+{
+  swat3_sim_compute_score(sim);
+  swat3_sim_export_snapshot(sim, snap);
+  CHECK(swat3_sim_import_snapshot(sim_b, snap) == 0);
+  CHECK(coop_digest(sim_b) == coop_digest(sim));
+  return 0;
+}
+
+static int test_mp_objectives_across_portal(void)
+{
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  CHECK(sim);
+  CHECK(swat3_sim_init(sim, NULL) == 0 && swat3_sim_load_mission(sim, "synthetic") == 0);
+
+  /* The portal joins the ground floors. Cell 1 also contains a walkable ledge with no stairs. */
+  struct swat3_plane planes[] = {{0.f, 1.f, 0.f, 0.f}, {0.f, 1.f, 0.f, 128.f}};
+  struct swat3_vec3 verts[] = {
+    {-512.f, 0.f, -256.f}, {-512.f, 0.f, 256.f},
+    {512.f, 0.f, 256.f}, {512.f, 0.f, -256.f},
+    {192.f, 128.f, -80.f}, {192.f, 128.f, 80.f},
+    {352.f, 128.f, 80.f}, {352.f, 128.f, -80.f}
+  };
+  uint32_t indices[] = {0, 1, 2, 3, 4, 5, 6, 7};
+  struct swat3_scn_poly polys[] = {
+    {.num_verts = 4, .first_corner = 0, .plane_idx = 0, .alpha = 255u},
+    {.num_verts = 4, .first_corner = 4, .plane_idx = 1, .alpha = 255u}
+  };
+  struct swat3_scn_kv bomb_kv[][2] = {
+    {{.key = "classname", .val = "mp_bomb_spawn"}, {.key = "origin", .val = "272 128 0"}},
+    {{.key = "classname", .val = "mp_bomb_spawn"}, {.key = "origin", .val = "96 0 0"}}
+  };
+  struct swat3_scn_entity entities[] = {
+    {.model_idx = -1, .nkv = 2, .kv = bomb_kv[0]},
+    {.model_idx = -1, .nkv = 2, .kv = bomb_kv[1]}
+  };
+  const struct swat3_scn saved_scn = sim->scn;
+  sim->scn = (struct swat3_scn){
+    .nplanes = 2, .planes = planes, .npolys = 2, .polys = polys,
+    .nverts = 8, .verts = verts, .ncorners = 8, .indices = indices,
+    .nentities = 2, .entities = entities
+  };
+  sim->loaded = 1;
+  sim->player.pos = (struct swat3_vec3){-128.f, 0.f, 0.f};
+  swat3_sa_init(&sim->sa);
+  CHECK(swat3_sa_add_cell(&sim->sa, "start", (struct swat3_vec3){-512.f, -10.f, -256.f},
+                          (struct swat3_vec3){0.f, 192.f, 256.f}, 1.f, 20.f, 0.2f) == 0);
+  CHECK(swat3_sa_add_cell(&sim->sa, "bombs", (struct swat3_vec3){0.f, -10.f, -256.f},
+                          (struct swat3_vec3){512.f, 192.f, 256.f}, 1.f, 20.f, 0.2f) == 1);
+  CHECK(swat3_sa_add_portal(&sim->sa, 0, 1, -1, 1.f, (struct swat3_vec3){0}) == 0);
+
+  struct swat3_vec3 ledge = {272.f, 128.f, 0.f};
+  CHECK(swat3_sim_walk_ai(sim, &ledge, 0.f, 0.f, 0.f) && ledge.y == 128.f);
+  CHECK(swat3_sa_cell_at(&sim->sa, ledge) == 1);
+  CHECK(swat3_mp_configure(sim, SWAT3_SIM_MP_RAPID_DEPLOYMENT, 2, 0, 0, 0, 0) == 0);
+  CHECK(sim->mp.obj.nbombs == 1u);
+  const struct swat3_vec3 bomb = sim->mp.obj.bomb_pos[0];
+  CHECK(bomb.x == 96.f && bomb.y == 0.f && bomb.z == 0.f);
+
+  /* Move the height change to the portal and leave a valid bomb on the start side. */
+  verts[2].x = verts[3].x = 0.f;
+  verts[4].x = verts[5].x = 0.f;
+  sim->sa.cells[0].bmax.y = 64.f;
+  sim->sa.cells[1].bmin.y = 100.f;
+  sim->sa.portals[0].pos.y = 128.f;
+  bomb_kv[1][1].val = "-256 0 0";
+  CHECK(swat3_mp_configure(sim, SWAT3_SIM_MP_RAPID_DEPLOYMENT, 2, 0, 0, 0, 0) == 0);
+  CHECK(sim->mp.obj.nbombs == 1u);
+  CHECK(sim->mp.obj.bomb_pos[0].x == -256.f && sim->mp.obj.bomb_pos[0].y == 0.f &&
+        sim->mp.obj.bomb_pos[0].z == 0.f);
+
+  bomb_kv[0][0].val = "mp_case_spawn";
+  bomb_kv[0][1].val = "-48 0 0";
+  bomb_kv[1][0].val = "mp_case_goal";
+  CHECK(swat3_mp_configure(sim, SWAT3_SIM_MP_SMASH_AND_GRAB, 2, 0, 0, 0, 0) == 0);
+  struct swat4_mp_obj_state *obj = &sim->mp.obj;
+  struct swat3_npc *carrier = find_slot_npc(sim, 1, NULL);
+  CHECK(carrier && obj->case_pos.x == -48.f && obj->goal_pos.x == -256.f);
+  carrier->pos = obj->case_pos;
+  swat3_mp_step_tick(sim);
+  CHECK(obj->case_carrier == 1u);
+
+  /* Invalidate the carrier while keeping the home floor and disconnected ledge. */
+  sim->scn.nentities = 0u;
+  swat3_sa_init(&sim->sa);
+  carrier->pos.x = NAN;
+  swat3_mp_on_incap(sim, 0, 1, -1);
+  CHECK(obj->case_carrier == 0xffu);
+  struct swat3_vec3 dropped = obj->case_pos;
+  CHECK(swat3_sim_walk_ai(sim, &dropped, 0.f, 0.f, 0.f));
+  CHECK(hypotf(obj->case_pos.x - obj->goal_pos.x, obj->case_pos.z - obj->goal_pos.z) > 96.f);
+  CHECK(obj->case_pos.y == 0.f);
+
+  sim->scn = saved_scn;
+  swat3_sim_shutdown(sim);
+  free(sim);
+  return 0;
+}
+
+static int test_swat4_objective_modes(void)
+{
+  struct swat3_sim *sim = calloc(1, sizeof *sim);
+  struct swat3_sim *sim_b = calloc(1, sizeof *sim_b);
+  struct swat3_sim_snapshot *snap = calloc(1, sizeof *snap);
+  CHECK(sim && sim_b && snap);
+  CHECK(swat3_sim_init(sim, NULL) == 0);
+  CHECK(swat3_sim_init(sim_b, NULL) == 0);
+  struct swat3_mp_state *mp = &sim->mp;
+  struct swat4_mp_obj_state *obj = &mp->obj;
+
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  CHECK(swat3_mp_configure(sim, SWAT3_SIM_MP_BARRICADED_SUSPECTS, 6, 4, 0, 0, 0) == 0);
+  swat3_mp_on_incap(sim, 0, 3, -1);
+  CHECK(mp->slots[0].score == 1 && mp->team_score[0] == 1);
+  swat3_mp_on_incap(sim, 0, 1, -1);
+  CHECK(mp->slots[0].score == -2 && mp->team_score[0] == -2);
+  struct swat3_npc *target = find_slot_npc(sim, 4, NULL);
+  CHECK(target);
+  target->pos = sim->player.pos;
+  target->inj.gas_ticks = 30u;
+  CHECK(swat3_mp_on_use_tick(sim, 0) == 1);
+  CHECK(mp->slots[0].score == 3 && mp->team_score[0] == 3);
+  CHECK(mp->slots[4].respawn_ticks == SWAT3_MP_RESPAWN_TICKS);
+  CHECK(target->state == SWAT3_NPC_CUFFED && target->stun_sec == 0.f);
+  CHECK(swat3_mp_on_arrest_slot(sim, 0, 4) == -1);
+  for (int tick = 0; tick < 3; tick++) {
+    swat3_mp_step_tick(sim);
+    CHECK(swat3_mp_on_use_tick(sim, 0) == 0);
+  }
+  CHECK(mp->slots[0].score == 3 && mp->team_score[0] == 3);
+  CHECK(check_objective_snapshot(sim, sim_b, snap) == 0);
+  CHECK(!(mp->flags & SWAT3_MP_FLAG_MATCH_OVER));
+  swat3_mp_on_incap(sim, 0, 5, -1);
+  CHECK((mp->flags & SWAT3_MP_FLAG_MATCH_OVER) && obj->winner_team == 0u);
+
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  CHECK(swat3_mp_configure(sim, SWAT3_SIM_MP_BARRICADED_SUSPECTS, 6, 4, 1, 0, 0) == 0);
+  for (int tick = 0; tick < 30; tick++)
+    swat3_mp_step_tick(sim);
+  CHECK((mp->flags & SWAT3_MP_FLAG_MATCH_OVER) && obj->winner_team == 0xffu);
+
+  /* VIP escape, capture and rescue, and the three outcomes of killing the VIP. */
+  for (int scenario = 0; scenario < 4; scenario++) {
+    CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+    CHECK(swat3_mp_configure(sim, SWAT3_SIM_MP_VIP_ESCORT, 4, 0, 0, 0, 0) == 0);
+    CHECK(mp->time_limit_s == SWAT4_MP_DEFAULT_TIME_LIMIT_S);
+    if (scenario == 1)
+      obj->vip_slot = 0u;
+    int vip = obj->vip_slot;
+    CHECK(vip < 2 && mp->slots[vip].team == 0u);
+    struct swat3_npc *swat = find_slot_npc(sim, 1, NULL);
+    struct swat3_npc *suspect = find_slot_npc(sim, 2, NULL);
+    CHECK(swat && suspect);
+    struct swat3_vec3 *vip_pos = vip == 0 ? &sim->player.pos : &swat->pos;
+    struct swat3_vec3 *rescuer_pos = vip == 0 ? &swat->pos : &sim->player.pos;
+    if (scenario == 0) {
+      *vip_pos = obj->goal_pos;
+      swat3_mp_step_tick(sim);
+      CHECK(obj->vip_state == SWAT4_MP_VIP_ESCAPED && mp->team_score[0] == 10);
+      CHECK((mp->flags & SWAT3_MP_FLAG_MATCH_OVER) && obj->winner_team == 0u);
+      continue;
+    }
+
+    if (scenario != 3) {
+      suspect->pos = *vip_pos;
+      CHECK(swat3_mp_on_use_tick(sim, 2) == 1);
+      CHECK(obj->vip_state == SWAT4_MP_VIP_CAPTURED && obj->vip_hold_ticks == 3600u);
+      CHECK(mp->slots[2].score == 10 && mp->team_score[1] == 10);
+      CHECK(swat3_mp_on_arrest_slot(sim, 2, vip) == -1);
+      CHECK(mp->slots[2].score == 10 && mp->slots[vip].respawn_ticks == 0u);
+    }
+    if (scenario == 1) {
+      struct swat3_input_state move = {0};
+      move.move_y = 1.f;
+      struct swat3_vec3 before = sim->player.pos;
+      CHECK(swat3_mp_slot_restrained(sim, 0) == 1);
+      swat3_sim_step(sim, &move);
+      CHECK(sim->player.pos.x == before.x && sim->player.pos.y == before.y &&
+            sim->player.pos.z == before.z);
+      CHECK(check_objective_snapshot(sim, sim_b, snap) == 0);
+      *rescuer_pos = *vip_pos;
+      CHECK(swat3_mp_on_use_tick(sim, 1 - vip) == 1);
+      CHECK(obj->vip_state == SWAT4_MP_VIP_FREE && obj->vip_hold_ticks == 0u);
+      CHECK(mp->slots[1 - vip].score == 10 && mp->team_score[0] == 10);
+      CHECK(swat3_mp_slot_restrained(sim, 0) == 0);
+      swat3_sim_step(sim, &move);
+      CHECK(sim->player.pos.x != before.x || sim->player.pos.z != before.z);
+      suspect->pos = sim->player.pos;
+      CHECK(swat3_mp_on_use_tick(sim, 2) == 1);
+      swat3_mp_step_tick(sim);
+      CHECK(obj->vip_state == SWAT4_MP_VIP_CAPTURED && obj->vip_hold_ticks == 3599u);
+    } else if (scenario == 2) {
+      for (int tick = 0; tick < 3599; tick++)
+        swat3_mp_step_tick(sim);
+      CHECK(obj->vip_state == SWAT4_MP_VIP_CAPTURED && obj->vip_hold_ticks == 1u);
+      swat3_mp_step_tick(sim);
+      CHECK(obj->vip_state == SWAT4_MP_VIP_EXEC_READY && obj->vip_hold_ticks == 0u);
+    }
+    swat3_mp_on_incap(sim, scenario == 3 ? 1 - vip : 2, vip, -1);
+    CHECK(obj->vip_state == SWAT4_MP_VIP_KILLED);
+    CHECK((mp->flags & SWAT3_MP_FLAG_MATCH_OVER) && obj->winner_team == (scenario == 1 ? 0u : 1u));
+  }
+
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  CHECK(swat3_mp_configure(sim, SWAT3_SIM_MP_RAPID_DEPLOYMENT, 4, 0, 0, 0, 0) == 0);
+  CHECK(mp->time_limit_s == SWAT4_MP_DEFAULT_TIME_LIMIT_S);
+  CHECK(obj->nbombs >= 3u && obj->bombs_defused == 0u);
+  struct swat3_npc *second_swat = find_slot_npc(sim, 1, NULL);
+  CHECK(second_swat);
+  sim->player.pos = obj->bomb_pos[0];
+  second_swat->pos = obj->bomb_pos[0];
+  CHECK(swat3_mp_on_use_tick(sim, 0) == 1);
+  CHECK(swat3_mp_on_use_tick(sim, 1) == 1);
+  CHECK(obj->bomb_defuse_ticks[0] == 1u);
+  swat3_mp_step_tick(sim);
+  swat3_mp_step_tick(sim);
+  CHECK(obj->bomb_defuse_ticks[0] == 0u);
+  for (unsigned b = 0; b < obj->nbombs; b++) {
+    sim->player.pos = obj->bomb_pos[b];
+    for (int tick = 0; tick < 149; tick++) {
+      CHECK(swat3_mp_on_use_tick(sim, 0) == 1);
+      swat3_mp_step_tick(sim);
+    }
+    CHECK(obj->bombs_defused == b && obj->bomb_defuse_ticks[b] == 149u);
+    CHECK(swat3_mp_on_use_tick(sim, 0) == 1);
+    swat3_mp_step_tick(sim);
+    CHECK(obj->bombs_defused == b + 1u && (obj->bomb_defused_mask & (1u << b)));
+    CHECK(mp->slots[0].score == 10 * (int)(b + 1u) && mp->team_score[0] == mp->slots[0].score);
+    if (b == 0u)
+      CHECK(check_objective_snapshot(sim, sim_b, snap) == 0);
+  }
+  CHECK((mp->flags & SWAT3_MP_FLAG_MATCH_OVER) && obj->winner_team == 0u);
+
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  CHECK(swat3_mp_configure(sim, SWAT3_SIM_MP_RAPID_DEPLOYMENT, 2, 0, 0, 0, 0) == 0);
+  struct swat3_npc *opponent = find_slot_npc(sim, 1, NULL);
+  CHECK(opponent);
+  opponent->human_controlled = 1;
+  opponent->pos = (struct swat3_vec3){-160.f, 0.f, 0.f};
+  sim->player.pos = (struct swat3_vec3){0};
+  sim->player.yaw_rad = 0.f;
+  sim->ndoors = 1;
+  sim->doors[0] = (struct swat3_door){
+    .submodel_idx = -1, .hinge = {64.f, 0.f, -16.f}, .latch = {64.f, 0.f, 16.f},
+    .max_deg = 90.f
+  };
+  obj->nbombs = 1u;
+  obj->bomb_pos[0] = (struct swat3_vec3){0.f, 0.f, 64.f};
+  const struct swat3_input_state use = {.actions = SWAT3_ACTION_BIT(SWAT3_ACTION_USE)};
+  swat3_sim_step(sim, &use);
+  CHECK(sim->doors[0].target_deg == 90.f && sim->doors[0].open_deg > 0.f);
+  CHECK(obj->bombs_defused == 0u && obj->bomb_defuse_ticks[0] == 0u);
+  sim->player.yaw_rad = atan2f(1.f, 0.f);
+  for (unsigned tick = 0; tick < SWAT4_MP_BOMB_DEFUSE_TICKS; tick++)
+    swat3_sim_step(sim, &use);
+  CHECK(obj->bombs_defused == 1u && (obj->bomb_defused_mask & 1u));
+
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  CHECK(swat3_mp_configure(sim, SWAT3_SIM_MP_RAPID_DEPLOYMENT, 4, 0, 1, 0, 0) == 0);
+  for (int tick = 0; tick < 30; tick++)
+    swat3_mp_step_tick(sim);
+  CHECK(obj->bombs_defused < obj->nbombs);
+  CHECK((mp->flags & SWAT3_MP_FLAG_MATCH_OVER) && obj->winner_team == 1u);
+
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  CHECK(swat3_mp_configure(sim, SWAT3_SIM_MP_SMASH_AND_GRAB, 4, 0, 60, 0, 0) == 0);
+  struct swat3_npc *carrier = find_slot_npc(sim, 2, NULL);
+  struct swat3_npc *other_suspect = find_slot_npc(sim, 3, NULL);
+  CHECK(carrier && other_suspect);
+  carrier->human_controlled = 1;
+  struct swat3_vec3 case_start = obj->case_pos;
+  sim->player.pos = case_start;
+  carrier->pos = other_suspect->pos = obj->goal_pos;
+  swat3_mp_step_tick(sim);
+  CHECK(obj->case_carrier == 0xffu);
+  CHECK(!other_suspect->human_controlled);
+  other_suspect->pos = case_start;
+  swat3_mp_step_tick(sim);
+  CHECK(obj->case_carrier == 0xffu);
+  carrier->pos = case_start;
+  swat3_mp_step_tick(sim);
+  CHECK(obj->case_carrier == 2u);
+  carrier->pos.y += 32.f;
+  swat3_mp_step_tick(sim);
+  CHECK(obj->case_pos.x == carrier->pos.x && obj->case_pos.y == carrier->pos.y &&
+        obj->case_pos.z == carrier->pos.z);
+  CHECK(check_objective_snapshot(sim, sim_b, snap) == 0);
+
+  carrier->pos.y += 16.f;
+  swat3_mp_on_incap(sim, 0, 2, -1);
+  CHECK(obj->case_carrier == 0xffu && obj->case_pos.x == carrier->pos.x &&
+        obj->case_pos.z == carrier->pos.z && fabsf(obj->case_pos.y - case_start.y) < 1.f);
+  other_suspect->pos = sim->player.pos;
+  other_suspect->inj.gas_ticks = 30u;
+  CHECK(swat3_mp_on_use_tick(sim, 0) == 1);
+  CHECK(mp->time_limit_s - mp->match_sec == 30);
+  CHECK(!(mp->flags & SWAT3_MP_FLAG_MATCH_OVER));
+  mp->match_sec = mp->time_limit_s - 1u;
+  for (int tick = 0; tick < 30; tick++)
+    swat3_mp_step_tick(sim);
+  CHECK((mp->flags & SWAT3_MP_FLAG_MATCH_OVER) && obj->winner_team == 0u);
+
+  CHECK(swat3_sim_load_mission(sim, "synthetic") == 0);
+  CHECK(swat3_mp_configure(sim, SWAT3_SIM_MP_SMASH_AND_GRAB, 4, 0, 0, 0, 0) == 0);
+  CHECK(mp->time_limit_s == SWAT4_MP_DEFAULT_TIME_LIMIT_S);
+  carrier = find_slot_npc(sim, 2, NULL);
+  CHECK(carrier);
+  carrier->human_controlled = 1;
+  carrier->pos = obj->case_pos;
+  swat3_mp_step_tick(sim);
+  CHECK(obj->case_carrier == 2u);
+  carrier->pos = obj->goal_pos;
+  swat3_mp_step_tick(sim);
+  CHECK(mp->slots[2].score == 10 && mp->team_score[1] == 10);
+  CHECK((mp->flags & SWAT3_MP_FLAG_MATCH_OVER) && obj->winner_team == 1u);
+
+  swat3_sim_shutdown(sim_b);
+  swat3_sim_shutdown(sim);
+  free(snap);
+  free(sim_b);
+  free(sim);
+  return 0;
+}
+
 static int test_lan_discovery_all_modes_and_dedup(void)
 {
   int udp = socket(AF_INET, SOCK_DGRAM, 0);
@@ -626,7 +952,9 @@ static int test_lan_discovery_all_modes_and_dedup(void)
       if (rc == 0)
         break;
     }
-    CHECK(rc == 0 && got.gamemode == (uint8_t)m && got.max_players == 10u);
+    CHECK(rc == 0 && got.gamemode == b.gamemode && got.max_players == b.max_players);
+    CHECK(got.cur_players == b.cur_players && strcmp(got.map_name, b.map_name) == 0 &&
+          strcmp(got.server_name, b.server_name) == 0);
     while (swat3_net_lan_recv_beacon(udp, &got, ip, sizeof ip) == 0) {}
   }
   close(udp);
@@ -730,6 +1058,51 @@ static int test_host_accept_budget(void)
 
   for (size_t i = 0; i < SWAT3_NET_MAX_PLAYERS; i++)
     close(clients[i]);
+  swat3_net_destroy(host);
+  return 0;
+}
+
+static int test_reject_v16_client_hello(void)
+{
+  struct swat3_net *host = swat3_net_create();
+  CHECK(host && swat3_net_host(host, 0, 3, SWAT3_MP_VIP_ESCORT, "synthetic") == 0);
+  struct sockaddr_in addr = {.sin_family = AF_INET,
+                             .sin_port = htons(swat3_net_bound_port(host)),
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  int client = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(client >= 0);
+  CHECK(connect(client, (struct sockaddr *)&addr, sizeof addr) == 0);
+
+  const uint64_t magic = UINT64_C(0x5357415433430010);
+  uint8_t hello[28] = {0};
+  for (unsigned i = 0; i < sizeof magic; i++)
+    hello[i] = (uint8_t)(magic >> (8u * i));
+  size_t sent = 0;
+  while (sent < sizeof hello) {
+    ssize_t n = send(client, hello + sent, sizeof hello - sent, 0);
+    if (n < 0 && errno == EINTR)
+      continue;
+    CHECK(n > 0);
+    sent += (size_t)n;
+  }
+  struct swat3_input_state input = {0};
+  struct swat3_net_frame frame;
+  struct pollfd rejected = {.fd = client, .events = POLLIN};
+  char byte;
+  int disconnected = 0;
+  for (int i = 0; i < 10 && !disconnected; i++) {
+    CHECK(swat3_net_step_tick(host, (uint32_t)(i + 1), &input, 0, &frame) == 0);
+    CHECK(frame.active_mask == 1u);
+    int ready = poll(&rejected, 1, 2);
+    if (ready < 0 && errno == EINTR)
+      continue;
+    CHECK(ready >= 0);
+    if (ready > 0)
+      disconnected = recv(client, &byte, 1, MSG_DONTWAIT) == 0;
+  }
+  CHECK(disconnected);
+
+  close(client);
   swat3_net_destroy(host);
   return 0;
 }
@@ -1060,7 +1433,10 @@ int main(int argc, char **argv)
   if (test_mp_tdm_time_limit_uses_team_score() != 0) return 1;
   if (test_mp_lms_life_support_penalties_and_ranking() != 0) return 1;
   if (test_mp_coop_assumable_ai_leader_ui_scoreboard_and_debrief() != 0) return 1;
+  if (test_mp_objectives_across_portal() != 0) return 1;
+  if (test_swat4_objective_modes() != 0) return 1;
   if (test_lan_discovery_all_modes_and_dedup() != 0) return 1;
+  if (test_reject_v16_client_hello() != 0) return 1;
   if (test_soak_10p_54000_ticks() != 0) return 1;
   if (run_tcp_10p_soak(0u) != 0) return 1;
   if (run_tcp_10p_soak(6u) != 0) return 1;

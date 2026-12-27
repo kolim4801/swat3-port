@@ -578,6 +578,16 @@ static void redeploy_coop_host(struct app *a)
   a->ui.coop_action = SWAT3_UI_COOP_STAY;
   const uint64_t previous_scene = a->sim.scene_generation;
   const struct swat3_mp_state prev_mp = a->sim.mp;
+  unsigned int prev_humans = 1u;
+  unsigned int slot = 1u;
+  for (size_t i = 0; i < a->sim.nnpcs; i++) {
+    const struct swat3_npc *o = &a->sim.npcs[i];
+    if (!o->active || o->role != SWAT3_ROLE_OFFICER)
+      continue;
+    if (slot < sizeof prev_humans * 8u && o->human_controlled)
+      prev_humans |= 1u << slot;
+    slot++;
+  }
   size_t career_next_node = prev_mp.career_node;
   const size_t next = a->sim.current_mission + 1;
   int result = -1;
@@ -606,12 +616,23 @@ static void redeploy_coop_host(struct app *a)
     return;
   }
   if (result == 0 && prev_mp.active_slots > 0u) {
-    if (swat3_mp_configure(&a->sim, (enum swat3_sim_mp_mode)prev_mp.gamemode,
+    if (swat3_sim_prepare_mp_slots(&a->sim, (int)prev_mp.active_slots) != 0)
+      result = -1;
+    slot = 1u;
+    for (size_t i = 0; result == 0 && i < a->sim.nnpcs; i++) {
+      struct swat3_npc *o = &a->sim.npcs[i];
+      if (!o->active || o->role != SWAT3_ROLE_OFFICER)
+        continue;
+      if (slot < sizeof prev_humans * 8u && (prev_humans & (1u << slot)))
+        o->human_controlled = 1;
+      slot++;
+    }
+    if (result == 0 && swat3_mp_configure(&a->sim, (enum swat3_sim_mp_mode)prev_mp.gamemode,
                            (int)prev_mp.active_slots, prev_mp.max_score,
                            prev_mp.time_limit_s, prev_mp.max_lives,
                            (uint8_t)(prev_mp.flags & ~SWAT3_MP_FLAG_MATCH_OVER)) != 0)
       result = -1;
-    else {
+    if (result == 0) {
       a->sim.mp.career_node = (uint8_t)career_next_node;
       (void)swat3_mp_apply_slot_model(&a->sim, 0, prev_mp.slots[0].model_idx);
     }
@@ -876,7 +897,7 @@ static void on_tick(void *ctx, uint64_t tickno)
             a->ui.mp_gamemode = a->sim.mp.gamemode;
             a->ui.hud_match_mode = (a->sim.mp.gamemode == SWAT3_SIM_MP_DEATHMATCH ||
                                     a->sim.mp.gamemode == SWAT3_SIM_MP_LAST_MAN_STANDING) ? 1u
-                                 : (a->sim.mp.gamemode == SWAT3_SIM_MP_TEAM_DEATHMATCH ? 2u : 0u);
+                                 : (swat3_mp_is_team_mode(a->sim.mp.gamemode) ? 2u : 0u);
           }
           if (sync_ok && nm == SWAT3_NET_HOST && nf.redeploy) {
             redeploy_coop_host(a);
@@ -1575,6 +1596,15 @@ int main(int argc, char **argv)
         mp_mode = SWAT3_MP_TEAM_DEATHMATCH;
       else if (!strcmp(m, "lms") || !strcmp(m, "last_man_standing") || !strcmp(m, "last-man-standing"))
         mp_mode = SWAT3_MP_LAST_MAN_STANDING;
+      else if (!strcmp(m, "barricaded") || !strcmp(m, "bs") ||
+               !strcmp(m, "barricaded_suspects") || !strcmp(m, "barricaded-suspects"))
+        mp_mode = SWAT3_MP_BARRICADED_SUSPECTS;
+      else if (!strcmp(m, "vip") || !strcmp(m, "vip_escort") || !strcmp(m, "vip-escort"))
+        mp_mode = SWAT3_MP_VIP_ESCORT;
+      else if (!strcmp(m, "rd") || !strcmp(m, "rapid_deployment") || !strcmp(m, "rapid-deployment"))
+        mp_mode = SWAT3_MP_RAPID_DEPLOYMENT;
+      else if (!strcmp(m, "sag") || !strcmp(m, "smash_and_grab") || !strcmp(m, "smash-and-grab"))
+        mp_mode = SWAT3_MP_SMASH_AND_GRAB;
       else {
         fprintf(stderr, "swat3port: invalid --mp-mode '%s'\n", m);
         return 2;
@@ -1955,7 +1985,7 @@ int main(int argc, char **argv)
         a.ui.mp_career_10 = mp_career_10;
         swat3_ui_set_hud_mode(&a.ui,
                               (mp_mode == SWAT3_MP_DEATHMATCH || mp_mode == SWAT3_MP_LAST_MAN_STANDING) ? 1
-                              : (mp_mode == SWAT3_MP_TEAM_DEATHMATCH ? 2 : 0),
+                              : (swat3_mp_is_team_mode((enum swat3_sim_mp_mode)mp_mode) ? 2 : 0),
                               0);
         a.ui.screen = SWAT3_UI_IN_GAME;
         swat3_log(SWAT3_LOG_INFO, "net", "hosting %u-player %s on TCP :%u",

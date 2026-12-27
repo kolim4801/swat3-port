@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "fmt/fmt.h"
 #include "fmt/mission.h"
 
 struct swat3_sim;
@@ -21,8 +22,28 @@ enum swat3_sim_mp_mode {
   SWAT3_SIM_MP_DEATHMATCH = 2,
   SWAT3_SIM_MP_TEAM_DEATHMATCH = 3,
   SWAT3_SIM_MP_LAST_MAN_STANDING = 4,
-  SWAT3_SIM_MP_MODE_COUNT = 5
+  SWAT3_SIM_MP_BARRICADED_SUSPECTS = 5,
+  SWAT3_SIM_MP_VIP_ESCORT = 6,
+  SWAT3_SIM_MP_RAPID_DEPLOYMENT = 7,
+  SWAT3_SIM_MP_SMASH_AND_GRAB = 8,
+  SWAT3_SIM_MP_MODE_COUNT = 9
 };
+
+static inline int swat3_mp_is_swat4_mode(enum swat3_sim_mp_mode mode)
+{
+  return mode >= SWAT3_SIM_MP_BARRICADED_SUSPECTS && mode < SWAT3_SIM_MP_MODE_COUNT;
+}
+
+static inline int swat3_mp_is_timed_objective_mode(enum swat3_sim_mp_mode mode)
+{
+  return mode == SWAT3_SIM_MP_VIP_ESCORT || mode == SWAT3_SIM_MP_RAPID_DEPLOYMENT ||
+         mode == SWAT3_SIM_MP_SMASH_AND_GRAB;
+}
+
+static inline int swat3_mp_is_team_mode(enum swat3_sim_mp_mode mode)
+{
+  return mode == SWAT3_SIM_MP_TEAM_DEATHMATCH || swat3_mp_is_swat4_mode(mode);
+}
 
 #define SWAT3_MP_FLAG_LIFE_SUPPORT  0x01u
 #define SWAT3_MP_FLAG_ASSUMABLE_AI  0x02u
@@ -64,8 +85,34 @@ struct swat3_mp_evac_timer {
   uint16_t ticks_left; /* 0 = unused, 1..SWAT3_MP_EVAC_TICKS = active */
 };
 
+#define SWAT3_MP_MAX_BOMBS 5
+#define SWAT4_MP_DEFAULT_TIME_LIMIT_S 900u
+#define SWAT4_MP_VIP_HOLD_TICKS 3600u
+#define SWAT4_MP_BOMB_DEFUSE_TICKS 150u
+#define SWAT4_MP_ARREST_DEDUCT_S 30u
+
+enum swat4_mp_vip_state {
+  SWAT4_MP_VIP_FREE = 0,
+  SWAT4_MP_VIP_CAPTURED = 1,
+  SWAT4_MP_VIP_EXEC_READY = 2,
+  SWAT4_MP_VIP_ESCAPED = 3,
+  SWAT4_MP_VIP_KILLED = 4
+};
+
+struct swat4_mp_obj_state {
+  uint8_t winner_team, vip_slot, vip_state, case_carrier;
+  uint16_t vip_hold_ticks, arrest_deduct_s;
+  uint8_t nbombs, bombs_defused, bomb_defused_mask, bomb_tick_mask;
+  uint16_t bomb_defuse_ticks[SWAT3_MP_MAX_BOMBS];
+  uint16_t pad1;
+  struct swat3_vec3 bomb_pos[SWAT3_MP_MAX_BOMBS];
+  struct swat3_vec3 goal_pos, case_pos;
+  struct swat3_vec3 case_home_pos;
+  uint32_t pad2;
+};
+
 struct swat3_mp_state {
-  uint8_t gamemode;      /* enum swat3_sim_mp_mode (0..4) */
+  uint8_t gamemode;      /* enum swat3_sim_mp_mode */
   uint8_t flags;         /* SWAT3_MP_FLAG_* */
   uint8_t max_lives;     /* LMS configurable respawns */
   uint8_t winner_slot;   /* winning player slot (0..9) or 0xff if none */
@@ -79,11 +126,14 @@ struct swat3_mp_state {
   uint8_t pad[3];
   struct swat3_mp_slot_state slots[10];
   struct swat3_mp_evac_timer evacs[SWAT3_MP_MAX_EVACS];
+  struct swat4_mp_obj_state obj;
 };
 
 _Static_assert(sizeof(struct swat3_mp_slot_state) == 12u, "mp slot state must be 12 bytes");
 _Static_assert(sizeof(struct swat3_mp_evac_timer) == 4u, "mp evac timer must be 4 bytes");
-_Static_assert(sizeof(struct swat3_mp_state) == 172u, "mp state must be 172 bytes");
+_Static_assert(sizeof(struct swat4_mp_obj_state) == 124u && _Alignof(struct swat4_mp_obj_state) == 4u,
+               "unexpected MP objective layout");
+_Static_assert(sizeof(struct swat3_mp_state) == 296u, "mp state must be 296 bytes");
 
 struct swat3_mp_model_def {
   char id[24];
@@ -137,6 +187,7 @@ int swat3_mp_career_step_node(const struct swat3_mp_catalog *cat, size_t node_id
 int swat3_mp_career_scenario_index(const struct swat3_sim *sim, size_t node_idx);
 
 int swat3_mp_is_adversarial(const struct swat3_sim *sim);
+int swat3_mp_slot_restrained(const struct swat3_sim *sim, int slot);
 int swat3_mp_npc_slot(const struct swat3_sim *sim, int npc_idx);
 float swat3_mp_slot_speed_mult(const struct swat3_sim *sim, int slot);
 int swat3_mp_apply_slot_model(struct swat3_sim *sim, int slot, uint8_t model_idx);
@@ -149,6 +200,9 @@ void swat3_mp_on_damage(struct swat3_sim *sim, int shooter_slot, int target_slot
 void swat3_mp_on_incap(struct swat3_sim *sim, int shooter_slot, int target_slot,
                        int target_npc_idx);
 void swat3_mp_on_restrain(struct swat3_sim *sim, int owner_slot, int npc_idx);
+int swat3_mp_on_arrest_slot(struct swat3_sim *sim, int arrester_slot, int target_slot);
+int swat3_mp_on_use(struct swat3_sim *sim, int actor_slot, int just_pressed);
+int swat3_mp_on_use_tick(struct swat3_sim *sim, int actor_slot);
 void swat3_mp_step_tick(struct swat3_sim *sim);
 
 int swat3_mp_assume_ai_slot(const struct swat3_sim *sim, int current_slot);

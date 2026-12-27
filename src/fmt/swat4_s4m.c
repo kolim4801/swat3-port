@@ -580,6 +580,22 @@ static int ent_kv(struct ent_builder *eb, size_t eidx, const char *k, const char
   return 0;
 }
 
+static int emit_mp_start(struct ent_builder *eb,
+                         const struct swat4_s4m_entrypoint *ep, const char *team)
+{
+  size_t e;
+  char org[64], ang[32];
+  snprintf(org, sizeof org, "%.9g %.9g %.9g",
+           (double)ep->pos.x, (double)ep->pos.y, (double)ep->pos.z);
+  snprintf(ang, sizeof ang, "%.2f", (double)(ep->yaw_rad * (180.0f / SWAT4_PI)));
+  if (ent_begin(eb, 0, &e) != 0 ||
+      ent_kv(eb, e, "classname", team ? "mp_team_start" : "swt_start") != 0 ||
+      ent_kv(eb, e, "origin", org) != 0 ||
+      ent_kv(eb, e, "angle", ang) != 0)
+    return -1;
+  return team ? ent_kv(eb, e, "team", team) : ent_kv(eb, e, "port", "1");
+}
+
 static int ent_finalize(const struct ent_builder *eb, struct swat3_scn *scn)
 {
   if (eb->nents == 0)
@@ -1029,7 +1045,7 @@ struct actor_props {
   uint8_t has_loc, has_rot, has_scale3d, has_hinge_l, has_hinge_r, has_knob_l;
   uint8_t bad_loc;
   uint8_t is_locked, initially_open, is_exit, b_hidden;
-  uint8_t entry_type;
+  uint8_t entry_type, cluster_team;
   uint8_t want_tags;
   uint8_t has_tag;
   uint8_t alloc_failed;
@@ -1219,6 +1235,8 @@ static int actor_prop_cb(const struct swat4_ue2_pkg *pkg,
     ap->has_rot = 1u;
   } else if (ieq(pr->name, "EntryType")) {
     (void)swat4_ue2_prop_u8(pr, &ap->entry_type);
+  } else if (ieq(pr->name, "ClusterTeam") && pr->type == SWAT4_PROP_BYTE) {
+    (void)swat4_ue2_prop_u8(pr, &ap->cluster_team);
   } else if (ieq(pr->name, "DrawScale")) {
     (void)swat4_ue2_prop_f32(pr, &ap->draw_scale);
   } else if (ieq(pr->name, "DrawScale3D") && swat4_ue2_prop_vec3(pr, ap->scale3d) == 0) {
@@ -3441,6 +3459,25 @@ int swat4_s4m_load_mission(const char *install_root,
   const size_t nbsp_polys = gb.npolys;
 
   /* Extract actors & rosters. */
+  static const struct {
+    const char *roster_class, *spawn_class;
+  } mp_kinds[] = {
+    {"BombRoster", "mp_bomb_spawn"},
+    {"VIPGoalRoster", "mp_vip_goal"},
+    {"SmashAndGrabCaseRoster", "mp_case_spawn"},
+    {"SmashAndGrabGoalRoster", "mp_case_goal"}
+  };
+  struct {
+    char (*names)[64];
+    size_t count, cap;
+  } mp_groups[sizeof mp_kinds / sizeof mp_kinds[0]] = {0};
+  struct {
+    char group[64];
+    struct swat3_vec3 pos;
+  } *mp_spawners = NULL;
+  size_t nmp_spawners = 0, mp_spawners_cap = 0;
+  struct swat4_s4m_entrypoint mp_start = {0};
+  int mp_start_team = -1;
   struct sm_cache *smc = calloc(1, sizeof *smc);
   size_t sp_cap = 0, rg_cap = 0;
   size_t first_secondary_start = SIZE_MAX;
@@ -3523,6 +3560,13 @@ int swat4_s4m_load_mission(const char *install_root,
       continue;
     }
 
+    size_t mp_kind = 0;
+    for (; mp_kind < sizeof mp_kinds / sizeof mp_kinds[0]; mp_kind++)
+      if (ieq(cn, mp_kinds[mp_kind].roster_class))
+        break;
+    int is_mp_roster = mp_kind < sizeof mp_kinds / sizeof mp_kinds[0];
+    int is_mp_spawner = ieq(cn, "MPSpawner");
+    int is_mp_start = ieq(cn, "SwatMPStartCluster");
     int is_ps = ieq(cn, "SwatPlayerStart");
     int is_os = ieq(cn, "SwatOfficerStart");
     int is_sp = ieq(cn, "EnemySpawner") || ieq(cn, "HostageSpawner") || ieq(cn, "InanimateSpawner");
@@ -3543,6 +3587,7 @@ int swat4_s4m_load_mission(const char *install_root,
     int is_karma_box = icontains(cn, "repo_box") || icontains(cn, "CardboardBox");
     int is_karma = (is_karma_glass || is_karma_elec || is_karma_box) && !is_sm && !is_door && !is_expl;
     if (!is_ps && !is_os && !is_sp && !is_door && !is_sm &&
+        !is_mp_roster && !is_mp_spawner && !is_mp_start &&
         !(is_patrol || is_cover || is_flee || is_cam || is_expl || is_karma))
       continue;
 
@@ -3558,11 +3603,64 @@ int swat4_s4m_load_mission(const char *install_root,
       actor_props_free(&ap);
       goto fail_alloc;
     }
+    if (props_result != 0)
+      goto actor_done;
+    if (is_mp_roster) {
+      size_t g = mp_groups[mp_kind].count;
+      if (ap.group_name[0]) {
+        if (g == mp_groups[mp_kind].cap) {
+          if (mp_groups[mp_kind].cap > SIZE_MAX / 2 / sizeof *mp_groups[mp_kind].names)
+            goto actor_fail_alloc;
+          size_t cap = mp_groups[mp_kind].cap ? mp_groups[mp_kind].cap * 2 : 32;
+          void *grown = realloc(mp_groups[mp_kind].names, cap * sizeof *mp_groups[mp_kind].names);
+          if (!grown)
+            goto actor_fail_alloc;
+          mp_groups[mp_kind].names = grown;
+          mp_groups[mp_kind].cap = cap;
+        }
+        copy_str(mp_groups[mp_kind].names[g], sizeof mp_groups[mp_kind].names[g], ap.group_name);
+        mp_groups[mp_kind].count++;
+      }
+      goto actor_done;
+    }
     /* UE2 omits default (0,0,0) Location; reject undecodable Location. */
-    if (props_result != 0 || ((is_cam || is_expl) ? ap.bad_loc : !ap.has_loc))
+    if ((is_cam || is_expl || is_mp_spawner || is_mp_start) ? ap.bad_loc : !ap.has_loc)
       goto actor_done;
 
-    if (is_ps || is_os) {
+    if (is_mp_spawner || is_mp_start) {
+      struct swat3_vec3 world_pos = ue2_to_s3_pos(ap.loc[0], ap.loc[1], ap.loc[2]);
+      if (!isfinite(world_pos.x) || !isfinite(world_pos.y) || !isfinite(world_pos.z))
+        goto actor_done;
+      if (is_mp_spawner) {
+        if (ap.group_name[0]) {
+          if (nmp_spawners == mp_spawners_cap) {
+            if (mp_spawners_cap > SIZE_MAX / 2 / sizeof *mp_spawners)
+              goto actor_fail_alloc;
+            size_t cap = mp_spawners_cap ? mp_spawners_cap * 2 : 64;
+            void *grown = realloc(mp_spawners, cap * sizeof *mp_spawners);
+            if (!grown)
+              goto actor_fail_alloc;
+            mp_spawners = grown;
+            mp_spawners_cap = cap;
+          }
+          copy_str(mp_spawners[nmp_spawners].group, sizeof mp_spawners[0].group, ap.group_name);
+          mp_spawners[nmp_spawners++].pos = world_pos;
+        }
+      } else {
+        struct swat4_s4m_entrypoint ep = {
+          .pos = world_pos,
+          .yaw_rad = -rot_yaw_rad(ap.rot[1])
+        };
+        int team = ap.cluster_team == 1u;
+        if (emit_mp_start(&eb, &ep, team ? "1" : "0") != 0)
+          goto actor_fail_alloc;
+        if (mp_start_team < 0 || (mp_start_team == 1 && team == 0)) {
+          copy_str(ep.label, sizeof ep.label, on);
+          mp_start = ep;
+          mp_start_team = team;
+        }
+      }
+    } else if (is_ps || is_os) {
       if (out->nentrypoints < 16u) {
         size_t slot = out->nentrypoints++;
         /* EntryType defaults to primary (0). Keep player starts in menu order. */
@@ -3854,6 +3952,36 @@ actor_fail_alloc:
     goto fail_alloc;
   }
 
+  if (out->nentrypoints == 0 && mp_start_team >= 0) {
+    out->entrypoints[out->nentrypoints++] = mp_start;
+    if (emit_mp_start(&eb, &mp_start, NULL) != 0)
+      goto fail_alloc;
+  }
+  for (size_t s = 0; s < nmp_spawners; s++) {
+    struct swat3_vec3 p = mp_spawners[s].pos;
+    char org[64];
+    snprintf(org, sizeof org, "%.9g %.9g %.9g", (double)p.x, (double)p.y, (double)p.z);
+    for (size_t k = 0; k < sizeof mp_kinds / sizeof mp_kinds[0]; k++) {
+      for (size_t g = 0; g < mp_groups[k].count; g++) {
+        if (!ieq(mp_spawners[s].group, mp_groups[k].names[g]))
+          continue;
+        size_t e;
+        if (ent_begin(&eb, 0, &e) != 0 ||
+            ent_kv(&eb, e, "classname", mp_kinds[k].spawn_class) != 0 ||
+            ent_kv(&eb, e, "origin", org) != 0 ||
+            ent_kv(&eb, e, "TargetName", mp_spawners[s].group) != 0)
+          goto fail_alloc;
+        break;
+      }
+    }
+  }
+  for (size_t k = 0; k < sizeof mp_kinds / sizeof mp_kinds[0]; k++) {
+    free(mp_groups[k].names);
+    mp_groups[k].names = NULL;
+  }
+  free(mp_spawners);
+  mp_spawners = NULL;
+
   for (size_t di = 0; di < ndef_sm && gb.npolys < SWAT4_MAX_WORLD_POLYS - 12u; di++) {
     size_t exp_i = deferred_sm[di];
     size_t pos = 0, end = 0;
@@ -3971,6 +4099,11 @@ fail_alloc:
   free(door_defs);
   free(door_builds);
 fail:
+  for (size_t k = 0; k < sizeof mp_kinds / sizeof mp_kinds[0]; k++) {
+    free(mp_groups[k].names);
+    mp_groups[k].names = NULL;
+  }
+  free(mp_spawners);
   free(lighting);
   free(deferred_sm);
   if (smc) {

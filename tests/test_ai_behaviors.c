@@ -1958,7 +1958,9 @@ static int test_wall_clip_and_camera_trace(void)
 
 int main(int argc, char **argv)
 {
-  if (sizeof(struct swat3_npc) != 1252 || sizeof(struct swat3_sim_snapshot) > 100352u + sizeof(struct swat3_world_entities_snap) + sizeof(struct swat3_tac_snap)) {
+  if (sizeof(struct swat3_npc) != 1252 || sizeof(struct swat3_sim_snapshot) >
+      100180u + sizeof(struct swat3_mp_state) + sizeof(struct swat3_world_entities_snap) +
+          sizeof(struct swat3_tac_snap)) {
     fprintf(stderr, "FAIL: struct sizes npc=%zu snap=%zu\n",
             sizeof(struct swat3_npc), sizeof(struct swat3_sim_snapshot));
     return 1;

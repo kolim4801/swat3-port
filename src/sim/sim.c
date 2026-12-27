@@ -46,7 +46,7 @@ _Static_assert(SWAT3_MAX_DOORS <= 254,
 _Static_assert(sizeof(struct swat3_ai_snap) == 1444u,
                "swat3_ai_snap must remain 1444 bytes");
 _Static_assert(sizeof(struct swat3_sim_snapshot) <=
-               100352u + sizeof(struct swat3_world_entities_snap) +
+               100180u + sizeof(struct swat3_mp_state) + sizeof(struct swat3_world_entities_snap) +
                    sizeof(struct swat3_tac_snap),
                "simulation snapshot exceeds the MP world-state budget");
 _Static_assert(SWAT3_MAX_NPCS + 1 < SWAT3_MAX_SKIN_GSMS,
@@ -5080,6 +5080,9 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
   sim->cmd_state.ai_lead_door_idx = -1;
   memset(&sim->mp, 0, sizeof sim->mp);
   sim->mp.winner_slot = 0xffu;
+  sim->mp.obj.winner_team = 0xffu;
+  sim->mp.obj.vip_slot = 0xffu;
+  sim->mp.obj.case_carrier = 0xffu;
   sim->deployment_roe = sim->roe_mode;
   {
     uint8_t diff = sim->swat4.flags & 0x0Bu;
@@ -5535,6 +5538,7 @@ static int load_swat4_s4m_into_sim(struct swat3_sim *sim,
   if (s4_info->campaign == SWAT4_CAMPAIGN_TRAINING)
     swat3_sim_emit_sound(sim, SWAT3_SA_RADIO, sim->player.pos, -1, "@SWAT4:Train1");
   swat4_s4m_free_mission(&s4m);
+  swat3_sim_compute_score(sim);
   return 0;
 }
 
@@ -5596,6 +5600,8 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
       s4_info = swat4_catalog_find_mission(sim->swat4_cat, map_or_idx);
       if (s4_info) {
         (void)resolve_mission_idx(sim, s4_info->map_name, &s4_midx);
+      } else if ((s4_info = swat4_catalog_find_mp_mission(sim->swat4_cat, map_or_idx))) {
+        s4_midx = sim->nmissions;
       } else if (resolve_mission_idx(sim, map_or_idx, &s4_midx)) {
         s4_info = swat4_catalog_find_mission(sim->swat4_cat, sim->missions[s4_midx].map_name);
       }
@@ -5845,6 +5851,9 @@ static int load_mission_internal(struct swat3_sim *sim, const char *map_or_idx,
   sim->cmd_state.ai_lead_door_idx = -1;
   memset(&sim->mp, 0, sizeof sim->mp);
   sim->mp.winner_slot = 0xffu;
+  sim->mp.obj.winner_team = 0xffu;
+  sim->mp.obj.vip_slot = 0xffu;
+  sim->mp.obj.case_carrier = 0xffu;
   sim->deployment_roe = sim->roe_mode;
   {
     uint8_t diff = sim->swat4.flags & 0x0Bu;
@@ -10351,14 +10360,23 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
 {
   if (!sim || !in)
     return;
+  struct swat3_input_state restrained_input;
+  if (swat3_mp_slot_restrained(sim, 0)) {
+    restrained_input = *in;
+    restrained_input.move_x = 0.f;
+    restrained_input.move_y = 0.f;
+    restrained_input.actions = 0u;
+    in = &restrained_input;
+  }
   sim->tick++;
 
+  uint32_t actions = in->actions;
   uint32_t prev_actions = sim->prev_actions;
-  uint32_t pressed = in->actions & ~prev_actions;
-  sim->prev_actions = in->actions;
+  uint32_t pressed = actions & ~prev_actions;
+  sim->prev_actions = actions;
   if (sim->player.melee_cooldown > 0u)
     sim->player.melee_cooldown--;
-  const int shove = take_melee_press(in->actions, prev_actions, &pressed);
+  const int shove = take_melee_press(actions, prev_actions, &pressed);
   float fx = cosf(sim->player.yaw_rad), fz = sinf(sim->player.yaw_rad);
   float rx = fz, rz = -fx;
   if (sim->player.health <= 0)
@@ -10373,12 +10391,12 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
   if (sim->player.pitch_rad >  1.22f) sim->player.pitch_rad =  1.22f;
   if (sim->player.pitch_rad < -1.22f) sim->player.pitch_rad = -1.22f;
 
-  sim->player.lean = advance_lean(sim->player.lean, in->actions);
+  sim->player.lean = advance_lean(sim->player.lean, actions);
 
   /* Movement */
   fx = cosf(sim->player.yaw_rad); fz = sinf(sim->player.yaw_rad);
   rx = fz; rz = -fx;
-  int running = (in->actions & SWAT3_ACTION_BIT(SWAT3_ACTION_RUN)) != 0;
+  int running = (actions & SWAT3_ACTION_BIT(SWAT3_ACTION_RUN)) != 0;
   float spd = (running ? 6.2f : 3.6f) * swat3_mp_slot_speed_mult(sim, 0);
   if (sim->player.crouched)
     spd *= 0.6f;
@@ -10431,6 +10449,14 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
     }
   }
 
+  if ((actions & SWAT3_ACTION_BIT(SWAT3_ACTION_USE)) &&
+      sim->mp.active_slots > 0u && swat3_mp_is_swat4_mode(sim->mp.gamemode) &&
+      !swat3_mp_slot_restrained(sim, 0) &&
+      swat3_mp_on_use(sim, 0, (pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_USE)) != 0u)) {
+    actions &= ~SWAT3_ACTION_BIT(SWAT3_ACTION_USE);
+    pressed &= actions;
+  }
+
   /* Edge-triggered actions */
   if (pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_USE))
     swat3_sim_use_interact(sim);
@@ -10465,11 +10491,11 @@ void swat3_sim_step(struct swat3_sim *sim, const struct swat3_input_state *in)
     swat3_sim_issue_command(sim, SWAT3_CMD_RESTRAIN_SECURE);
 
   sim->flash_blind *= 0.90f;
-  swat3_items_step_actor(sim, 0, in->actions, prev_actions);
+  swat3_items_step_actor(sim, 0, actions, prev_actions);
   struct swat3_kit *kit = &sim->player.kit;
   float pitch_kick;
   int kit_sfx = 0;
-  const struct swat3_weapon *gun = step_kit(sim, kit, pressed, in->actions,
+  const struct swat3_weapon *gun = step_kit(sim, kit, pressed, actions,
                                             sim->player.inj.arm_injury, &pitch_kick, &kit_sfx);
   emit_kit_sfx(sim, kit, sim->player.pos, kit_sfx);
   const struct swat3_vec3 eye = {
@@ -11026,6 +11052,17 @@ void swat3_sim_mix_coop_replay(const struct swat3_sim *sim, struct swat3_replay 
   swat3_replay_mix_mem(r, &sim->mp, offsetof(struct swat3_mp_state, pad));
   swat3_replay_mix_mem(r, sim->mp.slots, sizeof sim->mp.slots);
   swat3_replay_mix_mem(r, sim->mp.evacs, sizeof sim->mp.evacs);
+  if (swat3_mp_is_swat4_mode(sim->mp.gamemode)) {
+    const struct swat4_mp_obj_state *obj = &sim->mp.obj;
+    swat3_replay_mix_mem(r, obj, offsetof(struct swat4_mp_obj_state, bomb_tick_mask) +
+                                 sizeof obj->bomb_tick_mask);
+    swat3_replay_mix_mem(r, obj->bomb_defuse_ticks, sizeof obj->bomb_defuse_ticks);
+    swat3_replay_mix_mem(r, obj->bomb_pos, sizeof obj->bomb_pos);
+    swat3_replay_mix_mem(r, &obj->goal_pos, sizeof obj->goal_pos);
+    swat3_replay_mix_mem(r, &obj->case_pos, sizeof obj->case_pos);
+    if (sim->mp.gamemode == SWAT3_SIM_MP_SMASH_AND_GRAB)
+      swat3_replay_mix_mem(r, &obj->case_home_pos, sizeof obj->case_home_pos);
+  }
 }
 
 static void npc_use_interact(struct swat3_sim *sim, struct swat3_npc *o)
@@ -11293,14 +11330,23 @@ void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
     if (slot_id < nslots && slot_id < 10u &&
         (active_mask & (1u << slot_id)) != 0u) {
       const struct swat3_input_state *ci = &slots[slot_id];
+      struct swat3_input_state restrained_input;
+      if (swat3_mp_slot_restrained(sim, (int)slot_id)) {
+        restrained_input = *ci;
+        restrained_input.move_x = 0.f;
+        restrained_input.move_y = 0.f;
+        restrained_input.actions = 0u;
+        ci = &restrained_input;
+      }
+      uint32_t actions = ci->actions;
       uint32_t prev_coop = sim->slot_prev_actions[slot_id];
-      uint32_t pressed = ci->actions & ~prev_coop;
-      sim->slot_prev_actions[slot_id] = ci->actions;
-      const int shove = take_melee_press(ci->actions, prev_coop, &pressed);
+      uint32_t pressed = actions & ~prev_coop;
+      sim->slot_prev_actions[slot_id] = actions;
+      const int shove = take_melee_press(actions, prev_coop, &pressed);
       if (o->health <= 0 || o->state == SWAT3_NPC_INCAPACITATED) {
         o->human_controlled = 1;
         o->flashlight_on = 0;
-        swat3_items_step_actor(sim, (int)slot_id, ci->actions, prev_coop);
+        swat3_items_step_actor(sim, (int)slot_id, actions, prev_coop);
         continue;
       }
       o->human_controlled = 1;
@@ -11321,10 +11367,10 @@ void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
       if (o->pitch_rad >  1.22f) o->pitch_rad =  1.22f;
       if (o->pitch_rad < -1.22f) o->pitch_rad = -1.22f;
 
-      o->lean = advance_lean(o->lean, ci->actions);
+      o->lean = advance_lean(o->lean, actions);
       float fx = cosf(o->yaw_rad), fz = sinf(o->yaw_rad);
       float rx = fz, rz = -fx;
-      const int running = (ci->actions & SWAT3_ACTION_BIT(SWAT3_ACTION_RUN)) != 0;
+      const int running = (actions & SWAT3_ACTION_BIT(SWAT3_ACTION_RUN)) != 0;
       float spd = (running ? 6.2f : 3.6f) * swat3_mp_slot_speed_mult(sim, (int)slot_id);
       if (o->crouched)
         spd *= 0.6f;
@@ -11348,6 +11394,13 @@ void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
         o->crouched = !o->crouched;
       if (pressed & SWAT3_ACT_EXT_FLASHLIGHT)
         o->flashlight_on = !o->flashlight_on;
+      if ((actions & SWAT3_ACTION_BIT(SWAT3_ACTION_USE)) &&
+          sim->mp.active_slots > 0u && swat3_mp_is_swat4_mode(sim->mp.gamemode) &&
+          swat3_mp_on_use(sim, (int)slot_id,
+                          (pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_USE)) != 0u)) {
+        actions &= ~SWAT3_ACTION_BIT(SWAT3_ACTION_USE);
+        pressed &= actions;
+      }
       if (pressed & SWAT3_ACTION_BIT(SWAT3_ACTION_USE))
         npc_use_interact(sim, o);
       if (pressed & (SWAT3_ACTION_BIT(SWAT3_ACTION_ORDER_WHEEL) | SWAT3_ACT_EXT_SHOUT))
@@ -11371,11 +11424,11 @@ void swat3_sim_step_coop(struct swat3_sim *sim, uint32_t active_mask,
         bpos = swat3_items_clamp_los(sim, b_orig, bpos);
         swat3_items_detonate_flashbang(sim, bpos);
       }
-      swat3_items_step_actor(sim, (int)slot_id, ci->actions, prev_coop);
+      swat3_items_step_actor(sim, (int)slot_id, actions, prev_coop);
 
       float pitch_kick;
       int ok_sfx = 0;
-      const struct swat3_weapon *ogun = step_kit(sim, &o->kit, pressed, ci->actions,
+      const struct swat3_weapon *ogun = step_kit(sim, &o->kit, pressed, actions,
                                                  o->inj.arm_injury, &pitch_kick, &ok_sfx);
       emit_kit_sfx(sim, &o->kit, o->pos, ok_sfx);
       if (ogun) {
@@ -11725,6 +11778,9 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
     sim->scenario_path[0] = '\0';
     memset(&sim->mp, 0, sizeof sim->mp);
     sim->mp.winner_slot = 0xffu;
+    sim->mp.obj.winner_team = 0xffu;
+    sim->mp.obj.vip_slot = 0xffu;
+    sim->mp.obj.case_carrier = 0xffu;
     sim->selected_entry = 0;
     sim->spawn_seed = 0;
     sim->nterr_starts = 0;
@@ -11797,20 +11853,23 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
           return -1;
         prev_disarmed = 0ULL;
       }
-    } else if (sim->nmissions > 0) {
-      size_t midx = 0;
-      if (!find_mission_by_name(sim, snap->map_name, &midx))
+    } else if (sim->nmissions > 0 || sim->swat4_cat) {
+      size_t midx = sim->nmissions;
+      const struct swat4_mission_info *mp_map = NULL;
+      if (!find_mission_by_name(sim, snap->map_name, &midx) &&
+          !(mp_map = swat4_catalog_find_mp_mission(sim->swat4_cat, snap->map_name)))
         return -1;
+      const char *map = mp_map ? mp_map->map_name : sim->missions[midx].map_name;
       if (sim->loaded == 1 && !sim->scenario_path[0] &&
           sim->current_mission == midx &&
-          sm_ieq(sim->loaded_map, sim->missions[midx].map_name) &&
+          sm_ieq(sim->loaded_map, map) &&
           sim->selected_entry == snap->selected_entry &&
           (!sim->has_arrest_selectors || sim->spawn_seed == snap->spawn_seed)) {
         if (sim->roster.mission_signature != snap->mission_signature ||
             sim->ballistics.overlay_signature != snap->mission_armor_signature)
           return -1;
       } else {
-        if (load_mission_internal(sim, sim->missions[midx].map_name, NULL,
+        if (load_mission_internal(sim, map, NULL,
                                   (int)snap->selected_entry, 1,
                                   snap->spawn_seed, 1,
                                   snap->mission_signature,
@@ -12224,7 +12283,7 @@ int swat3_sim_import_snapshot(struct swat3_sim *sim,
       if (sim->npcs[i].role == SWAT3_ROLE_OFFICER && sim->npcs[i].active) {
         int slot = swat3_mp_npc_slot(sim, (int)i);
         if (slot >= 0 && slot < (int)sim->mp.active_slots) {
-          if (sim->mp.gamemode == SWAT3_SIM_MP_TEAM_DEATHMATCH)
+          if (swat3_mp_is_team_mode(sim->mp.gamemode))
             sim->npcs[i].friendly = (sim->mp.slots[slot].team == 0u) ? 1u : 0u;
           const struct swat3_mp_model_def *md =
               swat3_mp_model_get(sim->mp_cat, sim->mp.slots[slot].model_idx);

@@ -299,6 +299,7 @@ int swat3_net_host_buffered(struct swat3_net *n, uint16_t tcp_port, int max_play
     return -1;
   close_all(n);
   if (max_players < 2) max_players = 2;
+  if (gamemode == SWAT3_MP_VIP_ESCORT && max_players < 3) max_players = 3;
   if (max_players > SWAT3_NET_MAX_PLAYERS) max_players = SWAT3_NET_MAX_PLAYERS;
 
   int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -509,6 +510,10 @@ const char *swat3_net_gamemode_name(enum swat3_mp_gamemode mode)
   case SWAT3_MP_DEATHMATCH:         return "Deathmatch";
   case SWAT3_MP_TEAM_DEATHMATCH:    return "Team DM";
   case SWAT3_MP_LAST_MAN_STANDING:  return "Last Man Standing";
+  case SWAT3_MP_BARRICADED_SUSPECTS: return "Barricaded Suspects";
+  case SWAT3_MP_VIP_ESCORT:         return "VIP Escort";
+  case SWAT3_MP_RAPID_DEPLOYMENT:   return "Rapid Deployment";
+  case SWAT3_MP_SMASH_AND_GRAB:     return "Smash & Grab";
   case SWAT3_MP_COOP:
   default:                          return "Co-op";
   }
@@ -589,6 +594,7 @@ int swat3_net_take_join_snapshot(struct swat3_net *n, void *out_snap, size_t cap
 
 /* Co-op protocol v13 adds world_snap to the snapshot.
  * v15 adds slot_melee_cooldown[10] to the snapshot; v16 adds a VOIP token.
+ * v17 widens world_snap to 256 entities and adds SWAT 4/Stetchkov MP objective state.
  * Both peers must identify their version before
  * exchanging gameplay input. A neutral hello uses the existing packet size
  * so even a legacy host never interprets new action bits.
@@ -596,8 +602,8 @@ int swat3_net_take_join_snapshot(struct swat3_net *n, void *out_snap, size_t cap
  * Welcome hdr:   20 bytes [u32 version, u32 slot, u32 snap_len, u32 input buffer, u32 voip_token] + snapshot
  * Frame packet:  220 bytes [u64 tickno, u32 mask, u64 hash, 10 * 20B slots]
  */
-#define WIRE_CLIENT_HELLO  UINT64_C(0x5357415433430010)
-#define WIRE_MAGIC_WELCOME UINT32_C(0x53573340)
+#define WIRE_CLIENT_HELLO  UINT64_C(0x5357415433430011)
+#define WIRE_MAGIC_WELCOME UINT32_C(0x53573341)
 #define WIRE_CLIENT_LEN    28u
 #define WIRE_WELCOME_LEN   20u
 #define WIRE_FRAME_LEN     (20u + SWAT3_NET_MAX_PLAYERS * 20u)
