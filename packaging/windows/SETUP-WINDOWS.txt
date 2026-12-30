@@ -1,0 +1,9 @@
+SWAT 3 + 4 Native Port - 1-click setup
+
+1. Run the setup installer, then launch the Setup Wizard, or open Play.bat.
+2. Select your legally owned SWAT 3 game data or GOG installer when prompted.
+3. Optionally select your owned SWAT 4 Gold game data or installer.
+4. Follow the wizard to configure and launch the port.
+
+Run Setup.bat or the Start Menu Setup & Settings shortcut to change settings.
+The port does not include game data; you must supply your own copies.

@@ -122,11 +122,18 @@ int swat3_net_step_tick(struct swat3_net *n, uint64_t tickno,
 
 int swat3_net_lan_send_beacon(uint16_t udp_port,
                               const struct swat3_net_lan_beacon *b);
+#ifdef _WIN32
+/* Winsock SOCKET is a UINT_PTR. Keep Winsock headers out of the public API. */
+typedef uintptr_t swat3_net_lan_sock_t;
+#else
+typedef int swat3_net_lan_sock_t;
+#endif
+
 /* Returns 0 for a beacon, -2 for a discarded datagram, or -1 when no data is read. */
-int swat3_net_lan_recv_beacon(int udp_sock, struct swat3_net_lan_beacon *out,
+int swat3_net_lan_recv_beacon(swat3_net_lan_sock_t udp_sock, struct swat3_net_lan_beacon *out,
                               char *out_ip, size_t ip_cap);
-int swat3_net_lan_open_listener(uint16_t udp_port);
-void swat3_net_lan_close_listener(int udp_sock);
+swat3_net_lan_sock_t swat3_net_lan_open_listener(uint16_t udp_port);
+void swat3_net_lan_close_listener(swat3_net_lan_sock_t udp_sock);
 
 /* Host announcements and browser maintenance use wall time, outside lockstep.
  * A zero UDP port selects the normal LAN port. Returns 1 on a browser change. */

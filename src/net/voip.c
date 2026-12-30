@@ -3,13 +3,38 @@
 #include "net/voip.h"
 #include "net/net.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <process.h>
+#else
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <time.h>
-#include <unistd.h>
+#ifdef _WIN32
+static int winsock_ready(void)
+{
+  static int initialized;
+  WSADATA data;
+  if (!initialized && WSAStartup(MAKEWORD(2, 2), &data) != 0)
+    return 0;
+  initialized = 1;
+  return 1;
+}
+#define close closesocket
+#define send(s, b, n, f) send((s), (const char *)(b), (int)(n), (f))
+#define sendto(s, b, n, f, a, l) sendto((s), (const char *)(b), (int)(n), (f), (a), (l))
+#define recvfrom(s, b, n, f, a, l) recvfrom((s), (char *)(b), (int)(n), (f), (a), (l))
+#define ssize_t int
+#define socklen_t int
+#endif
+
 
 enum {
   HEADER_SIZE = 12,
@@ -20,7 +45,11 @@ enum {
 };
 
 struct swat3_voip {
+#ifdef _WIN32
+  SOCKET fd;
+#else
   int fd;
+#endif
   int is_host;
   uint8_t slot;
   uint16_t seq;
@@ -64,9 +93,13 @@ int16_t swat3_voip_mulaw_decode(uint8_t code)
 
 static uint64_t now_ms(void)
 {
+#ifdef _WIN32
+  return (uint64_t)GetTickCount64();
+#else
   struct timespec now = {0};
   (void)clock_gettime(CLOCK_MONOTONIC, &now);
   return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
+#endif
 }
 
 static uint32_t new_epoch(struct swat3_voip *v)
@@ -107,17 +140,31 @@ struct swat3_voip *swat3_voip_open(uint16_t udp_port, uint8_t slot_id,
 {
   if (!udp_port || slot_id >= SWAT3_NET_MAX_PLAYERS)
     return NULL;
+#ifdef _WIN32
+  if (!winsock_ready())
+    return NULL;
+#endif
   struct sockaddr_in addr = {
     .sin_family = AF_INET, .sin_port = htons(udp_port), .sin_addr.s_addr = htonl(INADDR_ANY)
   };
   if (!is_host && (!peer_ip || inet_pton(AF_INET, peer_ip, &addr.sin_addr) != 1))
     return NULL;
 
+#ifdef _WIN32
+  SOCKET fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd == INVALID_SOCKET)
+#else
   int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0)
+#endif
     return NULL;
+#ifdef _WIN32
+  u_long mode = 1;
+  if (ioctlsocket(fd, FIONBIO, &mode) != 0 ||
+#else
   int flags = fcntl(fd, F_GETFL, 0);
   if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
+#endif
       (is_host ? bind(fd, (struct sockaddr *)&addr, sizeof addr)
                : connect(fd, (struct sockaddr *)&addr, sizeof addr)) != 0) {
     close(fd);
@@ -132,7 +179,11 @@ struct swat3_voip *swat3_voip_open(uint16_t udp_port, uint8_t slot_id,
   v->slot = slot_id;
   v->is_host = is_host;
   if (v->is_host) {
+#ifdef _WIN32
+    v->next_epoch = (uint32_t)(now_ms() ^ ((uint64_t)_getpid() << 16));
+#else
     v->next_epoch = (uint32_t)(now_ms() ^ ((uint64_t)getpid() << 16));
+#endif
     if (!v->next_epoch) v->next_epoch = 1;
   }
   if (!v->is_host) {

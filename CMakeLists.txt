@@ -2,7 +2,7 @@
 # swat3port build: C11, CMake + Ninja, family warn level.
 # The src/ tree mirrors ARCHITECTURE.md 1:1 — one static lib per component.
 cmake_minimum_required(VERSION 3.20)
-project(swat3port VERSION 1.0.1 LANGUAGES C)
+project(swat3port VERSION 1.0.3 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -15,6 +15,7 @@ if(APPLE)
   add_compile_options(-ffp-contract=off)
 endif()
 
+option(SWAT3_BUILD_INSTALLER "Build graphical 1-click setup wizard" ON)
 option(SWAT3_SANITIZE "ASan+UBSan" OFF)
 
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
@@ -29,6 +30,13 @@ endif()
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2)
+# Sources include SDL2 headers as <SDL2/...>, so expose their parent directory.
+foreach(_sdl2_include IN LISTS SDL2_INCLUDE_DIRS)
+  if(_sdl2_include MATCHES "[/\\\\]SDL2$")
+    get_filename_component(_sdl2_parent "${_sdl2_include}" DIRECTORY)
+    target_include_directories(PkgConfig::SDL2 INTERFACE "${_sdl2_parent}")
+  endif()
+endforeach()
 option(SWAT3_WITH_VORBISFILE "Link libvorbisfile for Ogg/Vorbis decoding when available" ON)
 set(SWAT3_USE_VORBISFILE FALSE)
 if(SWAT3_WITH_VORBISFILE)
@@ -201,14 +209,18 @@ add_library(swat3_audio STATIC src/sa/audio.c src/sa/dialog.c src/sa/music.c)
 target_include_directories(swat3_audio PUBLIC src)
 target_link_libraries(swat3_audio PUBLIC swat3_sim swat3_sa swat3_vfs swat3_core PkgConfig::SDL2)
 target_link_libraries(swat3_sim PUBLIC swat3_sa swat3_ai swat3_fmt swat3_vfs swat3_input swat3_core m)
+target_link_libraries(swat3_sim PRIVATE PkgConfig::SDL2)
 target_sources(swat3_sim PRIVATE src/sim/campaign.c src/sim/objectives.c src/sim/text.c src/sim/movescript.c src/sim/weapons.c src/sim/ballistics.c src/sim/items.c src/sim/roster.c src/sim/swat4_equip.c src/sim/tactical_hud.c src/sim/char_anim.c src/sim/mp.c src/sim/world_entities.c src/sim/physics_fx.c)
 target_sources(swat3_ai PRIVATE src/ai/tactical_graph.c)
-target_link_libraries(swat3_ai PUBLIC swat3_sa swat3_fmt m)
+target_link_libraries(swat3_ai PUBLIC swat3_sa swat3_fmt m PRIVATE PkgConfig::SDL2)
 target_sources(swat3_ui PRIVATE src/ui/career.c src/ui/console.c)
 target_link_libraries(swat3_ui PUBLIC swat3_sim swat3_net swat3_render swat3_core m)
 target_link_libraries(swat3_ui PRIVATE PkgConfig::SDL2)
 target_sources(swat3_net PRIVATE src/net/voip.c)
 target_link_libraries(swat3_net PUBLIC swat3_input swat3_core)
+if(WIN32)
+  target_link_libraries(swat3_net PUBLIC ws2_32 bcrypt)
+endif()
 target_link_libraries(swat3_audio PRIVATE swat3_net)
 
 target_sources(swat3_input PRIVATE src/input/assist.c)
@@ -218,6 +230,22 @@ add_executable(swat3port src/main.c)
 target_link_libraries(swat3port PRIVATE
   swat3_ui swat3_sim swat3_ai swat3_sa swat3_audio swat3_net
   swat3_platform swat3_core swat3_render swat3_fmt swat3_vfs swat3_input m)
+
+if(MINGW)
+  target_link_options(swat3port PRIVATE -Wl,--stack,16777216)
+endif()
+
+if(SWAT3_BUILD_INSTALLER)
+  add_executable(swat3-setup-gui installer/swat3_setup_spec.c
+    installer/gogsetup/gogsetup_core.c installer/gogsetup/gogsetup_ui.c
+    installer/gogsetup/gogsetup_wizard.c)
+  target_compile_definitions(swat3-setup-gui PRIVATE SWAT3_SETUP_VERSION="${PROJECT_VERSION}")
+  target_link_libraries(swat3-setup-gui PRIVATE PkgConfig::SDL2 Threads::Threads)
+  if(WIN32)
+    target_link_options(swat3-setup-gui PRIVATE -mwindows -static-libgcc)
+    target_link_libraries(swat3-setup-gui PRIVATE ole32 uuid shell32 advapi32)
+  endif()
+endif()
 
 add_executable(weapon_bench EXCLUDE_FROM_ALL tools/weapon_bench.c)
 target_link_libraries(weapon_bench PRIVATE swat3_sim)

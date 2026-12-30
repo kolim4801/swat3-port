@@ -723,13 +723,70 @@ static int mp_map_order(const struct dirent **a, const struct dirent **b)
   return strcmp((*a)->d_name, (*b)->d_name);
 }
 
+#ifdef _WIN32
+static int mp_map_qsort_order(const void *a, const void *b)
+{
+  const struct dirent *left = *(struct dirent *const *)a;
+  const struct dirent *right = *(struct dirent *const *)b;
+  return mp_map_order(&left, &right);
+}
+
+static int scan_mp_entries(const char *dir, struct dirent ***entries)
+{
+  DIR *d = opendir(dir);
+  if (!d)
+    return -1;
+  int count = 0;
+  struct dirent *entry;
+  for (;;) {
+    errno = 0;
+    entry = readdir(d);
+    if (!entry)
+      break;
+    if (!mp_map_file(entry))
+      continue;
+    struct dirent *copy = malloc(sizeof *copy);
+    if (!copy) {
+      errno = ENOMEM;
+      break;
+    }
+    struct dirent **next = realloc(*entries, ((size_t)count + 1u) * sizeof **entries);
+    if (!next) {
+      free(copy);
+      errno = ENOMEM;
+      break;
+    }
+    *entries = next;
+    *copy = *entry;
+    (*entries)[count++] = copy;
+  }
+  int error = errno;
+  closedir(d);
+  if (error && error != ENOENT) {
+    for (int i = 0; i < count; i++)
+      free((*entries)[i]);
+    free(*entries);
+    *entries = NULL;
+    errno = error;
+    return -1;
+  }
+  if (count > 1)
+    qsort(*entries, (size_t)count, sizeof **entries, mp_map_qsort_order);
+  return count;
+}
+#endif
+
 static int scan_mp_maps(struct swat4_catalog *cat, const char *rel, enum swat4_campaign_id camp)
 {
   char dir[512];
   if (swat4_resolve_path(cat->root, rel, dir, sizeof dir) != 0)
     return 0;
   struct dirent **entries = NULL;
+#ifdef _WIN32
+  int count = scan_mp_entries(dir, &entries);
+#else
   int count = scandir(dir, &entries, mp_map_file, mp_map_order);
+#endif
   if (count < 0) {
     if (errno == ENOMEM)
       return -1;

@@ -12,8 +12,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#define strcasecmp _stricmp
+#define CLOCK_THREAD_CPUTIME_ID 0
+#define CLOCK_PROCESS_CPUTIME_ID 1
+#else
 #include <strings.h>
 #include <sys/resource.h>
+#endif
 #include <time.h>
 
 #include "core/core.h"
@@ -539,12 +547,28 @@ static void apply_walkthrough_script(struct app *a, uint64_t t,
   }
 }
 
+#ifdef _WIN32
+static uint64_t cpu_clock_ns(int clock)
+#else
 static uint64_t cpu_clock_ns(clockid_t clock)
+#endif
 {
+#ifdef _WIN32
+  FILETIME creation, exit_time, kernel, user;
+  HANDLE handle = clock == CLOCK_THREAD_CPUTIME_ID ? GetCurrentThread() : GetCurrentProcess();
+  BOOL ok = clock == CLOCK_THREAD_CPUTIME_ID
+      ? GetThreadTimes(handle, &creation, &exit_time, &kernel, &user)
+      : GetProcessTimes(handle, &creation, &exit_time, &kernel, &user);
+  if (!ok)
+    return 0;
+  return ((((uint64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) +
+          (((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime)) * 100u;
+#else
   struct timespec now;
   if (clock_gettime(clock, &now) != 0)
     return 0;
   return (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+#endif
 }
 
 static int coop_mission_over(const struct swat3_sim *sim)
@@ -1230,6 +1254,19 @@ static void report_profile(struct app *a)
                         (1e9 * p->game_cpu_interval_time);
     swat3_log(SWAT3_LOG_INFO, "profile", "gameplay_cpu_cores=%.3f", cores);
   }
+#ifdef _WIN32
+  HMODULE psapi = LoadLibraryA("psapi.dll");
+  if (psapi) {
+    typedef BOOL (WINAPI *get_process_memory_info_fn)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
+    get_process_memory_info_fn get_memory_info =
+        (get_process_memory_info_fn)GetProcAddress(psapi, "GetProcessMemoryInfo");
+    PROCESS_MEMORY_COUNTERS counters;
+    if (get_memory_info && get_memory_info(GetCurrentProcess(), &counters, sizeof counters))
+      swat3_log(SWAT3_LOG_INFO, "profile", "process_peak_rss_kib=%lu",
+                (unsigned long)(counters.PeakWorkingSetSize / 1024));
+    FreeLibrary(psapi);
+  }
+#else
   struct rusage usage;
   if (getrusage(RUSAGE_SELF, &usage) == 0 && usage.ru_maxrss > 0) {
     unsigned long peak_kib = (unsigned long)usage.ru_maxrss;
@@ -1238,6 +1275,7 @@ static void report_profile(struct app *a)
 #endif
     swat3_log(SWAT3_LOG_INFO, "profile", "process_peak_rss_kib=%lu", peak_kib);
   }
+#endif
   swat3_log(SWAT3_LOG_INFO, "profile",
     "audio_callbacks=%llu frames=%llu late_starts=%llu mix_over_budget=%llu max_gap_ms=%.3f",
     (unsigned long long)audio.callbacks, (unsigned long long)audio.frames,

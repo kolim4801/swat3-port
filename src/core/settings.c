@@ -14,6 +14,10 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#endif
 
 #include "core/log.h"
 
@@ -385,16 +389,57 @@ static int make_parent_dirs(const char *path)
   int n = snprintf(dir, sizeof dir, "%s", path);
   if (n <= 0 || (size_t)n >= sizeof dir)
     return -1;
+#ifdef _WIN32
+  char *root = dir;
+  if (n >= 4 && (dir[0] == '/' || dir[0] == '\\') &&
+      (dir[1] == '/' || dir[1] == '\\') &&
+      (dir[2] == '?' || dir[2] == '.') &&
+      (dir[3] == '/' || dir[3] == '\\')) {
+    root = dir + 4;
+    if (n >= 8 && (root[0] == 'U' || root[0] == 'u') &&
+        (root[1] == 'N' || root[1] == 'n') &&
+        (root[2] == 'C' || root[2] == 'c') &&
+        (root[3] == '/' || root[3] == '\\')) {
+      root += 4;
+      while (*root && *root != '/' && *root != '\\') root++;
+      while (*root == '/' || *root == '\\') root++;
+    }
+    while (*root && *root != '/' && *root != '\\') root++;
+  } else if ((dir[0] == '/' || dir[0] == '\\') &&
+      (dir[1] == '/' || dir[1] == '\\')) {
+    root = dir + 2;
+    while (*root && *root != '/' && *root != '\\') root++;
+    while (*root == '/' || *root == '\\') root++;
+    while (*root && *root != '/' && *root != '\\') root++;
+  } else if (dir[0] && dir[1] == ':' && (dir[2] == '/' || dir[2] == '\\')) {
+    root = dir + 2;
+  }
   char *last = strrchr(dir, '/');
+  char *backslash = strrchr(dir, '\\');
+  if (backslash && (!last || backslash > last))
+    last = backslash;
+#else
+  char *last = strrchr(dir, '/');
+#endif
   if (!last || last == dir)
     return 0;
   for (char *p = dir + 1; p <= last; p++) {
+#ifdef _WIN32
+    if ((*p != '/' && *p != '\\') || p <= root ||
+        p[-1] == '/' || p[-1] == '\\')
+#else
     if (*p != '/')
+#endif
       continue;
+    char separator = *p;
     *p = '\0';
+#ifdef _WIN32
+    if (_mkdir(dir) != 0 && errno != EEXIST)
+#else
     if (mkdir(dir, 0700) != 0 && errno != EEXIST)
+#endif
       return -1;
-    *p = '/';
+    *p = separator;
   }
   return 0;
 }
@@ -414,7 +459,11 @@ int swat3_settings_write_atomic(const char *path, int (*write)(FILE *, const voi
   int ok = 0;
   if (f) {
     ok = write(f, data) == 0;
+#ifdef _WIN32
+    ok = ok && fflush(f) == 0 && _commit(fd) == 0;
+#else
     ok = ok && fflush(f) == 0 && fsync(fd) == 0;
+#endif
     if (fclose(f) != 0)
       ok = 0;
   } else {

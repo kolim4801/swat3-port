@@ -16,6 +16,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef _WIN32
+#include <direct.h>
+#include <io.h>
+#include <windows.h>
+#define fsync _commit
+#endif
+
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+
 static const char save_header[] = "SWAT3PORT-CAREER 4";
 
 static int read_line(FILE *file, char *line, size_t capacity)
@@ -200,9 +211,17 @@ static int save_progress(struct swat3_career *career, const struct swat3_sim *si
   int fd = open(lock_path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
   if (fd < 0)
     return -1;
+#ifdef _WIN32
+  OVERLAPPED lock = {0};
+#else
   struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+#endif
   int result = -1;
+#ifdef _WIN32
+  if (LockFileEx((HANDLE)_get_osfhandle(fd), LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &lock)) {
+#else
   if (fcntl(fd, F_SETLKW, &lock) == 0) {
+#endif
     struct swat3_career saved = {0};
     if (swat3_career_load(&saved, sim, career->path) == 0) {
       if (saved.next >= career->next) {
@@ -311,7 +330,11 @@ void swat3_career_finish_training(struct swat3_career *career, const struct swat
 
 static int ensure_directory(const char *path)
 {
+#ifdef _WIN32
+  if (_mkdir(path) == 0)
+#else
   if (mkdir(path, 0700) == 0)
+#endif
     return 0;
   struct stat info;
   return errno == EEXIST && stat(path, &info) == 0 && S_ISDIR(info.st_mode) ? 0 : -1;

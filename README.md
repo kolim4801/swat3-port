@@ -1,6 +1,10 @@
-# swat3-port — SWAT 3 + 4 Native 64-Bit Port · v1.0.1 (Stable Release)
+# swat3-port — SWAT 3 + 4 Native 64-Bit Port · v1.0.3 (Stable Release)
 
 A clean-room ISO C11 & SDL2 (`GPL-3.0-or-later`) 64-bit engine for *SWAT 3: Close Quarters Battle* (Tactical GOTY / Elite Edition) and *SWAT 4: Gold Edition* (Base Game + *The Stetchkov Syndicate*), targeting Linux `x86_64`, Linux `ARM64`, handhelds (**MSI Claw**), and **Khadas VIM1S**.
+
+## v1.0.3 (1-Click Setup Wizard)
+
+The setup wizard guides you through selecting your owned SWAT 3 data, optionally adding SWAT 4 data, and configuring the port. Release packages include a graphical launcher and platform-specific setup options.
 
 ## Clean-Room Disclaimer
 

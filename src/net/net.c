@@ -9,6 +9,12 @@
 #include "net/voip.h"
 #include "core/log.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <bcrypt.h>
+#else
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -17,13 +23,49 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/socket.h>
 #include <sys/time.h>
+#endif
 #include <time.h>
+#include <errno.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
+#ifdef _WIN32
+typedef SOCKET swat3_sock_t;
+#define SWAT3_INVALID_SOCK INVALID_SOCKET
+#define SWAT3_SOCK_VALID(s) ((s) != INVALID_SOCKET)
+
+static int winsock_ready(void)
+{
+  static int initialized;
+  WSADATA data;
+  if (!initialized && WSAStartup(MAKEWORD(2, 2), &data) != 0)
+    return 0;
+  initialized = 1;
+  return 1;
+}
+#define close closesocket
+#define poll WSAPoll
+#define MSG_DONTWAIT 0
+#define SOCKET_ERROR_EAGAIN WSAEWOULDBLOCK
+#define SOCKET_ERROR_EWOULDBLOCK WSAEWOULDBLOCK
+#define SOCKET_ERROR_EINTR WSAEINTR
+#define SOCKET_ERROR_EINPROGRESS WSAEWOULDBLOCK
+#define SOCKET_ERROR_ETIMEDOUT WSAETIMEDOUT
+#define SOCKET_ERROR_IS(e) (WSAGetLastError() == SOCKET_ERROR_##e)
+#else
+typedef int swat3_sock_t;
+#define SWAT3_INVALID_SOCK (-1)
+#define SWAT3_SOCK_VALID(s) ((s) >= 0)
+#define SOCKET_ERROR_IS(e) (errno == (e))
+#endif
+
 
 const char *swat3_net_component(void)
 {
@@ -37,8 +79,8 @@ struct swat3_net {
   int max_players;
   int assigned_slot;
   uint16_t bound_port;
-  int listen_fd;
-  int peer_fds[SWAT3_NET_MAX_PLAYERS];
+  swat3_sock_t listen_fd;
+  swat3_sock_t peer_fds[SWAT3_NET_MAX_PLAYERS];
   uint32_t peer_voip_token[SWAT3_NET_MAX_PLAYERS];
   uint32_t my_voip_token;
   int welcome_sent[SWAT3_NET_MAX_PLAYERS];
@@ -64,7 +106,7 @@ struct swat3_net {
   struct swat3_voip *voip;
   int voip_tried;
 
-  int lan_fd;
+  swat3_sock_t lan_fd;
   int lan_listener_tried;
   uint32_t lan_last_attempt_ms;
   int lan_advertised;
@@ -113,15 +155,20 @@ static float rd_f32(const uint8_t *p)
   return f;
 }
 
-static void configure_peer_sock(int fd)
+static void configure_peer_sock(swat3_sock_t fd)
 {
   int one = 1;
-  (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
 #ifdef SO_NOSIGPIPE
   (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
+#ifdef _WIN32
+  DWORD ms = 150;
+  (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&ms, sizeof ms);
+#else
   struct timeval tv = { 0, 150000 };
   (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+#endif
 }
 
 static int send_flags(void)
@@ -133,14 +180,14 @@ static int send_flags(void)
 #endif
 }
 
-static int write_all(int fd, const void *buf, size_t len)
+static int write_all(swat3_sock_t fd, const void *buf, size_t len)
 {
-  const uint8_t *p = buf;
+  const char *p = buf;
   size_t off = 0;
   while (off < len) {
     ssize_t n = send(fd, p + off, len - off, send_flags());
     if (n <= 0) {
-      if (n < 0 && errno == EINTR)
+      if (n < 0 && SOCKET_ERROR_IS(EINTR))
         continue;
       return -1;
     }
@@ -160,14 +207,18 @@ enum {
 
 static uint64_t monotonic_ms(void)
 {
+#ifdef _WIN32
+  return (uint64_t)GetTickCount64();
+#else
   struct timespec now = {0};
   (void)clock_gettime(CLOCK_MONOTONIC, &now);
   return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+#endif
 }
 
-static int read_all_before(int fd, void *buf, size_t len, uint64_t deadline)
+static int read_all_before(swat3_sock_t fd, void *buf, size_t len, uint64_t deadline)
 {
-  uint8_t *p = buf;
+  char *p = buf;
   size_t off = 0;
   while (off < len) {
     const uint64_t now = monotonic_ms();
@@ -177,7 +228,7 @@ static int read_all_before(int fd, void *buf, size_t len, uint64_t deadline)
     if (status == 0)
       return SWAT3_NET_TIMED_OUT;
     if (status < 0) {
-      if (errno == EINTR)
+      if (SOCKET_ERROR_IS(EINTR))
         continue;
       return -1;
     }
@@ -185,14 +236,14 @@ static int read_all_before(int fd, void *buf, size_t len, uint64_t deadline)
     if (n <= 0) {
       if (!n)
         return -1;
-      if (errno == EINTR)
+      if (SOCKET_ERROR_IS(EINTR))
         continue;
-      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      if (SOCKET_ERROR_IS(EAGAIN) || SOCKET_ERROR_IS(EWOULDBLOCK)) {
         if (wait_ms)
           continue;
         return SWAT3_NET_TIMED_OUT;
       }
-      return errno == ETIMEDOUT ? SWAT3_NET_TIMED_OUT : -1;
+      return SOCKET_ERROR_IS(ETIMEDOUT) ? SWAT3_NET_TIMED_OUT : -1;
     }
     off += (size_t)n;
   }
@@ -204,17 +255,22 @@ struct swat3_net *swat3_net_create(void)
   struct swat3_net *n = calloc(1, sizeof *n);
   if (!n)
     return NULL;
-  n->listen_fd = -1;
-  n->lan_fd = -1;
+  n->listen_fd = SWAT3_INVALID_SOCK;
+  n->lan_fd = SWAT3_INVALID_SOCK;
   for (int i = 0; i < SWAT3_NET_MAX_PLAYERS; i++)
-    n->peer_fds[i] = -1;
+    n->peer_fds[i] = SWAT3_INVALID_SOCK;
   return n;
 }
 
 static uint32_t gen_voip_token(void)
 {
-  static uint32_t counter;
   uint32_t tok = 0;
+#ifdef _WIN32
+  if (BCryptGenRandom(NULL, (PUCHAR)&tok, sizeof tok,
+                      BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+    return 0;
+#else
+  static uint32_t counter;
   int fd = open("/dev/urandom", O_RDONLY);
   ssize_t got = fd >= 0 ? read(fd, &tok, sizeof tok) : -1;
   if (fd >= 0)
@@ -223,6 +279,7 @@ static uint32_t gen_voip_token(void)
     uint64_t now = monotonic_ms();
     tok = (uint32_t)now ^ (uint32_t)(now >> 32) ^ (uint32_t)getpid() ^ ++counter;
   }
+#endif
   if (!tok) tok = 1;
   return tok;
 }
@@ -232,18 +289,18 @@ static void close_peer(struct swat3_net *n, int slot)
   swat3_voip_allow_slot(n->voip, (uint8_t)slot, 0, 0);
   n->peer_voip_token[slot] = 0;
   close(n->peer_fds[slot]);
-  n->peer_fds[slot] = -1;
+  n->peer_fds[slot] = SWAT3_INVALID_SOCK;
   n->welcome_sent[slot] = 0;
 }
 
 static void close_all(struct swat3_net *n)
 {
-  if (n->listen_fd >= 0) {
+  if (SWAT3_SOCK_VALID(n->listen_fd)) {
     close(n->listen_fd);
-    n->listen_fd = -1;
+    n->listen_fd = SWAT3_INVALID_SOCK;
   }
   for (int i = 0; i < SWAT3_NET_MAX_PLAYERS; i++) {
-    if (n->peer_fds[i] >= 0)
+    if (SWAT3_SOCK_VALID(n->peer_fds[i]))
       close_peer(n, i);
     n->hello_deadline[i] = 0;
   }
@@ -302,11 +359,22 @@ int swat3_net_host_buffered(struct swat3_net *n, uint16_t tcp_port, int max_play
   if (gamemode == SWAT3_MP_VIP_ESCORT && max_players < 3) max_players = 3;
   if (max_players > SWAT3_NET_MAX_PLAYERS) max_players = SWAT3_NET_MAX_PLAYERS;
 
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0)
+#ifdef _WIN32
+  if (!winsock_ready())
+    return -1;
+#endif
+  swat3_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (!SWAT3_SOCK_VALID(fd))
     return -1;
   int one = 1;
-  (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#ifdef _WIN32
+  if (setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof one) != 0) {
+    close(fd);
+    return -1;
+  }
+#else
+  (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
+#endif
 
   struct sockaddr_in addr;
   memset(&addr, 0, sizeof addr);
@@ -325,9 +393,14 @@ int swat3_net_host_buffered(struct swat3_net *n, uint16_t tcp_port, int max_play
   else
     n->bound_port = tcp_port;
 
+#ifdef _WIN32
+  u_long mode = 1;
+  (void)ioctlsocket(fd, FIONBIO, &mode);
+#else
   int flags = fcntl(fd, F_GETFL, 0);
   if (flags >= 0)
     (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+#endif
 
   n->listen_fd = fd;
   n->mode = SWAT3_NET_HOST;
@@ -339,26 +412,41 @@ int swat3_net_host_buffered(struct swat3_net *n, uint16_t tcp_port, int max_play
   return 0;
 }
 
-static int connect_peer(int fd, const struct sockaddr_in *addr)
+static int connect_peer(swat3_sock_t fd, const struct sockaddr_in *addr)
 {
+#ifdef _WIN32
+  u_long mode = 1;
+  if (ioctlsocket(fd, FIONBIO, &mode) != 0)
+    return -1;
+#else
   const int flags = fcntl(fd, F_GETFL, 0);
   if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
     return -1;
+#endif
   if (connect(fd, (const struct sockaddr *)addr, sizeof *addr) != 0) {
-    if (errno != EINPROGRESS && errno != EINTR)
-      return errno == ETIMEDOUT ? SWAT3_NET_TIMED_OUT : -1;
+    if (!SOCKET_ERROR_IS(EINPROGRESS) && !SOCKET_ERROR_IS(EINTR))
+      return SOCKET_ERROR_IS(ETIMEDOUT) ? SWAT3_NET_TIMED_OUT : -1;
     struct pollfd ready = { .fd = fd, .events = POLLOUT };
     int result = poll(&ready, 1, 1000);
     if (result <= 0)
       return result == 0 ? SWAT3_NET_TIMED_OUT : -1;
     int error = 0;
     socklen_t len = sizeof error;
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) != 0)
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&error, &len) != 0)
       return -1;
     if (error)
+      #ifdef _WIN32
+      return error == WSAETIMEDOUT ? SWAT3_NET_TIMED_OUT : -1;
+#else
       return error == ETIMEDOUT ? SWAT3_NET_TIMED_OUT : -1;
+#endif
   }
+#ifdef _WIN32
+  mode = 0;
+  return ioctlsocket(fd, FIONBIO, &mode);
+#else
   return fcntl(fd, F_SETFL, flags);
+#endif
 }
 
 int swat3_net_parse_port(const char *text, uint16_t *port)
@@ -411,8 +499,12 @@ int swat3_net_join(struct swat3_net *n, const char *host_ip, uint16_t tcp_port)
     return -1;
   close_all(n);
 
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0)
+#ifdef _WIN32
+  if (!winsock_ready())
+    return -1;
+#endif
+  swat3_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (!SWAT3_SOCK_VALID(fd))
     return -1;
   configure_peer_sock(fd);
 
@@ -448,7 +540,7 @@ enum swat3_net_mode swat3_net_mode(const struct swat3_net *n)
 
 static void allow_voice_peer(struct swat3_net *n, int slot)
 {
-  if (!n->voip || n->peer_fds[slot] < 0)
+  if (!n->voip || !SWAT3_SOCK_VALID(n->peer_fds[slot]))
     return;
   if (!n->peer_voip_token[slot])
     n->peer_voip_token[slot] = gen_voip_token();
@@ -530,7 +622,7 @@ int swat3_net_connected_peers(const struct swat3_net *n)
     return 0;
   int c = 0;
   for (int i = 0; i < SWAT3_NET_MAX_PLAYERS; i++) {
-    if (n->peer_fds[i] >= 0 && !n->hello_deadline[i])
+    if (SWAT3_SOCK_VALID(n->peer_fds[i]) && !n->hello_deadline[i])
       c++;
   }
   return c;
@@ -616,11 +708,24 @@ int swat3_net_take_join_snapshot(struct swat3_net *n, void *out_snap, size_t cap
 /* New sockets may still be starting their renderer or loading a mission.
  * Read only once their complete hello has arrived. A partial hello or a
  * vanished client must not delay the active squad's lockstep frame. */
-static int pending_hello_ready(int fd, uint64_t deadline, uint64_t probe_until)
+static int pending_hello_ready(swat3_sock_t fd, uint64_t deadline, uint64_t probe_until)
 {
-  uint8_t bytes[WIRE_CLIENT_LEN];
+  char bytes[WIRE_CLIENT_LEN];
+#ifdef _WIN32
+  u_long mode = 1;
+  if (ioctlsocket(fd, FIONBIO, &mode) != 0)
+    return -1;
+#endif
   ssize_t len = recv(fd, bytes, sizeof bytes, MSG_PEEK | MSG_DONTWAIT);
-  if (len < 0 && (errno == EWOULDBLOCK || errno == EAGAIN) && probe_until) {
+#ifdef _WIN32
+  int recv_error = len < 0 ? WSAGetLastError() : 0;
+  mode = 0;
+  if (ioctlsocket(fd, FIONBIO, &mode) != 0)
+    return -1;
+  if (len < 0)
+    WSASetLastError(recv_error);
+#endif
+  if (len < 0 && (SOCKET_ERROR_IS(EWOULDBLOCK) || SOCKET_ERROR_IS(EAGAIN)) && probe_until) {
     const uint64_t now = monotonic_ms();
     struct pollfd ready = {.fd = fd, .events = POLLIN};
     if (now < probe_until && poll(&ready, 1, (int)(probe_until - now)) > 0)
@@ -630,7 +735,7 @@ static int pending_hello_ready(int fd, uint64_t deadline, uint64_t probe_until)
   }
   if (len == (ssize_t)sizeof bytes)
     return 1;
-  if (len == 0 || (len < 0 && errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR))
+  if (len == 0 || (len < 0 && !SOCKET_ERROR_IS(EWOULDBLOCK) && !SOCKET_ERROR_IS(EAGAIN) && !SOCKET_ERROR_IS(EINTR)))
     return -1;
   return monotonic_ms() < deadline ? 0 : -1;
 }
@@ -638,7 +743,7 @@ static int pending_hello_ready(int fd, uint64_t deadline, uint64_t probe_until)
 int swat3_net_client_send(struct swat3_net *n, uint64_t tickno,
                           const struct swat3_input_state *local_in)
 {
-  if (!n || !local_in || n->mode != SWAT3_NET_CLIENT || n->peer_fds[0] < 0)
+  if (!n || !local_in || n->mode != SWAT3_NET_CLIENT || !SWAT3_SOCK_VALID(n->peer_fds[0]))
     return -1;
   uint8_t buf[WIRE_CLIENT_LEN];
   memset(buf, 0, sizeof buf);
@@ -662,9 +767,9 @@ int swat3_net_client_send(struct swat3_net *n, uint64_t tickno,
 
 int swat3_net_client_recv(struct swat3_net *n, struct swat3_net_frame *out_frame)
 {
-  if (!n || !out_frame || n->mode != SWAT3_NET_CLIENT || n->peer_fds[0] < 0)
+  if (!n || !out_frame || n->mode != SWAT3_NET_CLIENT || !SWAT3_SOCK_VALID(n->peer_fds[0]))
     return -1;
-  int fd = n->peer_fds[0];
+  swat3_sock_t fd = n->peer_fds[0];
   const uint64_t deadline = monotonic_ms() +
       (n->expect_scene_ready ? RESTORING_HOST_WAIT_MS : CLIENT_FRAME_WAIT_MS);
 
@@ -754,22 +859,27 @@ int swat3_net_step_tick(struct swat3_net *n, uint64_t tickno,
   if (n->mode == SWAT3_NET_HOST) {
     uint32_t accepted = 0;
     /* A refilling accept queue must not delay the active squad's tick. */
-    for (int attempt = 1; attempt < SWAT3_NET_MAX_PLAYERS && n->listen_fd >= 0; attempt++) {
-      int cfd = accept(n->listen_fd, NULL, NULL);
-      if (cfd < 0)
+    for (int attempt = 1; attempt < SWAT3_NET_MAX_PLAYERS && SWAT3_SOCK_VALID(n->listen_fd); attempt++) {
+      swat3_sock_t cfd = accept(n->listen_fd, NULL, NULL);
+      if (!SWAT3_SOCK_VALID(cfd))
         break;
       /* A peer can inherit the nonblocking listener on BSD. The
        * lockstep reads and writes use blocking I/O with timeouts. */
+#ifdef _WIN32
+      u_long mode = 0;
+      if (ioctlsocket(cfd, FIONBIO, &mode) != 0) {
+#else
       int flags = fcntl(cfd, F_GETFL, 0);
       if (flags < 0 || ((flags & O_NONBLOCK) &&
                         fcntl(cfd, F_SETFL, flags & ~O_NONBLOCK) < 0)) {
+#endif
         close(cfd);
         continue;
       }
       configure_peer_sock(cfd);
       int placed = 0;
       for (int s = 1; s < n->max_players; s++) {
-        if (n->peer_fds[s] < 0) {
+        if (!SWAT3_SOCK_VALID(n->peer_fds[s])) {
           n->peer_fds[s] = cfd;
           n->peer_voip_token[s] = gen_voip_token();
           allow_voice_peer(n, s);
@@ -807,8 +917,8 @@ int swat3_net_step_tick(struct swat3_net *n, uint64_t tickno,
     const uint32_t restoring = n->restoring_peers;
     n->restoring_peers = 0;
     for (int s = 1; s < n->max_players; s++) {
-      int fd = n->peer_fds[s];
-      if (fd < 0)
+      swat3_sock_t fd = n->peer_fds[s];
+      if (!SWAT3_SOCK_VALID(fd))
         continue;
       if (n->hello_deadline[s]) {
         const uint64_t probe = (accepted & (1u << s)) ? probe_until : 0;
@@ -907,8 +1017,8 @@ int swat3_net_step_tick(struct swat3_net *n, uint64_t tickno,
     }
 
     for (int s = 1; s < n->max_players; s++) {
-      int fd = n->peer_fds[s];
-      if (fd < 0 || n->hello_deadline[s])
+      swat3_sock_t fd = n->peer_fds[s];
+      if (!SWAT3_SOCK_VALID(fd) || n->hello_deadline[s])
         continue;
       if (write_all(fd, fbuf, sizeof fbuf) != 0) {
         close_peer(n, s);
@@ -931,9 +1041,34 @@ int swat3_net_step_tick(struct swat3_net *n, uint64_t tickno,
   return swat3_net_client_recv(n, out_frame);
 }
 
-static int send_lan_subnet_beacons(int fd, struct sockaddr_in dst,
-                                    const void *bytes, size_t length)
+static int send_lan_subnet_beacons(swat3_sock_t fd, struct sockaddr_in dst,
+                                  const void *data, size_t length)
 {
+#ifdef _WIN32
+  INTERFACE_INFO list[64];
+  DWORD bytes = 0;
+  if (WSAIoctl(fd, SIO_GET_INTERFACE_LIST, NULL, 0, list, sizeof list,
+               &bytes, NULL, NULL) != 0)
+    return 0;
+  int sent = 0;
+  const u_long usable = IFF_UP | IFF_BROADCAST;
+  for (size_t i = 0; i < bytes / sizeof list[0]; i++) {
+    const INTERFACE_INFO *iface = &list[i];
+    if ((iface->iiFlags & (usable | IFF_LOOPBACK)) != usable ||
+        iface->iiAddress.AddressIn.sin_family != AF_INET ||
+        iface->iiNetmask.AddressIn.sin_family != AF_INET)
+      continue;
+    const uint32_t addr = ntohl(iface->iiAddress.AddressIn.sin_addr.s_addr);
+    const uint32_t mask = ntohl(iface->iiNetmask.AddressIn.sin_addr.s_addr);
+    const uint32_t host_bits = ~mask;
+    if (!addr || !mask || !host_bits || (host_bits & (host_bits + 1u)))
+      continue;
+    dst.sin_addr.s_addr = htonl(addr | host_bits);
+    if (sendto(fd, data, (int)length, 0, (struct sockaddr *)&dst, sizeof dst) == (int)length)
+      sent = 1;
+  }
+  return sent;
+#else
   struct ifaddrs *interfaces;
   if (getifaddrs(&interfaces) != 0)
     return 0;
@@ -948,11 +1083,12 @@ static int send_lan_subnet_beacons(int fd, struct sockaddr_in dst,
     if (broadcast->sin_addr.s_addr == htonl(INADDR_ANY))
       continue;
     dst.sin_addr = broadcast->sin_addr;
-    if (sendto(fd, bytes, length, 0, (struct sockaddr *)&dst, sizeof dst) == (ssize_t)length)
+    if (sendto(fd, data, length, 0, (struct sockaddr *)&dst, sizeof dst) == (ssize_t)length)
       sent = 1;
   }
   freeifaddrs(interfaces);
   return sent;
+#endif
 }
 
 int swat3_net_lan_send_beacon(uint16_t udp_port,
@@ -960,11 +1096,19 @@ int swat3_net_lan_send_beacon(uint16_t udp_port,
 {
   if (!b)
     return -1;
-  int s = socket(AF_INET, SOCK_DGRAM, 0);
-  if (s < 0)
+#ifdef _WIN32
+  if (!winsock_ready())
+    return -1;
+#endif
+  swat3_sock_t s = socket(AF_INET, SOCK_DGRAM, 0);
+  if (!SWAT3_SOCK_VALID(s))
     return -1;
   int one = 1;
+#ifdef _WIN32
+  (void)setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const char *)&one, sizeof one);
+#else
   (void)setsockopt(s, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
+#endif
 
   uint8_t wire[69];
   memset(wire, 0, sizeof wire);
@@ -981,26 +1125,42 @@ int swat3_net_lan_send_beacon(uint16_t udp_port,
   dst.sin_family = AF_INET;
   dst.sin_port = htons(udp_port ? udp_port : SWAT3_NET_LAN_PORT);
   dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+#ifdef _WIN32
+  int sent = sendto(s, (const char *)wire, sizeof wire, 0, (struct sockaddr *)&dst, sizeof dst) == (ssize_t)sizeof wire;
+#else
   int sent = sendto(s, wire, sizeof wire, 0, (struct sockaddr *)&dst, sizeof dst) == (ssize_t)sizeof wire;
+#endif
   /* A LAN can be reachable even without a route to the limited broadcast,
    * and Docker/virtual bridges can mark IFF_RUNNING while dropping local
    * broadcast frames, so always mirror a copy to loopback as well. */
   if (!sent)
     sent = send_lan_subnet_beacons(s, dst, wire, sizeof wire);
   dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+#ifdef _WIN32
+  if (sendto(s, (const char *)wire, sizeof wire, 0, (struct sockaddr *)&dst, sizeof dst) == (ssize_t)sizeof wire)
+#else
   if (sendto(s, wire, sizeof wire, 0, (struct sockaddr *)&dst, sizeof dst) == (ssize_t)sizeof wire)
+#endif
     sent = 1;
   close(s);
   return sent ? 0 : -1;
 }
 
-int swat3_net_lan_open_listener(uint16_t udp_port)
+swat3_sock_t swat3_net_lan_open_listener(uint16_t udp_port)
 {
-  int s = socket(AF_INET, SOCK_DGRAM, 0);
-  if (s < 0)
-    return -1;
+#ifdef _WIN32
+  if (!winsock_ready())
+    return SWAT3_INVALID_SOCK;
+#endif
+  swat3_sock_t s = socket(AF_INET, SOCK_DGRAM, 0);
+  if (!SWAT3_SOCK_VALID(s))
+    return SWAT3_INVALID_SOCK;
   int one = 1;
+#ifdef _WIN32
+  (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
+#else
   (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#endif
   struct sockaddr_in addr;
   memset(&addr, 0, sizeof addr);
   addr.sin_family = AF_INET;
@@ -1008,29 +1168,44 @@ int swat3_net_lan_open_listener(uint16_t udp_port)
   addr.sin_port = htons(udp_port ? udp_port : SWAT3_NET_LAN_PORT);
   if (bind(s, (struct sockaddr *)&addr, sizeof addr) != 0) {
     close(s);
-    return -1;
+    return SWAT3_INVALID_SOCK;
   }
+#ifdef _WIN32
+  u_long mode = 1;
+  if (ioctlsocket(s, FIONBIO, &mode) != 0) {
+#else
   int flags = fcntl(s, F_GETFL, 0);
   if (flags < 0 || fcntl(s, F_SETFL, flags | O_NONBLOCK) < 0) {
+#endif
     close(s);
-    return -1;
+    return SWAT3_INVALID_SOCK;
   }
   return s;
 }
 
-int swat3_net_lan_recv_beacon(int udp_sock, struct swat3_net_lan_beacon *out,
+int swat3_net_lan_recv_beacon(swat3_sock_t udp_sock, struct swat3_net_lan_beacon *out,
                               char *out_ip, size_t ip_cap)
 {
-  if (udp_sock < 0 || !out)
+  if (!SWAT3_SOCK_VALID(udp_sock) || !out)
     return -1;
   /* An extra byte distinguishes an oversized datagram from an exact match. */
   uint8_t wire[70];
   struct sockaddr_in src;
   socklen_t slen = sizeof src;
+#ifdef _WIN32
+  ssize_t n = recvfrom(udp_sock, (char *)wire, sizeof wire, 0,
+                       (struct sockaddr *)&src, &slen);
+#else
   ssize_t n = recvfrom(udp_sock, wire, sizeof wire, 0,
                        (struct sockaddr *)&src, &slen);
-  if (n < 0)
+#endif
+  if (n < 0) {
+#ifdef _WIN32
+    if (WSAGetLastError() == WSAEMSGSIZE)
+      return -2;
+#endif
     return -1;
+  }
   if (n != 69)
     return -2;
   memset(out, 0, sizeof *out);
@@ -1050,9 +1225,9 @@ int swat3_net_lan_recv_beacon(int udp_sock, struct swat3_net_lan_beacon *out,
   return 0;
 }
 
-void swat3_net_lan_close_listener(int udp_sock)
+void swat3_net_lan_close_listener(swat3_sock_t udp_sock)
 {
-  if (udp_sock >= 0)
+  if (SWAT3_SOCK_VALID(udp_sock))
     close(udp_sock);
 }
 
@@ -1089,6 +1264,20 @@ static int is_local_ipv4(const char *ip)
   struct in_addr addr;
   if (inet_pton(AF_INET, ip, &addr) != 1)
     return 0;
+#ifdef _WIN32
+  if ((ntohl(addr.s_addr) >> 24) == 127)
+    return 1;
+  char hostname[256];
+  if (gethostname(hostname, sizeof hostname) != 0)
+    return 0;
+  const struct hostent *host = gethostbyname(hostname);
+  if (!host || host->h_addrtype != AF_INET || host->h_length != sizeof addr)
+    return 0;
+  for (char **address = host->h_addr_list; *address; address++)
+    if (memcmp(*address, &addr, sizeof addr) == 0)
+      return 1;
+  return 0;
+#else
   struct ifaddrs *interfaces = NULL;
   if (getifaddrs(&interfaces) != 0)
     return 0;
@@ -1105,6 +1294,7 @@ static int is_local_ipv4(const char *ip)
   }
   freeifaddrs(interfaces);
   return match;
+#endif
 }
 
 static int lan_update_host(struct swat3_net *n, const struct swat3_net_lan_host *incoming)
@@ -1144,23 +1334,23 @@ int swat3_net_lan_poll(struct swat3_net *n, int browse, uint16_t udp_port, uint3
   if (n->mode == SWAT3_NET_HOST)
     lan_announce(n, udp_port, now_ms);
   if (!browse || n->mode != SWAT3_NET_OFF) {
-    const int changed = n->lan_fd >= 0 || n->lan_count > 0;
+    const int changed = SWAT3_SOCK_VALID(n->lan_fd) || n->lan_count > 0;
     swat3_net_lan_close_listener(n->lan_fd);
-    n->lan_fd = -1;
+    n->lan_fd = SWAT3_INVALID_SOCK;
     n->lan_count = 0;
     n->lan_listener_tried = 0;
     return changed;
   }
 
   int changed = 0;
-  if (n->lan_fd < 0 && (!n->lan_listener_tried ||
+  if (!SWAT3_SOCK_VALID(n->lan_fd) && (!n->lan_listener_tried ||
       now_ms - n->lan_last_attempt_ms >= LAN_ANNOUNCE_MS)) {
     n->lan_listener_tried = 1;
     n->lan_last_attempt_ms = now_ms;
     n->lan_fd = swat3_net_lan_open_listener(udp_port);
-    changed = n->lan_fd >= 0;
+    changed = SWAT3_SOCK_VALID(n->lan_fd);
   }
-  if (n->lan_fd < 0)
+  if (!SWAT3_SOCK_VALID(n->lan_fd))
     return changed;
 
   size_t kept = 0;
@@ -1193,5 +1383,5 @@ const struct swat3_net_lan_host *swat3_net_lan_hosts(const struct swat3_net *n, 
 
 int swat3_net_lan_listening(const struct swat3_net *n)
 {
-  return n && n->lan_fd >= 0;
+  return n && SWAT3_SOCK_VALID(n->lan_fd);
 }

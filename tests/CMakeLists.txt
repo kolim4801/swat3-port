@@ -454,3 +454,9 @@ target_include_directories(test_ai_tactics PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(test_ai_tactics PRIVATE
   swat3_sim swat3_ai swat3_sa swat3_render swat3_fmt swat3_vfs swat3_core m)
 add_test(NAME ai_tactics COMMAND test_ai_tactics)
+
+if(SWAT3_BUILD_INSTALLER)
+  add_executable(test_setup_gui test_setup_gui.c)
+  add_test(NAME setup_gui COMMAND test_setup_gui $<TARGET_FILE:swat3-setup-gui>)
+  set_tests_properties(setup_gui PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "TMPDIR=/srv/storage/tmp")
+endif()
